@@ -1,8 +1,34 @@
-# Reads compose_stack_orchestration_services and what start.yml reads. The code location and the services that wait for it start only now, in the connection
-# playbook, after the Airbyte role made four of the six files that the code location mounts as Compose secrets and the launcher's key step made the other two,
+# Reads compose_stack_lake_services, compose_stack_orchestration_services, compose_stack_stream_services, compose_stack_docker and what start.yml reads. The connection
+# playbook includes this file only when its own check of the bucket in the same run (aistor_bucket_ready.yml) found the project's bucket with versioning
+# Enabled, never on a marker that an earlier run left, so every service here that uses the lake starts only on a ready bucket. The lake services (Trino and the replay) start first: they wait for no other service. The code location and the services that wait for it
+# start only now, in the connection playbook, after the Airbyte role made four of the six files that the code location mounts as Compose secrets and the launcher's key step made the other two,
 # so a clean host deploys in one pass. A file that a run replaced is a new file for the host, and a running container keeps the file it was started with: the
 # stale check of start.yml (stale_services) finds a service whose configuration or secret file is newer than its container and recreates it.
-# The code location then gives Nessie's main branch its first commit, which it can only do once it runs.
+# The code location then gives Nessie's main branch its first commit, which it can only do once it runs. The streaming job starts last: it subscribes to its topic,
+# which the stack playbook made, and it makes its branch from that commit. Before Compose starts it, the code location runs the admission check of its group, the
+# always-on group, over the limits it mounts, and names the streaming job as starting: the start below can start it, or replace a running one (Compose for a
+# changed definition, the stale check for a newer mounted file), so its limit is counted on every deploy. The reserve, that limit and the limits of the other
+# always-on services that do not run must fit in the host's available memory, else the deploy stops with the check's one row of a wait for memory (exit status 75, no figure on the screen), and a
+# running streaming job stays as it is.
+# Compose starts every service for an up that names none, so each list of services to start must name at least one service, or the streaming job would
+# start before its admission check and a lake reader outside its list.
+# The services that use the lake carry the Compose profile lake, which the connection playbook turned on in compose_stack_profiles_file
+# just before it included this file, so no command here names the profile.
+- name: Refuse a list of services to start that is empty or not defined
+  ansible.builtin.assert:
+    that:
+      - lookup('ansible.builtin.vars', item, default=[]) is sequence
+      - lookup('ansible.builtin.vars', item, default=[]) is not string
+      - lookup('ansible.builtin.vars', item, default=[]) | length > 0
+    fail_msg: "{{ item }} must name at least one service: Compose starts every service for an up that names none"
+    quiet: true
+  loop: [compose_stack_lake_services, compose_stack_orchestration_services, compose_stack_stream_services]
+
+- name: Start the lake services, Trino and the replay, and wait for their health
+  ansible.builtin.include_tasks: start.yml
+  vars:
+    compose_stack_start_services: "{{ compose_stack_lake_services }}"
+
 - name: Start the orchestration services and wait for their health
   ansible.builtin.include_tasks: start.yml
   vars:
@@ -10,3 +36,17 @@
 
 - name: Give Nessie's main branch its first commit
   ansible.builtin.include_tasks: nessie.yml
+
+- name: Check that the streaming job fits in the host's available memory before it starts
+  ansible.builtin.command:
+    argv: "{{ compose_stack_docker + ['exec', '-T', 'dagster_code_location'] + compose_stack_admission_command }}"
+  vars:
+    compose_stack_admission_command:
+      [python, -m, scripts.stack.admission, supporting, --limits, /opt/dagster/limits.yml, --starting, "{{ compose_stack_stream_services | join(',') }}"]
+  changed_when: false
+  timeout: 120
+
+- name: Start the streaming job and wait for its health
+  ansible.builtin.include_tasks: start.yml
+  vars:
+    compose_stack_start_services: "{{ compose_stack_stream_services }}"

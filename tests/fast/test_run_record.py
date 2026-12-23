@@ -13,6 +13,7 @@ Failure modes covered here:
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -25,17 +26,34 @@ from typing import Any
 from unittest import mock
 
 from tests.e2e import run_record
+from tests.fast import data_cache
 
 REQUIRED = ("class", "purpose", "created", "end_condition")
 PASSED = "the result is verified and its work is pushed to hosted CI"
 FAILED = "the failure is fixed and the fix is pushed to hosted CI"
 
 
+def setUpModule() -> None:
+    """The shared save copies ``ROOT`` when it is first imported, and a record imports it only when it closes, so it is imported before a test moves it."""
+    importlib.import_module("tests.fast.run_save")
+
+
+def saved(record: run_record.Record, log: list[str], folder: Path | None = None) -> Path:
+    """The record, log and label in a new folder under ``runs/`` (or again in ``folder``), with no report: the state that ``report`` starts from."""
+    if folder is None:
+        runs = run_record.ROOT / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix=f"{record.slug}_", dir=runs))
+    (folder / "log.txt").write_text("\n".join(log) + "\n")
+    record.write_record(folder)
+    return folder
+
+
 class RetentionLabelTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         for patcher in (mock.patch.object(run_record, "ROOT", self.root), mock.patch.object(sys, "stdout", io.StringIO())):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -70,7 +88,7 @@ class WriteAgainTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.printed = io.StringIO()
         for patcher in (mock.patch.object(run_record, "ROOT", self.root), mock.patch.object(sys, "stdout", self.printed)):
             patcher.start()
@@ -80,12 +98,12 @@ class WriteAgainTest(unittest.TestCase):
         record = run_record.Record(feature="a planted feature", slug="slug", rerun="rerun")
         record.expect("case", "step", "expected", "observed", True)
         record.settle("")
-        folder = record.write(["one line"])
+        folder = saved(record, ["one line"])
         self.assertEqual("pass", json.loads((folder / "record.json").read_text())["outcome"])
         self.assertEqual(PASSED, json.loads((folder / "retention.json").read_text())["end_condition"])
         record.expect("later case", "control", "expected", "observed", False)
         record.settle("")
-        again = record.write(["one line"], folder)
+        again = saved(record, ["one line"], folder)
         self.assertEqual(folder, again)
         self.assertEqual("fail", json.loads((folder / "record.json").read_text())["outcome"])
         self.assertEqual(2, len(json.loads((folder / "record.json").read_text())["observations"]))
@@ -96,9 +114,9 @@ class WriteAgainTest(unittest.TestCase):
         record = run_record.Record(feature="a planted feature", slug="slug", rerun="rerun")
         record.expect("case", "step", "expected", "observed", True)
         record.settle("")
-        folder = record.write([])
+        folder = saved(record, [])
         record.settle("interrupted")
-        record.write([], folder)
+        saved(record, [], folder)
         self.assertEqual("blocked: interrupted", json.loads((folder / "record.json").read_text())["outcome"])
         self.assertEqual(FAILED, json.loads((folder / "retention.json").read_text())["end_condition"])
 
@@ -106,7 +124,7 @@ class WriteAgainTest(unittest.TestCase):
         record = run_record.Record(feature="a planted feature", slug="slug", rerun="rerun")
         record.expect("case", "step", "expected", "observed", True)
         record.settle("")
-        folder = record.write([])
+        folder = saved(record, [])
         self.assertEqual("", self.printed.getvalue())
         self.assertEqual(0, record.report(folder))
         self.assertEqual(1, self.printed.getvalue().count("pass: record in"))
@@ -128,7 +146,7 @@ class ClosedOutputTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         closed = io.StringIO()
         closed.close()
         for patcher in (mock.patch.object(run_record, "ROOT", self.root), mock.patch.object(sys, "stdout", closed)):
@@ -153,7 +171,7 @@ class BrokenPipeTest(unittest.TestCase):
     def test_a_pipe_with_no_reader_gives_a_record_that_says_fail_and_exit_status_1(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        root = Path(scratch.name)
+        root = Path(scratch.name).resolve()
         read_end, write_end = os.pipe()
         os.close(read_end)
         stream = os.fdopen(write_end, "w", buffering=8192)
@@ -176,7 +194,7 @@ class ReportAloneTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         closed = io.StringIO()
         closed.close()
         for patcher in (mock.patch.object(run_record, "ROOT", self.root), mock.patch.object(sys, "stdout", closed)):
@@ -187,7 +205,7 @@ class ReportAloneTest(unittest.TestCase):
         record = run_record.Record(feature="a planted feature", slug="slug", rerun="rerun")
         record.expect("case", "step", "expected", "observed", True)
         record.settle(blocked)
-        folder = record.write(["a line"])
+        folder = saved(record, ["a line"])
         code = record.report(folder)
         return code, json.loads((folder / "record.json").read_text()), json.loads((folder / "retention.json").read_text())
 
@@ -213,7 +231,7 @@ class FailedRewriteTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         closed = io.StringIO()
         closed.close()
         for patcher in (
@@ -237,18 +255,18 @@ class FailedRewriteTest(unittest.TestCase):
         record = run_record.Record(feature="a planted feature", slug="slug", rerun="rerun")
         record.expect("case", "step", "expected", "observed", True)
         record.settle("")
-        return record, record.write(["a line"])
+        return record, saved(record, ["a line"])
 
     def report_with_failing(self, failing: tuple[str, ...]) -> tuple[int, Path]:
         record, folder = self.written()
-        real = Path.write_text
+        real = data_cache.write_new
 
-        def broken(path: Path, data: str, *arguments: Any, **keywords: Any) -> int:
+        def broken(path: Path, text: str, mode: int = 0o644) -> None:
             if path.name.removesuffix(".part") in failing:
                 raise OSError("planted write failure")
-            return real(path, data, *arguments, **keywords)
+            real(path, text, mode)
 
-        with mock.patch.object(Path, "write_text", broken):
+        with mock.patch.object(data_cache, "write_new", broken):
             return record.report(folder), folder
 
     def test_a_rewrite_of_the_record_that_fails_leaves_no_file_that_says_pass_and_the_report_does_not_raise(self) -> None:
@@ -269,19 +287,19 @@ class FailedRewriteTest(unittest.TestCase):
     def test_the_label_is_replaced_before_the_record_so_that_a_stop_between_them_leaves_the_label_of_a_failed_run(self) -> None:
         record, folder = self.written()
         replaced: list[str] = []
-        real = os.replace
+        real = os.link
 
-        def spy(source: Any, target: Any) -> None:
+        def spy(source: Any, target: Any, **keywords: Any) -> None:
             replaced.append(Path(target).name)
-            real(source, target)
+            real(source, target, **keywords)
 
-        with mock.patch.object(os, "replace", spy):
+        with mock.patch.object(os, "link", spy):
             record.report(folder)
         self.assertEqual(["retention.json", "record.json"], replaced)
 
     def test_a_part_file_that_is_written_but_cannot_replace_its_file_is_removed(self) -> None:
         record, folder = self.written()
-        with mock.patch.object(os, "replace", side_effect=OSError("planted replace failure")):
+        with mock.patch.object(os, "link", side_effect=OSError("planted replace failure")):
             self.assertEqual(1, record.report(folder))
         self.assertEqual([], sorted(path.name for path in folder.iterdir() if path.name.endswith(".part")))
         self.assertEqual([], self.claims_pass(folder))
@@ -331,7 +349,7 @@ class VerifiedVerdictTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="run_record_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         closed = io.StringIO()
         closed.close()
         self.errors = io.StringIO()
@@ -347,7 +365,7 @@ class VerifiedVerdictTest(unittest.TestCase):
         record = run_record.Record(feature="a planted feature", slug="slug", rerun="rerun")
         record.expect("case", "step", "expected", "observed", True)
         record.settle("")
-        return record, record.write(["a line"])
+        return record, saved(record, ["a line"])
 
     def claims_pass(self, folder: Path) -> list[str]:
         found = []
@@ -394,23 +412,23 @@ class VerifiedVerdictTest(unittest.TestCase):
 
     def test_a_record_that_is_removed_is_reported_as_gone_after_the_files_are_checked(self) -> None:
         record, folder = self.written()
-        with mock.patch.object(Path, "write_text", side_effect=OSError("planted write failure")):
+        with mock.patch.object(data_cache, "write_new", side_effect=OSError("planted write failure")):
             self.assertEqual(1, record.report(folder))
         self.assertEqual([], [path.name for path in folder.iterdir() if path.name in ("record.json", "retention.json")])
         self.assertIn("so there is no record", self.errors.getvalue())
 
     def test_an_interrupt_in_the_rewrite_leaves_no_file_that_says_pass_and_no_part_file_and_goes_on(self) -> None:
-        real = os.replace
+        real = os.link
         for stopped in ("retention.json", "record.json"):
             with self.subTest(stopped):
                 record, folder = self.written()
 
-                def stop(source: Any, target: Any, stopped: str = stopped) -> None:
+                def stop(source: Any, target: Any, stopped: str = stopped, **keywords: Any) -> None:
                     if Path(target).name == stopped:
                         raise KeyboardInterrupt
-                    real(source, target)
+                    real(source, target, **keywords)
 
-                with mock.patch.object(os, "replace", stop), self.assertRaises(KeyboardInterrupt):
+                with mock.patch.object(os, "link", stop), self.assertRaises(KeyboardInterrupt):
                     record.report(folder)
                 self.assertEqual([], self.claims_pass(folder))
                 self.assertEqual([], self.parts(folder))
@@ -418,29 +436,29 @@ class VerifiedVerdictTest(unittest.TestCase):
     def test_an_interrupt_while_a_file_is_written_leaves_no_part_file(self) -> None:
         record, folder = self.written()
         record.settle("interrupted")
-        real = Path.write_text
+        real = data_cache.write_new
 
-        def written_then_stopped(path: Path, data: str, *arguments: Any, **keywords: Any) -> int:
-            real(path, data, *arguments, **keywords)
+        def written_then_stopped(path: Path, text: str, mode: int = 0o644) -> None:
+            real(path, text, mode)
             raise KeyboardInterrupt
 
-        with mock.patch.object(Path, "write_text", written_then_stopped), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(data_cache, "write_new", written_then_stopped), self.assertRaises(KeyboardInterrupt):
             record.write_record(folder)
         self.assertEqual([], self.parts(folder))
 
     def test_the_record_that_is_written_again_in_its_folder_never_leaves_the_earlier_pass_beside_a_label_that_says_fail(self) -> None:
-        real = os.replace
+        real = os.link
         record, folder = self.written()
         record.expect("later case", "control", "expected", "observed", False)
         record.settle("")
 
-        def stop(source: Any, target: Any) -> None:
+        def stop(source: Any, target: Any, **keywords: Any) -> None:
             if Path(target).name == "record.json":
                 raise KeyboardInterrupt
-            real(source, target)
+            real(source, target, **keywords)
 
-        with mock.patch.object(os, "replace", stop), self.assertRaises(KeyboardInterrupt):
-            record.write([], folder)
+        with mock.patch.object(os, "link", stop), self.assertRaises(KeyboardInterrupt):
+            saved(record, [], folder)
         self.assertEqual([], self.claims_pass(folder))
         self.assertEqual([], self.parts(folder))
 
@@ -460,10 +478,20 @@ class VerifiedVerdictTest(unittest.TestCase):
         record.report(folder, lambda again: seen.append((again / "record.json").exists() or (again / "retention.json").exists()))
         self.assertEqual([False], seen)
 
-    def test_a_stray_part_file_of_an_earlier_run_is_removed_before_the_rewrite(self) -> None:
+    def test_a_stray_part_file_that_the_run_did_not_write_is_never_removed_and_refuses_the_rewrite(self) -> None:
         record, folder = self.written()
         for name in ("record.json.part", "retention.json.part"):
             (folder / name).write_text("stray")
+        seen: list[list[str]] = []
+        record.report(folder, lambda again: seen.append(self.parts(again)))
+        self.assertEqual([], seen)
+        self.assertEqual(["record.json.part", "retention.json.part"], self.parts(folder))
+        self.assertEqual(["stray", "stray"], [(folder / name).read_text() for name in self.parts(folder)])
+
+    def test_a_stray_part_file_that_the_run_wrote_is_removed_before_the_rewrite(self) -> None:
+        record, folder = self.written()
+        for name in ("record.json.part", "retention.json.part"):
+            data_cache.write_new(folder / name, "stray")
         seen: list[list[str]] = []
         record.report(folder, lambda again: seen.append(self.parts(again)))
         self.assertEqual([[]], seen)
@@ -522,9 +550,14 @@ class ProvenAbsent(unittest.TestCase):
         self.assertEqual(list(run_record.VERDICT_FILES), run_record.remove_verified(self.folder))
 
     def test_remove_verified_gives_nothing_when_every_name_is_gone(self) -> None:
-        (self.folder / "record.json").write_text("{}")
+        data_cache.write_new(self.folder / "record.json", "{}")
         self.assertEqual([], run_record.remove_verified(self.folder))
         self.assertFalse((self.folder / "record.json").exists())
+
+    def test_remove_verified_leaves_a_file_that_the_run_did_not_write_and_gives_its_name_back(self) -> None:
+        (self.folder / "record.json").write_text("{}")
+        self.assertEqual(["record.json"], run_record.remove_verified(self.folder))
+        self.assertTrue((self.folder / "record.json").exists())
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ from scripts.stack.nessie import NessieError
 from spark.settings import SettingsError
 from spark.silver.checks import SilverSignalsError
 from spark.silver.cli import run
-from tests.e2e.run_record import Record
+from tests.fast import run_minimal
 from tests.fast.label_accept import refusal_ok
 from tests.fast.runner_import import import_runner
 
@@ -99,15 +99,17 @@ class LabelsRunner(unittest.TestCase):
         found = sorted({text for text in self.strings() if text in {f"{code}: failed" for code in GENERIC}})
         self.assertEqual([], found)
 
-    def bounded(self, document: dict[str, Any] | None, code: int) -> Record:
+    def bounded(self, document: dict[str, Any] | None, code: int) -> run_minimal.MinimalRecord:
         """The bounded-failure case on a stack whose call of a build on a missing base gives ``code`` and ``document``."""
         module = runner()
-        record = Record(feature="test", slug="test", rerun="none")
+        record = run_minimal.MinimalRecord(feature="test", slug="silver_labels", rerun="none", sources=(Path(str(module.__file__)),))
         run_ = module.Run.__new__(module.Run)
         run_.record, run_.trunk = record, "trunk"
         run_.name = lambda base: f"{base}_named"
 
-        def silver(mode: str, branch: str, *, base: str | None = None, env: dict[str, str] | None = None, extra: tuple[str, ...] = ()) -> Any:
+        def silver(
+            mode: str, branch: str, *, base: str | None = None, env: dict[str, str] | None = None, extra: tuple[str, ...] = (), retry: Any = None
+        ) -> Any:
             if extra:
                 return module.Call(2, None, False, 0.1)
             if env:

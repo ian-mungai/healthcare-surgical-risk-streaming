@@ -87,11 +87,11 @@ class ImageTest(unittest.TestCase):
         needed = imported_files(ENTRY)
         for old, new in (
             ("ingestion/table_checks.py", ""),
-            ("COPY --from=stack_spark __init__.py table_checks.py", "COPY --from=stack_spark __init__.py"),
+            ("COPY --from=stack_spark __init__.py record_load.py table_checks.py", "COPY --from=stack_spark __init__.py record_load.py"),
             ("ingestion/gate.py", ""),
             (
-                "COPY --from=stack_scripts __init__.py aws_cli.py process.py project_config.py",
-                "COPY --from=stack_scripts __init__.py process.py project_config.py",
+                "COPY --from=stack_scripts __init__.py aws_cli.py cleanup_engine.py deadline.py",
+                "COPY --from=stack_scripts __init__.py cleanup_engine.py deadline.py",
             ),
         ):
             text = DOCKERFILE.read_text()

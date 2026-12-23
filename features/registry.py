@@ -10,7 +10,9 @@ A statistic is missing only when it cannot be computed. The only limits on the d
 Every track name and unit is ``to_confirm`` until its status says ``confirmed`` with an evidence note.
 
 **Seconds and windows.** A second ``s`` is a block that covers ``[s, s + 1)`` seconds of case time and starts exactly at ``s * 1_000_000``
-microseconds. A waveform block holds exactly ``rate`` samples at ``i / rate`` seconds after its start, and the rate is a positive whole number. A reading of
+microseconds. A waveform block holds exactly ``rate`` samples, and the rate is a positive whole number. Its first sample lies less than one sample period
+after the start (``features.signal_validity.starts_in_first_period``). The features place sample ``i`` at ``i / rate`` seconds after the start and do not use
+that offset, so a latest reading time of a waveform can be early by less than one sample period and is never after the second's end. A reading of
 the per-second series is given at the start of its second, and its value is known at the end of that second: its time is ``(s + 1) * 1_000_000``. A second is
 complete at a cutoff when ``(s + 1) * 1_000_000 <= cutoff``. The window of the waveform (20 seconds), of the per-second series (900 seconds) and of the sample
 eligibility limits is the newest ``n`` complete seconds, from ``complete_seconds``: no sample of the second that a fractional cutoff falls in is used. A

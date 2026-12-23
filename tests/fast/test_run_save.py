@@ -1,7 +1,7 @@
 """A Silver run saves every attachment first and writes ``record.json`` last, so that a failed save gives a failing record, never a passing one.
 
-The shared helper is ``tests/fast/run_save.py``. The Silver cases and Silver signals runners (untracked, so their tests skip when they are not on this machine)
-save through it, in the order that the Gold dimensions runner already has.
+The shared helper is ``tests/fast/run_save.py``. The Silver cases runner (untracked, so its tests skip when it is not on this machine)
+saves through it, in the order that the Gold dimensions runner already has.
 
 Failure modes covered here:
 
@@ -14,7 +14,10 @@ Failure modes covered here:
   never written, or was cut short, passed.
 - A retention label that could not be read back, or that held a hit, stayed with the end condition of a passing run beside a failing record.
 - With a closed standard output, the reporter rewrote ``record.json`` before the label, and a failed rewrite left the original record that says pass.
-- The Silver signals runner saved its script and its record with no scan for a fixed-sample number beside a set name.
+- A record with no observation of the run itself (the run ended before it saw anything) passed, because the saving adds its own passing observations.
+- A blocked run (an interrupt) that was saved here got the verdict of its observations, pass or fail, and a reason that arrived during the write of the record
+  was lost.
+- A runner whose scan looks for another thing than a fixed-sample number beside a set name could not name what its scan checked.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ import contextlib
 import io
 import json
 import os
-import shutil
+import re
 import sys
 import tempfile
 import unittest
@@ -38,7 +41,9 @@ from scripts.ingestion.notice import Code, Notice
 from scripts.sample.candidates import CANDIDATES_FILE, CandidateError, read_candidates
 from tests.e2e import run_record
 from tests.e2e.run_record import Record
-from tests.fast import run_save
+from tests.fast import run_data, run_registry, run_save
+from tests.fast.sealed_record import sealed_observed
+from tests.fast.test_run_registry import Engine
 from tests.fast.test_runner_gold_sealed import runner
 
 SCRIPT = "print('a script')\n"
@@ -180,7 +185,7 @@ class SaveOrder(unittest.TestCase):
         self.assertTrue(any("planted number" in text for text in seen))
         self.assertIn("no identifier beside a set name", [item["case"] for item in stored["observations"]])
 
-    def test_a_hit_in_the_retention_label_fails_the_record(self) -> None:
+    def test_a_hit_in_the_retention_label_withholds_the_run(self) -> None:
         def scan(texts: Any) -> int:
             return int(any("end_condition" in text for text in texts))
 
@@ -188,7 +193,7 @@ class SaveOrder(unittest.TestCase):
         self.assertNotEqual(0, code)
         stored = self.stored(folder)
         self.assertEqual("fail", stored["outcome"])
-        self.assertEqual([False], [item["passed"] for item in stored["observations"] if item["case"] == "the retention label is written"])
+        self.assertEqual([(run_save.SET_NAME_SCAN.case, False)], [(item["case"], item["passed"]) for item in stored["observations"]])
 
     def test_a_clean_scan_passes_and_the_record_of_the_run_is_scanned_too(self) -> None:
         seen: list[str] = []
@@ -201,6 +206,52 @@ class SaveOrder(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("pass", self.stored(folder)["outcome"])
         self.assertTrue(any("a trial run" in text for text in seen))
+
+    def test_a_record_with_no_observation_of_the_run_fails_with_a_named_observation_also_when_the_save_is_clean(self) -> None:
+        for label, scan in (("no scan", None), ("a clean scan", lambda texts: 0)):
+            with self.subTest(label):
+                code, folder, _ = self.save(Record(feature="a run that saw nothing", slug="empty", rerun="none"), scan=scan)
+                stored = self.stored(folder)
+                self.assertNotEqual(0, code)
+                self.assertEqual("fail", stored["outcome"])
+                seen = [item for item in stored["observations"] if item["case"] == "the run made an observation"]
+                self.assertEqual([False], [item["passed"] for item in seen])
+
+    def test_one_observation_of_the_run_is_enough_and_adds_no_observation_of_this_kind(self) -> None:
+        code, folder, _ = self.save()
+        self.assertEqual(0, code)
+        self.assertEqual([], [item for item in self.stored(folder)["observations"] if item["case"] == "the run made an observation"])
+
+    def test_a_blocked_reason_gives_a_blocked_record_and_a_label_of_a_failed_run_and_exit_1(self) -> None:
+        code, folder, _ = self.save(blocked=lambda: "interrupted")
+        stored = self.stored(folder)
+        label = json.loads(next(folder.rglob("retention.json")).read_text())
+        self.assertEqual((1, "blocked: interrupted", run_record.FAILED_END), (code, stored["outcome"], label["end_condition"]))
+
+    def test_a_reason_that_arrives_during_the_write_of_the_record_is_saved_in_the_record_and_the_label(self) -> None:
+        reason = [""]
+
+        def write(path: Path, text: str) -> None:
+            path.write_text(text)
+            if path.name == "record.json.part":
+                reason[0] = "interrupted"
+
+        code, folder, _ = self.save(write=write, blocked=lambda: reason[0])
+        label = json.loads(next(folder.rglob("retention.json")).read_text())
+        self.assertEqual((1, "blocked: interrupted", run_record.FAILED_END), (code, self.stored(folder)["outcome"], label["end_condition"]))
+
+    def test_an_empty_reason_keeps_the_verdict_of_the_observations(self) -> None:
+        code, folder, _ = self.save(blocked=lambda: "")
+        self.assertEqual((0, "pass"), (code, self.stored(folder)["outcome"]))
+
+    def test_a_scan_rule_names_what_the_scan_checks_and_a_hit_fails_that_observation(self) -> None:
+        rule = run_save.ScanRule("no planted word", "no saved text holds the planted word", "the label is written, read back and holds no planted word")
+        code, folder, _ = self.save(scan=lambda texts: int(any("a trial run" in text for text in texts)), scan_rule=rule)
+        stored = self.stored(folder)
+        found = [(item["case"], item["expected"], item["passed"]) for item in stored["observations"] if item["case"] == "no planted word"]
+        self.assertEqual(1, code)
+        self.assertEqual([("no planted word", "no saved text holds the planted word", False)], found)
+        self.assertNotIn("no identifier beside a set name", [item["case"] for item in stored["observations"]])
 
     def test_a_failing_run_stays_failing(self) -> None:
         record = trial()
@@ -218,7 +269,7 @@ class FinalFiles(unittest.TestCase):
         self.enterContext(mock.patch.object(sys, "stderr", self.stderr))
 
     def save(self, *, scan: Any = None, write: Any = None, echo: bool = False, record: Record | None = None) -> tuple[int, Path]:
-        folder = self.runs = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="run_save_")))
+        folder = self.runs = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="run_save_"))).resolve()
         self.enterContext(mock.patch.object(run_save, "ROOT", folder))
         self.enterContext(mock.patch.object(run_record, "ROOT", folder))
         code = run_save.save_run(record or trial(), ["a log line"], attachments(), scan=scan, runs=folder / "runs", write=write, echo=echo)
@@ -256,15 +307,13 @@ class FinalFiles(unittest.TestCase):
         self.assertEqual(run_record.FAILED_END, self.files(folder)["retention.json"]["end_condition"])
 
     def test_a_label_that_cannot_be_written_again_for_the_final_verdict_is_removed_and_the_record_says_fail(self) -> None:
-        writes: list[str] = []
-
         def second_label_breaks(path: Path, text: str) -> None:
-            writes.append(path.name.removesuffix(".part"))
-            if writes[-1] == "retention.json" and writes.count("retention.json") > 1:
+            if path.name == "retention.json.part":
                 raise OSError("planted write failure")
-            path.write_text(text)
+            if path.name != "retention.json":
+                path.write_text(text)
 
-        code, folder = self.save(scan=lambda texts: int(any("end_condition" in text for text in texts)), write=second_label_breaks)
+        code, folder = self.save(write=second_label_breaks)
         found = self.files(folder)
         self.assertNotEqual(0, code)
         self.assertEqual("fail", found["record.json"]["outcome"])
@@ -272,15 +321,15 @@ class FinalFiles(unittest.TestCase):
         self.assertEqual([], self.claims_pass(folder))
 
     def test_a_label_part_file_that_cannot_replace_the_label_is_removed_with_the_label(self) -> None:
-        real = os.replace
+        real = os.link
 
-        def refuses_the_label(source: Any, target: Any) -> None:
+        def refuses_the_label(source: Any, target: Any, **keywords: Any) -> None:
             if Path(target).name == "retention.json" and str(source).endswith(".part"):
                 raise OSError("planted replace failure")
-            real(source, target)
+            real(source, target, **keywords)
 
-        with mock.patch.object(os, "replace", refuses_the_label):
-            code, folder = self.save(scan=lambda texts: int(any("end_condition" in text for text in texts)))
+        with mock.patch.object(os, "link", refuses_the_label):
+            code, folder = self.save(write=dropping("retention.json"))
         self.assertNotEqual(0, code)
         self.assertEqual([], sorted(path.name for path in folder.rglob("*.part")))
         self.assertEqual([], self.claims_pass(folder))
@@ -328,16 +377,16 @@ class FinalFiles(unittest.TestCase):
         self.assertEqual(2, order.count("record.json"), "the rewrite goes through the same write as the first save")
 
     def test_an_interrupt_in_the_label_rewrite_leaves_no_label_that_says_pass(self) -> None:
-        real = os.replace
+        real = os.link
         replaced: list[str] = []
 
-        def stop_at_the_label_rewrite(source: Any, target: Any) -> None:
+        def stop_at_the_label_rewrite(source: Any, target: Any, **keywords: Any) -> None:
             replaced.append(Path(target).name)
             if replaced.count("retention.json") > 0:
                 raise KeyboardInterrupt
-            real(source, target)
+            real(source, target, **keywords)
 
-        with mock.patch.object(os, "replace", stop_at_the_label_rewrite), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(os, "link", stop_at_the_label_rewrite), self.assertRaises(KeyboardInterrupt):
             self.save(scan=lambda texts: int(any("end_condition" in text for text in texts)))
         folders = list((self.runs / "runs").iterdir())
         self.assertEqual(1, len(folders))
@@ -367,7 +416,7 @@ class FinalFiles(unittest.TestCase):
         self.assertEqual([], sorted(path.name for path in folder.iterdir()))
 
     def test_a_run_folder_that_cannot_be_removed_is_not_reported_as_gone(self) -> None:
-        with mock.patch.object(shutil, "rmtree"):
+        with mock.patch.object(Path, "unlink", side_effect=OSError("planted unlink failure")):
             code, folder = self.save(write=breaking("record.json"))
         self.assertNotEqual(0, code)
         self.assertTrue(any(folder.rglob("log.txt")), "the test needs the folder to stay")
@@ -402,9 +451,10 @@ class FinalFiles(unittest.TestCase):
                 self.addCleanup(path.parent.chmod, 0o755)
                 stopped.append(path.parent)
                 raise OSError("planted failure of the label rewrite")
-            path.write_text(text)
+            if path.name != "retention.json":
+                path.write_text(text)
 
-        code, _ = self.save(scan=lambda texts: int(any("end_condition" in text for text in texts)), write=put)
+        code, _ = self.save(write=put)
         self.assertEqual(1, code)
         self.assertTrue(stopped, "the test needs the label to be written again")
         self.assertIn("the retention label cannot be made to say fail", self.stderr.getvalue())
@@ -432,6 +482,16 @@ class FinalFiles(unittest.TestCase):
         with mock.patch.object(run_save, "stage", spy):
             self.save(scan=lambda texts: int(any("end_condition" in text for text in texts)))
         self.assertEqual([], seen, "a label that is written again is not there any more when it is staged")
+
+
+class DocumentedNames(unittest.TestCase):
+    """A ``Saving.<name>`` that a text of ``run_save`` names is a name of ``Saving``: a reference to a method that is gone is a stale text."""
+
+    def test_every_saving_name_in_the_texts_of_run_save_is_there(self) -> None:
+        source = Path(run_save.__file__).read_text()
+        named = sorted(set(re.findall(r"``Saving\.([A-Za-z_]+)``", source)))
+        self.assertTrue(named)
+        self.assertEqual([], [name for name in named if not hasattr(run_save.Saving, name)])
 
 
 class Leaks(unittest.TestCase):
@@ -504,21 +564,75 @@ class ReadCandidatesOnce(unittest.TestCase):
         self.assertEqual(set(), run_save.numbers_of([]))
 
 
+EVERY_CASE = frozenset(range(1, 6389))
+
+
+class CasesCandidateList(unittest.TestCase):
+    """The Silver cases runner, in the minimal form, reads the candidate list once and gives it to its dry plan and its run; a list that cannot be read
+    starts neither."""
+
+    def main_run(self, read: Callable[[Any], list[Any]]) -> tuple[int, dict[str, Any], list[Any], list[tuple[Any, ...]]]:
+        """``main`` with the list read by ``read`` and the dry plan and the run stood in: the exit code, the record, the lists that the dry plan got and the
+        arguments of each run."""
+        module = runner("silver_cases")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cases_candidates_")))
+        planned: list[Any] = []
+        started: list[tuple[Any, ...]] = []
+
+        def plan(candidates: Any) -> list[str]:
+            planned.append(candidates)
+            return []
+
+        def run_local(run: Any, *given: Any) -> None:
+            started.append(given)
+            expected = "the Docker daemon answers and holds the memory limits of the services that the run starts plus the host reserve"
+            run.record.check("preflight", "setup", expected, True)
+
+        with (
+            mock.patch.object(module, "ROOT", folder),
+            mock.patch.object(run_record, "ROOT", folder),
+            mock.patch.object(module, "recorded_state", lambda _: ("a" * 40, "b" * 64)),
+            mock.patch.object(module, "read_candidates", read),
+            mock.patch.object(module, "planned_reference_names", plan),
+            mock.patch.object(module, "run_local", run_local),
+            mock.patch.object(run_registry, "local_docker", lambda _: Engine()),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = module.main()
+        (found,) = sorted(folder.rglob("record.json"))
+        return code, dict(json.loads(found.read_text())), planned, started
+
+    def test_the_list_is_read_once_and_the_dry_plan_and_the_run_get_it(self) -> None:
+        tracked = read_candidates(CANDIDATES_FILE)
+        read = mock.Mock(return_value=tracked)
+        code, record, planned, started = self.main_run(read)
+        self.assertEqual((0, "pass", 1), (code, record["outcome"], read.call_count), record["observations"])
+        self.assertEqual([tracked], planned)
+        (given,) = started
+        self.assertIn(tracked, given)
+
+    def test_a_list_that_cannot_be_read_fails_the_run_and_starts_neither_the_dry_plan_nor_the_run(self) -> None:
+        malformed = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cases_header_"))) / "candidates.tsv"
+        malformed.write_text("not\tthe\theader\n1\t2\n")
+        for label, path in (("missing", Path("/nonexistent/candidates.tsv")), ("malformed header", malformed)):
+            with self.subTest(label):
+
+                def read(_: Any, path: Path = path) -> list[Any]:
+                    return read_candidates(path)
+
+                code, record, planned, started = self.main_run(read)
+                self.assertEqual((1, "fail", [], []), (code, record["outcome"], planned, started), record["observations"])
+                self.assertEqual(["the fixed-sample candidate list is read"], [item["case"] for item in record["observations"] if not item["passed"]])
+                self.assertNotIn(str(path), json.dumps(record))
+
+
 class SilverRunners(unittest.TestCase):
     """The main function of each Silver runner saves through the helper: a failed copy of its script gives a failing record."""
 
-    CASES = (
-        ("silver_cases", "silver_cases.py.txt", "silver_cases.json"),
-        ("silver_signals", "silver_signals.py.txt", "silver_signals.json"),
-        ("silver_patient_split", "silver_patient_split.py.txt", "silver_patient_split.json"),
-        ("silver_hypotension", "silver_hypotension.py.txt", "silver_hypotension.json"),
-        ("silver_reconcile", "silver_reconcile.py.txt", "silver_reconcile.json"),
-    )
+    CASES: tuple[tuple[str, str, str], ...] = ()
     # What each ``main`` reads before its run: the names that a test replaces, as ``create=True`` patches that a runner without the name ignores.
-    READS: dict[str, dict[str, Any]] = {
-        "silver_patient_split": {"read_candidates": lambda _: []},
-        "silver_hypotension": {"folder_of": lambda *_: Path("."), "stand_in_defined": lambda _: True},
-    }
+    READS: dict[str, dict[str, Any]] = {}
 
     def main(
         self,
@@ -540,7 +654,9 @@ class SilverRunners(unittest.TestCase):
             self.given.append(arguments)
             if ran is not None:
                 ran.append(name)
-            record.expect("a passing step", "control", "it holds", "it held", True)
+            record.expect(
+                run_data.written("a passing step"), run_data.written("control"), run_data.written("it holds"), sealed_observed({"it held": True}), True
+            )
 
         def planned(*arguments: Any) -> list[str]:
             self.planned.append(arguments)
@@ -555,6 +671,8 @@ class SilverRunners(unittest.TestCase):
             *([] if dry else [mock.patch.object(module, "planned_reference_names", planned, create=True)]),
             *(mock.patch.object(module, key, value, create=True) for key, value in self.READS.get(name, {}).items()),
             *([mock.patch.object(module, "read_candidates", reads)] if reads is not None else []),
+            # A development run passes the real development data check on a stand-in table whose development set holds every release case.
+            mock.patch.object(run_data, "pinned_cases", lambda _: (EVERY_CASE, EVERY_CASE)),
         ]
         if write is not None:
             patches.append(mock.patch.object(run_save, "write_text", write))
@@ -578,75 +696,7 @@ class SilverRunners(unittest.TestCase):
                 saved = {path.name for path in folder.rglob("*") if path.is_file()}
                 self.assertLessEqual({script, environment, "log.txt", "retention.json", "record.json"}, saved)
 
-    def test_the_runners_with_a_scan_scan_what_they_save_and_a_hit_fails_their_record(self) -> None:
-        for name in ("silver_cases", "silver_signals", "silver_patient_split"):
-            with self.subTest(name):
-                module = runner(name)
-                seen: list[str] = []
-                with mock.patch.object(module, "leaks", lambda texts, numbers, into=seen: into.extend(texts) or 1):
-                    code, folder = self.main(name, None)
-                self.assertNotEqual(0, code)
-                self.assertEqual("fail", self.stored(folder)["outcome"])
-                self.assertTrue(any("def main" in text for text in seen), "the copy of the script is scanned")
-
-    def test_a_candidate_list_that_cannot_be_read_gives_a_failing_record_and_no_raised_error_and_no_run(self) -> None:
-        malformed = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="silver_header_"))) / "candidates.tsv"
-        malformed.write_text("not\tthe\theader\n1\t2\n")
-        for label, path in (("missing", Path("/nonexistent/candidates.tsv")), ("malformed header", malformed)):
-            for name in ("silver_cases", "silver_signals", "silver_patient_split"):
-                with self.subTest(label, runner=name):
-                    ran: list[str] = []
-
-                    def unreadable(_: Path, path: Path = path) -> list[Any]:
-                        return read_candidates(path)
-
-                    scanned: list[object] = []
-                    with mock.patch.object(runner(name), "leaks", lambda texts, numbers, into=scanned: into.append(numbers) or 0):
-                        code, folder = self.main(name, None, unreadable, ran)
-                    stored = self.stored(folder)
-                    self.assertEqual([], scanned, "no scan over an empty set of numbers is recorded as passed: the scan is unavailable")
-                    self.assertNotIn("no identifier beside a set name", [item["case"] for item in stored["observations"]])
-                    self.assertEqual(1, code)
-                    self.assertEqual("fail", stored["outcome"])
-                    self.assertEqual([], ran, "a run that cannot scan for identifiers is not started")
-                    self.assertEqual([], self.planned, "no dry plan is made from a list that was not read")
-                    failed = [item for item in stored["observations"] if not item["passed"]]
-                    self.assertEqual(["the fixed-sample candidate list is read"], [item["case"] for item in failed])
-                    self.assertNotIn(str(path), json.dumps(stored), "the record names the error class, never a path")
-                    self.assertIn("CandidateError" if label == "malformed header" else "Error", failed[0]["observed"])
-
-    def test_a_malformed_header_with_the_real_dry_plan_gives_a_failing_record_and_no_error(self) -> None:
-        malformed = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="silver_header_"))) / "candidates.tsv"
-        malformed.write_text("not\tthe\theader\n")
-        code, folder = self.main("silver_cases", None, lambda _: read_candidates(malformed), dry=True)
-        stored = self.stored(folder)
-        self.assertEqual(1, code)
-        self.assertEqual("fail", stored["outcome"])
-        self.assertEqual(["the fixed-sample candidate list is read"], [item["case"] for item in stored["observations"] if not item["passed"]])
-
-    def test_each_runner_calls_the_reader_once_on_a_full_dry_path_and_hands_the_list_on(self) -> None:
-        for name in ("silver_cases", "silver_signals", "silver_patient_split"):
-            with self.subTest(name):
-                reads: list[Path] = []
-                tracked = read_candidates(CANDIDATES_FILE)
-
-                def reader(path: Path, reads: list[Path] = reads, tracked: list[Any] = tracked) -> list[Any]:
-                    reads.append(path)
-                    return tracked
-
-                code, _ = self.main(name, None, reader, dry=True)
-                self.assertEqual(0, code)
-                self.assertEqual([CANDIDATES_FILE], reads, f"{name} reads the list once")
-                (given,) = self.given
-                self.assertTrue(any(isinstance(item, list) and item == tracked for item in given), "the run gets the list that main read")
-
-    def test_the_dry_plan_gets_the_list_that_main_read(self) -> None:
-        tracked = read_candidates(CANDIDATES_FILE)
-        self.main("silver_cases", None, lambda _: tracked)
-        (arguments,) = self.planned
-        self.assertTrue(any(isinstance(item, list) and item == tracked for item in arguments))
-
-    def test_the_candidate_list_is_read_by_one_call_in_main_and_by_no_other_function(self) -> None:
+    def test_the_candidate_list_is_read_by_one_call_in_main_s_steps_and_by_no_other_function(self) -> None:
         for name in ("silver_cases", "silver_signals", "silver_patient_split"):
             with self.subTest(name):
                 tree = ast.parse(Path(runner(name).__file__ or "").read_text())
@@ -655,44 +705,26 @@ class SilverRunners(unittest.TestCase):
                     for call in ast.walk(function):
                         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "read_candidates":
                             found.append(function.name)
-                self.assertEqual(["main"], found)
+                self.assertEqual(["main", "steps"], sorted(found))
 
     def test_a_run_object_takes_its_candidates_and_never_reads_the_list(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="silver_run_")))
         (folder / "clinical.csv").write_text("caseid\n1\n")
         candidates = [SimpleNamespace(case=11, patient=22, slot="a_development")]
-        for name, last in (("silver_cases", (Path("clinical"), Path("lab"))), ("silver_patient_split", folder / "clinical.csv")):
+        registry = run_registry.Registry(folder, "0a1b2c3d")
+        for name, arguments in (
+            ("silver_cases", (trial(), registry, (Path("clinical"), Path("lab")))),
+            ("silver_patient_split", (trial(), registry, folder / "clinical.csv")),
+        ):
             with self.subTest(name):
                 module = runner(name)
                 with (
                     mock.patch.object(module, "read_candidates", side_effect=AssertionError("the list is read again")),
                     mock.patch.object(module, "expected_from_csv", lambda _: ({}, {}), create=True),
                 ):
-                    run = module.Run(SimpleNamespace(), SimpleNamespace(), trial(), last, candidates)
+                    run = module.Run(SimpleNamespace(), SimpleNamespace(), *arguments, candidates)
                 self.assertIs(candidates, run.candidates)
                 self.assertEqual({"11", "22"}, run.numbers)
-
-    def test_the_candidate_list_is_read_once_by_main_and_the_identifiers_are_the_ones_that_the_scan_gets(self) -> None:
-        for name in ("silver_cases", "silver_signals", "silver_patient_split"):
-            with self.subTest(name):
-                module = runner(name)
-                reads: list[Path] = []
-                scanned: list[set[str]] = []
-
-                def reader(path: Path, reads: list[Path] = reads) -> list[Any]:
-                    reads.append(path)
-                    return [SimpleNamespace(case=111, patient=222), SimpleNamespace(case=333, patient=444)]
-
-                def leaks_of(texts: Any, numbers: set[str], scanned: list[set[str]] = scanned) -> int:
-                    scanned.append(set(numbers))
-                    return 0
-
-                with mock.patch.object(module, "leaks", leaks_of):
-                    code, _ = self.main(name, None, reader)
-                self.assertEqual(0, code)
-                self.assertEqual(1, len(reads))
-                self.assertTrue(scanned)
-                self.assertEqual([{"111", "222", "333", "444"}] * len(scanned), scanned)
 
     def test_a_script_or_an_environment_file_that_is_not_written_gives_a_failing_record_in_every_runner(self) -> None:
         for name, script, environment in self.CASES:

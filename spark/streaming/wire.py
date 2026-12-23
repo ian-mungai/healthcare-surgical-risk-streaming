@@ -14,6 +14,7 @@ from features.signal_validity import FLOAT_FORMATS, GAP_MARKERS
 from replay.events.errors import EventModelError
 from replay.events.formats import FORMATS
 from replay.events.wire import unframe
+from scripts.ingestion.notice import FixedTextError
 from spark.streaming.model import Event, FeatureRecord, Kind
 
 RECORD_KINDS: dict[str, Kind] = {
@@ -25,7 +26,7 @@ WAVEFORM_FORMATS = frozenset(FLOAT_FORMATS) | frozenset(GAP_MARKERS)
 MARKER_KINDS: dict[str, Kind] = {"OP_START": "op_start", "FINAL_SCORE": "final_score", "CASE_END": "case_end"}
 
 
-class StreamEventError(EventModelError):
+class StreamEventError(EventModelError, FixedTextError):
     """A message that is not an input event of the stream."""
 
 
@@ -40,11 +41,11 @@ def event_from_record(record_name: str, payload: dict[str, Any], kafka_partition
     if record_name == FORMATS["case_lifecycle"].record_name:
         kind = MARKER_KINDS.get(str(payload["marker"]))
         if kind is None:
-            raise StreamEventError(f"unknown marker {payload['marker']!r}")
+            raise StreamEventError("the marker of a case lifecycle event is not one that the stream reads")
     elif record_name in RECORD_KINDS:
         kind = RECORD_KINDS[record_name]
     else:
-        raise StreamEventError(f"the record {record_name} is not an input event of the stream")
+        raise StreamEventError("the record of a message is not an input event of the stream")
     common: dict[str, Any] = {
         "kind": kind,
         "event_id": payload["event_id"],
@@ -64,7 +65,7 @@ def event_from_record(record_name: str, payload: dict[str, Any], kafka_partition
     elif kind == "waveform":
         sample_format = payload.get("sample_format", 0)
         if sample_format not in WAVEFORM_FORMATS:
-            raise StreamEventError(f"the waveform {payload['event_id']} does not state a sample format of the file format (1 to 8): {sample_format!r}")
+            raise StreamEventError("a waveform does not state a sample format of the file format (1 to 8)")
         common |= {
             "track": payload["track"],
             "discriminator": payload["discriminator"],

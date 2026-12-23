@@ -2,6 +2,7 @@
 
 ``python -m spark.jobs.signal_profile build --branch <name> [--base <name>] [--pinned-release]``
 ``python -m spark.jobs.signal_profile verify --branch <name> [--pinned-release]``
+``python -m spark.jobs.signal_profile publish --branch <name> [--base <name>] [--pinned-release]``
 
 ``build`` creates the branch from ``main`` (or from ``--base``), refuses a branch that exists and takes the base hash from the answer that created it.
 It reads ``silver.numeric_observations``, ``silver.waveform_seconds``, ``silver.patient_split``, ``bronze.clinical_cases`` and
@@ -10,7 +11,10 @@ unscored share, it writes the one-row table ``silver.warning_grid_rule`` (the wa
 ``spark/profile/grid_rule.py``) and refuses a stored rule or split snapshot that differs. It reads that row back and plans the unscored share on the saved
 row, not on the constants. Before its first commit it classifies the schema of every output table: the predecessor 12-column ``unscored_share`` is rebuilt on
 the job's own branch by a drop and a create (never a replace), and any other schema refuses with ``table_schema`` before anything is written. It never writes
-to the split or to the base: the merge is the caller's step after its checks.
+to the split or to the base.
+``publish`` runs ``verify`` at the head of the branch, every read at that hash, and assigns ``--base`` to that commit only when every check passed, each table
+was read at the snapshot that the commit holds and the change from the base is within the job's tables; a declared table may be one that the base already holds
+(``spark/publication.py``). Every read at a hash is also pinned to the snapshot that the commit's inventory holds for the table.
 ``verify`` runs the checks on the tables that a branch holds and writes nothing. The order, the freeze of a rerun that changes nothing, the writes and the
 read-back are in ``spark/profile/run.py``. The command line, its codes and its exit codes are in ``spark/profile/cli.py``. The settings come from the
 environment, as the Silver signals job's do.
@@ -29,10 +33,10 @@ from __future__ import annotations
 
 import importlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import quote
 
+from scripts.held_output import run_held
 from scripts.stack.nessie import NessieClient
 from spark.jobs.patient_split import SOURCE_NAME, TARGET_NAME, WRITE_CATALOG, Lake
 from spark.profile import frames
@@ -41,8 +45,9 @@ from spark.profile.cli import JOB, run
 from spark.profile.commits import drop_commit
 from spark.profile.counts import count_rows
 from spark.profile.grid_rule import GRID_ORIGIN, RULE_END, GridRule, RuleRead, unit
-from spark.profile.run import BRANCH_MOVED, COUNTS, PROFILE, RULE, SOURCE_NAMES, UNSCORED, InputRead, Operations, TableRead, run_build, run_verify
+from spark.profile.run import BRANCH_MOVED, COUNTS, PROFILE, RULE, SOURCE_NAMES, UNSCORED, InputRead, Operations, Outcome, TableRead, run_build, run_verify
 from spark.profile.tables import GRID_RULE, PROFILE_TABLES, schema_state
+from spark.publication import Key, NessiePublisher, publish_checked, report_of, table_reads
 from spark.session import build_session
 from spark.silver import frames as silver_frames
 from spark.silver.tables import NAMESPACE, NUMERIC, WAVEFORM
@@ -71,6 +76,8 @@ INPUTS = {
     "track_list": ("raw_records.track_list", TRACK_LIST_COLUMNS, True),
 }
 OUTPUT_TABLES = {**PROFILE_TABLES, RULE: GRID_RULE}
+OUTPUT_NAMES = tuple(f"{NAMESPACE}.{table}" for table in (RULE, *PROFILE_TABLES))
+INPUT_NAMES = tuple(INPUTS[name][0] for name in SOURCE_NAMES)
 
 
 class ProfileLake(Lake):
@@ -93,26 +100,26 @@ class ProfileLake(Lake):
     def fields_of(self, frame: Any) -> list[tuple[str, str]]:
         return [(field.name, field.dataType.simpleString()) for field in frame.schema.fields]
 
-    def input(self, at: str, name: str) -> tuple[Any, str]:
-        """One input table at the hash ``at`` and its qualified name, after its columns are checked. The clinical table may hold more columns than it needs."""
+    def input(self, at: str, name: str) -> tuple[Any, int | None]:
+        """The rows of one input table at the hash ``at``, pinned, with the snapshot that they are read at, after its columns are checked. The clinical table
+        may hold more columns than it needs."""
         table, columns, subset = INPUTS[name]
         qualified = f"{self.catalog(at)}.{table}"
         if not self.session.catalog.tableExists(qualified):
             raise SignalProfileError(f"source_table: {unit(0, 'table')}")
-        frame = self.session.table(qualified)
-        fields = self.fields_of(frame)
+        fields = self.fields_of(self.session.table(qualified))
         if subset:
             fields = sorted(field for field in fields if field[0] in dict(columns))
             columns = tuple(sorted(columns))
         problems = schema_problems(fields, columns)
         if problems:
             raise SignalProfileError(*problems)
-        return frame, qualified
+        return self.pinned_frame(at, table)
 
-    def inputs(self, at: str) -> dict[str, tuple[Any, str]]:
+    def inputs(self, at: str) -> dict[str, tuple[Any, int | None]]:
         return {name: self.input(at, name) for name in INPUTS}
 
-    def development_problems(self, held: dict[str, tuple[Any, str]], snapshots: tuple[int | None, ...]) -> list[str]:
+    def development_problems(self, held: Mapping[str, tuple[Any, int | None]], snapshots: tuple[int | None, ...]) -> list[str]:
         """The rule check of the split and its match with the clinical cases, and the list of development case numbers when they pass. The checks of the split
         table by itself run before the clinical rows are parsed, so a clinical row that cannot be parsed adds its own flags and hides none of them."""
         rows, broken = table_rows(held["patient_split"][0].collect())
@@ -133,7 +140,7 @@ class ProfileLake(Lake):
 
     def read_input(self, at: str) -> InputRead:
         held = self.inputs(at)
-        snapshots = tuple(self.snapshot_id(held[name][1]) for name in SOURCE_NAMES)
+        snapshots = tuple(held[name][1] for name in SOURCE_NAMES)
         if any(snapshot is None for snapshot in snapshots):
             raise SignalProfileError(f"source_no_snapshot: {unit(sum(1 for snapshot in snapshots if snapshot is None), 'table')}")
         problems = self.development_problems(held, snapshots)
@@ -179,11 +186,11 @@ class ProfileLake(Lake):
         name = f"{self.catalog(at)}.{NAMESPACE}.{table}"
         if not self.session.catalog.tableExists(name):
             return None
-        frame = self.session.table(name)
-        problems = schema_problems(self.fields_of(frame), PROFILE_TABLES[table].columns)
+        problems = schema_problems(self.fields_of(self.session.table(name)), PROFILE_TABLES[table].columns)
         if problems:
             raise SignalProfileError(*problems)
-        fingerprint, snapshot = silver_frames.fingerprint(frame), self.snapshot_id(name)
+        frame, snapshot = self.pinned_frame(at, f"{NAMESPACE}.{table}")
+        fingerprint = silver_frames.fingerprint(frame)
         if not with_facts:
             return TableRead(fingerprint, snapshot)
         if table == PROFILE:
@@ -209,25 +216,24 @@ class ProfileLake(Lake):
         name = f"{self.catalog(at)}.{NAMESPACE}.{RULE}"
         if not self.session.catalog.tableExists(name):
             return None
-        frame = self.session.table(name)
-        problems = schema_problems(self.fields_of(frame), GRID_RULE.columns)
+        problems = schema_problems(self.fields_of(self.session.table(name)), GRID_RULE.columns)
         if problems:
             raise SignalProfileError(*problems)
-        return frames.rule_read(frame, self.snapshot_id(name))
+        return frames.rule_read(*self.pinned_frame(at, f"{NAMESPACE}.{RULE}"))
 
     def write_rule_table(self, rule: GridRule) -> None:
         """Create the warning grid rule table with its one row, as one commit. A table that exists is never written: the build refuses it before this step."""
         frames.rule_frame(self.session, rule).writeTo(f"{WRITE_CATALOG}.{NAMESPACE}.{RULE}").tableProperty("format-version", "2").create()
 
     def drop_table(self, table: str) -> None:
-        """Drop a table of the job's own branch (the predecessor ``unscored_share``). The base keeps its table until the caller merges, after the checks. The
+        """Drop a table of the job's own branch (the predecessor ``unscored_share``). The base keeps its table until a publication, after the checks. The
         new table is created as a new one by ``write_profile_table``: a replace of a table that exists stalls in Spark with the Nessie catalog."""
         self.session.sql(f"DROP TABLE {WRITE_CATALOG}.{NAMESPACE}.{OUTPUT_TABLES[table].name}")
 
     def drop_hash_of(self, checked: str, table: str) -> str | None:
-        """The hash of the drop, from the branch's log: the head, one commit directly on ``checked`` that deletes only the key of ``table``."""
-        log = self.client.request("GET", f"/trees/{quote(self.branch, safe='')}/history", query={"fetch": "ALL", "max-records": "2"}) or {}
-        return drop_commit(log.get("logEntries", []), checked, OUTPUT_TABLES[table].table_key)
+        """The hash of the drop, from the branch's log read at its head (``head_entry``): the head, one commit directly on ``checked`` that deletes only the
+        key of ``table``."""
+        return drop_commit(self.head_entry(), checked, OUTPUT_TABLES[table].table_key)
 
     def write_hash_of(self, checked: str, table: str) -> str | None:
         return self.write_commit(checked, ((GRID_RULE if table == RULE else PROFILE_TABLES[table]).table_key,))
@@ -255,6 +261,11 @@ class ProfileLake(Lake):
         )
 
 
+def reads_of(outcome: Outcome) -> dict[str, int | None]:
+    """The snapshot of each table that a verify read, by its name."""
+    return {**table_reads(INPUT_NAMES, outcome.source.snapshots, NAMESPACE, outcome.tables), f"{NAMESPACE}.{RULE}": outcome.rule.snapshot_id}
+
+
 def execute(arguments: Any) -> dict[str, Any]:
     """Run one call. Every local step comes first: the settings, the Nessie client, the deadline and the Spark session. Then the first call to Nessie, which
     creates the branch (build) or finds it (verify), resolves its hash once and builds or checks the tables at that hash."""
@@ -272,6 +283,23 @@ def execute(arguments: Any) -> dict[str, Any]:
             pinned=arguments.pinned_release,
         )
         client.config()
+        if arguments.mode == "publish":
+
+            def check_at(at: str, pins: Mapping[Key, int | None]) -> tuple[dict[str, int | None], dict[str, Any]]:
+                lake.pin(at, pins)
+                return report_of(run_verify(lake.operations(), at, pinned=arguments.pinned_release), reads_of)
+
+            facts, publication = publish_checked(
+                NessiePublisher(client),
+                check_at,
+                arguments.branch,
+                arguments.base,
+                OUTPUT_NAMES,
+                INPUT_NAMES,
+                lake.field_ids,
+            )
+            identity = {"mode": arguments.mode, "branch": arguments.branch, "base_hash": None, "pinned_release": arguments.pinned_release, "job": JOB}
+            return {**identity, "tables": list(OUTPUT_NAMES), **facts, "publication": publication}
         building = arguments.mode == "build"
         base = client.create_branch(arguments.branch, arguments.base).hash if building else client.reference(arguments.branch).hash
         outcome = (run_build if building else run_verify)(lake.operations(), base, pinned=arguments.pinned_release)
@@ -281,7 +309,7 @@ def execute(arguments: Any) -> dict[str, Any]:
             "base_hash": base if building else None,
             "pinned_release": arguments.pinned_release,
             "job": JOB,
-            "tables": [f"{NAMESPACE}.{table}" for table in (RULE, *PROFILE_TABLES)],
+            "tables": list(OUTPUT_NAMES),
             **outcome.facts(),
         }
     finally:
@@ -290,7 +318,9 @@ def execute(arguments: Any) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run(argv, execute)
+    """The command inside the output boundary: a runner starts this module itself (``python -m spark.jobs.signal_profile``), so the reply ends with the
+    one row of the result table that its reader requires (lead rule E9.9), also with no launcher around it (a nested boundary keeps one row)."""
+    return run_held(lambda: run(argv, execute))
 
 
 if __name__ == "__main__":

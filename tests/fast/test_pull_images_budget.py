@@ -44,7 +44,8 @@ def rendered_numbers(timeout: int) -> dict[str, int]:
 
 class PullProfilesTest(unittest.TestCase):
     def test_the_pull_enables_every_profile_that_a_service_file_declares_so_no_images_of_a_profiled_service_are_left_out(self) -> None:
-        """Compose leaves a service out of a pull unless its profile is enabled, so a profile that the command lacks leaves its image off the host."""
+        """Compose leaves a service out of a pull unless its profile is enabled, so a profile that the command lacks leaves its image off the host. The pull
+        enables every profile with the one selection '*' (Docker Compose 5.8: ``--profile '*'``), so no profile is named and none can be left out."""
         declared: set[str] = set()
         for path in sorted((ROOT / "compose" / "services").glob("*.yml")):
             document: Any = load_yaml(path.read_text())
@@ -52,7 +53,7 @@ class PullProfilesTest(unittest.TestCase):
         command = shell_task()["ansible.builtin.shell"]["cmd"]
         enabled = set(re.findall(r"--profile (\S+)", command))
         self.assertTrue(declared)
-        self.assertEqual(declared, enabled)
+        self.assertEqual({"'*'"}, enabled)
 
 
 class PullBudgetTest(unittest.TestCase):

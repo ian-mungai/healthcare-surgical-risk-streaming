@@ -25,14 +25,17 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 from unittest import mock
 
-from tests.fast.git_fixture import git_in
+from scripts.process import run_command
+from tests.e2e.run_record import Record
+from tests.fast import run_minimal
+from tests.fast.git_fixture import ROOT, git_in, listed_files
 from tests.fast.label_accept import accepted, empty_exit_ok, refusal_ok
 from tests.fast.runner_import import import_runner
-from tests.fast.spark_engine import with_a_free_slot
+from tests.fast.spark_engine import separate_runs, with_a_free_slot
 from tests.fast.test_outcome_acceptance import split_run
 from tests.fast.test_silver_acceptance import written
 from tests.fast.test_silver_labels_acceptance import HEAD
@@ -235,9 +238,11 @@ class SealedList(unittest.TestCase):
 
 
 def git_tracked(folder: Path) -> list[str]:
-    """The names of the files Git tracks directly in ``folder``."""
-    listed = git_in(folder, "ls-files", "--", ".")
-    return [name for name in listed.stdout.splitlines() if "/" not in name]
+    """The names of the files Git tracks directly in ``folder``, read from the checkout root through ``listed_files``, so that inside a commit hook they come
+    from the index that the hook names, as the commit holds it, and not from the default index."""
+    prefix = folder.resolve().relative_to(ROOT).as_posix() + "/"
+    names = [name[len(prefix) :] for name in listed_files(ROOT, "--", prefix) if name.startswith(prefix)]
+    return [name for name in names if "/" not in name]
 
 
 class EveryRunner(unittest.TestCase):
@@ -246,9 +251,48 @@ class EveryRunner(unittest.TestCase):
         with their folders, which the reader drops, so a worktree with no untracked runner read every runner as untracked and failed the hook."""
         git_dir = git_in(E2E, "rev-parse", "--absolute-git-dir").stdout.strip()
         plain = git_tracked(E2E)
-        with mock.patch.dict(os.environ, {"GIT_DIR": git_dir, "GIT_INDEX_FILE": f"{git_dir}/index"}):
+        with mock.patch.dict(os.environ, {"GIT_DIR": git_dir, "GIT_INDEX_FILE": os.environ.get("GIT_INDEX_FILE", f"{git_dir}/index")}):
             self.assertEqual(plain, git_tracked(E2E))
         self.assertIn("__init__.py", plain)
+
+    def test_the_hook_like_read_keeps_the_index_that_the_caller_names(self) -> None:
+        """Inside ``git commit --only`` the caller's ``GIT_INDEX_FILE`` is the hook's; the hook-like second read must keep it, not force the default index."""
+        blob = git_in(E2E, "rev-parse", "HEAD:tests/e2e/__init__.py").stdout.strip()
+        git_dir = git_in(E2E, "rev-parse", "--absolute-git-dir").stdout.strip()
+        with tempfile.TemporaryDirectory() as scratch:
+            index = Path(scratch) / "index"
+            index.write_bytes((Path(git_dir) / "index").read_bytes())
+            env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+            run_command(
+                "git",
+                ["update-index", "--add", "--cacheinfo", f"100644,{blob},tests/e2e/zz_only_in_the_hook_index.py"],
+                cwd=ROOT,
+                env=env,
+                timeout=60,
+                check=True,
+            )
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(index)}):
+                self.test_the_tracked_names_are_read_the_same_inside_a_commit_hook()
+
+    def test_the_tracked_names_come_from_the_index_that_a_commit_hook_names(self) -> None:
+        """During ``git commit --only`` the hook's index differs from the default one; the reader must list the hook's, as the commit holds it."""
+        blob = git_in(E2E, "rev-parse", "HEAD:tests/e2e/__init__.py").stdout.strip()
+        git_dir = git_in(E2E, "rev-parse", "--absolute-git-dir").stdout.strip()
+        with tempfile.TemporaryDirectory() as scratch:
+            index = Path(scratch) / "index"
+            index.write_bytes((Path(git_dir) / "index").read_bytes())
+            env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+            run_command(
+                "git",
+                ["update-index", "--add", "--cacheinfo", f"100644,{blob},tests/e2e/zz_only_in_the_hook_index.py"],
+                cwd=ROOT,
+                env=env,
+                timeout=60,
+                check=True,
+            )
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(index)}):
+                self.assertIn("zz_only_in_the_hook_index.py", git_tracked(E2E))
+        self.assertNotIn("zz_only_in_the_hook_index.py", git_tracked(E2E))
 
     def test_no_runner_on_this_machine_calls_a_sealed_job_without_the_result_option(self) -> None:
         tracked = set(git_tracked(E2E))
@@ -282,7 +326,11 @@ def stand_in_stack(
     Returns the stack, its commands and the result folder of each call."""
     folder = Path(case.enterContext(tempfile.TemporaryDirectory(prefix="setup_builds_")))
     log: list[str] = []
-    stack = module.Stack(folder, "p-setup-test", folder, SimpleNamespace(commands=[]), log)
+    if "run_minimal" in vars(module):
+        # A runner of the minimal form keeps no command or log line.
+        stack = module.Stack(folder, "p-setup-test", folder, run_minimal.MinimalRecord(feature="setup builds", slug="setup_builds", rerun="none", sources=()))
+    else:
+        stack = module.Stack(folder, "p-setup-test", folder, Record(feature="setup builds", slug="setup_builds", rerun="none"), log)
     commands: list[list[str]] = []
     folders: list[str] = []
 
@@ -309,6 +357,9 @@ def check_command(case: unittest.TestCase, command: list[str], folders: list[str
 
 class SetupBuilds(unittest.TestCase):
     """The setup build of each runner that has one, on a stand-in container."""
+
+    def setUp(self) -> None:
+        separate_runs(self)
 
     def stack(self, module: ModuleType, content: Any, code: int, out: str = "") -> tuple[Any, list[list[str]], list[str]]:
         return stand_in_stack(self, module, content, code, out)
@@ -347,8 +398,8 @@ class SetupBuilds(unittest.TestCase):
         module = runner("silver_labels")
         status, document = split_run("build")
         stack, commands, folders = self.stack(module, {**document, "branch": BRANCH}, status)
-        code, _ = stack.split(BRANCH, "trunk")
-        self.assertEqual(0, code)
+        code, _, named, branch = stack.split(BRANCH, "trunk")
+        self.assertEqual((0, document["branch_hash"], BRANCH), (code, named, branch))
         self.assertIn("spark.jobs.patient_split", " ".join(commands[0]))
         self.check_command(commands[0], folders)
 
@@ -367,11 +418,16 @@ class SetupBuilds(unittest.TestCase):
         ):
             with self.subTest(label):
                 stack, _, _ = self.stack(module, bad, code)
-                self.assertNotEqual(0, stack.split(BRANCH, "trunk")[0])
+                refused_code, _, named, _ = stack.split(BRANCH, "trunk")
+                self.assertNotEqual(0, refused_code)
+                self.assertIsNone(named)
 
 
 class WrapperCommands(unittest.TestCase):
     """The command that a wrapper that builds the module name with an f-string would run, read on a stand-in container."""
+
+    def setUp(self) -> None:
+        separate_runs(self)
 
     def reconcile(self) -> tuple[Any, list[list[str]], list[str]]:
         return stand_in_stack(self, runner("silver_reconcile"), None, 0)
@@ -398,7 +454,9 @@ class WrapperCommands(unittest.TestCase):
         which would reach the real Docker command, fails the test. Returns the stack, the module, the launched commands and the slot's reads."""
         module = runner("silver_hypotension")
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="wrapper_")))
-        stack = module.Stack(folder, "p-wrapper-test", folder, SimpleNamespace(commands=[]), [])
+        stack = module.Stack(
+            folder, "p-wrapper-test", folder, run_minimal.MinimalRecord(feature="wrapper", slug="silver_hypotension", rerun="none", sources=())
+        )
         commands: list[list[str]] = []
         reads: list[list[str]] = []
 
@@ -440,6 +498,9 @@ class WrapperCommands(unittest.TestCase):
 
 class LabelsCalls(unittest.TestCase):
     """The calls of the labels runner: each one mounts its own fresh folder, passes ``--result`` and reads that file, never a stream."""
+
+    def setUp(self) -> None:
+        separate_runs(self)
 
     def stack(self, content: Any, code: int, out: str = "", err: str = "") -> tuple[Any, list[list[str]], list[str]]:
         return stand_in_stack(self, runner("silver_labels"), content, code, out, err)
@@ -525,6 +586,22 @@ class LabelsCalls(unittest.TestCase):
         self.assertIsNone(call.document)
         self.assertFalse(call.present)
 
+    def test_a_stalled_build_runs_again_on_the_new_branch_that_the_retry_gives_and_the_call_names_it(self) -> None:
+        # The stalled attempt may have made the old branch, which stays in the run's own Nessie: the rerun takes another and the caller reads that one.
+        stack, commands, folders = self.stack(None, 0)
+        watched: list[int] = []
+
+        def watch(done: Any, stalled: Any) -> None:
+            watched.append(1)
+            if len(watched) == 1:
+                stalled.set()
+
+        stack.watch = watch
+        call = stack.silver("build", "first", base="trunk", retry=lambda: ("first", "second"))
+        sent = [command[command.index("--branch") + 1] for command in commands if "run" in command]
+        self.assertEqual((["first", "second"], "second"), (sent, call.branch))
+        self.assertTrue(stack.stalled)
+
     def test_a_file_that_is_not_one_document_is_no_result_and_counts_as_a_file(self) -> None:
         for label, content in (("two documents", '{"a": 1}\n{"a": 1}\n'), ("a list", "[]"), ("not JSON", "x"), ("a repeated key", '{"a": 1, "a": 2}')):
             with self.subTest(label):
@@ -539,11 +616,6 @@ class LabelsCalls(unittest.TestCase):
         stack.silver("verify", BRANCH)
         self.assertEqual("sh", commands[0][commands[0].index("--entrypoint") + 1])
         self.assertIn('exec python "$@" >/dev/null 2>&1', commands[0])
-
-    def test_the_log_holds_no_line_of_a_stream(self) -> None:
-        stack, _, _ = self.stack({"job": "silver_labels", "mode": "verify", "refusal": ["kidney_rule: failed"]}, 1, out="SECRET-OUT\n", err="SECRET-ERR\n")
-        stack.silver("verify", BRANCH)
-        self.assertNotIn("SECRET", "\n".join(stack.log))
 
 
 if __name__ == "__main__":

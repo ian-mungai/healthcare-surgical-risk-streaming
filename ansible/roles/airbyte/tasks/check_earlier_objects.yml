@@ -1,0 +1,13 @@
+# Reads airbyte_web_port, airbyte_namespace, airbyte_connection_deadline_seconds and airbyte_earlier_check_seconds. The release before this one loaded the record tables with three Airbyte
+# connections, each with a source, and one lake destination, and Airbyte keeps them in its database across a deploy; an earlier release's raw destination wrote to AWS. Once Airbyte
+# answers, and before the raw connection is made, the module reads every workspace's sources, destinations and connections, and each destination by its own ID, and sends no write. When
+# any object of the earlier record load or any destination that writes to AWS is there, or a reply is not whole, it stops the deploy with a fixed notice that names the kind of object to
+# remove by hand (README.md); the deploy never disables, cancels or deletes an Airbyte object. The raw copy's start also refuses while any of them is left (scripts/ingestion/raw_copy.py).
+- name: Check, with no write, that Airbyte holds no object of the earlier record load and no destination that writes to AWS
+  airbyte_connection:
+    operation: check
+    base_url: "http://127.0.0.1:{{ airbyte_web_port }}/api/public/v1"
+    namespace: "{{ airbyte_namespace }}"
+    timeout_seconds: "{{ airbyte_connection_deadline_seconds }}"
+    run_seconds: "{{ airbyte_earlier_check_seconds }}"
+  timeout: "{{ airbyte_earlier_check_seconds | int + 60 }}"

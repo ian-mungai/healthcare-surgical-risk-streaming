@@ -11,8 +11,8 @@ Failure modes covered here:
 - A path that cannot hold its part file (a folder that is not there, a name of 255 bytes) is found only after the job ran, and the job's work is lost. The
   part file is reserved before ``execute``, and a failed reservation is a bad call: ``usage``, exit 2, and nothing runs.
 - A job that the watchdog stops, or a file that appears while the job runs, leaves a part file or is written over.
-- A line of standard error holds a code without the flag, or text after the code: every printed line is ``<job>: <code>: failed``, except the one line of
-  classes and frames after ``internal_error`` (``test_internal_diagnostic.py`` holds its rules).
+- A line of standard error holds a code without the flag, or text after the code: standard error is the job's one row of the result table,
+  ``<job>: <code>: failed``.
 
 - An extra or a malformed argument, or a branch name that Nessie would refuse, is echoed by the argument parser.
 - A failed check, a missing branch, a settings error or any other error carries text of its own into the output.
@@ -37,14 +37,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from scripts.stack.nessie import NessieError
+from scripts.stack.nessie import NessieError, Reference
 from spark.jobs.silver_signals import SignalsLake
 from spark.settings import SettingsError
 from spark.silver.checks import SilverSignalsError
 from spark.silver.cli import JOB, run
 from spark.split_cli import start_deadline
 from spark.split_table import schema_problems
-from tests.fast.internal_line_support import LINE_MARKER, assert_internal, error_with_marked_line, split_lines
+from tests.fast.internal_line_support import LINE_MARKER, assert_row_only, error_with_marked_line
 
 MARKER = "MARKER_8731"
 PART = "result.json.part"
@@ -181,7 +181,7 @@ class CommandLine(InFolder):
     def test_a_failed_check_prints_each_problem_as_a_code_and_a_flag_and_writes_them_to_the_file(self) -> None:
         code, out, err = self.call(["build", "--branch", "b"], raising(SilverSignalsError("numeric_verdict_differs: failed", "waveform_shape: failed")))
         self.assertEqual((1, ""), (code, out))
-        self.assertEqual("silver_signals: numeric_verdict_differs: failed\nsilver_signals: waveform_shape: failed\n", err)
+        self.assertEqual("silver_signals: numeric_verdict_differs: failed\n", err)
         self.assertEqual(
             {"job": "silver_signals", "mode": "build", "refusal": ["numeric_verdict_differs: failed", "waveform_shape: failed"]},
             self.document(),
@@ -213,14 +213,14 @@ class CommandLine(InFolder):
         self.path.unlink()
         code, out, err = self.call(["verify", "--branch", "b"], raising(RuntimeError(MARKER)))
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, "silver_signals", "silver_signals: internal_error: failed", ("builtins.RuntimeError",), MARKER)
+        assert_row_only(self, err, "silver_signals: internal_error: failed", MARKER)
         self.assertEqual({"job": "silver_signals", "mode": "verify", "refusal": ["internal_error"]}, self.document())
         self.assertNotIn(MARKER, self.path.read_text())
 
     def test_a_line_number_on_a_tracked_frame_is_not_in_standard_error_or_the_result_file(self) -> None:
         code, out, err = self.call(["verify", "--branch", "b"], raising(error_with_marked_line(self)))
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, "silver_signals", "silver_signals: internal_error: failed", ("builtins.KeyError",), LINE_MARKER)
+        assert_row_only(self, err, "silver_signals: internal_error: failed", LINE_MARKER)
         self.assertEqual({"job": "silver_signals", "mode": "verify", "refusal": ["internal_error"]}, self.document())
         self.assertNotIn(LINE_MARKER, self.path.read_text())
 
@@ -232,7 +232,7 @@ class CommandLine(InFolder):
             with self.subTest(name):
                 code, out, err = self.call(["build", "--branch", "b"], execute)
                 self.assertEqual((70, ""), (code, out))
-                assert_internal(self, err, "silver_signals", "silver_signals: internal_error: failed", (), MARKER)
+                assert_row_only(self, err, "silver_signals: internal_error: failed", MARKER)
                 self.assertEqual({"job": "silver_signals", "mode": "build", "refusal": ["internal_error"]}, self.document())
                 self.assertEqual(["result.json"], self.left())
                 self.path.unlink()
@@ -252,7 +252,7 @@ class CommandLine(InFolder):
             with self.subTest(name), mock.patch("os.link", refuse):
                 code, out, err = self.call(["build", "--branch", "b"], execute)
                 self.assertEqual((70, ""), (code, out))
-                assert_internal(self, err, "silver_signals", "silver_signals: internal_error: failed", (), MARKER)
+                assert_row_only(self, err, "silver_signals: internal_error: failed", MARKER)
                 self.assertEqual([], self.left())
 
     def test_a_folder_that_is_not_there_is_a_bad_call_and_the_job_does_not_run(self) -> None:
@@ -326,13 +326,13 @@ class CommandLine(InFolder):
 
         code, out, err = self.call(["build", "--branch", "b"], execute)
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, "silver_signals", "silver_signals: internal_error: failed", (), MARKER)
+        assert_row_only(self, err, "silver_signals: internal_error: failed", MARKER)
         self.assertEqual("other", self.path.read_text())
         self.assertEqual(["result.json"], self.left())
 
     def test_a_problem_that_holds_more_than_its_code_is_printed_and_written_as_its_code_and_the_flag(self) -> None:
         code, out, err = self.call(["build", "--branch", "b"], raising(SilverSignalsError(f"waveform_shape: {MARKER}", "numeric_verdict_differs")))
-        self.assertEqual((1, "", "silver_signals: waveform_shape: failed\nsilver_signals: numeric_verdict_differs: failed\n"), (code, out, err))
+        self.assertEqual((1, "", "silver_signals: waveform_shape: failed\n"), (code, out, err))
         self.assertEqual(["waveform_shape: failed", "numeric_verdict_differs: failed"], self.document()["refusal"])
         self.assertNotIn(MARKER, self.path.read_text())
 
@@ -350,10 +350,7 @@ class CommandLine(InFolder):
                 _, out, err = self.call(["verify", "--branch", "b"], raising(error))
                 self.assertEqual("", out)
                 self.assertTrue(err.endswith("\n"))
-                rest, found = split_lines(err, "silver_signals")
-                self.assertEqual(1 if type(error) is RuntimeError else 0, len(found))
-                for line in rest:
-                    self.assertRegex(line, r"^silver_signals: [a-z_]+: failed$")
+                self.assertRegex(err, r"^silver_signals: [a-z_]+: failed\n$")
 
     def test_the_hypotension_job_prints_its_own_name(self) -> None:
         code, out, err = invoke(["build", "--branch", "b"], raising(SettingsError(MARKER)), self.path, job="silver_hypotension")
@@ -388,8 +385,12 @@ class NamespaceCommit(unittest.TestCase):
             def has_namespace(self, branch: str, hash_value: str, namespace: str) -> bool:
                 return False
 
-            def request(self, method: str, path: str, **_options: Any) -> dict[str, Any]:
-                return {"logEntries": []}
+            def reference(self, name: str) -> Reference:
+                return Reference("BRANCH", name, "c" * 64)
+
+            def request(self, method: str, path: str, *_arguments: Any) -> dict[str, Any]:
+                # The head is a commit on another parent than the checked hash: the branch moved before the namespace commit.
+                return {"logEntries": [{"commitMeta": {"hash": "c" * 64}, "parentCommitHash": "d" * 64, "operations": []}], "hasMore": False}
 
         class Session:
             def sql(self, text: str) -> None:

@@ -19,10 +19,11 @@ import stat
 import sys
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from unittest import mock
 
+from scripts import operator_output
 from scripts.infra import runner_imports, runner_place
 from scripts.infra.host import HostError
 from scripts.process import CompletedProcess, TimeoutExpired, run_command
@@ -41,6 +42,7 @@ PROBE_FOLDER = "tests/e2e/stream_stack"
 STACK_FILES = tuple(
     f"{PROBE_FOLDER}/{name}"
     for name in (
+        "admitted_cases.py",
         "batch_features.py",
         "batch_oracle.py",
         "plant_late.py",
@@ -139,6 +141,8 @@ class RepositoryCase(TemporaryRepository):
         super().setUp()
         self.shown = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.shown))
+        self.local = self.repo.parent / "local"
+        self.enterContext(mock.patch.object(operator_output, "LOCAL_FOLDER", self.local))
         (self.repo / ".gitignore").write_text(
             "tests/e2e/*.py\n!tests/e2e/__init__.py\n!tests/e2e/tracked_runner.py\n!tests/e2e/helper.py\n!tests/e2e/visible.py\n"
         )
@@ -165,6 +169,11 @@ class RepositoryCase(TemporaryRepository):
 
     def read(self, relative: str) -> str:
         return runner_place.runner_text(relative, self.commit, self.repo, self.env)
+
+    def without_the_credential_scan(self) -> None:
+        """For a test whose subject is not the credential scan: the pinned scanner takes most of the time of a placement, for each file of it. The tests of
+        ``CredentialScanTest`` run it, through a whole placement too."""
+        self.enterContext(mock.patch.object(runner_place, "scan_credentials", autospec=True))
 
 
 class RefusalTest(RepositoryCase):
@@ -222,8 +231,17 @@ class RefusalTest(RepositoryCase):
         path.symlink_to(other)
         with self.assertRaisesRegex(HostError, "not a plain file"):
             runner_place.read_plain_file(path, before)
-        path.unlink()
-        path.write_text("another file\n")
+        other.replace(path)
+        with self.assertRaisesRegex(HostError, "not a plain file"):
+            runner_place.read_plain_file(path, before)
+
+    def test_a_file_that_keeps_its_number_but_changed_after_it_was_looked_at_is_not_read(self) -> None:
+        """Linux can give a new file the number of one that was just deleted, so the number alone does not show a swap. A write in place keeps the number,
+        as a file with such a reused number does, on every file system."""
+        path = self.repo / FIRST
+        before = path.lstat()
+        path.write_text("written again\n")
+        self.assertEqual((before.st_dev, before.st_ino), (path.lstat().st_dev, path.lstat().st_ino))
         with self.assertRaisesRegex(HostError, "not a plain file"):
             runner_place.read_plain_file(path, before)
 
@@ -240,12 +258,14 @@ class RefusalTest(RepositoryCase):
             with self.subTest(name=name), self.assertRaisesRegex(HostError, "too large|not text"):
                 self.read(f"tests/e2e/{name}.py")
 
-    def test_a_file_that_holds_personal_or_environment_specific_data_is_refused_with_its_kind_and_line_and_never_shows_the_value(self) -> None:
-        self.write("leaky", "OWNER = 'someone" + "@personal-domain.net'\n")
+    def test_a_file_that_holds_personal_or_environment_specific_data_is_refused_keeping_one_code_a_kind_and_never_the_value(self) -> None:
+        self.write("leaky", "OWNER = 'someone" + "@personal-domain.net'\nPLACE = '/Us" + "ers/someone/x'\nAGAIN = 'other" + "@personal-domain.net'\n")
         with self.assertRaises(HostError) as caught:
             self.read("tests/e2e/leaky.py")
-        self.assertIn("tests/e2e/leaky.py:1: email address", self.shown.getvalue())
-        self.assertNotIn("someone@", self.shown.getvalue() + str(caught.exception))
+        self.assertEqual("", self.shown.getvalue())
+        # One code for each kind found, each once, in one order: no path, line or value (owner, Dec 8 2026).
+        self.assertEqual("privacy_email\nprivacy_home_path\n", (self.local / "runner_privacy.txt").read_text())
+        self.assertNotIn("someone", str(caught.exception))
         self.assertNotIn("leaky", str(caught.exception), "the refusal's own text is fixed and names no file")
         self.assertNotIn("checked", self.shown.getvalue())
 
@@ -265,6 +285,22 @@ class CredentialScanTest(RepositoryCase):
         self.assertEqual("", self.shown.getvalue(), "no path is printed for a file that failed")
         self.assertNotIn(token(), str(caught.exception))
         self.assertNotIn("keyed", str(caught.exception))
+
+    def test_a_placement_with_a_credential_in_a_later_file_is_refused_by_the_real_scanner_and_nothing_is_sent(self) -> None:
+        self.write("keyed", f"TOKEN = '{token()}'\n")
+        host = Host()
+        with self.assertRaisesRegex(HostError, "credential scanner found a possible secret"):
+            runner_place.place(
+                "run", "host.example.invalid", self.commit, [FIRST, "tests/e2e/keyed.py"], root=self.repo, env=self.env, run=host, ssh_options=OPTIONS
+            )
+        self.assertEqual([], host.calls)
+        self.assertEqual("", self.shown.getvalue(), "no path is printed as checked")
+
+    def test_a_clean_placement_of_two_files_runs_the_real_scanner_on_each_and_sends_both(self) -> None:
+        host = Host()
+        hashes = runner_place.place("run", "host.example.invalid", self.commit, [FIRST, SECOND], root=self.repo, env=self.env, run=host, ssh_options=OPTIONS)
+        self.assertEqual({FIRST: digest(RUNNER_TEXT), SECOND: digest(RUNNER_TEXT + "# second\n")}, hashes.placed)
+        self.assertEqual([RUNNER_TEXT, RUNNER_TEXT + "# second\n"], [call[2] for call in host.files()])
 
     def test_the_scanner_reads_the_exact_bytes_that_go_and_a_clean_file_passes(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="scanner_")))
@@ -286,7 +322,10 @@ class CredentialScanTest(RepositoryCase):
         broken.chmod(0o700)
         with mock.patch.object(runner_place, "GITLEAKS", scratch / "absent"), self.assertRaisesRegex(HostError, "not installed"):
             self.read(FIRST)
-        with mock.patch.object(runner_place, "GITLEAKS", broken), self.assertRaisesRegex(HostError, "scan failed: exit status 2"):
+        with (
+            mock.patch.object(runner_place, "GITLEAKS", broken),
+            self.assertRaisesRegex(HostError, "^the credential scan failed: run make tools to install the pinned scanner, then run the command again$"),
+        ):
             self.read(FIRST)
         slow = scratch / "slow.sh"
         slow.write_text("#!/bin/sh\nsleep 5\n")
@@ -354,6 +393,10 @@ class CredentialScanTest(RepositoryCase):
 
 class ImportCheckTest(RepositoryCase):
     """The imports of the files that are placed, checked against the commit's lock files before anything is sent."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.without_the_credential_scan()
 
     def place(self, host: Host, names: list[str]) -> runner_place.Placement:
         return runner_place.place("run", "host.example.invalid", self.commit, names, root=self.repo, env=self.env, run=host, ssh_options=OPTIONS)
@@ -488,7 +531,16 @@ class ProbeFolderTest(ProbeFolderCase):
                 self.assertEqual({relative: digest(self.stack_text(relative))}, placement.placed)
                 self.assertEqual([self.stack_text(relative)], [call[2] for call in host.files()])
 
-    def test_the_eight_go_in_one_call_beside_a_runner_and_the_record_holds_the_nested_paths_which_a_later_call_keeps(self) -> None:
+    def test_a_custom_ignored_probe_and_its_sibling_go_through_the_real_file_checks_and_scanner(self) -> None:
+        user = self.probe("user_probe.py", "from batch_oracle import CaseBatch\n")
+        oracle = self.probe("batch_oracle.py", "class CaseBatch:\n    pass\n")
+        host = Host()
+        placement = self.place(host, [user, oracle])
+        self.assertEqual({user, oracle}, set(placement.placed))
+        self.assertEqual(sorted(["from batch_oracle import CaseBatch\n", "class CaseBatch:\n    pass\n"]), sorted(call[2] or "" for call in host.files()))
+
+    def test_the_nine_go_in_one_call_beside_a_runner_and_the_record_holds_the_nested_paths_which_a_later_call_keeps(self) -> None:
+        self.without_the_credential_scan()
         host = Host()
         self.place(host, list(STACK_FILES))
         placement = self.place(host, [FIRST])
@@ -553,7 +605,8 @@ class ProbeFolderTest(ProbeFolderCase):
         private = self.probe("private.yml", "owner: someone" + "@personal-domain.net\n")
         with self.assertRaisesRegex(HostError, "personal or environment-specific data"):
             self.read(private)
-        self.assertIn(f"{private}:1: email address", self.shown.getvalue())
+        self.assertEqual("", self.shown.getvalue())
+        self.assertEqual("privacy_email\n", (self.local / "runner_privacy.txt").read_text())
         keyed = self.probe("keyed.yml", f"token: '{token()}'\n")
         with self.assertRaisesRegex(HostError, "credential scanner found a possible secret"):
             self.read(keyed)
@@ -561,7 +614,21 @@ class ProbeFolderTest(ProbeFolderCase):
 
 class ProbeImportTest(ProbeFolderCase):
     """The probes run in the replay and Spark images. Their imports are resolved against the commit, but what the repository's own modules take comes from the
-    image, so the host's lock files are not asked for it."""
+    image, so the host's lock files are not asked for it. The subject is the import check of a whole placement: each file is read as it is, without the
+    checks of ``runner_text`` (several programs for each file), which ``ProbeFolderTest`` runs over the probe folder. A test places many times at one commit,
+    so it asks Git for each file of a commit once: a commit's files do not change."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(runner_place, "runner_text", autospec=True, side_effect=lambda name, _, root, __: (root / name).read_text()))
+        commits: dict[str, dict[str, str | None]] = {}
+
+        class ReadOnce(runner_place.CommitSource):
+            def __init__(self, commit: str, root: Path, env: Mapping[str, str] | None) -> None:
+                super().__init__(commit, root, env)
+                self.found = commits.setdefault(commit, {})
+
+        self.enterContext(mock.patch.object(runner_place, "CommitSource", ReadOnce))
 
     def refused(self, names: Sequence[str]) -> str:
         host = Host()
@@ -931,6 +998,10 @@ class ProbeImportTest(ProbeFolderCase):
 
 
 class PlacementTest(RepositoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.without_the_credential_scan()
+
     def place(self, host: Host, names: list[str] | None = None) -> dict[str, str]:
         return runner_place.place(
             "run", "host.example.invalid", self.commit, names or [FIRST], root=self.repo, env=self.env, run=host, ssh_options=OPTIONS
@@ -975,7 +1046,7 @@ class PlacementTest(RepositoryCase):
             self.place(Linked())
 
     def test_an_ssh_failure_and_an_expired_deadline_are_refused_with_fixed_text(self) -> None:
-        with self.assertRaisesRegex(HostError, "exit status 255"):
+        with self.assertRaisesRegex(HostError, "^[^0-9]* failed: check that the host runs and answers over SSH, then run the command again$"):
             self.place(Host(code=255))
         with self.assertRaisesRegex(HostError, "did not finish within its deadline"):
             self.place(Host(expire=True))
@@ -995,6 +1066,10 @@ class PlacementTest(RepositoryCase):
 
 class PlacedRecordTest(RepositoryCase):
     """``placed_runners.json`` in the checkout's root, on the host: the hashes of the placed runners, for the runners to check their own files."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.without_the_credential_scan()
 
     def place(self, host: Host, names: list[str]) -> runner_place.Placement:
         return runner_place.place("run", "host.example.invalid", self.commit, names, root=self.repo, env=self.env, run=host, ssh_options=OPTIONS)
@@ -1475,7 +1550,7 @@ class MakeTargetTest(unittest.TestCase):
         self.assertEqual(1, len(recipe))
         self.assertNotIn("RUNNERS", recipe[0], "the names are never put on a shell line")
         self.assertRegex(makefile, rf"(?m)^export {runner_place.NAMES_VARIABLE}$")
-        self.assertRegex(makefile, rf"(?m)^{runner_place.NAMES_VARIABLE} := \$\(value RUNNERS\)$")
+        self.assertRegex(makefile, rf"(?m)^override {runner_place.NAMES_VARIABLE} := \$\(value RUNNERS\)$")
         self.assertNotRegex(makefile, r"(?m)^export RUNNERS$", "RUNNERS is never exported expanded")
 
     def make_names(self, names: str, *more: str) -> tuple[int, str, str]:
@@ -1502,6 +1577,22 @@ class MakeTargetTest(unittest.TestCase):
                 self.assertEqual(0, code, err)
                 self.assertEqual(names, out.rstrip("\n").split("\n")[-1])
         self.assertFalse((ROOT / "pwned").exists())
+
+    def test_no_other_make_setting_replaces_the_names_that_runners_gave(self) -> None:
+        helper = runner_place.NAMES_VARIABLE
+        with tempfile.TemporaryDirectory(prefix="make_names_included_") as scratch:
+            included = Path(scratch) / "included.mk"
+            included.write_text(f"override {helper} := other.py\n")
+            routes: tuple[tuple[str, tuple[str, ...], dict[str, str]], ...] = (
+                ("the helper on the command line", (f"{helper}=other.py",), {}),
+                ("MAKEFLAGS sets the helper", (), {"MAKEFLAGS": f"{helper}=other.py"}),
+                ("the helper from the environment with -e", ("-e",), {helper: "other.py"}),
+                ("an included file overrides the helper", (), {"MAKEFILES": str(included)}),
+            )
+            for label, words, environment in routes:
+                with self.subTest(label), mock.patch.dict(os.environ, environment):
+                    code, out, err = self.make_names("tests/e2e/a.py", *words)
+                    self.assertEqual((0, "tests/e2e/a.py"), (code, out.strip()), err)
 
     def test_no_name_stops_the_target_and_a_name_that_is_a_variable_alone_is_still_a_name(self) -> None:
         code, _, err = self.make_names("")

@@ -30,6 +30,7 @@ TRACK_TYPES = (1, 2, 5)
 SAMPLE_TYPES = ("float32", "float64", "int8", "uint8", "int16", "uint16", "int32", "uint32", "text")
 ALLOWED_EXPECTATIONS = (
     "ExpectColumnValuesToNotBeNull",
+    "ExpectColumnValuesToBeUnique",
     "ExpectCompoundColumnsToBeUnique",
     "ExpectColumnValuesToMatchRegex",
     "ExpectColumnValuesToBeBetween",
@@ -67,6 +68,17 @@ class CheckResult:
     unexpected: int
 
 
+def holds(result: CheckResult) -> bool:
+    """Whether a check passed: its reply says that it passed and found nothing unexpected. A reply that says that it failed with no unexpected row or value,
+    or that it passed with some, contradicts itself and fails the check."""
+    return result.passed and result.unexpected == 0
+
+
+def judged(result: CheckResult) -> CheckResult:
+    """``result`` with the pass flag that ``holds`` gives it, so that a report line of the check says what the verdict says."""
+    return CheckResult(result.check, holds(result), result.unexpected)
+
+
 @dataclass(frozen=True, slots=True)
 class Failure:
     table: str
@@ -86,10 +98,19 @@ class Verdict:
         return not self.failed
 
 
+def unique_check(table: str, key: Sequence[str]) -> Check:
+    """The check that no two rows of the table named ``table`` share their ``key``. The pinned release refuses a compound unique check over fewer than two
+    columns, so a key of one column is checked by the unique check of that column."""
+    columns = list(key)
+    if len(columns) == 1:
+        return Check(table, GUARD_KEY, "key unique", "ExpectColumnValuesToBeUnique", {"column": columns[0]})
+    return Check(table, GUARD_KEY, "key unique", "ExpectCompoundColumnsToBeUnique", {"column_list": columns})
+
+
 def key_checks(table: str, key: Sequence[str]) -> list[Check]:
-    """The key checks of a table named ``table``: a not-null check for each key column and one unique check over the whole key."""
+    """The key checks of a table named ``table``: a not-null check for each key column and one unique check over the whole key (``unique_check``)."""
     found = [Check(table, GUARD_KEY, f"{column} not null", "ExpectColumnValuesToNotBeNull", {"column": column}) for column in key]
-    found.append(Check(table, GUARD_KEY, "key unique", "ExpectCompoundColumnsToBeUnique", {"column_list": list(key)}))
+    found.append(unique_check(table, key))
     return found
 
 
@@ -127,7 +148,7 @@ def plan() -> list[Check]:
 
 
 def verdict(checks: Sequence[Check], results: Sequence[CheckResult]) -> Verdict:
-    """Whether the results of ``checks`` pass. A check with no result fails (its count is ``-1``).
+    """Whether the results of ``checks`` pass. A check passes only when its result holds (``holds``). A check with no result fails (its count is ``-1``).
 
     A result for a check that is not in ``checks``, or a second result for one, is refused.
     """
@@ -145,9 +166,9 @@ def verdict(checks: Sequence[Check], results: Sequence[CheckResult]) -> Verdict:
         found = seen.get(check.ident)
         if found is None:
             failed.append(Failure(check.table, check.name, check.guard, NOT_FOUND))
-        elif not found.passed:
+        elif not holds(found):
             failed.append(Failure(check.table, check.name, check.guard, found.unexpected))
-    ordered = tuple(seen[check.ident] for check in checks if check.ident in seen)
+    ordered = tuple(judged(seen[check.ident]) for check in checks if check.ident in seen)
     return Verdict(ordered, tuple(failed), {guard: not any(f.guard == guard for f in failed) for guard in GUARDS})
 
 

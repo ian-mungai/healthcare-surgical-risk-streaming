@@ -42,13 +42,13 @@ if kind == "session":
     from spark.result_file import add_result_option, run_sealed
     from spark.session import start_deadline as session_deadline
 
-    start_deadline = partial(session_deadline, job="toy")
-    command = argparse.ArgumentParser(prog="toy")
+    start_deadline = partial(session_deadline, job="catalog_proof")
+    command = argparse.ArgumentParser(prog="catalog_proof")
     modes = command.add_subparsers(dest="mode", required=True)
     mode = modes.add_parser("verify")
     mode.add_argument("--branch", required=True)
     add_result_option(mode)
-    call = lambda: run_sealed(command, ["verify", "--branch", "b", "--result", path], lambda arguments: {"mode": "verify", "branch": "b"}, "toy")
+    call = lambda: run_sealed(command, ["verify", "--branch", "b", "--result", path], lambda arguments: {"mode": "verify", "branch": "b"}, "catalog_proof")
 elif kind == "split":
     from spark.split_cli import run, start_deadline
 
@@ -71,7 +71,7 @@ class WatchdogAtPublication(unittest.TestCase):
         return done, sorted(entry.name for entry in Path(folder).iterdir())
 
     def test_a_deadline_right_before_publication_leaves_an_empty_folder_for_every_watchdog(self) -> None:
-        for kind, job in (("session", "toy"), ("split", "patient_split"), ("silver", "silver_cases")):
+        for kind, job in (("session", "catalog_proof"), ("split", "patient_split"), ("silver", "silver_cases")):
             with self.subTest(kind=kind):
                 done, left = self.run_child(kind)
                 self.assertEqual((124, f"{job}: timeout\n", ""), (done.returncode, done.stderr, done.stdout), done.stderr)

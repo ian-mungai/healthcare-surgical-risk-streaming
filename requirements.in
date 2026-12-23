@@ -10,4 +10,6 @@ boto3-stubs[s3]==1.43.126
 confluent-kafka==2.16.1
 # The type stubs of PyYAML, so that MyPy strict checks the code that imports it.
 types-pyyaml==6.0.12.20261113
+# The HTTP framing of the shared reply reader (scripts/stack/wire.py), at the images' version; the host helpers run it on the host's urllib3 2.0.7.
+urllib3==2.8.0
 uv==0.13.9

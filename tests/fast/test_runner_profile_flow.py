@@ -1,40 +1,42 @@
 """The signal profile runner's cases run end to end on stand-ins, so that a case that raises, saves a value or records a failing flag is found without Docker.
 
 The runner stays untracked, so each test skips when it is not on this machine. Nessie, the stack and the stand-in answers are fakes with healthy replies. Each
-case must pass and raise nothing, record flags only, and save only what Nessie confirmed (fix round 7, owner decision D).
+case must pass and raise nothing and record flags, exit codes and durations only: no value of a reply, no hash and no name.
 
 Failure modes covered here:
 
 - A case of the profile runner passed a value that ``sealed_observed`` refuses (a flag that is not a Boolean, a name that is not a plain phrase, an exit code
   that is not a process code) and stopped the run in the middle, or recorded a value of a reply instead of a flag.
-- The control saved a hash, a snapshot ID or a reference name that Nessie did not hold, or saved a field of the reply that is not an ID.
+- The control passed with a hash, a snapshot ID or a reference name that Nessie did not hold, or saved one.
 - A plant or a read that failed still let its case pass.
-- Every flag and exit name that a runner passes to ``sealed_observed`` is a plain phrase (the helper raises on any other, in the middle of a heavy run).
+- Every flag and exit name that the Gold runner passes to ``sealed_observed`` is a plain phrase (the helper raises on any other, in the middle of a heavy
+  run). The source rules of the minimal form hold the profile runner's names (``tests/fast/test_pilot_runners.py``).
 """
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import copy
 import io
+import itertools
 import json
 import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from scripts import results
 from spark import split_table
 from spark.profile.counts import BY_NAME
-from tests.e2e.run_record import Record
-from tests.fast.sealed_record import FLAG_NAME
+from tests.fast import run_minimal, run_registry
 from tests.fast.test_heldout_figures import CASE_FIGURE, FIGURE, figure_derivable, figure_pattern, numbers_of
-from tests.fast.test_runner_gold_sealed import runner
+from tests.fast.test_runner_gold_sealed import gold_record, run_registry_stand_in, runner
 
 BRANCH_HASH, BASE_HASH = "b" * 64, "a" * 64
+RUN_HEX = "0a1b2c3d"
 SECRET = 31337
 PATIENT_COUNT_NAMES = ("patients", "development_patients_training", "development_patients_validation")
 E2E = Path(__file__).resolve().parents[1] / "e2e"
@@ -68,7 +70,7 @@ class Nessie:
 class ProfileCases(unittest.TestCase):
     def setUp(self) -> None:
         self.module = runner("signal_profile")
-        self.record = Record(feature="test", slug="test", rerun="none")
+        self.record = run_minimal.MinimalRecord(feature="test", slug="signal_profile", rerun="none", sources=(Path(str(self.module.__file__)),))
         self.tables = {"silver.signal_profile", "silver.unscored_share", "silver.source_counts", "silver.warning_grid_rule"}
         self.nessie = Nessie({"p6_prof_profile_x1": self.tables, "p6_prof_trunk_x1": {"silver.patient_split"}})
         self.stack = SimpleNamespace(
@@ -78,8 +80,9 @@ class ProfileCases(unittest.TestCase):
             write_spec=lambda *_: None,
         )
         run = self.module.Run.__new__(self.module.Run)
-        run.record, run.stack, run.nessie, run.trunk, run.facts, run.kept = self.record, self.stack, self.nessie, "p6_prof_trunk_x1", {}, {}
-        run.made, run.tags, run.suffix, run.counter = ["p6_prof_trunk_x1"], [], "x1", 0
+        run.record, run.stack, run.nessie, run.trunk, run.kept = self.record, self.stack, self.nessie, "p6_prof_trunk_x1", {}
+        run.registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="profile_flow_"))), RUN_HEX)
+        run.counter = 0
         run.files = {case: {"path": f"/data/vital_files/{case:04d}.vital", "sha256": "c" * 64} for case in self.module.CASES}
         run.patients = {case: str(1000 + case) for case in self.module.CASES}
         run.name = lambda base: f"p6_prof_{base}_x1"
@@ -114,31 +117,22 @@ class ProfileCases(unittest.TestCase):
         return {**found, **edits}
 
     def saved(self) -> str:
-        self.record.environment.update(self.flow.facts)
         return json.dumps(asdict(self.record), default=str)
 
     def quiet(self) -> Any:
         return contextlib.redirect_stdout(io.StringIO())
 
-    def test_the_control_passes_saves_only_what_nessie_confirmed_and_records_no_value_of_the_reply(self) -> None:
+    def test_the_control_passes_and_records_no_hash_name_or_value_of_the_reply(self) -> None:
         self.stack.profile = lambda *_, **__: (0, self.result(), "", 0.5)
         built = self.flow.control()
         self.assertTrue(built)
         self.assertTrue(all(item.passed for item in self.record.observations), [item.observed for item in self.record.observations])
         self.assertEqual(3, len(self.record.observations))
         saved = self.saved()
-        for value in (SECRET, SECRET + 1, SECRET + 2, SECRET + 3, SECRET + 4, "d" * 64):
+        for value in (SECRET, SECRET + 1, SECRET + 2, SECRET + 3, SECRET + 4, "d" * 64, BASE_HASH, BRANCH_HASH, "p6_prof_profile_x1", "p6_prof_trunk_x1"):
             self.assertNotIn(str(value), saved)
-        self.assertEqual(
-            {"trunk", "branch", "base_hash", "branch_hash"}
-            | {f"snapshot_{name}" for name in self.module.PROFILE_TABLE_NAMES}
-            | {f"source_{name}" for name in self.module.SOURCE_NAMES},
-            set(self.flow.facts),
-        )
-        self.assertEqual((BASE_HASH, BRANCH_HASH), (self.flow.facts["base_hash"], self.flow.facts["branch_hash"]))
-        self.assertEqual({"7"}, {self.flow.facts[f"snapshot_{name}"] for name in self.module.PROFILE_TABLE_NAMES})
-        self.assertEqual({"p6_prof_trunk_x1", "p6_prof_profile_x1"}, {self.flow.facts["trunk"], self.flow.facts["branch"]})
         self.assertEqual(self.result()["fingerprints"], self.flow.kept["fingerprints"])
+        self.assertFalse(run_minimal.form_problem(self.record))
 
     def test_the_control_saves_nothing_when_nessie_does_not_hold_what_the_reply_names(self) -> None:
         wrong: dict[str, dict[str, Any]] = {
@@ -160,7 +154,6 @@ class ProfileCases(unittest.TestCase):
                 self.setUp()
                 self.stack.profile = lambda *_, edit=edit, **__: (0, self.result(**edit), "", 0.5)
                 self.assertEqual({}, self.flow.control())
-                self.assertEqual({}, self.flow.facts)
                 self.assertFalse(all(item.passed for item in self.record.observations))
                 self.assertNotIn(str(SECRET), self.saved())
 
@@ -176,12 +169,10 @@ class ProfileCases(unittest.TestCase):
                 self.nessie.tables = {"p6_prof_profile_x1": branch, "p6_prof_trunk_x1": trunk}
                 self.stack.profile = lambda *_, **__: (0, self.result(), "", 0.5)
                 self.assertEqual({}, self.flow.control())
-                self.assertEqual({}, self.flow.facts)
 
     def test_a_failed_build_returns_nothing_and_records_no_field_of_its_reply(self) -> None:
         self.stack.profile = lambda *_, **__: (1, {}, "signal_profile: usage\n", 0.5)
         self.assertEqual({}, self.flow.control())
-        self.assertEqual({}, self.flow.facts)
         self.assertEqual(1, len(self.record.observations))
         self.assertFalse(self.record.observations[0].passed)
 
@@ -210,10 +201,9 @@ class ProfileCases(unittest.TestCase):
         self.nessie.tables["p6_prof_trunk_x1"] = {f"silver.{name}" for name in self.module.ALL_TABLE_NAMES}
         self.flow.head = lambda branch: BRANCH_HASH
         self.flow.merge_tag_rebuild(built)
-        self.assertEqual(2, len(self.record.observations))
+        self.assertEqual(3, len(self.record.observations))
         self.assertTrue(all(item.passed for item in self.record.observations), [item.observed for item in self.record.observations])
-        self.assertEqual({"merged_hash", "tag", "tag_hash"}, set(self.flow.facts))
-        self.assertEqual(f"run-prof-{self.flow.suffix}", self.flow.facts["tag"])
+        self.assertEqual([f"run-prof-{RUN_HEX}"], [entry.name for entry in self.flow.registry.entries("tag")], "the tag is registered before it is made")
 
     def test_the_rebuild_fails_when_its_reply_has_no_write_hash_field(self) -> None:
         built = {"branch": "p6_prof_profile_x1", "branch_hash": BRANCH_HASH}
@@ -250,7 +240,7 @@ class ProfileCases(unittest.TestCase):
         self.nessie.moved["p6_prof_profile_x1"] = moved
         self.assertIs(False, self.flow.verify_control(built))
         self.assertEqual([True, False], [item.passed for item in self.record.observations])
-        self.assertIn("the branch is still at the verified hash False", self.record.observations[1].observed)
+        self.assertIn("the branch is still at the verified hash: False", self.record.observations[1].observed)
         self.assertEqual([], self.nessie.merged)
         run = SimpleNamespace(
             setup=lambda: True,
@@ -331,7 +321,7 @@ class ProfileCases(unittest.TestCase):
         self.stack.write_spec = lambda *_: None
         self.stack.stand_in = lambda mode, branch: (0, dump, "", 0.1)
         self.flow.stand = lambda mode, branch, **values: self.stack.stand_in(mode, branch)
-        return bool(self.flow.independent(built, [908], {"development_cases": 7.0}, "", "control", pinned=False, arterial=False))
+        return bool(self.flow.independent(built, [908], {"development_cases": 7.0}, self.module.READ_NAMES, "control", pinned=False, arterial=False))
 
     def test_the_independent_read_asks_the_container_for_the_names_of_the_full_cohort_counts_and_reads_no_value_of_them(self) -> None:
         asked: list[dict[str, Any]] = []
@@ -344,7 +334,7 @@ class ProfileCases(unittest.TestCase):
         self.flow.stand = stand
         built = {"branch": "p6_prof_profile_x1", "rows": {"signal_profile": 6}, "development": {}, "source_snapshots": {"patient_split": 5}}
         pinned = {name: float(self.module.BY_NAME[name].expected) for name in ("development_cases", *PATIENT_COUNT_NAMES[1:])}
-        self.flow.independent(built, [908], pinned, "", "control", pinned=False, arterial=False)
+        self.flow.independent(built, [908], pinned, self.module.READ_NAMES, "control", pinned=False, arterial=False)
         wanted = sorted(count.name for count in self.module.PRESPECIFIED if count.scope == "full cohort")
         self.assertEqual([wanted], [values["sealed"] for values in asked])
         self.assertGreater(len(wanted), 0)
@@ -361,7 +351,7 @@ class ProfileCases(unittest.TestCase):
         for mode in ("load_clinical", "load_track_list", "write_split"):
             self.flow.stand(mode, "p6_prof_trunk_x1")
         for pinned_run in (True, False):
-            self.flow.independent(built, [908], pinned, "", "control", pinned=pinned_run, arterial=False)
+            self.flow.independent(built, [908], pinned, self.module.READ_NAMES, "control", pinned=pinned_run, arterial=False)
         return written
 
     def test_the_independent_read_sends_the_container_no_total_of_patients_or_cases_and_nothing_that_a_test_count_follows_from(self) -> None:
@@ -375,7 +365,7 @@ class ProfileCases(unittest.TestCase):
         self.flow.stand = stand
         built = {"branch": "p6_prof_profile_x1", "rows": {"signal_profile": 6}, "development": {}, "source_snapshots": {"patient_split": 5}}
         pinned = {name: float(self.module.BY_NAME[name].expected) for name in ("development_cases", *PATIENT_COUNT_NAMES[1:])}
-        self.flow.independent(built, [908], pinned, "", "control", pinned=True, arterial=False)
+        self.flow.independent(built, [908], pinned, self.module.READ_NAMES, "control", pinned=True, arterial=False)
         sent = asked[0]
         self.assertEqual(sorted(count.name for count in self.module.PRESPECIFIED), sent["names"])
         self.assertEqual(
@@ -499,29 +489,6 @@ class ProfileCases(unittest.TestCase):
                 self.assertEqual(branch, "held")
                 self.assertEqual(wanted, self.record.observations[0].passed)
 
-    def finish(self, status: int | None) -> tuple[bool, list[bool]]:
-        from scripts.stack.nessie import NessieError
-
-        def delete(*_: Any, **__: Any) -> None:
-            if status is not None:
-                raise NessieError("refused", status=status)
-
-        self.flow.nessie = SimpleNamespace(delete_reference=delete, reference=lambda name: SimpleNamespace(hash=BRANCH_HASH))
-        self.flow.tags = [("run-prof-x1", BRANCH_HASH)]
-        self.flow.made = ["p6_prof_trunk_x1", "p6_prof_profile_x1"]
-        self.flow.stack = SimpleNamespace(stalls=[])
-        return self.module.finish(self.flow, self.record), [item.passed for item in self.record.observations]
-
-    def test_the_cleanup_of_references_passes_when_each_is_deleted_or_gone_and_fails_on_a_delete_error(self) -> None:
-        self.assertEqual((True, [True]), self.finish(None))
-        self.setUp()
-        self.assertEqual((True, [True]), self.finish(404))
-        self.setUp()
-        self.assertEqual((False, [False]), self.finish(500))
-        self.setUp()
-        self.assertEqual((False, [False]), self.finish(409))
-        self.assertEqual({"stalled": "False"}, {key: value for key, value in self.record.environment.items() if key == "stalled"})
-
     def test_the_merge_and_the_tag_wait_for_the_independent_read_and_the_verify(self) -> None:
         """The class of the Gold gate: a build whose independent read or verify failed is neither merged nor tagged, and no later case runs on it."""
         for independent_ok, verify_ok, wanted in ((True, True, 1), (False, True, 0), (True, False, 0), (None, True, 0), (True, None, 0)):
@@ -557,10 +524,11 @@ class GoldCases(unittest.TestCase):
 
     def setUp(self) -> None:
         self.module = runner("gold_dimensions")
-        self.record = Record(feature="test", slug="test", rerun="none")
+        self.record = gold_record()
         run = self.module.GoldRun.__new__(self.module.GoldRun)
-        run.record, run.trunk, run.facts, run.suffix = self.record, "p7_trunk_x1", {}, "x1"
-        run.stack = SimpleNamespace(spark_containers=lambda: [], job=lambda *_, **__: (124, {}, "gold_dimensions: timeout\n", 0.1), unknown_lines=0)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.trunk = self.record, "p7_trunk_x1"
+        run.stack = SimpleNamespace(spark_containers=lambda: [], job=self.stalled_job, unknown_lines=0)
         run.head = lambda branch: BASE_HASH
         run.name = lambda base: f"p7_{base}_x1"
         run.fork = lambda base, label: f"p7_{label}_x1"
@@ -570,48 +538,59 @@ class GoldCases(unittest.TestCase):
     def quiet(self) -> Any:
         return contextlib.redirect_stdout(io.StringIO())
 
+    def gold_of(self, answer: Callable[[], tuple[int, dict[str, Any], str]], unknown_lines: int = 0) -> Any:
+        """A stand-in for the Gold stack: each call gives back its branch and keeps the codes of its stream in ``last_codes``, as the stack does."""
+        stand_in = SimpleNamespace(unknown_lines=unknown_lines, last_codes="")
+
+        def gold(mode: str, branch: str, **_: Any) -> tuple[int, dict[str, Any], str, float]:
+            code, result, stream = answer()
+            stand_in.last_codes = stream
+            return code, result, branch, 0.1
+
+        stand_in.gold = gold
+        return stand_in
+
+    def stalled_job(self, *_: Any, **__: Any) -> tuple[int, dict[str, Any], str, float]:
+        """The probe of a job that passes its deadline: it exits 124 with the code timeout."""
+        self.flow.gold.last_codes = "gold_dimensions: timeout\n"
+        return 124, {}, "", 0.1
+
     def test_the_planted_faults_pass_when_the_job_prints_each_wanted_code_and_fail_when_it_prints_none(self) -> None:
-        for lines, wanted in (("gold_dimensions: key_rule: dim_case, 1 member\n", True), ("gold_dimensions: usage\n", False)):
+        for lines, wanted in ((results.line("gold_dimensions_key_rule"), True), ("gold_dimensions: usage\n", False)):
             with self.subTest(lines=lines):
                 self.setUp()
-                self.flow.gold = SimpleNamespace(gold=lambda *_, lines=lines, **__: (1, {}, lines, 0.1), unknown_lines=0)
-                self.flow.refused_verify("planted", "branch", ["key_rule: dim_case, 1 member"])
-                self.flow.refused_from("planted", "built", "source", ["key_rule: dim_case, 1 member"])
+                self.flow.gold = self.gold_of(itertools.repeat((1, dict[str, Any](), lines)).__next__)
+                self.flow.refused_verify("planted", "branch", ["key_rule"])
+                self.flow.refused_from("planted", "built", "source", ["key_rule"])
                 self.assertEqual([wanted, wanted], [item.passed for item in self.record.observations])
                 for item in self.record.observations:
                     self.assertIn("each wanted code is printed", item.observed)
-                    self.assertNotIn("dim_case", item.observed)
+                    self.assertNotIn("gold_dimensions", item.observed)
 
     def test_the_bounded_cases_pass_on_the_codes_of_the_job(self) -> None:
-        answers: Iterator[tuple[int, dict[str, Any], str, float]] = iter(
-            [(1, {}, "gold_dimensions: branch_missing\n", 0.1), (2, {}, "gold_dimensions: usage\n", 0.1)]
-        )
-        self.flow.gold = SimpleNamespace(gold=lambda *_, **__: next(answers), unknown_lines=0)
+        answers: Iterator[tuple[int, dict[str, Any], str]] = iter([(1, {}, "gold_dimensions: branch_missing\n"), (2, {}, "gold_dimensions: usage\n")])
+        self.flow.gold = self.gold_of(lambda: next(answers))
         self.flow.bounded()
         self.assertEqual([True, True, True], [item.passed for item in self.record.observations], [item.observed for item in self.record.observations])
 
     def test_every_refusal_case_that_reads_codes_fails_when_the_adapter_dropped_a_line_of_the_job(self) -> None:
         """The lab refusal that also prints a sealed count: the adapter keeps ``empty_source: failed`` and drops ``empty_source: dim_lab_test, 2 members``."""
-        wanted = ["key_rule: dim_case, 1 member"]
+        wanted = ["key_rule"]
         for dropped in (0, 1):
             with self.subTest(dropped=dropped):
                 self.setUp()
-                self.flow.gold = SimpleNamespace(gold=lambda *_, **__: (1, {}, "gold_dimensions: key_rule: dim_case, 1 member\n", 0.1), unknown_lines=dropped)
+                self.flow.gold = self.gold_of(lambda: (1, {}, results.line("gold_dimensions_key_rule")), dropped)
                 self.flow.refused_verify("planted", "branch", wanted)
                 self.flow.refused_from("planted", "built", "source", wanted)
                 self.assertEqual([dropped == 0] * 2, [item.passed for item in self.record.observations])
                 for item in self.record.observations:
-                    self.assertIn(f"no line was dropped {dropped == 0}", item.observed)
+                    self.assertIn(f"no line was dropped: {dropped == 0}", item.observed)
         for dropped in (0, 1):
             with self.subTest(case="bounded", dropped=dropped):
                 self.setUp()
-                answers: Iterator[tuple[int, dict[str, Any], str, float]] = iter(
-                    [(1, {}, "gold_dimensions: branch_missing\n", 0.1), (2, {}, "gold_dimensions: usage\n", 0.1)]
-                )
-                self.flow.gold = SimpleNamespace(gold=lambda *_, answers=answers, **__: next(answers), unknown_lines=dropped)
-                self.flow.stack = SimpleNamespace(
-                    job=lambda *_, **__: (124, {}, "gold_dimensions: timeout\n", 0.1), spark_containers=lambda: [], unknown_lines=dropped
-                )
+                answers: Iterator[tuple[int, dict[str, Any], str]] = iter([(1, {}, "gold_dimensions: branch_missing\n"), (2, {}, "gold_dimensions: usage\n")])
+                self.flow.gold = self.gold_of(answers.__next__, dropped)
+                self.flow.stack = SimpleNamespace(job=self.stalled_job, spark_containers=lambda: [], unknown_lines=dropped)
                 self.flow.bounded()
                 self.assertEqual([dropped == 0] * 3, [item.passed for item in self.record.observations])
 
@@ -622,24 +601,7 @@ class GoldCases(unittest.TestCase):
         self.flow.planted_history("built", {}, night, frozenset())
         self.assertEqual([False, False], [item.passed for item in self.record.observations])
         for item in self.record.observations:
-            self.assertIn("the history read is complete False", item.observed)
-
-    def test_the_planted_save_failures_all_give_a_failing_verdict(self) -> None:
-        with self.quiet():
-            self.assertEqual({True}, set(self.module.planted_save_failures().values()))
-
-    def test_a_save_that_fails_records_the_class_of_the_error_and_never_its_message(self) -> None:
-        record = Record(feature="test", slug="test", rerun="none")
-        record.expect("a passing step", "control", "it holds", "it held", True)
-
-        def broken(path: Path, text: str) -> None:
-            raise OSError(f"disk {SECRET} is full")
-
-        with self.quiet(), contextlib.redirect_stderr(io.StringIO()), tempfile.TemporaryDirectory(prefix="gold_save_") as directory:
-            self.module.save_run(record, ["a log line"], E2E / "gold_dimensions.py", set(), runs=Path(directory), write=broken, echo=False)
-        text = json.dumps(asdict(record), default=str)
-        self.assertNotIn(str(SECRET), text)
-        self.assertIn("stopped by OSError", text)
+            self.assertIn("the history read is complete: False", item.observed)
 
 
 class RequestTestOutputIsSafe(unittest.TestCase):
@@ -691,28 +653,6 @@ class RequestTestOutputIsSafe(unittest.TestCase):
                     self.assertFalse(passed, "the request test passed on a request that holds a count")
                     for each in (FIGURE, CASE_FIGURE):
                         self.assertFalse(figure_pattern(each).search(output) is not None, "the output of the request test holds a count")
-
-
-class FlagNames(unittest.TestCase):
-    """Every flag and exit name that a runner passes to ``sealed_observed`` is a constant plain phrase, so the helper never raises in the middle of a run."""
-
-    def test_every_name_is_a_plain_phrase(self) -> None:
-        present = [E2E / name for name in ("gold_dimensions.py", "signal_profile.py") if (E2E / name).is_file()]
-        if not present:
-            self.skipTest("the untracked runners are not on this machine")
-        for path in present:
-            names: list[Any] = []
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "sealed_observed":
-                    dicts = [node.args[0]] if node.args and isinstance(node.args[0], ast.Dict) else []
-                    dicts += [item.value for item in node.keywords if item.arg in ("flags", "exits") and isinstance(item.value, ast.Dict)]
-                    names += [key for item in dicts for key in item.keys]
-            with self.subTest(runner=path.name):
-                self.assertGreater(len(names), 50)
-                for key in names:
-                    self.assertTrue(
-                        isinstance(key, ast.Constant) and isinstance(key.value, str) and FLAG_NAME.fullmatch(key.value), ast.dump(key) if key else key
-                    )
 
 
 if __name__ == "__main__":

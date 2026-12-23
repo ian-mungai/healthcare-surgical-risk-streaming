@@ -13,6 +13,7 @@ A ``Source`` is where the files are read from: the disk (``DiskSource``), or the
 from __future__ import annotations
 
 import ast
+import functools
 import importlib.metadata
 import re
 import sys
@@ -92,19 +93,49 @@ def absolute_module(file: str, level: int, module: str | None) -> str | None:
     return ".".join([*package[:keep], *([module] if module else [])])
 
 
-def imported_names(tree: ast.AST, file: str) -> list[tuple[str | None, list[str]]]:
-    """Each import of a file at any depth, with a relative one resolved against the file's own package: its module (None for one that leaves the repository)
-    and the names that a ``from`` import takes from it."""
-    found: list[tuple[str | None, list[str]]] = []
+def guard_value(test: ast.expr, guards: set[str]) -> bool | None:
+    """What a test is at run time when ``typing.TYPE_CHECKING``, which is False there, decides it; None when it does not. ``guards`` holds the bare names
+    under which the file may read it."""
+    if isinstance(test, ast.Name | ast.Attribute):
+        guarded = test.id in guards if isinstance(test, ast.Name) else test.attr == "TYPE_CHECKING"
+        return False if guarded else None
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        value = guard_value(test.operand, guards)
+        return None if value is None else not value
+    if isinstance(test, ast.BoolOp):
+        values = [guard_value(item, guards) for item in test.values]
+        decides = isinstance(test.op, ast.Or)
+        return decides if decides in values else None if None in values else not decides
+    return None
+
+
+def type_only_nodes(tree: ast.AST) -> set[ast.AST]:
+    """Each node, at any depth, of a branch of an ``if`` or a loop that never runs because of ``TYPE_CHECKING`` (``guard_value``): only a type checker reads
+    it, so it binds no name and imports nothing at run time."""
+    imports = (node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom))
+    guards = {"TYPE_CHECKING"} | {alias.asname or alias.name for node in imports for alias in node.names if alias.name == "TYPE_CHECKING"}
+    skipped: set[ast.AST] = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.If | ast.While) and (value := guard_value(node.test, guards)) is not None:
+            skipped.update(item for statement in (node.orelse if value else node.body) for item in ast.walk(statement))
+    return skipped
+
+
+def imported_names(tree: ast.AST, file: str) -> list[tuple[str | None, list[str], bool]]:
+    """Each import of a file at any depth, with a relative one resolved against the file's own package: its module (None for one that leaves the repository),
+    the names that a ``from`` import takes from it and whether it can run, which one that only a type checker reads cannot (``type_only_nodes``)."""
+    found: list[tuple[str | None, list[str], bool]] = []
+    skipped = type_only_nodes(tree)
+    for node in ast.walk(tree):
+        runs = node not in skipped
         if isinstance(node, ast.Import):
-            found += [(alias.name, []) for alias in node.names]
+            found += [(alias.name, [], runs) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             names = [alias.name for alias in node.names]
             if node.level == 0 and node.module:
-                found.append((node.module, names))
+                found.append((node.module, names, runs))
             elif node.level > 0:
-                found.append((absolute_module(file, node.level, node.module), names))
+                found.append((absolute_module(file, node.level, node.module), names, runs))
     return found
 
 
@@ -118,6 +149,7 @@ def uses_dynamic_import(tree: ast.AST) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=1024)
 def parsed(text: str, file: str) -> ast.AST | None:
     """The syntax tree of a file, or None when the text is not valid Python: it must compile, which also refuses what only the parser accepts (a ``return``
     outside a function). The code is never run. The text of an error or a warning is never kept or shown: it can hold a line of the file."""
@@ -228,10 +260,13 @@ def star_names(source: Source, path: str, siblings: Mapping[str, str], seen: fro
     return set(listed) & unconditional_names(source, tree, path, siblings, seen | {path})
 
 
-def exported_names(source: Source, module: str, seen: frozenset[str] = frozenset(), siblings: Mapping[str, str] | None = None) -> tuple[set[str], bool]:
+def exported_names(
+    source: Source, module: str, seen: frozenset[str] = frozenset(), siblings: Mapping[str, str] | None = None, typed: bool = False
+) -> tuple[set[str], bool]:
     """The names that a module's file defines or imports at its top level, and whether other names may exist that this read cannot list: a star import of a
     module that is not the repository's own or that has no readable file, and a module ``__getattr__``. An annotation with no value defines no name, and a
-    ``del`` that is the file's own statement removes the names bound before it. ``siblings`` (see ``sibling_problems``) answers a star import by a bare name."""
+    ``del`` that is the file's own statement removes the names bound before it. What only a type checker reads (``type_only_nodes``) counts only when ``typed``,
+    which is for an import that is itself only read. ``siblings`` (see ``sibling_problems``) answers a star import by a bare name."""
     siblings = siblings or {}
     file = module_file(source, module)
     text = source.read(file) if file is not None else None
@@ -241,7 +276,10 @@ def exported_names(source: Source, module: str, seen: frozenset[str] = frozenset
     names: set[str] = set()
     open_ended = False
     own = tree.body if isinstance(tree, ast.Module) else []
+    skipped = set() if typed else type_only_nodes(tree)
     for node in top_level_statements(own):
+        if node in skipped:
+            continue
         if isinstance(node, ast.Import):
             names |= {alias.asname or alias.name.split(".")[0] for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
@@ -253,7 +291,7 @@ def exported_names(source: Source, module: str, seen: frozenset[str] = frozenset
                 if not node.level and target and target in siblings:
                     more, wide = star_names(source, siblings[target], siblings), False
                 elif target and target.split(".")[0] in FIRST_PARTY:
-                    more, wide = exported_names(source, target, seen | {module})
+                    more, wide = exported_names(source, target, seen | {module}, typed=typed)
                 else:
                     more, wide = set(), True
                 names |= more - {"__all__"}
@@ -275,7 +313,7 @@ def exported_names(source: Source, module: str, seen: frozenset[str] = frozenset
 
 
 def imports_reach(source: Source, start: str, goal: str, siblings: Mapping[str, str]) -> bool:
-    """Whether the probe at ``start`` is ``goal``, or imports it, directly or through other probes, by any import at any depth."""
+    """Whether the probe at ``start`` is ``goal``, or imports it, directly or through other probes, by any import at any depth that can run."""
     pending: list[str] = [start]
     seen: set[str] = set()
     while pending:
@@ -288,19 +326,20 @@ def imports_reach(source: Source, start: str, goal: str, siblings: Mapping[str, 
         text = source.read(path)
         tree = parsed(text, path) if text is not None else None
         if tree is not None:
-            pending += [siblings[top] for module, _ in imported_names(tree, path) if (top := (module or "").partition(".")[0]) in siblings]
+            pending += [siblings[top] for module, _, runs in imported_names(tree, path) if runs and (top := (module or "").partition(".")[0]) in siblings]
     return False
 
 
 def listed_import_problems(source: Source, file: str, tree: ast.AST, siblings: Mapping[str, str]) -> list[str]:
-    """One line for each entry of the ``plain_all`` of ``file`` that a top-level ``from`` import takes from a probe that is not shown to bind it
-    (``probe_names``), so the import can fail. An entry is named by its position."""
+    """One line for each entry of the ``plain_all`` of ``file`` that a ``from`` import that runs when ``file`` is imported, also one nested in a ``try``,
+    ``if``, ``with`` or loop, takes from a probe that is not shown to bind it (``probe_names``), so the import can fail. An entry is named by its position."""
     listed = plain_all(tree)
     if not isinstance(tree, ast.Module) or listed is None:
         return []
     problems: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and not node.level and (module := node.module or "") in siblings:
+    skipped = type_only_nodes(tree)
+    for node in top_level_statements(tree.body):
+        if node not in skipped and isinstance(node, ast.ImportFrom) and not node.level and (module := node.module or "") in siblings:
             held = probe_names(source, siblings[module], siblings, frozenset({file}))
             problems += [
                 f"{file}: entry {listed.index(bound) + 1} of its __all__ is taken from the probe {module}, "
@@ -336,9 +375,11 @@ def sibling_problems(source: Source, siblings: Mapping[str, str]) -> list[str]:
     """One line for each import that a sibling file cannot make or answer. ``siblings`` maps the bare name by which they import each other to each one's path.
     A sibling runs on its own and belongs to no package, so a relative import in it fails, at any depth of the file. A sibling is a module and not a package,
     so it has no submodule; a name that a ``from`` import takes from it must be one that this read lists at its top level, including what it takes from another
-    sibling, so a name that only a star import from outside the repository and the siblings or a module ``__getattr__`` could give is refused. A star import of
-    it must pass ``star_problems``, and an ``__all__`` entry that a file takes from it must pass ``listed_import_problems``. A file that is not there or is not
-    valid Python is left to ``closure``, which reports it."""
+    sibling, so a name that only a star import from outside the repository and the siblings or a module ``__getattr__`` could give is refused. A name that is
+    bound only for a type checker counts only for an import that is itself only read (``exported_names``). A ``from`` import that can run is refused when the
+    sibling imports the file again, directly or through other probes, because the name may not be bound yet; a star import of it must pass ``star_problems``,
+    and an ``__all__`` entry that a file takes from it must pass ``listed_import_problems``. A file that is not there or is not valid Python is left to
+    ``closure``, which reports it."""
     problems: list[str] = []
     for file in sorted(siblings.values()):
         text = source.read(file)
@@ -348,17 +389,19 @@ def sibling_problems(source: Source, siblings: Mapping[str, str]) -> list[str]:
         if any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(tree)):
             problems.append(f"{file}: a probe runs on its own, so its relative import fails in the image")
         problems += listed_import_problems(source, file, tree, siblings)
-        for module, names in imported_names(tree, file):
+        for module, names, runs in imported_names(tree, file):
             sibling, _, below = (module or "").partition(".")
             if sibling not in siblings:
                 continue
             if below:
                 problems.append(f"{file}: {module} cannot be imported: the probe {sibling} is a module, not a package")
                 continue
-            held = exported_names(source, sibling_module(siblings[sibling]), siblings=siblings)[0]
+            held = exported_names(source, sibling_module(siblings[sibling]), siblings=siblings, typed=not runs)[0]
             problems += [f"{file}: the probe {sibling} has no name {name} at its top level" for name in names if name != "*" and name not in held]
             if "*" in names:
                 problems += star_problems(source, file, sibling, siblings)
+            elif names and runs and imports_reach(source, siblings[sibling], file, siblings):
+                problems.append(f"{file}: a from import of the probe {sibling} is refused: it is on an import cycle among the probes")
     return list(dict.fromkeys(problems))
 
 
@@ -380,7 +423,7 @@ def closure(source: Source, entries: Sequence[str]) -> Closure:
             continue
         if uses_dynamic_import(tree):
             result.dynamic.add(file)
-        for module, names in imported_names(tree, file):
+        for module, names, runs in imported_names(tree, file):
             if module is None:
                 result.missing.append(f"{file}: a relative import leaves the repository")
                 continue
@@ -389,7 +432,7 @@ def closure(source: Source, entries: Sequence[str]) -> Closure:
                 targets = module_files(source, module) if module else []
                 if not targets and module:
                     result.missing.append(f"{file}: {module} has no file")
-                exports = exported_names(source, module) if targets else None
+                exports = exported_names(source, module, typed=not runs) if targets else None
                 for name in names:
                     sub = module_files(source, f"{module}.{name}" if module else name)
                     targets += sub

@@ -3,8 +3,8 @@
 Run from the repository root under the project profile in ``.env``, through ``make``:
 
 ``make teardown-plan`` saves the destroy plan and records the approved inventory: every object version and delete
-marker under the data prefixes, and every entry at this run's state keys. It refuses when the state changed while the
-plan was saved. It prints a confirmation code for the owner. ``make host-destroy CONFIRM=<CODE>`` runs every guard
+marker under the data prefixes, and the lineage, serial and SHA-256 of the local state file. It refuses when the state
+changed while the plan was saved. It prints a confirmation code for the owner. ``make host-destroy CONFIRM=<CODE>`` runs every guard
 first and refuses, before any deletion, when one fails:
 
 1. The owner's signed receipt must cover the current evidence of this run and commit, and the approval files that
@@ -14,30 +14,25 @@ first and refuses, before any deletion, when one fails:
    run is refused, and so is any host in a run that was given its host, a host with no recorded Tailscale device and
    a bucket this run did not create.
 4. Every entry under the data prefixes must match an approved key and version ID.
-5. Every entry at this run's state keys must match an approved key and version ID.
-6. A bucket this run created must hold nothing else. In a bucket this run did not create, the Terraform state of
-   the project's other environment is left alone and is never approved or deleted, and any other entry stops the
-   teardown.
+5. The local state file must be the state file that the destroy plan was saved for: the same bytes as the approved inventory records, and a seal that
+   accepts it.
+6. A bucket this run created must hold nothing else. Terraform's state is never in the bucket. The old state objects that an earlier release kept
+   under ``state/`` are the owner's to delete: they are never approved or deleted by any run, they are left alone in a bucket this run did not create,
+   and they keep a bucket this run created from being removed.
 7. The account in the settings must own the bucket. This is checked first, on every run of the command.
 
-The guards also refuse an approved entry in another bucket, outside the data prefixes or outside this run's state
-keys, and a state whose lineage or serial is not the one the destroy plan was saved for.
+The guards also refuse an approved entry in another bucket or outside the data prefixes.
 
 It then logs the host out of Tailscale and waits until its device has left the network, applies the exact plan
-bytes it checked and records that stage at once, and only then deletes the approved data entries by key and version
-ID. Every delete call names this account as the bucket's expected owner. Under the state lock, which it takes with a
-write that fails when a lock exists, it accepts a new entry at this run's state keys only when its content shows the
-destroy of this state wrote it, deletes this run's state entries and removes the empty bucket last when this run
-created it and this account still owns it. A lock that a stopped cleanup of this run left on this computer, known by its process ID and start time, is taken
-over; any other lock stops the cleanup, and the message names the lock version the owner deletes by hand when no
-teardown runs. It checks each removal through its service within one deadline; a resource
-with no check is verified only through a parent that is gone. Each finished stage is recorded by a file rename, so a
-stopped write leaves the earlier record whole. A second run checks the bucket's owner and does nothing else. Until
-the apply stage is recorded, a rerun runs every guard again and so accepts a new approval. The command does not
-recover by itself from an apply whose reply was lost: the state has then moved, the guards refuse before any
-deletion, and the owner saves a new destroy plan, exports and verifies the evidence again and runs the command with
-the new code; the host is not released a second time. After the apply stage, a rerun resumes only with the code,
-plan, inventory, approved inventory and receipt it started with.
+bytes it checked under the project lock of the state folder, seals the state file the apply left and keeps one backup of it, records that stage at
+once, and only then deletes the approved data entries by key and version ID. Every delete call names this account as the bucket's expected owner. It
+removes the empty bucket last when this run created it and this account still owns it. The state file and its backups stay: nothing deletes them. It
+checks each removal through its service within one deadline; a resource with no check is verified only through a parent that is gone. Each finished
+stage is recorded by a file rename, so a stopped write leaves the earlier record whole. A second run checks the bucket's owner and does nothing else.
+Until the apply stage is recorded, a rerun runs every guard again and so accepts a new approval. The command does not recover by itself from an apply
+whose reply was lost: the state has then moved, the guards refuse before any deletion, and the owner saves a new destroy plan, exports and verifies the
+evidence again and runs the command with the new code; the host is not released a second time. After the apply stage, a rerun resumes only with the
+code, plan, inventory, approved inventory and receipt it started with.
 """
 
 from __future__ import annotations
@@ -46,9 +41,7 @@ import hashlib
 import json
 import os
 import re
-import socket
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -57,9 +50,11 @@ from typing import Any
 from scripts.aws_cli import Aws, AwsError
 from scripts.evidence.manifest import build_manifest, manifest_problems, manifest_sha256
 from scripts.evidence.receipt import receipt_problems, signature_is_valid, trusted_signers
-from scripts.infra import host
+from scripts.held_output import show_error
+from scripts.infra import host, strict_reply
 from scripts.infra.created import BUCKET_ADDRESS, DEVICE_TYPE
-from scripts.infra.state_bootstrap import DEFAULT_BINDING, MISSING_BUCKET, RunBinding, bucket_exists, bucket_problem, owned, state_keys
+from scripts.infra.local_state import LocalStateError, identity
+from scripts.infra.state_bootstrap import DEFAULT_BINDING, MISSING_BUCKET, RunBinding, bucket_exists, bucket_problem, location_names, owned
 from scripts.infra.terraform_wrapper import (
     APPLY_TIMEOUT_SECONDS,
     PLAN_TIMEOUT_SECONDS,
@@ -69,12 +64,15 @@ from scripts.infra.terraform_wrapper import (
     kept_note,
     load_run,
     save_plan,
+    seal_applied_state,
+    state_session,
     terraform,
 )
 from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import describe_error
-from scripts.process import TimeoutExpired, run_command
-from scripts.project_config import ENVIRONMENTS, ROOT, ConfigurationError, load_configuration
+from scripts.ingestion.notice import FixedTextError, Problem, Refusal, RefusalCoded, describe_error
+from scripts.operator_output import operator_command
+from scripts.process import TimeoutExpired
+from scripts.project_config import ROOT, ConfigurationError, load_configuration
 
 GONE_DEADLINE_SECONDS = 120
 GONE_POLL_SECONDS = 5
@@ -83,14 +81,23 @@ STAGES = ("release", "apply", "purge", "state", "checks")
 DATA_PREFIXES = ("landing/", "warehouse/")
 APPROVAL_FILES = ("inventory.json", "plans/destroy_binding.json", "teardown/approved_inventory.json")
 PARENT_TYPES = {"aws_iam_role_policy": "aws_iam_role"}
-ENVIRONMENT_STATE_KEYS = frozenset(key for environment in ENVIRONMENTS for key in state_keys(environment))
+LEGACY_STATE_PREFIX = "state/"
 PROCESS_TIMEOUT_SECONDS = 10
 DESTROYED = re.compile(r"Resources: \d+ added, \d+ changed, (\d+) destroyed")
 Target = tuple[str, str, str]
 
 
-class TeardownRefused(RuntimeError):
-    """A guard failed before any deletion, or a later check stopped the teardown."""
+class TeardownRefused(RefusalCoded, RuntimeError):
+    """A guard failed before any deletion, or a later check stopped the teardown. Its text can hold a key or an address, so a command shows its type name and
+    its codes."""
+
+
+class FixedTeardownRefused(TeardownRefused, FixedTextError):
+    """A teardown refusal whose whole text is fixed advice: constants, a count and the fixed name of a run file that holds the reasons with their keys and
+    addresses. A command shows it, with the closed code of each reason when it holds them."""
+
+
+GUARD_REFUSAL = "refused before any deletion"
 
 
 def delete_targets(plan: dict[str, Any]) -> list[Target]:
@@ -99,49 +106,42 @@ def delete_targets(plan: dict[str, Any]) -> list[Target]:
     return [(change["address"], change["type"], str((change["change"].get("before") or {}).get("id", ""))) for change in changes]
 
 
-def target_problems(targets: list[Target], inventory: list[dict[str, str]], run: RunBinding, pre_provisioned: list[str]) -> list[str]:
+def target_problems(targets: list[Target], inventory: list[dict[str, str]], run: RunBinding, pre_provisioned: list[str]) -> list[Problem]:
     """Each delete target that this run does not own, and a bucket named for removal that this run did not create."""
     owned = {(entry["type"], entry["service_id"]) for entry in inventory}
     listed = [entry["service_id"] for entry in inventory if entry["address"] == BUCKET_ADDRESS]
-    problems = []
+    problems: list[Problem] = []
     for address, kind, identifier in targets:
         if kind == "aws_s3_bucket":
-            problems.append(f"delete target is a bucket, and Terraform manages no bucket: {address}")
+            problems.append(Problem(Refusal.TARGET_BUCKET, f"delete target is a bucket, and Terraform manages no bucket: {address}"))
         elif kind == "aws_instance" and not run.provision_host:
-            problems.append(f"delete target is a host in a run that did not create its host: {address}")
+            problems.append(Problem(Refusal.TARGET_HOST_NOT_CREATED, f"delete target is a host in a run that did not create its host: {address}"))
         elif kind == "aws_instance" and identifier in pre_provisioned:
-            problems.append(f"delete target is a host that existed before this run: {address}")
+            problems.append(Problem(Refusal.TARGET_PRE_PROVISIONED, f"delete target is a host that existed before this run: {address}"))
         elif (kind, identifier) not in owned:
-            problems.append(f"delete target outside this run's inventory: {address}")
+            problems.append(Problem(Refusal.TARGET_OUTSIDE_INVENTORY, f"delete target outside this run's inventory: {address}"))
     deletes_host = any(kind == "aws_instance" for _, kind, _ in targets)
     if deletes_host and run.provision_host and not any(entry["type"] == DEVICE_TYPE for entry in inventory):
-        problems.append("the plan deletes a host and the run has no record of its Tailscale device: run make host-start or make host-up first")
+        problems.append(
+            Problem(
+                Refusal.DEVICE_NOT_RECORDED,
+                "the plan deletes a host and the run has no record of its Tailscale device: run make host-start or make host-up first",
+            )
+        )
     if listed != ([run.bucket] if run.bucket_creation == "created" else []):
-        problems.append("the bucket in this run's inventory is not the bucket this run created")
+        problems.append(Problem(Refusal.BUCKET_NOT_CREATED, "the bucket in this run's inventory is not the bucket this run created"))
     return problems
 
 
-def bucket_entry_problems(bucket: str, entries: list[dict[str, Any]], approved: list[list[str]]) -> list[str]:
+def bucket_entry_problems(bucket: str, entries: list[dict[str, Any]], approved: list[list[str]]) -> list[Problem]:
     """Each data object version or delete marker in the bucket with no approved bucket, key and version ID match."""
     allowed = {(item[0], item[1], item[2]) for item in approved}
-    problems = []
+    problems: list[Problem] = []
     for entry in entries:
         if entry["VersionId"] in ("", "null"):
-            problems.append(f"{bucket}: entry with no version ID: {entry['Key']}")
+            problems.append(Problem(Refusal.ENTRY_NO_VERSION, f"{bucket}: entry with no version ID: {entry['Key']}"))
         elif (bucket, entry["Key"], entry["VersionId"]) not in allowed:
-            problems.append(f"{bucket}: entry outside the approved inventory: {entry['Key']}")
-    return problems
-
-
-def state_entry_problems(entries: list[dict[str, Any]], state_keys: list[str], approved: list[list[str]], recorded: list[list[str]] | None = None) -> list[str]:
-    """Each entry at a key that is not this run's state key, or with no approved or recorded key and version ID match."""
-    allowed = {(item[0], item[1]) for item in [*approved, *(recorded or [])]}
-    problems = []
-    for entry in entries:
-        if entry["Key"] not in state_keys:
-            problems.append(f"bucket: key outside this run's state keys: {entry['Key']}")
-        elif (entry["Key"], entry["VersionId"]) not in allowed:
-            problems.append(f"bucket: state version outside the approved inventory: {entry['Key']}")
+            problems.append(Problem(Refusal.ENTRY_NOT_APPROVED, f"{bucket}: entry outside the approved inventory: {entry['Key']}"))
     return problems
 
 
@@ -150,28 +150,22 @@ def bucket_entries(aws: Aws, bucket: str) -> list[dict[str, Any]]:
     return [*listing.get("Versions", []), *listing.get("DeleteMarkers", [])]
 
 
-def bucket_state_keys(run: RunBinding) -> list[str]:
-    """The keys in the bucket that hold this run's Terraform state: none when the state is a local file."""
-    return run.state_keys if run.backend == "s3" else []
-
-
-def classify_entries(entries: list[dict[str, Any]], run: RunBinding) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """The bucket's entries as data, as this run's state and as everything else. Only the data prefixes hold data; another run's state is neither."""
-    keys = bucket_state_keys(run)
+def classify_entries(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The bucket's entries as data and as everything else. Only the data prefixes hold data."""
     data = [entry for entry in entries if entry["Key"].startswith(DATA_PREFIXES)]
-    state = [entry for entry in entries if entry["Key"] in keys]
-    return data, state, [entry for entry in entries if entry not in data and entry not in state]
+    return data, [entry for entry in entries if entry not in data]
 
 
-def other_entry_problems(other: list[dict[str, Any]], run: RunBinding) -> list[str]:
-    """Entries that are neither data nor this run's state are never approved or deleted, and they stop the teardown.
+def other_entry_problems(other: list[dict[str, Any]], run: RunBinding) -> list[Problem]:
+    """Entries that are not data are never approved or deleted, and they stop the teardown.
 
-    In a bucket this run did not create, the Terraform state of the project's other environment is expected and left alone. Nothing else is.
+    The old Terraform state objects under ``state/`` belong to the owner: in a bucket this run did not create they are left alone and are no problem.
+    In a bucket this run created they are a problem, because the bucket cannot be removed while they are in it.
     """
     keys = sorted({entry["Key"] for entry in other})
     if run.bucket_creation != "created":
-        keys = [key for key in keys if key not in ENVIRONMENT_STATE_KEYS]
-    return [f"bucket: entry outside the data prefixes and this run's state keys: {key}" for key in keys]
+        keys = [key for key in keys if not key.startswith(LEGACY_STATE_PREFIX)]
+    return [Problem(Refusal.ENTRY_OUTSIDE_DATA, f"bucket: entry outside the data prefixes, kept for the owner to delete: {key}") for key in keys]
 
 
 def owner_problem(aws: Aws, run: RunBinding, account: str) -> str | None:
@@ -181,33 +175,23 @@ def owner_problem(aws: Aws, run: RunBinding, account: str) -> str | None:
     return None
 
 
-def approved_problems(approved: dict[str, Any], run: RunBinding) -> list[str]:
-    """Each approved entry that this run may never delete: in another bucket, outside the data prefixes or not at this run's state keys."""
-    problems = []
+def approved_problems(approved: dict[str, Any], run: RunBinding) -> list[Problem]:
+    """Each approved entry that this run may never delete: in another bucket or outside the data prefixes."""
+    problems: list[Problem] = []
     for bucket, key, _ in approved["application"]:
         if bucket != run.bucket:
-            problems.append(f"the approved inventory lists an entry in another bucket: {key}")
+            problems.append(Problem(Refusal.APPROVED_OTHER_BUCKET, f"the approved inventory lists an entry in another bucket: {key}"))
         elif not key.startswith(DATA_PREFIXES):
-            problems.append(f"the approved inventory lists an entry outside the data prefixes: {key}")
-    keys = bucket_state_keys(run)
-    problems += [f"the approved inventory lists a state entry outside this run's state keys: {key}" for key, _ in approved["state"] if key not in keys]
+            problems.append(Problem(Refusal.APPROVED_OUTSIDE_DATA, f"the approved inventory lists an entry outside the data prefixes: {key}"))
     return problems
 
 
-def snapshot_problem(current: tuple[str, int], approved: dict[str, Any]) -> str | None:
-    """Why the state is not the state the destroy plan was saved for, or None when its lineage and serial are the approved ones."""
-    if current != (approved["state_lineage"], approved["state_serial"]):
-        return (
-            "the state changed after the destroy plan was saved, which also happens when an earlier attempt applied it and stopped: "
-            "run make teardown-plan again, export and verify the evidence again, then run make host-destroy with the new code"
-        )
-    return None
-
-
-def state_identity(run: RunBinding) -> tuple[str, int]:
-    """The lineage and the serial of the run's current Terraform state."""
-    current = json.loads(terraform(run, ["state", "pull"], PLAN_TIMEOUT_SECONDS))
-    return str(current["lineage"]), int(current["serial"])
+def state_identity(state_file: Path) -> Any:
+    """The numbers of the run's local state file, or a refusal that names the missing file."""
+    try:
+        return identity(state_file)
+    except LocalStateError as error:
+        raise FixedTeardownRefused(f"the run's local state file cannot be used: {describe_error(error)}") from None
 
 
 def teardown_code(plan_hash: str, approved: dict[str, Any]) -> str:
@@ -216,29 +200,35 @@ def teardown_code(plan_hash: str, approved: dict[str, Any]) -> str:
 
 def read_json(path: Path, what: str) -> Any:
     if not path.is_file():
-        raise TeardownRefused(f"{what} is missing: {path.relative_to(ROOT)}")
-    return json.loads(path.read_text())
+        raise FixedTeardownRefused(f"{what} is missing from the run's folder")
+    return strict_reply.read_json(path, lambda: FixedTeardownRefused(f"{what} is not strict UTF-8 JSON"))
+
+
+def approval_json(files: dict[str, bytes], name: str) -> dict[str, Any]:
+    """The JSON object of one approval file, from the bytes that every check uses, or a fixed refusal."""
+    found: dict[str, Any] = strict_reply.decode_json(files[name], lambda: FixedTeardownRefused("an approval file is not strict UTF-8 JSON of an object"), dict)
+    return found
 
 
 def plan_teardown(aws: Aws, configuration: dict[str, str], run: RunBinding) -> int:
     folder = ROOT / "runs" / run.run_id
     read_json(folder / "inventory.json", "the run's inventory")
-    before = state_identity(run)
+    state_file = Path(run.state_keys[0])
+    before = state_identity(state_file)
     save_plan(run, configuration, "destroy")
-    data, state, _ = classify_entries(bucket_entries(aws, run.bucket), run)
-    if state_identity(run) != before:
-        raise TeardownRefused("the state changed while the destroy plan was saved: run make teardown-plan again")
+    data, _ = classify_entries(bucket_entries(aws, run.bucket))
+    if state_identity(state_file) != before:
+        raise FixedTeardownRefused("the state changed while the destroy plan was saved: run make teardown-plan again")
     approved: dict[str, Any] = {
         "application": [[run.bucket, entry["Key"], entry["VersionId"]] for entry in data],
-        "state": [[entry["Key"], entry["VersionId"]] for entry in state],
-        "state_lineage": before[0],
-        "state_serial": before[1],
+        "state_lineage": before.lineage,
+        "state_serial": before.serial,
+        "state_sha256": before.sha256,
     }
-    approved["local_state_sha256"] = hashlib.sha256(Path(run.state_keys[0]).read_bytes()).hexdigest() if run.backend == "local" else ""
     (folder / "teardown").mkdir(exist_ok=True)
     (folder / "teardown" / "approved_inventory.json").write_text(json.dumps(approved, indent=2) + "\n")
     plan_hash = read_json(folder / "plans" / "destroy_binding.json", "the destroy plan's binding")["plan_sha256"]
-    counts = f"{len(approved['application'])} application entries and {len(approved['state'])} state entries"
+    counts = f"{len(approved['application'])} application entries and the local state file at serial {before.serial}"
     sys.stdout.write(f"run {run.run_id}: approved inventory recorded: {counts}\n")
     sys.stdout.write(
         f"after the evidence is exported and verified, destroy exactly this with: make host-destroy CONFIRM={teardown_code(plan_hash, approved)}\n"
@@ -246,31 +236,16 @@ def plan_teardown(aws: Aws, configuration: dict[str, str], run: RunBinding) -> i
     return 0
 
 
-def destroy_write_problem(key: str, content: bytes | None, delete_marker: bool, state_keys: list[str], lineage: str, serial: int) -> str | None:
-    """Why a bucket entry that appeared after approval is not this run's own destroy write, or None when it is."""
-    if key not in state_keys:
-        return "an entry outside this run's state keys"
-    try:
-        record = json.loads(content or b"")
-    except ValueError:
-        record = None
-    if key == state_keys[0]:
-        if delete_marker:
-            return "a delete marker at the state key"
-        newer = isinstance(record, dict) and isinstance(record.get("serial"), int) and record["serial"] > serial
-        own = newer and record.get("lineage") == lineage and record.get("resources") == []
-        return None if own else "a state version that this run's destroy did not write"
-    if delete_marker or (isinstance(record, dict) and str(record.get("Path", "")).endswith(state_keys[0])):
-        return None
-    return "a lock entry that is not for this run's state"
-
-
-def local_state_problem(state_file: Path, approved_hash: str) -> str | None:
+def local_state_problem(state_file: Path, approved_hash: str) -> Problem | None:
     """Why the bound local state is not the state the destroy plan was saved for, or None when it is."""
     if not state_file.is_file():
-        return "the bound local state file does not exist"
+        return Problem(Refusal.STATE_FILE_MISSING, "the bound local state file does not exist")
     if hashlib.sha256(state_file.read_bytes()).hexdigest() != approved_hash:
-        return "the local state changed after the destroy plan was saved"
+        return Problem(
+            Refusal.STATE_CHANGED,
+            "the local state changed after the destroy plan was saved: run make teardown-plan again, "
+            "export and verify the evidence again, then run make host-destroy with the new code",
+        )
     return None
 
 
@@ -299,15 +274,19 @@ def approval_bytes(folder: Path) -> dict[str, bytes]:
     for name in APPROVAL_FILES:
         data = read_bytes(folder / name)
         if data is None:
-            raise TeardownRefused(f"an approval file is missing: {name}; run make teardown-plan")
+            raise FixedTeardownRefused("an approval file of the run is missing; run make teardown-plan")
         found[name] = data
     return found
 
 
-def consumed_problems(manifest: dict[str, Any], files: dict[str, bytes]) -> list[str]:
+def consumed_problems(manifest: dict[str, Any], files: dict[str, bytes]) -> list[Problem]:
     """Each approval file whose checked bytes are not the bytes the manifest lists."""
     listed = {item["path"]: item["sha256"] for item in manifest["files"]}
-    return [f"an approval file changed while it was checked: {name}" for name, data in files.items() if listed.get(name) != hashlib.sha256(data).hexdigest()]
+    return [
+        Problem(Refusal.APPROVAL_FILE_CHANGED, f"an approval file changed while it was checked: {name}")
+        for name, data in files.items()
+        if listed.get(name) != hashlib.sha256(data).hexdigest()
+    ]
 
 
 def approval_binding(confirm: str, files: dict[str, bytes], plan: bytes, receipt: bytes | None) -> dict[str, str]:
@@ -337,31 +316,37 @@ def resume_problem(recorded: dict[str, Any] | None, current: dict[str, str]) -> 
 
 def guard_problems(
     aws: Aws, run: RunBinding, folder: Path, confirm: str, plan: bytes, approved_plan: Path, files: dict[str, bytes], receipt: bytes | None
-) -> list[str]:
-    inventory_record = json.loads(files["inventory.json"])
+) -> list[Problem]:
+    inventory_record = approval_json(files, "inventory.json")
     inventory = inventory_record["created"]
-    approved = json.loads(files["teardown/approved_inventory.json"])
-    saved = json.loads(files["plans/destroy_binding.json"])
+    approved = approval_json(files, "teardown/approved_inventory.json")
+    saved = approval_json(files, "plans/destroy_binding.json")
     signature = read_bytes(folder / "export" / "receipt.json.sig")
     evidence = build_manifest(folder, run.run_id, run.commit)
     problems = manifest_problems(evidence) + consumed_problems(evidence, files)
     problems += receipt_problems(receipt, signature_is_valid(receipt, signature, trusted_signers()), run, manifest_sha256(evidence))
     problems += binding_problems(run, saved, plan, saved["plan_sha256"][:12], "destroy")
     if confirm != teardown_code(saved["plan_sha256"], approved):
-        problems.append("the confirmation code does not equal the reviewed destroy plan and approved inventory")
+        problems.append(Problem(Refusal.TEARDOWN_CODE_DIFFERS, "the confirmation code does not equal the reviewed destroy plan and approved inventory"))
     if inventory_record.get("authorized_retained"):
-        problems.append("this teardown does not yet keep retained items: remove them from the destroy plan first")
-    pre_provisioned = json.loads((folder / "pre_provisioned.json").read_text()) if (folder / "pre_provisioned.json").is_file() else []
-    saved_plan = json.loads(terraform(run, ["show", "-json", str(approved_plan)], PLAN_TIMEOUT_SECONDS))
+        problems.append(Problem(Refusal.RETAINED_ITEMS, "this teardown does not yet keep retained items: remove them from the destroy plan first"))
+    pre_file = folder / "pre_provisioned.json"
+    pre_provisioned = (
+        strict_reply.read_json(pre_file, lambda: FixedTeardownRefused("the pre-provisioned record is not strict UTF-8 JSON of a list"), list)
+        if pre_file.is_file()
+        else []
+    )
+    saved_plan = strict_reply.decode_json(
+        terraform(run, ["show", "-json", str(approved_plan)], PLAN_TIMEOUT_SECONDS),
+        lambda: FixedTeardownRefused("the saved destroy plan's JSON is not strict UTF-8 JSON of an object"),
+        dict,
+    )
     problems += target_problems(delete_targets(saved_plan), inventory, run, pre_provisioned)
-    data, state, other = classify_entries(bucket_entries(aws, run.bucket), run)
+    data, other = classify_entries(bucket_entries(aws, run.bucket))
     problems += approved_problems(approved, run)
-    if run.backend == "s3" and (moved := snapshot_problem(state_identity(run), approved)):
-        problems.append(moved)
     problems += bucket_entry_problems(run.bucket, data, approved["application"])
-    problems += state_entry_problems(state, run.state_keys, approved["state"])
     problems += other_entry_problems(other, run)
-    if run.backend == "local" and (problem := local_state_problem(Path(run.state_keys[0]), approved["local_state_sha256"])):
+    if problem := local_state_problem(Path(run.state_keys[0]), approved["state_sha256"]):
         problems.append(problem)
     return problems
 
@@ -388,119 +373,36 @@ def wait_gone(aws: Aws, bucket: str) -> bool:
     return False
 
 
-def entry_content(aws: Aws, bucket: str, entry: dict[str, Any]) -> bytes:
-    with tempfile.TemporaryDirectory(prefix="state_entry_") as scratch:
-        target = Path(scratch) / "content"
-        aws.call("s3api", "get-object", "--bucket", bucket, "--key", entry["Key"], "--version-id", entry["VersionId"], str(target))
-        return target.read_bytes()
-
-
-def this_computer() -> str:
-    return socket.gethostname()
-
-
-def process_start(pid: int) -> str:
-    """When the process with this ID started, as the system reports it, or an empty string when no such process runs."""
-    return " ".join(run_command("ps", ["-o", "lstart=", "-p", str(pid)], timeout=PROCESS_TIMEOUT_SECONDS).stdout.split())
-
-
-def process_runs(pid: int, started: str) -> bool:
-    """Whether the process that took the lock still runs: the same ID with the same start time. A reused ID has another start time."""
-    return process_start(pid) == started != ""
-
-
-def lock_takeover_problem(content: bytes, run: RunBinding, computer: str, runs: Callable[[int, str], bool]) -> str | None:
-    """Why an existing lock is not the lock a stopped cleanup of this run left on this computer, or None when this cleanup may take it over."""
-    other = "another process holds the state lock"
-    try:
-        record = json.loads(content)
-    except ValueError:
-        return other
-    if not isinstance(record, dict) or record.get("ID") != f"teardown-{run.run_id}" or record.get("Path") != f"{run.bucket}/{run.state_keys[0]}":
-        return other
-    holder, _, pid = str(record.get("Who", "")).rpartition(":")
-    started = str(record.get("Started", ""))
-    if holder != computer or not pid.isdigit() or not started:
-        return other
-    return "this run's cleanup still runs in another process" if runs(int(pid), started) else None
-
-
-def hold_state_lock(aws: Aws, run: RunBinding, scratch: Path) -> str:
-    """Take the state lock for the cleanup and return the version ID of the lock object.
-
-    The write succeeds only when no lock exists. A lock that a stopped cleanup of this run left on this computer is taken over by its version ID.
-    """
-    body = scratch / "lock"
-    started = process_start(os.getpid())
-    if not started:
-        raise TeardownRefused("the start time of this process could not be read, so no state lock was taken and nothing was changed: run the command again")
-    record = {"ID": f"teardown-{run.run_id}", "Operation": "teardown cleanup", "Who": f"{this_computer()}:{os.getpid()}", "Started": started}
-    body.write_text(json.dumps(record | {"Path": f"{run.bucket}/{run.state_keys[0]}"}))
-    arguments = ["s3api", "put-object", "--bucket", run.bucket, "--key", run.state_keys[1], "--body", str(body), "--if-none-match", "*"]
-    written = aws.call(*arguments, missing=("PreconditionFailed",))
-    if written is not None:
-        return str(written["VersionId"])
-    listing = aws.call("s3api", "list-object-versions", "--bucket", run.bucket, "--prefix", run.state_keys[1])
-    latest = [entry for entry in listing.get("Versions", []) if entry["Key"] == run.state_keys[1] and entry.get("IsLatest")]
-    problem = (
-        lock_takeover_problem(entry_content(aws, run.bucket, latest[0]), run, this_computer(), process_runs)
-        if latest
-        else "another process holds the state lock"
-    )
-    if problem:
-        raise TeardownRefused(
-            f"{problem}: the state entries and the bucket are kept; run the command again when it is released; "
-            f"if no teardown of this run is running, delete that lock version by hand at {run.state_keys[1]} and run the command again"
-        )
-    return str(latest[0]["VersionId"])
-
-
-def clean_bucket(aws: Aws, run: RunBinding, approved: dict[str, Any], removal: Path, account: str) -> str:
-    """Under the state lock, delete this run's state entries, stop on any entry this run does not own, then remove the bucket this run created."""
+def clean_bucket(aws: Aws, run: RunBinding, account: str) -> str:
+    """Stop on any entry that is not data, then remove the bucket this run created. Terraform's state is never in the bucket and is never touched here."""
     created = run.bucket_creation == "created"
     if aws.call("s3api", "head-bucket", "--bucket", run.bucket, missing=MISSING_BUCKET) is None:
         if created:
             return "none: no resource is retained"
-        raise TeardownRefused("the bucket, which this run did not create, no longer exists")
-    keys = bucket_state_keys(run)
-    with tempfile.TemporaryDirectory(prefix="state_lock_") as scratch:
-        lock = [keys[1], hold_state_lock(aws, run, Path(scratch))] if keys else None
-        try:
-            listing = aws.call("s3api", "list-object-versions", "--bucket", run.bucket)
-            markers = {(entry["Key"], entry["VersionId"]) for entry in listing.get("DeleteMarkers", [])}
-            data, state, other = classify_entries([*listing.get("Versions", []), *listing.get("DeleteMarkers", [])], run)
-            known = {(item[0], item[1]) for item in approved["state"]} | ({(lock[0], lock[1])} if lock else set())
-            recorded = [lock] if lock else []
-            foreign = other_entry_problems(other, run)
-            if created:
-                foreign += [f"bucket: data entry that was not approved: {key}" for key in sorted({entry["Key"] for entry in data})]
-            for entry in state:
-                pair = (entry["Key"], entry["VersionId"])
-                if pair in known:
-                    continue
-                content = None if pair in markers else entry_content(aws, run.bucket, entry)
-                problem = destroy_write_problem(entry["Key"], content, pair in markers, keys, approved["state_lineage"], approved["state_serial"])
-                if problem:
-                    foreign.append(f"bucket: {problem}: {entry['Key']}")
-                else:
-                    recorded.append([entry["Key"], entry["VersionId"]])
-            (removal / "destroy_written_state_entries.json").write_text(json.dumps(recorded, indent=2) + "\n")
-            left = foreign + state_entry_problems(state, keys, approved["state"], recorded)
-            if left:
-                raise TeardownRefused("the environment is gone, and the bucket is kept because:\n" + "\n".join(sorted(set(left))))
-            for entry in state:
-                if lock is None or (entry["Key"], entry["VersionId"]) != (lock[0], lock[1]):
-                    delete_entry(aws, run.bucket, entry["Key"], entry["VersionId"], account)
-        finally:
-            if lock:
-                delete_entry(aws, run.bucket, lock[0], lock[1], account)
+        raise FixedTeardownRefused("the bucket, which this run did not create, no longer exists")
+    listing = aws.call("s3api", "list-object-versions", "--bucket", run.bucket)
+    data, other = classify_entries([*listing.get("Versions", []), *listing.get("DeleteMarkers", [])])
+    foreign = other_entry_problems(other, run)
+    if created:
+        foreign += [Problem(Refusal.ENTRY_NOT_APPROVED, f"bucket: data entry that was not approved: {key}") for key in sorted({entry["Key"] for entry in data})]
+    if foreign:
+        kept = kept_note(run.run_id, "bucket_kept.txt", "the bucket is kept because:\n" + "\n".join(sorted(set(foreign))) + "\n", "list of reasons")
+        raise FixedTeardownRefused(f"the environment is gone, and the bucket is kept: it holds entries that this teardown may not delete; {kept}").coded(
+            *(problem.code for problem in foreign)
+        )
     if not created:
         return "the bucket is kept: this run did not create it"
+    if not location_names(run.bucket_location, run.bucket):
+        # The field ``bucket_creation`` alone proves nothing: only the identity that the create call's own reply gave (``bucket_location``) ties the binding
+        # to the bucket that the run made (card "deletions without a creation proof", round 3).
+        raise FixedTeardownRefused(
+            "the bucket is kept: the run's binding holds no identity of it from its create call's own reply; the owner deletes it by hand once it is empty"
+        )
     if aws.call("s3api", "head-bucket", "--bucket", run.bucket, "--expected-bucket-owner", account, missing=("(403)", "AccessDenied")) is None:
-        raise TeardownRefused("the bucket is not owned by this account any more; it is kept")
+        raise FixedTeardownRefused("the bucket is not owned by this account any more; it is kept")
     aws.call("s3api", "delete-bucket", "--bucket", run.bucket, "--expected-bucket-owner", account)
     if not wait_gone(aws, run.bucket):
-        raise TeardownRefused(f"S3 still reports the bucket {GONE_DEADLINE_SECONDS} seconds after its deletion")
+        raise FixedTeardownRefused(f"S3 still reports the bucket {GONE_DEADLINE_SECONDS} seconds after its deletion")
     return "none: no resource is retained"
 
 
@@ -555,7 +457,11 @@ def checked_removals(aws: Aws, inventory: list[dict[str, str]]) -> list[dict[str
 
 def read_progress(removal: Path) -> dict[str, Any] | None:
     progress = removal / "progress.json"
-    record: dict[str, Any] | None = json.loads(progress.read_text()) if progress.is_file() else None
+    if not progress.is_file():
+        return None
+    record: dict[str, Any] = strict_reply.read_json(
+        progress, lambda: TeardownRefused("the teardown's progress record is not strict UTF-8 JSON of an object"), dict
+    )
     return record
 
 
@@ -598,7 +504,10 @@ def settled_checks(
 
 def apply_destroy(run: RunBinding, approved_plan: Path, finish: Callable[[str], None]) -> None:
     """Apply the checked plan and record the stage at once, so that a failed write of the raw output cannot make a rerun apply again."""
-    output = terraform(run, ["apply", "-input=false", "-no-color", str(approved_plan)], APPLY_TIMEOUT_SECONDS)
+    try:
+        output = terraform(run, ["apply", "-input=false", "-no-color", str(approved_plan)], APPLY_TIMEOUT_SECONDS)
+    finally:
+        seal_applied_state(run)
     finish("apply")
     destroyed = DESTROYED.search(output)
     sys.stdout.write(f"run {run.run_id}: the destroy plan is applied; resources destroyed: {destroyed.group(1) if destroyed else 'see the raw output'}\n")
@@ -614,19 +523,19 @@ def destroy(aws: Aws, configuration: dict[str, str], run: RunBinding, confirm: s
     left = remaining_stages(finished)
     if not left:
         if problem := owner_problem(aws, run, configuration["AWS_ACCOUNT_ID"]):
-            raise TeardownRefused(f"refused: {problem}")
+            raise FixedTeardownRefused(f"refused: {problem}")
         sys.stdout.write(f"run {run.run_id}: the teardown is already complete; nothing was changed\n")
         return 0
     files = approval_bytes(folder)
     plan = read_bytes(folder / "plans" / "destroy.tfplan")
     if plan is None:
-        raise TeardownRefused("the saved destroy plan is missing: run make teardown-plan")
+        raise FixedTeardownRefused("the saved destroy plan is missing: run make teardown-plan")
     receipt = read_bytes(folder / "export" / "receipt.json")
     binding = approval_binding(confirm, files, plan, receipt)
     if problem := resume_problem(progress, binding) or owner_problem(aws, run, configuration["AWS_ACCOUNT_ID"]):
-        raise TeardownRefused(f"refused before any deletion: {problem}")
-    inventory = json.loads(files["inventory.json"])["created"]
-    approved = json.loads(files["teardown/approved_inventory.json"])
+        raise FixedTeardownRefused(f"{GUARD_REFUSAL}: {problem}")
+    inventory = approval_json(files, "inventory.json")["created"]
+    approved = approval_json(files, "teardown/approved_inventory.json")
 
     def finish(stage: str) -> None:
         finished.append(stage)
@@ -635,25 +544,30 @@ def destroy(aws: Aws, configuration: dict[str, str], run: RunBinding, confirm: s
     if "apply" in left:
         approved_plan = approved_plan_copy(run, plan)
         try:
-            problems = guard_problems(aws, run, folder, confirm, plan, approved_plan, files, receipt)
-            if problems:
-                raise TeardownRefused("refused before any deletion:\n" + "\n".join(problems))
-            write_progress(removal, binding, finished)
-            if "release" in left:
-                instances = [entry["service_id"] for entry in inventory if entry["type"] == "aws_instance"]
-                for device in (entry for entry in inventory if entry["type"] == DEVICE_TYPE):
-                    if len(instances) != 1:
-                        raise TeardownRefused("refused before any deletion: the inventory lists a Tailscale device and not exactly one host instance")
-                    host.release_tailscale_device(run.run_id, device["host_name"], device["service_id"], instances[0])
-                finish("release")
-            apply_destroy(run, approved_plan, finish)
+            with state_session(run, "destroy"):
+                problems = guard_problems(aws, run, folder, confirm, plan, approved_plan, files, receipt)
+                if problems:
+                    # The kept list holds the codes of the reasons alone, each a row of the result table, one a line (owner, Dec 5 2026: kept files
+                    # hold only table codes); the screen shows the row of the first.
+                    codes = sorted({problem.code.value for problem in problems})
+                    kept = kept_note(run.run_id, "teardown_refusal.txt", "".join(f"{code}\n" for code in codes), "list of reasons")
+                    raise FixedTeardownRefused(f"{GUARD_REFUSAL}; {kept}").coded(*(problem.code for problem in problems))
+                write_progress(removal, binding, finished)
+                if "release" in left:
+                    instances = [entry["service_id"] for entry in inventory if entry["type"] == "aws_instance"]
+                    for device in (entry for entry in inventory if entry["type"] == DEVICE_TYPE):
+                        if len(instances) != 1:
+                            raise FixedTeardownRefused(f"{GUARD_REFUSAL}: the inventory lists a Tailscale device and not exactly one host instance")
+                        host.release_tailscale_device(run.run_id, device["host_name"], device["service_id"], instances[0])
+                    finish("release")
+                apply_destroy(run, approved_plan, finish)
         finally:
             approved_plan.unlink(missing_ok=True)
     if "purge" in left:
         purge(aws, run.bucket, [(item[1], item[2]) for item in approved["application"] if item[0] == run.bucket], configuration["AWS_ACCOUNT_ID"])
         finish("purge")
     if "state" in left:
-        (removal / "retained.json").write_text(json.dumps(clean_bucket(aws, run, approved, removal, configuration["AWS_ACCOUNT_ID"])) + "\n")
+        (removal / "retained.json").write_text(json.dumps(clean_bucket(aws, run, configuration["AWS_ACCOUNT_ID"])) + "\n")
         finish("state")
     checks = checked_removals(aws, inventory)
     (removal / "checks.json").write_text(
@@ -664,12 +578,13 @@ def destroy(aws: Aws, configuration: dict[str, str], run: RunBinding, confirm: s
         sys.stdout.write(f"{check['reported']}: {check['address']}\n")
     failed = [check for check in checks if not check["reported"].startswith("gone")]
     if failed:
-        raise TeardownRefused(f"{len(failed)} removals are not confirmed; see {(removal / 'checks.json').relative_to(ROOT)}")
+        raise FixedTeardownRefused("some removals are not confirmed; see checks.json in the removal folder of the run")
     finish("checks")
     sys.stdout.write(f"run {run.run_id}: every removal is confirmed through its service\n")
     return 0
 
 
+@operator_command
 def main() -> int:
     """Plan or run the teardown and return a non-zero code on a refusal or a failure."""
     parser = QuietParser(description=(__doc__ or "").splitlines()[0])
@@ -679,15 +594,14 @@ def main() -> int:
     arguments = parser.parse_args()
     try:
         configuration = load_configuration()
-        aws = Aws(configuration["AWS_PROFILE"], configuration["AWS_REGION"])
+        aws = Aws(configuration["AWS_PROFILE"], configuration["AWS_REGION"], keeps_errors=True)
         run = load_run(arguments.binding)
         mode_problem = bucket_problem(run, configuration)
         if mode_problem:
-            raise TeardownRefused(f"refused before any deletion: {mode_problem}")
+            raise FixedTeardownRefused(f"{GUARD_REFUSAL}: {mode_problem}")
         return plan_teardown(aws, configuration, run) if arguments.command == "plan" else destroy(aws, configuration, run, arguments.confirm)
-    except (ConfigurationError, WrapperError, TeardownRefused, AwsError, host.HostError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
+    except (ConfigurationError, WrapperError, LocalStateError, TeardownRefused, AwsError, host.HostError) as error:
+        return show_error(error)
 
 
 if __name__ == "__main__":

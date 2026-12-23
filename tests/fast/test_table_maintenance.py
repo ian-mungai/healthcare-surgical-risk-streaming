@@ -306,7 +306,7 @@ class MaintainTest(unittest.TestCase):
 
 
 class RawRecordsTest(unittest.TestCase):
-    """Maintenance compacts only the namespaces that its role may write. ``raw_records`` is the Airbyte load's: the job reads it for the tag checks and never
+    """Maintenance compacts only the namespaces that its role may write. ``raw_records`` is the record load's: the job reads it for the tag checks and never
     rewrites it, so a run with the default table selection must not name it, and an explicit request for it is refused before any session."""
 
     TABLES = (

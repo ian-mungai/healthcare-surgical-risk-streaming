@@ -15,14 +15,24 @@ TIMEOUT_SECONDS = 60
 
 
 def clean_git_env() -> dict[str, str]:
-    """The caller's environment without any ``GIT_*`` variable. A hook runs with ``GIT_DIR`` and ``GIT_INDEX_FILE`` set to the real repository, and a
-    ``git init`` or ``git add`` that inherits them changes that repository (``git init`` makes it bare)."""
+    """The caller's environment without any ``GIT_*`` variable. A hook runs with ``GIT_DIR`` or ``GIT_INDEX_FILE`` set to the real repository, and a
+    ``git init`` or ``git add`` that inherits them changes that repository (``git init`` makes it bare, ``git add`` writes its index)."""
     return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 
 
 def git_in(folder: Path, *arguments: str, keep_newlines: bool = False) -> CompletedProcess[str]:
     """Run Git in ``folder`` with a clean environment. Every test that makes or changes a repository outside ``TemporaryRepository`` goes through here."""
     return run_command("git", arguments, cwd=folder, env=clean_git_env(), timeout=TIMEOUT_SECONDS, check=True, keep_newlines=keep_newlines)
+
+
+def listed_files(root: Path, *options: str) -> list[str]:
+    """What ``git ls-files`` lists in ``root``. For this checkout it reads the index that the caller names, as a commit hook does, so a check of the files sees
+    what the commit holds. For any other folder it reads that folder's own index."""
+    env = clean_git_env()
+    if root == ROOT and "GIT_INDEX_FILE" in os.environ:
+        env["GIT_INDEX_FILE"] = os.environ["GIT_INDEX_FILE"]
+    listed = run_command("git", ["ls-files", "-z", *options], cwd=root, env=env, timeout=TIMEOUT_SECONDS, check=True, keep_newlines=True)
+    return [name for name in listed.stdout.split("\0") if name]
 
 
 def shared_core_settings() -> str:

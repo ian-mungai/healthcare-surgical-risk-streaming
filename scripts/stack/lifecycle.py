@@ -33,7 +33,8 @@ from typing import Any
 from scripts.aws_cli import RAW_ERRORS, Aws, AwsError
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.folder import raise_error
-from scripts.ingestion.notice import describe_error
+from scripts.ingestion.notice import Problem, Refusal
+from scripts.operator_output import keep_problems, operator_command, show, show_error
 from scripts.project_config import ROOT, ConfigurationError, load_configuration
 from scripts.stack.warehouse import WAREHOUSE_PREFIX
 
@@ -44,6 +45,8 @@ READ_OPERATION = "GetBucketLifecycleConfiguration"
 STATUSES = ("Enabled", "Disabled")
 DECLARATION_WORDS = ("aws_s3_bucket_lifecycle_configuration", "lifecycle_rule")
 DECLARATION_ENDINGS = (".tf", ".tf.json")
+# The kinds of the problems are kept in runs/local, one code each; the command shows its one row.
+PROBLEMS_FILE = "lifecycle_problems.txt"
 ERROR_LINE_START = "An error occurred ("
 ERROR_LINE = re.compile(r"An error occurred \(([A-Za-z0-9.]+)\) when calling the ([A-Za-z0-9]+) operation: ")
 RAW_TEXT_PATH = re.compile(r"its full error text is in (\S+)$")
@@ -60,7 +63,7 @@ def rule_prefix(rule: Mapping[str, Any]) -> str:
     return str((inner if isinstance(inner, Mapping) else scope).get("Prefix") or "")
 
 
-def expiring_rule_problems(configuration: Mapping[str, Any], protected_prefix: str) -> list[str]:
+def expiring_rule_problems(configuration: Mapping[str, Any], protected_prefix: str) -> list[Problem]:
     """One message for each rule with a status that is not exact, and for each enabled rule that expires current objects and can reach ``protected_prefix``."""
     rules = configuration.get("Rules", [])
     if not isinstance(rules, list) or not all(isinstance(item, Mapping) for item in rules):
@@ -70,18 +73,19 @@ def expiring_rule_problems(configuration: Mapping[str, Any], protected_prefix: s
         name = item.get("ID") or position
         status = item.get("Status")
         if not isinstance(status, str) or status not in STATUSES:
-            found.append(f"rule {name!r} has the Status {status!r}, which is neither Enabled nor Disabled")
+            found.append(Problem(Refusal.LIFECYCLE_STATUS_NOT_EXACT, f"rule {name!r} has the Status {status!r}, which is neither Enabled nor Disabled"))
             continue
         expiration = item.get("Expiration")
         if status != "Enabled" or not isinstance(expiration, Mapping) or not ({"Days", "Date"} & set(expiration)):
             continue
         prefix = rule_prefix(item)
         if prefix.startswith(protected_prefix) or protected_prefix.startswith(prefix):
-            found.append(f"rule {name!r} expires objects under {prefix!r}, which reaches the live table paths {protected_prefix!r}")
+            text = f"rule {name!r} expires objects under {prefix!r}, which reaches the live table paths {protected_prefix!r}"
+            found.append(Problem(Refusal.LIFECYCLE_BUCKET_RULE_EXPIRES, text))
     return found
 
 
-def declared_problems(infra: str | Path) -> list[str]:
+def declared_problems(infra: str | Path) -> list[Problem]:
     """One message for each line of each ``.tf`` or ``.tf.json`` file under ``infra`` that holds the text of a lifecycle configuration.
 
     The folders are walked without following a symbolic link to a folder. Every file is searched as plain text, so a comment, an escaped quote or the JSON form
@@ -98,10 +102,11 @@ def declared_problems(infra: str | Path) -> list[str]:
             for number, line in enumerate(path.read_bytes().decode(errors="replace").splitlines(), start=1):
                 for word in DECLARATION_WORDS:
                     if word in line:
-                        found.append(
+                        text = (
                             f"{path.relative_to(root)}:{number}: found {word}: the project declares no lifecycle rule, "
                             "and a lifecycle rule needs a deliberate change of this check"
                         )
+                        found.append(Problem(Refusal.LIFECYCLE_DECLARED_RULE_EXPIRES, text))
     return found
 
 
@@ -161,6 +166,7 @@ def read_live(aws: Aws, bucket: str) -> dict[str, Any] | None:
     return live_rules(document)
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None) -> int:
     """Check the declared rules and the live bucket's rules. Exit 0 when none reaches the warehouse prefix, 1 when one does or the bucket cannot be read."""
     parser = QuietParser(prog="scripts.stack.lifecycle", description="Check that no S3 lifecycle rule expires the live table paths.")
@@ -168,16 +174,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.parse_args(argv)
     try:
         configuration = load_configuration()
-        aws = Aws(configuration["AWS_PROFILE"], configuration["AWS_REGION"])
+        aws = Aws(configuration["AWS_PROFILE"], configuration["AWS_REGION"], keeps_errors=True)
         live = read_live(aws, configuration["S3_BUCKET"])
         bucket_problems = [] if live is None else expiring_rule_problems(live, PROTECTED_PREFIX)
-        found = declared_problems(INFRA_FOLDER) + [f"bucket: {problem}" for problem in bucket_problems]
+        found = declared_problems(INFRA_FOLDER) + [Problem(problem.code, f"bucket: {problem}") for problem in bucket_problems]
     except (ConfigurationError, AwsError, ValueError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
+        return show_error(error)
     if found:
-        sys.stderr.write("".join(f"{problem}\n" for problem in found))
-        return 1
+        keep_problems(PROBLEMS_FILE, found)
+        return show("lifecycle_rule_expires")
     held = "no lifecycle configuration" if live is None else f"{len(live['Rules'])} rules"
     sys.stdout.write(f"ok: no rule, declared or on the bucket ({held}), expires the live table paths {PROTECTED_PREFIX}\n")
     return 0

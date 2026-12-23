@@ -1,18 +1,18 @@
 """The Spark session of a job: one local JVM whose memory comes from the container's limit and whose catalog is Nessie's, on one branch.
 
 Everything that differs between hosts comes from the environment, which the Compose service sets: ``NESSIE_URI``, ``WAREHOUSE_LOCATION`` and,
-for an s3 warehouse, ``AWS_REGION``. A job never types an address, a bucket or a memory figure.
+for an s3 warehouse, ``AWS_REGION`` and ``AWS_ENDPOINT_URL_S3``. A job never types an address, a bucket or a memory figure.
 """
 
 from __future__ import annotations
 
 import importlib
 import os
-import sys
 import threading
 from collections.abc import Mapping
 from typing import Any
 
+from scripts.held_output import show_now
 from spark.catalog import environment_catalog_options
 from spark.result_file import release_reserved
 from spark.settings import driver_memory_mib, read_memory_limit_mib
@@ -22,12 +22,12 @@ DEADLINE_EXIT_CODE = 124
 
 
 def start_deadline(seconds: float, job: str) -> threading.Timer:
-    """Kill the whole process when the job runs past ``seconds``. The JVM child ends with it, and so does the container. The message is the fixed code
-    ``timeout`` and holds no duration. A part file that the job reserved for its result (``spark/result_file.py``) is removed first."""
+    """Kill the whole process when the job runs past ``seconds``. The JVM child ends with it, and so does the container. The job's row ``<job>_timeout`` of
+    the result table, which holds no duration, goes at once to the real standard error (``held_output.show_now``). A part file that the job reserved for its
+    result (``spark/result_file.py``) is removed first."""
 
     def expire() -> None:
-        sys.stderr.write(f"{job}: timeout\n")
-        sys.stderr.flush()
+        show_now(f"{job}_timeout")
         release_reserved()
         os._exit(DEADLINE_EXIT_CODE)
 
@@ -35,6 +35,28 @@ def start_deadline(seconds: float, job: str) -> threading.Timer:
     timer.daemon = True
     timer.start()
     return timer
+
+
+def pinned_relation(table: str, snapshot: int | None) -> str:
+    """The relation that a query reads for ``table`` at ``snapshot``. A table with no snapshot holds no row, so its read is of no row."""
+    parts = ("(SELECT * FROM", table, "WHERE FALSE)") if snapshot is None else (table, "VERSION AS OF", str(snapshot))
+    return " ".join(parts)
+
+
+def select_all(relation: str) -> str:
+    """The query of every row of ``relation``, which is a table name or a pinned relation."""
+    return " ".join(("SELECT * FROM", relation))
+
+
+def schema_field_ids(session: Any, table: str, snapshot: int) -> tuple[dict[str, int], dict[str, int] | None]:
+    """The field ID of each column of ``table`` by its name (a nested one by its dotted path), in the current schema, which an ordinary read takes, and in the
+    schema that the snapshot ``snapshot`` names, which ``VERSION AS OF`` takes, or ``None`` where it names none. ``table`` is a name that the session's catalogs
+    resolve. Read from the Iceberg table that Spark's catalog loads."""
+    loaded = session._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(session._jsparkSession, table)
+    index = session._jvm.org.apache.iceberg.types.TypeUtil.indexByName
+    named = loaded.snapshot(snapshot).schemaId()
+    pinned = None if named is None else dict(index(loaded.schemas().get(named).asStruct()))
+    return dict(index(loaded.schema().asStruct())), pinned
 
 
 def build_session(name: str, ref: str, ref_hash: str | None = None, extra: Mapping[str, str] | None = None) -> Any:

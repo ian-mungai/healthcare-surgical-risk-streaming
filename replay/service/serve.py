@@ -61,15 +61,18 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO, TextIO
+from typing import Any, BinaryIO
 
 from replay.service import places
 from replay.service.run_record import HEALTH_NAME, RunRecord, RunRecordError, parse_run_record
-from scripts.ingestion.closed import ClosedInputError
+from scripts import results
+from scripts.held_output import describe, show
+from scripts.ingestion.closed import ClosedInputError, strict_json
 from scripts.ingestion.folder import list_files
 from scripts.ingestion.manifest import ManifestError, ManifestRef
-from scripts.ingestion.notice import Code, Notice, describe_error
+from scripts.ingestion.notice import Code, FixedTextError, Notice
 from scripts.ingestion.output_file import replace_owned_file, write_new_file
+from scripts.sample.candidates import INPUT_FILE_LIMIT_BYTES, read_own_file
 
 BEAT_SECONDS = 5.0
 RUN_ID = re.compile(r"[a-z0-9][a-z0-9_]{0,63}")
@@ -80,10 +83,11 @@ LOCKS = "locks"
 INVALID_SUFFIX = ".invalid"
 # The largest result file, for the writer and the reader alike. No result has been written on any host yet, so no older result is larger than this.
 RESULT_LIMIT_BYTES = 64 * 1024
-ERROR_LIMIT_CHARS = 5_000  # a character outside the basic plane takes 12 bytes as an ASCII escape: 60,000 bytes at most
 REFERENCE_SUFFIX = ".reference"
 ATTEMPTS_SUFFIX = ".attempts"
 MAX_ATTEMPTS = 3
+# The row of a request that the service stopped during ``MAX_ATTEMPTS`` times.
+STOPPED_TOO_OFTEN = "replay_request_stopped_service"
 LOCK_SECONDS = 30.0
 LOCK_POLL_SECONDS = 0.01
 FILE_MODE = 0o640
@@ -106,8 +110,16 @@ SERVICE_FOLDER_MESSAGE = (
 )
 
 
+RECORD_NOT_TEXT = "the run record is not valid UTF-8 text"
+REFERENCE_NOT_TEXT = "the manifest reference is not valid UTF-8 text"
+
+
 class SubmitError(ValueError):
     """The run record cannot be submitted: it is not a valid run record, its manifest reference is not valid, or its run ID already holds another submission."""
+
+
+class FixedSubmitError(SubmitError, FixedTextError):
+    """A refusal of a submission whose whole text is fixed advice. A refusal that names the run ID, which is the run's own value, is a ``SubmitError``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +129,20 @@ class Outcome:
     kind: str
     exit_code: int
     error: str = ""
+
+
+def stopped_row(code: str) -> str:
+    """The row of a replay command or request that stopped on ``code``: a replay's refusal exits with 2, so a row of another status is replaced by the
+    replay's own row of that cause (``results.REPLAY_SHARED``), or by the replay's one row for a cause that it has none for."""
+    if results.TABLE[code].status == 2:
+        return code
+    own = f"replay_stopped_{code}"
+    return own if own in results.TABLE else "replay_stopped_unlisted"
+
+
+def failed(code: str) -> Outcome:
+    """The failed outcome of a row of the result table: its code and the row's status, so the kept result and the exit status are the row's."""
+    return Outcome("failed", results.TABLE[code].status, code)
 
 
 class Health:
@@ -140,7 +166,7 @@ class Health:
 def healthy(path: Path, now: float, max_age_seconds: float) -> bool:
     """Whether the health file says the service waits or runs and was written at most ``max_age_seconds`` ago."""
     try:
-        document = json.loads(path.read_text())
+        document = strict_json(path.read_bytes().decode("utf-8"))
     except OSError, ValueError:
         return False
     if not isinstance(document, dict) or document.get("status") not in LIVE_STATUSES:
@@ -214,7 +240,7 @@ def read_result(path: Path) -> tuple[str | None, str]:
             data = handle.read(RESULT_LIMIT_BYTES + 1)
         if len(data) > RESULT_LIMIT_BYTES:
             return None, f"it is larger than {RESULT_LIMIT_BYTES} bytes"
-        document = json.loads(data.decode("utf-8"))
+        document = strict_json(data.decode("utf-8"))
     except FileNotFoundError:
         return None, ""
     except (OSError, ValueError, RecursionError) as error:
@@ -232,26 +258,21 @@ def kept_outcome(inbox: Path, request: Path, log: Callable[..., None]) -> str | 
     outcome, reason = read_result(path)
     if outcome is not None or not reason:
         return outcome
-    log("result_invalid", request=request.stem, path=str(path), reason=reason)
+    log("result_invalid", request=request.stem, reason=reason)
     try:
         os.replace(path, path.with_name(path.name + INVALID_SUFFIX))
     except OSError as error:
-        log("result_invalid_not_kept", request=request.stem, path=str(path), reason=f"it cannot be renamed: {type(error).__name__}")
+        log("result_invalid_not_kept", request=request.stem, reason=f"it cannot be renamed: {type(error).__name__}")
     return None
 
 
 def result_text(request: Path, outcome: Outcome) -> str:
-    """The text of a result file: JSON of at most ``RESULT_LIMIT_BYTES``, so the reader always accepts what the writer wrote. The only text of unbounded
-    length is ``error`` (the refusal of a gate names every refused key): it is cut to ``ERROR_LIMIT_CHARS`` with the count of the characters cut. A result that
-    is still too large, which no kind of failure gives, is replaced by a short failure with a reason code."""
-    error = outcome.error
-    if len(error) > ERROR_LIMIT_CHARS:
-        error = f"{error[:ERROR_LIMIT_CHARS]} ... ({len(error) - ERROR_LIMIT_CHARS} more characters cut)"
-    text = json.dumps({"request": request.stem, "outcome": outcome.kind, "exit_code": outcome.exit_code, "error": error}, sort_keys=True) + "\n"
+    """The text of a result file: JSON of at most ``RESULT_LIMIT_BYTES``, so the reader always accepts what the writer wrote. ``error`` is a code of the
+    result table (``scripts.results``), never the text of an error. A result that is still too large, which no code gives, is replaced by a short failure with
+    the code ``replay_result_too_large``."""
+    text = json.dumps({"request": request.stem, "outcome": outcome.kind, "exit_code": outcome.exit_code, "error": outcome.error}, sort_keys=True) + "\n"
     if len(text) > RESULT_LIMIT_BYTES:  # the JSON is ASCII, so a character is a byte
-        text = (
-            json.dumps({"outcome": "failed", "exit_code": 2, "error": "the result was too large to keep", "reason": "result_too_large"}, sort_keys=True) + "\n"
-        )
+        text = json.dumps({"outcome": "failed", "exit_code": 2, "error": "replay_result_too_large"}, sort_keys=True) + "\n"
     return text
 
 
@@ -278,7 +299,7 @@ def anchor_record(record: RunRecord, inbox: Path) -> RunRecord:
 def queued_record(request: Path) -> RunRecord:
     """The run record of a request, with its manifest reference taken from the file that ``submit`` wrote beside it and its relative ``state_dir`` and
     ``read_log`` taken from the folder that holds the resolved inbox (``anchor_record``). A request without the reference is refused."""
-    record = parse_run_record(request.read_text())
+    record = parse_run_record(request.read_bytes().decode("utf-8"))
     reference = reference_of(request)
     if not reference.is_file():
         raise RunRecordError("the manifest reference that was submitted with this record is missing")
@@ -323,9 +344,9 @@ def unusable(request: Path) -> Outcome | None:
     try:
         record = queued_record(request)
     except (OSError, ValueError) as error:
-        return Outcome("failed", 2, describe_error(error))
+        return failed(stopped_row(describe(error)))
     refusal = path_refusal(record, request.parent)
-    return None if refusal is None else Outcome("failed", 2, refusal)
+    return None if refusal is None else failed(results.BY_ADVICE[refusal].code)
 
 
 def serve(
@@ -342,8 +363,7 @@ def serve(
     not a valid run record never reaches it. A health file inside the inbox stops the start with 2 before anything is written: it is a ``.json`` file, so the
     loop would take it for a request."""
     if (refusal := start_refusal(inbox, state / HEALTH_NAME)) is not None:
-        log("serve_refused", message=refusal)
-        return 2
+        return show(results.BY_ADVICE[refusal].code)
     inbox.mkdir(parents=True, exist_ok=True)
     # The inbox is taken by its real path from here on, as the start check above compared it, so a service that names its inbox by a link writes its
     # start counts and results through the owned-file helpers, which refuse a folder that is a link.
@@ -353,7 +373,10 @@ def serve(
     except OSError:
         raise ClosedInputError(Notice(Code.OWNED_REFUSED)) from None
     health = Health(state, clock)
+    # The start is logged only once the inbox and the state folder are folders that the service can use and the health file is written, so a refused start
+    # shows only its row.
     health.beat("waiting", force=True)
+    log("serve_start")
     while not stopped():
         request = next_request(inbox)
         if request is None:
@@ -372,14 +395,14 @@ def serve(
                 replace_owned_file(attempts_of(request), f"{started + 1}\n", state_root=inbox, mode=FILE_MODE)
                 log("request_check_failed", request=request.stem, error=type(error).__name__)
                 raise
-            refused = Outcome("failed", 2, f"the service stopped during this request {MAX_ATTEMPTS} times")
+            refused = failed(STOPPED_TOO_OFTEN)
         if refused is not None:
             health.last = keep(inbox, request, refused)
             health.beat("waiting", force=True)
             continue
         started = started_count(request)
         if started >= MAX_ATTEMPTS:
-            health.last = keep(inbox, request, Outcome("failed", 2, f"the service stopped during this request {MAX_ATTEMPTS} times"))
+            health.last = keep(inbox, request, failed(STOPPED_TOO_OFTEN))
             health.beat("waiting", force=True)
             continue
         replace_owned_file(attempts_of(request), f"{started + 1}\n", state_root=inbox, mode=FILE_MODE)
@@ -387,7 +410,7 @@ def serve(
         try:
             outcome = run_request(request, functools.partial(health.beat, "running", request.stem))
         except (ArithmeticError, ValueError) as error:
-            outcome = Outcome("failed", 2, describe_error(error))
+            outcome = failed(stopped_row(describe(error)))
         if outcome.kind == "stopped" or stopped():
             if outcome.kind != "stopped":
                 log("request_left_queued", request=request.stem, outcome=outcome.kind, error=outcome.error)
@@ -421,7 +444,7 @@ def queue_file(path: Path, data: bytes) -> None:
         write_new_file(path, data, mode=FILE_MODE)
         return
     if regular_bytes(path) != data:
-        raise SubmitError("the queue already holds another file under this run ID")
+        raise FixedSubmitError("the queue already holds another file under this run ID")
 
 
 def reserve(inbox: Path, name: str, data: bytes, what: str, run_id: str) -> None:
@@ -467,18 +490,18 @@ def conflicts_with_held(inbox: Path, name: str, record_bytes: bytes, reference_b
 def read_submission(reference_file: Path, stream: BinaryIO) -> tuple[bytes, bytes]:
     """The run record from ``stream`` and the manifest reference from its file, each as the exact bytes. A file that cannot be read is refused."""
     try:
-        reference = reference_file.read_bytes()
+        reference = read_own_file(reference_file, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True)
     except OSError:
-        raise SubmitError("the manifest reference file cannot be read") from None
+        raise FixedSubmitError("the manifest reference file cannot be read") from None
     return stream.read(), reference
 
 
-def text_of(data: bytes, what: str) -> str:
-    """The strict UTF-8 text of ``data``, for parsing only. The bytes stay what is stored and compared."""
+def text_of(data: bytes, refusal: str) -> str:
+    """The strict UTF-8 text of ``data``, for parsing only, or the fixed ``refusal``. The bytes stay what is stored and compared."""
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        raise SubmitError(f"the {what} is not valid UTF-8 text") from None
+        raise FixedSubmitError(refusal) from None
 
 
 def submit(inbox: Path, record_data: bytes | str, reference_data: bytes | str) -> str:
@@ -491,14 +514,14 @@ def submit(inbox: Path, record_data: bytes | str, reference_data: bytes | str) -
     record_bytes = record_data.encode() if isinstance(record_data, str) else record_data
     reference_bytes = reference_data.encode() if isinstance(reference_data, str) else reference_data
     try:
-        record = parse_run_record(text_of(record_bytes, "run record"))
-        ManifestRef.from_json(text_of(reference_bytes, "manifest reference"))
+        record = parse_run_record(text_of(record_bytes, RECORD_NOT_TEXT))
+        ManifestRef.from_json(text_of(reference_bytes, REFERENCE_NOT_TEXT))
     except (RunRecordError, ManifestError) as error:
-        raise SubmitError(str(error)) from None
+        raise FixedSubmitError(str(error)) from None
     if not RUN_ID.fullmatch(record.run_id):
-        raise SubmitError("the run ID must be lower-case letters, digits and underscores, at most 64")
+        raise FixedSubmitError("the run ID must be lower-case letters, digits and underscores, at most 64")
     if (refusal := folders_refusal(inbox) or path_refusal(record, inbox)) is not None:
-        raise SubmitError(refusal)
+        raise FixedSubmitError(refusal)
     name = f"{record.run_id}.json"
     with held(inbox, record.run_id):
         if conflicts_with_held(inbox, name, record_bytes, reference_bytes):
@@ -513,12 +536,12 @@ def submit(inbox: Path, record_data: bytes | str, reference_data: bytes | str) -
     return "submitted"
 
 
-def submit_command(inbox: Path, reference_file: Path, stream: BinaryIO, out: TextIO, log: Callable[..., None]) -> int:
-    """The ``submit`` command: the exit code 0 and what ``submit`` says on ``out``, or 2 with the reason logged when the submission is refused."""
+def submit_command(inbox: Path, reference_file: Path, stream: BinaryIO) -> int:
+    """The ``submit`` command: the row of what ``submit`` did, a new or a repeated submission, with the status 0, or the row of the refusal
+    (``stopped_row``)."""
     try:
         record, reference = read_submission(reference_file, stream)
-        out.write(submit(inbox, record, reference) + "\n")
+        said = submit(inbox, record, reference)
     except (SubmitError, ClosedInputError) as error:
-        log("submit_refused", message=describe_error(error))
-        return 2
-    return 0
+        return show(stopped_row(describe(error)))
+    return show("replay_submit_queued" if said == "submitted" else "replay_submit_unchanged")

@@ -26,13 +26,14 @@ import unittest
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
+from unittest import mock
 
 from features.model import ClinicalValue
 from features.registry import WAVEFORM_INVALID_SECOND
 from replay.events.identity import marker_event_id
 from replay.events.recording import CaseRecording
 from spark.streaming.model import Context, DecisionRecord, ErrorRecord, Event, FeatureRecord, LedgerRecord, Policy, Record
-from spark.streaming.occurrence import process, prune
+from spark.streaming.occurrence import FEATURE_INPUT_REFUSED, FEATURE_VALUE_REFUSED, process, prune
 from spark.streaming.state import OccurrenceState, WaveSecondState
 from tests.fast.stream_support import (
     CONTEXT,
@@ -325,12 +326,14 @@ class PacketBoundary(unittest.TestCase):
         return found
 
     def test_the_stream_reports_the_batch_valid_readings_and_eligibility_at_960_seconds_for_packets_half_a_microsecond_before_each_second(self) -> None:
-        recording = synthetic_recording(caseend_s=1_000, opend_s=990, opstart_s=30, rate=4, packet_s=1, early_from_s=939)
+        recording = synthetic_recording(caseend_s=1_000, opend_s=990, opstart_s=30, rate=4, packet_s=1, early_from_s=959)
         found = self.agree(recording, (960 * SECOND,))
         batch = oracle_values(recording, 960 * SECOND, None, bronze_seconds)
         values = values_of(found[960 * SECOND])
         self.assertEqual(batch, values)
         self.assertFalse(found[960 * SECOND].warning_eligible)
+        # Second 958 takes the first early sample and holds five, so it is incomplete. Second 959 starts just under one sample period late and is valid.
+        self.assertEqual(19, values["snuadc_art__valid_seconds"])
         control = synthetic_recording(caseend_s=1_000, opend_s=990, opstart_s=30, rate=4, packet_s=1)
         valid = values_of(features_of(run_stream(events_for(control))[0])[960 * SECOND])
         self.assertNotEqual(valid, values, "the packets that start early change the valid readings and the eligibility")
@@ -750,9 +753,34 @@ class BadInput(unittest.TestCase):
         records, _ = run_stream(events_for(recording))
         errors = [record for record in records if isinstance(record, ErrorRecord)]
         self.assertEqual([START, 60 * SECOND], sorted(record.cutoff_case_time_us for record in errors))
-        self.assertIn("sample rate", errors[0].message)
+        self.assertEqual({FEATURE_INPUT_REFUSED}, {record.message for record in errors})
         self.assertEqual(MINUTES[1:], sorted(features_of(records)))
         self.assertEqual(1, len([record for record in records if isinstance(record, LedgerRecord)]))
+
+    def test_an_error_record_holds_a_fixed_reason_code_and_no_text_of_the_input(self) -> None:
+        """A clinical field the registry does not know is named in the feature code's refusal. The record keeps the code and never that name."""
+        marker = "zz_synthetic_unknown_field_7731"
+        context = Context(Policy(), "features_test", lambda case_id: {marker: ClinicalValue(1.0, 0)} if case_id == 101 else {})
+        records, _ = run_stream(events_for(synthetic_recording()), context)
+        errors = [record for record in records if isinstance(record, ErrorRecord)]
+        self.assertTrue(errors)
+        for record in errors:
+            self.assertEqual(FEATURE_INPUT_REFUSED, record.message)
+            self.assertNotIn(marker, repr(record))
+        self.assertEqual(set(), set(features_of(records)) & {record.cutoff_case_time_us for record in errors}, "a cutoff has a row or an error, not both")
+
+    def test_a_refusal_that_is_not_an_input_error_gets_its_own_fixed_code(self) -> None:
+        with mock.patch("spark.streaming.occurrence.compute_rows", side_effect=ValueError("secret value 4711")):
+            records, _ = run_stream(events_for(synthetic_recording()))
+        errors = [record for record in records if isinstance(record, ErrorRecord)]
+        self.assertTrue(errors)
+        self.assertEqual({FEATURE_VALUE_REFUSED}, {record.message for record in errors})
+        self.assertNotIn("4711", repr(errors))
+
+    def test_the_reason_codes_are_two_different_fixed_texts_with_no_space(self) -> None:
+        self.assertNotEqual(FEATURE_INPUT_REFUSED, FEATURE_VALUE_REFUSED)
+        for code in (FEATURE_INPUT_REFUSED, FEATURE_VALUE_REFUSED):
+            self.assertRegex(code, r"^[a-z_]+$")
 
     def test_an_unregistered_track_and_a_string_event_are_counted_and_never_reach_the_features(self) -> None:
         records, _ = run_stream(events_for(synthetic_recording()))

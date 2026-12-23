@@ -71,6 +71,26 @@ class TrinoServiceTest(unittest.TestCase):
                 self.assertEqual("${ENV:TRINO_FS_HADOOP_ENABLED}", catalog["fs.hadoop.enabled"])
                 self.assertFalse([key for key in catalog if CREDENTIAL_PROPERTY.search(key)])
 
+    def test_a_catalog_of_a_file_warehouse_holds_no_property_of_the_s3_file_system_so_trino_starts_with_it(self) -> None:
+        """Trino refuses a property that its enabled file systems do not use, so the catalogs for a warehouse in a folder carry the Nessie properties and the
+        Hadoop file system and none of the ``s3.`` ones. They are the S3 catalogs less the S3 file system, so the two kinds cannot drift apart."""
+        for s3_name, file_name in (("lake.properties", "file_lake.properties"), ("lake_pinned.properties", "file_lake_pinned.properties")):
+            with self.subTest(catalog=file_name):
+                s3, file = properties(TRINO_FILES / s3_name), properties(TRINO_FILES / file_name)
+                self.assertEqual([], [key for key in file if key.startswith("s3.")])
+                self.assertEqual("false", file["fs.s3.enabled"])
+                self.assertEqual("true", file["fs.hadoop.enabled"])
+                shared = {key: value for key, value in s3.items() if not key.startswith(("s3.", "fs."))}
+                self.assertEqual(shared, {key: value for key, value in file.items() if not key.startswith("fs.")})
+
+    def test_the_s3_catalogs_are_the_ones_that_hold_the_s3_properties_and_are_the_default(self) -> None:
+        for name in ("lake.properties", "lake_pinned.properties"):
+            with self.subTest(catalog=name):
+                self.assertEqual({"s3.endpoint", "s3.region", "s3.path-style-access"}, {key for key in properties(TRINO_FILES / name) if key.startswith("s3.")})
+        configs = load(COMPOSE / "services" / "trino.yml")["configs"]
+        self.assertEqual("${TRINO_LAKE_PROPERTIES:-../trino/lake.properties}", configs["trino_lake"]["file"])
+        self.assertEqual("${TRINO_LAKE_PINNED_PROPERTIES:-../trino/lake_pinned.properties}", configs["trino_lake_pinned"]["file"])
+
     def test_the_main_catalog_follows_main_and_the_pinned_catalog_follows_the_setting(self) -> None:
         self.assertEqual("main", properties(TRINO_FILES / "lake.properties")["iceberg.nessie-catalog.ref"])
         self.assertEqual("${ENV:TRINO_PINNED_REF}", properties(TRINO_FILES / "lake_pinned.properties")["iceberg.nessie-catalog.ref"])

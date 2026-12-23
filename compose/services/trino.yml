@@ -2,8 +2,12 @@ services:
   trino:
     image: trinodb/trino:484@sha256:2704eb53935af5e582d63d6033e9bf99d20c325e9b0e30b1016ef59a4773979f
     platform: linux/amd64
+    # Out of Compose's default selection: only the deploy's profiles file turns this profile on, written by the connection playbook after its own check of the bucket (compose_stack_profiles_file).
+    profiles: [lake]
     mem_limit: ${MEM_LIMIT_TRINO:?render the limits first}
-    restart: unless-stopped
+    # The connection step starts this service only on a check of the bucket in the same run (compose_stack_lake_services), so Docker never starts it on its
+    # own, at the start of its daemon or after an exit: a host that started again runs it after the next make host-up.
+    restart: "no"
     user: "1000:1000"
     group_add: ["20103"]
     cap_drop: [ALL]
@@ -20,6 +24,7 @@ services:
       AWS_REGION: ${AWS_REGION:-}
       AWS_CONFIG_FILE: /etc/workload_access/client_config
       AWS_EC2_METADATA_DISABLED: "true"
+      AWS_ENDPOINT_URL_S3: http://aistor:9000
     configs:
       - source: trino_server
         target: /etc/trino/config.properties
@@ -57,10 +62,13 @@ configs:
     file: ../trino/jvm.config
   trino_access_control:
     file: ../trino/access-control.properties
+  # A warehouse in a folder takes the file catalogs (TRINO_LAKE_PROPERTIES=../trino/file_lake.properties and TRINO_LAKE_PINNED_PROPERTIES=../trino/file_lake_pinned.properties),
+  # which turn the S3 file system off and the Hadoop one on themselves and hold no s3. property, because Trino refuses the s3. properties when its S3 file
+  # system is off. TRINO_FS_S3_ENABLED and TRINO_FS_HADOOP_ENABLED reach only the S3 catalogs.
   trino_lake:
-    file: ../trino/lake.properties
+    file: ${TRINO_LAKE_PROPERTIES:-../trino/lake.properties}
   trino_lake_pinned:
-    file: ../trino/lake_pinned.properties
+    file: ${TRINO_LAKE_PINNED_PROPERTIES:-../trino/lake_pinned.properties}
   trino_aws_client_config:
     file: ${AWS_CLIENT_CONFIG_FILE:-/etc/workload_access/client_config}
 

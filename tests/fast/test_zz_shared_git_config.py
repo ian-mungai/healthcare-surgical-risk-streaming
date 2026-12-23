@@ -1,7 +1,8 @@
 """The shared Git config of the project is the same at the end of the quick run as at its start.
 
 Every worktree reads that file. A test that ran ``git init`` with ``GIT_DIR`` inherited from a hook once set ``core.bare`` in it, and the main checkout lost
-its working tree (Nov 23 2026). The file name sorts last, so this test runs after every other quick test of the run.
+its working tree (Nov 23 2026). The file name sorts last, so in one process this test runs after every other
+quick test. When the modules run at the same time (``scripts/quality/parallel_tests.py``), the run itself compares the settings before and after.
 """
 
 from __future__ import annotations

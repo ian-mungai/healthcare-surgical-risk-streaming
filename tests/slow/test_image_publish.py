@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import operator_output, results
 from scripts.images import pins, publish, scan, trivy_scan
 from scripts.images.publish import PublishError, Settings
+from scripts.reply_reader import Invalid, Pass, Refused, process_reply
 from tests.fast.git_fixture import git_in
 
 REPOSITORY = "example/project_images"
@@ -147,6 +149,8 @@ class Case(unittest.TestCase):
         home = tempfile.TemporaryDirectory(prefix="publish_")
         self.addCleanup(home.cleanup)
         base = Path(home.name)
+        self.local = base / "local"
+        self.enterContext(mock.patch.object(operator_output, "LOCAL_FOLDER", self.local))
         self.repo = base / "repo"
         self.bin = base / "bin"
         self.bin.mkdir()
@@ -227,6 +231,11 @@ class Case(unittest.TestCase):
 
     def pushes(self) -> list[str]:
         return [line for line in self.calls() if line.startswith("push ")]
+
+
+STOPPED = results.line("publish_stopped")
+UNLISTED = results.line(results.UNLISTED)
+KEPT = "publish_stopped\n"
 
 
 class RefusalTest(Case):
@@ -731,14 +740,15 @@ class ScanGateTest(Case):
         self.refusal()
         self.assertEqual([], self.calls())
 
-    def test_the_command_prints_each_refused_finding_on_standard_error(self) -> None:
+    def test_the_command_keeps_each_refused_finding_in_its_local_file_and_shows_one_fixed_line(self) -> None:
         self.plant("app", "CVE-2026-1111")
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(1, publish.main([], self.settings()))
-        self.assertEqual("", out.getvalue())
-        self.assertIn(f"publish: app: Docker Scout: CVE-2026-1111 {FINDING_PACKAGE} in {HOLDER}\n", err.getvalue())
-        self.assertNotIn(CANARY_TEXT, err.getvalue())
+        self.assertEqual(("", STOPPED), (out.getvalue(), err.getvalue()))
+        kept = (self.local / publish.FAILURE_FILE).read_text()
+        self.assertEqual(KEPT, kept, "only the code of the row is kept: no finding, package or holder")
+        self.assertNotIn(CANARY_TEXT, kept)
 
 
 class MissingToolTest(Case):
@@ -747,14 +757,16 @@ class MissingToolTest(Case):
         with contextlib.redirect_stderr(err):
             code = publish.main([], settings=self.settings(docker=str(self.bin / "no_such_docker")))
         self.assertEqual(1, code)
-        self.assertEqual("publish: docker could not be started: it is not installed, not on the path or not executable\n", err.getvalue())
+        self.assertEqual(STOPPED, err.getvalue())
+        self.assertEqual(KEPT, (self.local / publish.FAILURE_FILE).read_text())
 
     def test_a_missing_trivy_is_a_fixed_message_and_pushes_nothing(self) -> None:
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             code = publish.main([], settings=self.settings(trivy=str(self.bin / "no_such_trivy")))
         self.assertEqual(1, code)
-        self.assertEqual("publish: trivy could not be started: it is not installed, not on the path or not executable: run make setup\n", err.getvalue())
+        self.assertEqual(STOPPED, err.getvalue())
+        self.assertEqual(KEPT, (self.local / publish.FAILURE_FILE).read_text())
         self.assertEqual([], self.pushes())
 
     def test_a_missing_git_is_a_fixed_message_and_not_a_traceback(self) -> None:
@@ -762,7 +774,8 @@ class MissingToolTest(Case):
         with mock.patch.object(publish, "run_command", side_effect=FileNotFoundError("git")), contextlib.redirect_stderr(err):
             code = publish.main([], settings=self.settings())
         self.assertEqual(1, code)
-        self.assertEqual("publish: git could not be started: it is not installed, not on the path or not executable\n", err.getvalue())
+        self.assertEqual(STOPPED, err.getvalue())
+        self.assertEqual(KEPT, (self.local / publish.FAILURE_FILE).read_text())
 
     def test_a_pin_file_that_cannot_be_written_is_a_fixed_message_and_the_old_file_stays(self) -> None:
         before = self.pin_file.read_text()
@@ -770,7 +783,8 @@ class MissingToolTest(Case):
         with mock.patch("scripts.images.pins.tempfile.mkstemp", side_effect=PermissionError("no")), contextlib.redirect_stderr(err):
             code = publish.main([], settings=self.settings())
         self.assertEqual(1, code)
-        self.assertEqual("publish: the pin file could not be written\n", err.getvalue())
+        self.assertEqual(STOPPED, err.getvalue())
+        self.assertEqual(KEPT, (self.local / publish.FAILURE_FILE).read_text())
         self.assertEqual(before, self.pin_file.read_text())
 
 
@@ -819,13 +833,77 @@ class DatabaseDownloadTest(Case):
         for expected in ("the pinned Trivy databases are downloaded\n", "the pinned Trivy databases are already downloaded\n"):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                self.assertEqual(0, trivy_scan.main([], str(self.trivy), self.cache, self.database_file))
-            self.assertEqual((expected, ""), (out.getvalue(), err.getvalue()))
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.assertEqual(1, trivy_scan.main([], str(self.bin / "no_such_trivy"), self.cache / "other", self.database_file))
-            self.assertEqual(2, trivy_scan.main(["--now"], str(self.trivy), self.cache, self.database_file))
-        self.assertIn("run make setup", err.getvalue())
+                code = trivy_scan.main([], str(self.trivy), self.cache, self.database_file)
+            self.assertEqual(0, code)
+            # The command is an operator command: its standard error holds its one closed terminal row, and the reader passes the whole reply (rule E9).
+            self.assertEqual((expected, results.line("exited_0")), (out.getvalue(), err.getvalue()))
+            self.assertEqual(Pass(expected, "exited_0"), process_reply(out.getvalue(), err.getvalue(), code))
+        refusals = []
+        for status, arguments, program, cache in ((1, [], self.bin / "no_such_trivy", self.cache / "other"), (2, ["--now"], self.trivy, self.cache)):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(status, trivy_scan.main(arguments, str(program), cache, self.database_file))
+            self.assertIsInstance(process_reply("", err.getvalue(), status), Refused, "a refusal is one closed terminal row and nothing else")
+            refusals.append(err.getvalue())
+        self.assertIn("run make setup", "".join(refusals))
+
+
+class SupersededTagTest(Case):
+    """After a pin replaces a pin, the command prints the exact tag that the new pin superseded, for the owner to delete by hand: the publisher holds no
+    token that can delete a tag and never reads the registry, so the old pin in the pin file is the only source of the superseded tag."""
+
+    def republish_app(self) -> tuple[dict[str, dict[str, str]], list[str]]:
+        self.run_publish()
+        before = pins.load(self.pin_file)
+        self.commit_all()
+        self.write("appsrc/app.py", "print(2)\n")
+        self.commit_all()
+        (self.bin / "calls.log").unlink()
+        return before, self.run_publish()
+
+    def test_a_new_pin_prints_the_tag_it_superseded_after_the_pin_file_is_written_and_reads_no_registry(self) -> None:
+        before, messages = self.republish_app()
+        after = pins.load(self.pin_file)
+        self.assertNotEqual(before["app"]["tag"], after["app"]["tag"])
+        self.assertEqual(
+            ["app: pushed and pinned", "tool: already pinned", f"app: superseded tag, delete it by hand in Docker Hub: {before['app']['tag']}"], messages
+        )
+        self.assertEqual([PUSH + after["app"]["tag"]], [line for line in self.calls() if not line.startswith(("buildx build ", "scout cves ", "trivy "))])
+
+    def test_a_first_pin_supersedes_nothing(self) -> None:
+        self.assertEqual(["app: pushed and pinned", "tool: pushed and pinned"], self.run_publish())
+
+    def test_a_pin_file_that_cannot_be_written_prints_no_superseded_tag(self) -> None:
+        self.run_publish()
+        self.commit_all()
+        self.write("appsrc/app.py", "print(2)\n")
+        self.commit_all()
+        (self.bin / "calls.log").unlink()
+        before = self.pin_file.read_bytes()
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch("scripts.images.pins.tempfile.mkstemp", side_effect=PermissionError("no")) as unwritten,
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, publish.main([], settings=self.settings()))
+        self.assertEqual("", out.getvalue())
+        self.assertEqual(results.line("publish_stopped"), err.getvalue(), "a failure ends with its one row, which names no cause")
+        # The cause is the write of the pin file, which comes after the push: the push was made, the write was tried once and the pins are as they were.
+        self.assertEqual(1, sum(line.startswith(PUSH) for line in self.calls()))
+        self.assertEqual((1, before), (unwritten.call_count, self.pin_file.read_bytes()))
+
+    def test_the_command_prints_the_superseded_tag_on_standard_output(self) -> None:
+        self.run_publish()
+        old = pins.load(self.pin_file)["tool"]["tag"]
+        self.commit_all()
+        self.write("toolsrc/tool.py", "y = 3\n")
+        self.commit_all()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(0, publish.main([], settings=self.settings()))
+        self.assertEqual(f"app: already pinned\ntool: pushed and pinned\ntool: superseded tag, delete it by hand in Docker Hub: {old}\n", out.getvalue())
+        self.assertEqual(results.line("exited_0"), err.getvalue(), "a success ends with its one row and nothing else on standard error")
 
 
 class OutputTest(Case):
@@ -835,7 +913,8 @@ class OutputTest(Case):
             code = publish.main([], settings=self.settings())
         self.assertEqual(0, code)
         self.assertEqual("app: pushed and pinned\ntool: pushed and pinned\n", out.getvalue())
-        self.assertEqual("", err.getvalue())
+        self.assertEqual(results.line("exited_0"), err.getvalue(), "a success ends with its one row and nothing else on standard error")
+        self.assertEqual(Pass(out.getvalue(), "exited_0"), process_reply(out.getvalue(), err.getvalue(), code))
 
     def test_a_failed_push_prints_one_fixed_line_to_standard_error_and_exits_with_the_cli_s_own_status(self) -> None:
         (self.bin / "deny").write_text("")
@@ -843,11 +922,12 @@ class OutputTest(Case):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = publish.main([], settings=self.settings())
-        self.assertEqual(17, code)
-        self.assertEqual(
-            "publish: app: the push failed with the exit status 17 of docker: check docker login on this computer, then run the command again\n", err.getvalue()
-        )
-        self.assertNotIn(CANARY_TEXT, out.getvalue() + err.getvalue())
+        # The command exits with the status of the failed Docker command (owner Q2): the table has no row of that status, so the one row is ``unlisted_status``.
+        self.assertEqual((17, UNLISTED), (code, err.getvalue()))
+        self.assertEqual(Invalid(17), process_reply("", err.getvalue(), code))
+        kept = (self.local / publish.FAILURE_FILE).read_text()
+        self.assertEqual(KEPT, kept)
+        self.assertNotIn(CANARY_TEXT, out.getvalue() + err.getvalue() + kept)
 
     def test_a_failure_of_another_kind_exits_with_one_and_so_does_an_exit_status_that_is_no_status_of_a_process(self) -> None:
         for status in (None, -9, 0, 256, 1000):
@@ -855,7 +935,9 @@ class OutputTest(Case):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(1, publish.main([], settings=self.settings()))
-                self.assertEqual("publish: fixed text\n", err.getvalue())
+                self.assertEqual(STOPPED, err.getvalue())
+                self.assertEqual(Refused("publish_stopped"), process_reply("", err.getvalue(), 1))
+                self.assertEqual(KEPT, (self.local / publish.FAILURE_FILE).read_text())
 
     def test_no_environment_variable_that_may_hold_a_token_is_read_by_the_module(self) -> None:
         text = Path(publish.__file__).read_text()

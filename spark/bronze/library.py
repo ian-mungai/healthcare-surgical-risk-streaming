@@ -27,10 +27,12 @@ from typing import Any
 
 from casefile.decoding import END_TOLERANCE_SECONDS, NUMERIC, samples_of, to_microseconds
 from features.sampling import ANONYMISED_START
+from scripts.ingestion.notice import Refusal
 from spark.bronze.plan import GROUPED, track_passes
 from spark.bronze.rows import Lineage, StructureError, numeric_rows, string_rows, track_info, track_row, waveform_rows
 from spark.bronze.structure import (
     OWN_FORMATS,
+    CaseProblem,
     Walk,
     recording_problem,
     records_problem,
@@ -118,18 +120,18 @@ def counted_problem(path: Path, case_id: int, walked: Walk, mode: str) -> str | 
     return None
 
 
-def case_problem(path: Path, case_id: int, caseend_us: int, mode: str = GROUPED) -> str | None:
+def case_problem(path: Path, case_id: int, caseend_us: int, mode: str = GROUPED) -> CaseProblem | None:
     """Why the file is not a complete recording of case ``case_id``, or ``None``: the walk, the library's header and its records against the walk's counts.
 
     Nothing is written for a case that fails here. The records are read by the same passes as the decode and dropped, so the check holds what one pass holds.
     """
     walked = walk(path)
-    if walked.problem is not None:
-        return f"case {case_id}: {walked.problem}"
+    if walked.refusal is not None:
+        return CaseProblem(f"case {case_id}: {walked.problem}", walked.refusal)
     try:
         library = load(path, header_only=True)
     except StructureError:
-        return f"case {case_id}: the library could not read the file to its end"
+        return CaseProblem(f"case {case_id}: the library could not read the file to its end", Refusal.CASE_FILE_REFUSED)
     problem = recording_problem(
         case_id,
         loaded=True,
@@ -140,13 +142,12 @@ def case_problem(path: Path, case_id: int, caseend_us: int, mode: str = GROUPED)
         anonymised_start=ANONYMISED_START,
         tolerance_s=END_TOLERANCE_SECONDS,
     )
-    if problem is not None:
-        return problem
-    problem = tracks_problem(case_id, walked.tracks, library.trks)
-    if problem is not None:
-        return problem
-    del library
-    return counted_problem(path, case_id, walked, mode)
+    if problem is None:
+        problem = tracks_problem(case_id, walked.tracks, library.trks)
+    if problem is None:
+        del library
+        problem = counted_problem(path, case_id, walked, mode)
+    return None if problem is None else CaseProblem(problem, Refusal.CASE_FILE_REFUSED)
 
 
 def library_group(path: Path, case_id: int, names: list[str]) -> Any:

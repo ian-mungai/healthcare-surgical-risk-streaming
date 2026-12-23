@@ -10,6 +10,7 @@ Failure modes covered here:
 - A held dimension with other columns whose members are compared as if it had the expected ones, or a first build that asks the missing table for its members.
 - A key written by Spark that is not the key of the rule, or a member with no natural key, that the Python check lets through.
 - A verify whose Spark session is not pinned to the hash that the job resolved first, or that reports success although the branch moved while it ran.
+- A build that reports a branch hash that is not the commit whose snapshots its output checks read.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
+from spark import publication
 from spark.gold_dimensions import DIMENSIONS, SOURCE_SCHEMAS, Dimension, GoldDimensionsError, dimension, surrogate_key
 from spark.gold_dimensions_sql import (
     ambiguous_query,
@@ -308,18 +310,6 @@ class FactTests(unittest.TestCase):
         stored = [{"case_key": surrogate_key("dim_case", 1, LATER), "case_id": 1, "valid_from": DATE}]
         self.assertEqual(1, self.facts_of(stored)["dim_case"]["key_rule_wrong"])
 
-    def test_the_snapshot_of_each_table_is_asked_by_its_dotted_name(self) -> None:
-        job, _ = lake()
-        asked: list[str] = []
-
-        def snapshot_id(table: str) -> int:
-            asked.append(table)
-            return len(asked)
-
-        job.snapshot_id = snapshot_id  # type: ignore[method-assign]
-        self.assertEqual({item.table: number for number, item in enumerate(DIMENSIONS, start=1)}, job.snapshot_ids())
-        self.assertEqual([f"gold.{item.name}" for item in DIMENSIONS], asked)
-
 
 class WriteTests(unittest.TestCase):
     def test_a_dimension_that_is_not_there_is_made_from_the_desired_rows_in_the_gold_namespace(self) -> None:
@@ -416,7 +406,13 @@ def seen_outcome(lake: GoldLake) -> Outcome:
     return Outcome()
 
 
-def call(mode: str, client: Client, sessions: list[StoppableSession]) -> tuple[dict[str, Any], list[tuple[Any, ...]]]:
+def pinning_build(lake: GoldLake) -> Outcome:
+    """A build whose output checks were pinned after its writes."""
+    getattr(lake, "pin_written", lambda: None)()
+    return Outcome()
+
+
+def call(mode: str, client: Client, sessions: list[StoppableSession], run_build: Any = None) -> tuple[dict[str, Any], list[tuple[Any, ...]]]:
     calls: list[tuple[Any, ...]] = []
     DATES.clear()
     EVENTS.clear()
@@ -435,7 +431,7 @@ def call(mode: str, client: Client, sessions: list[StoppableSession]) -> tuple[d
             start_deadline=mock.Mock(side_effect=lambda *args, **kwargs: EVENTS.append(f"deadline {args} {sorted(kwargs.items())}")),
             build_session=build_session,
             run_verify=seen_outcome,
-            run_build=seen_outcome,
+            run_build=run_build or seen_outcome,
         ),
         mock.patch.object(GoldLake, "check_sources"),
     ):
@@ -454,6 +450,14 @@ class PinnedVerifyTests(unittest.TestCase):
         sessions: list[StoppableSession] = []
         with self.assertRaises(GoldDimensionsError) as raised:
             call("verify", Client([FIRST, SECOND]), sessions)
+        self.assertEqual([BRANCH_MOVED], raised.exception.problems)
+        self.assertTrue(sessions[0].stopped)
+
+    def test_a_build_whose_branch_moved_after_its_checks_were_pinned_is_refused_as_branch_moved(self) -> None:
+        sessions: list[StoppableSession] = []
+        inventory = mock.Mock(return_value=mock.Mock(entries=mock.Mock(return_value={})))
+        with mock.patch.object(publication, "NessiePublisher", inventory), self.assertRaises(GoldDimensionsError) as raised:
+            call("build", Client([FIRST, SECOND]), sessions, run_build=pinning_build)
         self.assertEqual([BRANCH_MOVED], raised.exception.problems)
         self.assertTrue(sessions[0].stopped)
 

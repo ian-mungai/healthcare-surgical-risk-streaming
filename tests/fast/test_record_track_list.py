@@ -46,12 +46,11 @@ class DigestTest(unittest.TestCase):
 
 
 class RefusedFieldTest(unittest.TestCase):
-    def test_a_field_with_a_tab_or_a_line_break_is_refused_by_its_row_and_the_message_shows_no_value(self) -> None:
+    def test_a_field_with_a_tab_or_a_line_break_is_refused_with_fixed_text_that_names_no_row_and_no_value(self) -> None:
         for name, field in (("tab", "a\tb"), ("newline", "a\nb"), ("carriage return", "a\rb"), ("only a tab", "\t")):
             with self.subTest(name), self.assertRaises(track_list.TrackListRowError) as raised:
                 track_list.rows_digest([("1", "x", "y"), ("2", field, "z")])
-            self.assertIn("row 2", str(raised.exception))
-            self.assertIn("tab or a line break", str(raised.exception))
+            self.assertEqual("a row holds a field with a tab or a line break", str(raised.exception))
 
     def test_it_is_a_value_error_and_a_clean_row_is_accepted(self) -> None:
         self.assertTrue(issubclass(track_list.TrackListRowError, ValueError))
@@ -100,7 +99,7 @@ class FileCheckTest(unittest.TestCase):
 
     def pin(self, rows: list[tuple[str, str, str]] = ROWS) -> track_list.PinnedTrackList:
         count, digest = track_list.rows_digest(rows)
-        return track_list.PinnedTrackList("https://api.vitaldb.net/trks", count, digest)
+        return track_list.PinnedTrackList("https://api.vitaldb.net/trks", count, digest, 0, "0" * 64)
 
     def test_control_a_file_of_the_pinned_rows_in_any_order_passes(self) -> None:
         self.assertEqual([], track_list.file_problems(self.file_with(list(reversed(ROWS))), self.pin()))
@@ -114,20 +113,19 @@ class FileCheckTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(track_list.file_problems(path, self.pin()))
 
-    def test_a_dropped_row_is_reported_with_both_counts(self) -> None:
-        self.assertIn("the file has 2 rows, the pin 3", track_list.file_problems(self.file_with(ROWS[:-1]), self.pin()))
+    def test_a_dropped_row_is_reported_as_a_row_count_that_differs_and_names_no_count(self) -> None:
+        self.assertIn("the file's row count differs from the pin", track_list.file_problems(self.file_with(ROWS[:-1]), self.pin()))
 
-    def test_a_file_with_a_field_that_holds_a_line_break_or_a_tab_is_a_problem_naming_the_row_not_a_crash(self) -> None:
+    def test_a_file_with_a_field_that_holds_a_line_break_or_a_tab_is_a_fixed_problem_not_a_crash(self) -> None:
         path = self.folder / "quoted.csv"
         path.write_text('caseid,tname,tid\r\n1,a,b\r\n2,"x\ny",z\r\n3,"p\tq",r\r\n', newline="")
         problems = track_list.file_problems(path, self.pin())
-        self.assertEqual(1, len(problems))
-        self.assertIn("row 2", problems[0])
+        self.assertEqual(["a row holds a field with a tab or a line break"], problems)
 
-    def test_a_row_with_the_wrong_number_of_fields_is_refused_by_its_line(self) -> None:
+    def test_a_row_with_the_wrong_number_of_fields_is_refused_with_fixed_text(self) -> None:
         path = self.folder / "track_list.csv"
         path.write_text("caseid,tname,tid\r\n1,a\r\n")
-        self.assertTrue(any("line 2" in problem for problem in track_list.file_problems(path, self.pin())))
+        self.assertEqual(["a row does not have the three fields caseid, tname, tid"], track_list.file_problems(path, self.pin()))
 
 
 if __name__ == "__main__":

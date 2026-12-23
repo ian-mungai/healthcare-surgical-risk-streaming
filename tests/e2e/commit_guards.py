@@ -5,7 +5,8 @@ of the cases, for parallel jobs. ``--parallel N`` runs the shards ``1/N`` to ``N
 repository, within the free cores and memory (one worker when the memory is unknown), and writes one record that lists every observation and checks that every
 case ran once. A parallel run holds one lock for the whole computer from before its worker plan until its repositories are removed, and a second one fails
 at once. ``--compare FIRST SECOND`` compares the records of two complete passing runs of the same code and of the same copied files.
-The run copies every file Git does not ignore into a temporary repository, installs the hooks there and makes a baseline commit.
+The run copies every file Git does not ignore into a temporary repository and commits the copy before any hook is installed: the fast tests read the last
+commit, and while the hooks run on a first commit there is none. It then installs the hooks and makes an empty baseline commit through all of them.
 Each case then makes a passing control commit and a planted-fault commit.
 The control must advance HEAD. The fault must be refused by its named guard alone, with every message that guard is expected
 to print, and leave HEAD unchanged. The planted fast test is proven by its full test name, its assertion message and a
@@ -20,13 +21,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import platform
 import re
-import shutil
 import signal
 import stat
 import sys
@@ -37,6 +38,7 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CalledProcessError, TimeoutExpired
 from types import FrameType
@@ -46,18 +48,25 @@ from scripts.ingestion.closed import QuietParser
 from scripts.process import run_command
 from scripts.quality import worktree_scan_hook
 from scripts.quality.repo_checks import git, visible_files
+from tests.e2e import run_record
 from tests.e2e.run_record import Observation, Record
+from tests.fast import data_cache
+from tests.fast.run_save import finalization
 
 ROOT = Path(__file__).resolve().parents[2]
 RERUN = ".venv/bin/python -m tests.e2e.commit_guards"
 COMMAND_TIMEOUT_SECONDS = 300
+# A commit in a fixture runs every commit hook, the whole fast group included, so it has a deadline of its own: more than twice the 483 seconds that the same
+# hooks on every file (make check) took on a hosted runner (CI run 46026844484, Nov 27 2026).
+COMMIT_TIMEOUT_SECONDS = 1200
 # An estimate, not a measurement, of the memory that one worker's commits use. It caps the workers by free memory.
 WORKER_MIB = 2048
 MEMINFO = Path("/proc/meminfo")
 # One lock file for the whole computer: a parallel run holds it from before the worker plan to after the cleanup.
-MACHINE_LOCK = Path(tempfile.gettempdir()) / "healthcare_surgical_risk_streaming_commit_guards.lock"
-# The time that the workers have to end after a stop: one command's deadline, plus a minute for the reset that follows it.
-SHUTDOWN_SECONDS = COMMAND_TIMEOUT_SECONDS + 60
+# The machine-wide lock of parallel guard runs: this name in the temporary root that the run's placement check resolved (never a path found at import).
+LOCK_NAME = "healthcare_surgical_risk_streaming_commit_guards.lock"
+# The time that the workers have to end after a stop: the longest command's deadline, a commit's, plus a minute for the reset that follows it.
+SHUTDOWN_SECONDS = COMMIT_TIMEOUT_SECONDS + 60
 BASELINE = "baseline"
 COVERAGE = "shards"
 COPIED_DIGEST = "copied_files_sha256"
@@ -68,25 +77,34 @@ TRACKED_NOTE = "notes/tracked.txt"
 QUOTED_NOTE = "notes/caf\u00e9.txt"
 CARRIAGE_NOTE = "notes/line\rbreak.txt"
 WORKTREE_GUARD = "working-tree privacy hook"
+REVIEW_RECORD = ".documentation_review.json"
 PLANTED_TEST = "tests.fast.test_planted.PlantedTest.test_planted"
 PLANTED_MESSAGE = "planted fast-test fault"
-# unittest's summary for exactly one failure and no error; the suite's skipped tests may follow. A pattern message is matched only against
-# the status line that directly follows unittest's own "Ran N tests in X s" footer, so a summary quoted in a failure message or printed by a
-# test (pre-commit can emit buffered output after the footer) cannot stand for the run.
-ONE_FAILURE_SUMMARY = re.compile(r"FAILED \(failures=1(, skipped=\d+)?\)")
-SUMMARY_LINE = re.compile(r"^Ran \d+ tests? in \d+(?:\.\d+)?s\n\n((?:OK|FAILED)\b.*)$", re.MULTILINE)
+# The summary of the fast group's own runner (scripts/quality/parallel_tests.py) for a run of every test with exactly one problem. A pattern message is
+# matched only against the last summary line of the output, whatever its counts are, so a summary quoted in a failure message, which the runner prints
+# before its own, cannot stand for the run.
+SUMMARY_LINE = re.compile(r"^\d+ of \d+ tests ran\b.*$", re.MULTILINE)
+ONE_PROBLEM = re.compile(r"(\d+) of \1 tests ran in \d+ modules, \d+ skipped, 1 problem, \d+ s with \d+ workers(?:;.*)?")
 CLEAN_PYTHON = "def double(value: int) -> int:\n    return value * 2\n"
+# The planted Python files go in a folder that Ruff and strict MyPy check and that the inventory of trusted code locations does not list: that inventory fails
+# the fast group for any new Python file in a package that it lists, so a control commit there could not pass.
+PLANTED_PYTHON = "tests/planted.py"
 
 
 @dataclass(frozen=True)
 class Change:
-    """One attempted commit: files to write, the ones to stage and the commit message."""
+    """One attempted commit: files to write, the ones to stage and the commit message.
+
+    ``review`` sets the README review record before the commit: ``resolved`` writes a finished review of the staged files, ``pending`` drafts
+    one that nobody finished, ``none`` removes it and ``keep`` leaves the record of the earlier commit as it is.
+    """
 
     files: dict[str, str]
     staged: tuple[str, ...]
     message: str = GOOD_MESSAGE
     unstaged: dict[str, str] = field(default_factory=dict)
     force: bool = False
+    review: str = "resolved"
 
 
 @dataclass(frozen=True)
@@ -161,23 +179,23 @@ def planted_cases() -> list[Case]:
         hook_case(
             "badly formatted Python file",
             "ruff-format",
-            "unformatted: File would be reformatted\n --> scripts/planted.py",
-            Change({"scripts/planted.py": CLEAN_PYTHON}, ("scripts/planted.py",)),
-            Change({"scripts/planted.py": CLEAN_PYTHON.replace("value * 2", "value*2")}, ("scripts/planted.py",)),
+            "unformatted: File would be reformatted\n --> tests/planted.py",
+            Change({PLANTED_PYTHON: CLEAN_PYTHON}, (PLANTED_PYTHON,)),
+            Change({PLANTED_PYTHON: CLEAN_PYTHON.replace("value * 2", "value*2")}, (PLANTED_PYTHON,)),
         ),
         hook_case(
             "unused import",
             "ruff-check",
-            "F401 [*] `os` imported but unused\n --> scripts/planted.py:1:8",
-            Change({"scripts/planted.py": CLEAN_PYTHON}, ("scripts/planted.py",)),
-            Change({"scripts/planted.py": "import os\n\n\n" + CLEAN_PYTHON}, ("scripts/planted.py",)),
+            "F401 [*] `os` imported but unused\n --> tests/planted.py:1:8",
+            Change({PLANTED_PYTHON: CLEAN_PYTHON}, (PLANTED_PYTHON,)),
+            Change({PLANTED_PYTHON: "import os\n\n\n" + CLEAN_PYTHON}, (PLANTED_PYTHON,)),
         ),
         hook_case(
             "untyped function signature",
             "mypy",
-            "scripts/planted.py:1: error: Function is missing a type annotation",
-            Change({"scripts/planted.py": CLEAN_PYTHON}, ("scripts/planted.py",)),
-            Change({"scripts/planted.py": "def double(value):\n    return value * 2\n"}, ("scripts/planted.py",)),
+            "tests/planted.py:1: error: Function is missing a type annotation",
+            Change({PLANTED_PYTHON: CLEAN_PYTHON}, (PLANTED_PYTHON,)),
+            Change({PLANTED_PYTHON: "def double(value):\n    return value * 2\n"}, (PLANTED_PYTHON,)),
         ),
         hook_case(
             "credential file",
@@ -222,9 +240,30 @@ def planted_cases() -> list[Case]:
             Change(note, staged_note, GOOD_MESSAGE + "\n\nGenerated-with: Claude Code"),
         ),
         hook_case(
+            "README review record missing",
+            "documentation-review",
+            "no local review record",
+            Change(note, staged_note),
+            Change(note, staged_note, review="none"),
+        ),
+        hook_case(
+            "README review left pending",
+            "documentation-review",
+            "README.md: the review is pending",
+            Change(note, staged_note),
+            Change(note, staged_note, review="pending"),
+        ),
+        hook_case(
+            "README review older than a staged change",
+            "documentation-review",
+            "staged files changed since review",
+            Change(note, staged_note),
+            Change({"notes/planted.txt": "A different note.\n"}, staged_note, review="keep"),
+        ),
+        hook_case(
             "failing fast test",
             "fast-tests",
-            (f"FAIL: test_planted ({PLANTED_TEST})", f"AssertionError: 1 != 2 : {PLANTED_MESSAGE}", ONE_FAILURE_SUMMARY),
+            (f"\ntest_planted ({PLANTED_TEST})\n", f"\nAssertionError: 1 != 2 : {PLANTED_MESSAGE}\n", ONE_PROBLEM),
             Change({"tests/fast/test_planted.py": failing_test.format(value=1)}, ("tests/fast/test_planted.py",)),
             Change({"tests/fast/test_planted.py": failing_test.format(value=2)}, ("tests/fast/test_planted.py",)),
         ),
@@ -310,18 +349,19 @@ class MachineLockError(RuntimeError):
 
 
 @contextlib.contextmanager
-def machine_lock() -> Iterator[None]:
+def machine_lock(temporary: Path) -> Iterator[None]:
     """Hold the one lock of this computer's parallel guard runs, or fail at once when another run holds it. The lock ends with the process.
 
     Two runs that each read the free memory and each admit all their workers would use twice the memory that the plan counted, so a parallel run reads the
     memory only under this lock and keeps the lock until its repositories are removed.
     """
-    descriptor = os.open(MACHINE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    path = temporary / LOCK_NAME
+    descriptor = os.open(data_cache.write_path(path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(descriptor)
-        raise MachineLockError(f"another guard run holds the machine-wide lock {MACHINE_LOCK}, so this run did nothing") from None
+        raise MachineLockError(f"another guard run holds the machine-wide lock {path}, so this run did nothing") from None
     try:
         yield
     finally:
@@ -374,12 +414,17 @@ def interrupt_control() -> Iterator[Interrupts]:
 class Fixture:
     """A temporary repository holding a copy of the source tree, with the hooks installed."""
 
-    def __init__(self, record: Record) -> None:
+    def __init__(self, record: Record, temporary: Path) -> None:
         self.record = record
-        self.home = Path(tempfile.mkdtemp(prefix="commit_guards_"))
+        # The home of the fixture is made in the run's placed temporary root (``temporary``), never in a folder found again later.
+        self.home = Path(tempfile.mkdtemp(prefix="commit_guards_", dir=data_cache.write_path(temporary)))
+        data_cache.journal_folder(self.home)
+        data_cache.keep(self.home)
         self.repo = self.home / "repo"
         # Every Git setting is read from the fixture: a global core.hooksPath of the caller must not send a hook outside the repository.
+        # TMPDIR stays the caller's, as for a real commit: macOS gives a new file the group of its folder, and the group of /tmp is not the caller's.
         self.env = {
+            **{name: os.environ[name] for name in ("TMPDIR",) if name in os.environ},
             "PATH": os.environ["PATH"],
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "xdg_config"),
@@ -395,16 +440,17 @@ class Fixture:
     def populate(self, paths: list[str]) -> None:
         for path in paths:
             target = self.repo / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / path, target)
+            data_cache.write_path(target.parent).mkdir(parents=True, exist_ok=True)
+            data_cache.copy_file(ROOT / path, target, metadata="all")
         for folder in LINKED_FOLDERS:
-            (self.repo / folder).symlink_to(ROOT / folder, target_is_directory=True)
-        (self.repo / TRACKED_NOTE).parent.mkdir(parents=True, exist_ok=True)
-        (self.repo / TRACKED_NOTE).write_text("A tracked note.\n")
+            data_cache.write_path(self.repo / folder).symlink_to(ROOT / folder, target_is_directory=True)
+        data_cache.write_path((self.repo / TRACKED_NOTE).parent).mkdir(parents=True, exist_ok=True)
+        data_cache.write_text(self.repo / TRACKED_NOTE, "A tracked note.\n")
 
     def run(self, program: str, *args: str) -> tuple[int, str]:
         self.record.commands.append(" ".join([program, *args]))
-        result = run_command(program, list(args), cwd=self.repo, env=self.env, timeout=COMMAND_TIMEOUT_SECONDS)
+        deadline = COMMIT_TIMEOUT_SECONDS if (program, args[:1]) == ("git", ("commit",)) else COMMAND_TIMEOUT_SECONDS
+        result = run_command(program, list(args), cwd=self.repo, env=self.env, timeout=deadline)
         return result.returncode, (result.stdout + result.stderr).replace(str(self.home), "<FIXTURE>")
 
     def must(self, program: str, *args: str) -> str:
@@ -420,24 +466,50 @@ class Fixture:
     def head(self) -> str:
         return self.must("git", "rev-parse", "HEAD").strip()
 
+    def set_review(self, mode: str) -> None:
+        """Do what a reviewer does for the staged files: draft the README review, then finish it or leave it as ``mode`` says."""
+        if mode == "keep":
+            return
+        record = self.repo / REVIEW_RECORD
+        # The record lies in the fixture's home, a folder that the run made: only such a file, never one at another identity, is removed.
+        if not data_cache.remove_own(record):
+            raise OSError(errno.EIO, "the review record is not one that the fixture made")
+        if mode == "none":
+            return
+        reviewed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.must(".venv/bin/python", "-m", "scripts.quality.documentation_review", "prepare", "--reviewer", "fixture", "--reviewed-at", reviewed_at)
+        if mode == "resolved":
+            data = json.loads(record.read_text(encoding="utf-8"))
+            for document in data["documents"]:
+                document.update(outcome="current", notes="The fixture read the README against the staged files.")
+            data_cache.write_text(record, json.dumps(data), encoding="utf-8")
+
     def attempt(self, change: Change) -> tuple[int, str, bool]:
         before = self.head()
         for path, content in change.files.items():
             target = self.repo / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content)
+            data_cache.write_path(target.parent).mkdir(parents=True, exist_ok=True)
+            data_cache.write_text(target, content)
         self.must("git", "add", *(["--force"] if change.force else []), "--", *change.staged)
         for path, content in change.unstaged.items():
-            (self.repo / path).write_text(content)
+            data_cache.write_text(self.repo / path, content)
+        self.set_review(change.review)
         code, output = self.run("git", "commit", "-m", change.message)
         return code, output, self.head() != before
 
     def reset(self, to: str) -> None:
         self.must("git", "reset", "--quiet", "--hard", to)
         self.must("git", "clean", "--quiet", "-fd")
+        if (note := self.repo / TRACKED_NOTE).is_file():
+            # Git puts a changed tracked file back as a new file, which the run's journal must name for ``remove``.
+            data_cache.claim(note)
 
     def remove(self) -> None:
-        shutil.rmtree(self.home)
+        """Remove the fixture's home only as the run journaled it when it made it (``data_cache.remove_created``), with the links in it: the copied tree's
+        links to the shared tool folders and those that its tools make. What a link names is never touched. A home that another thing took the place
+        of, or that could not be removed whole, raises ``OSError`` and is left."""
+        if data_cache.remove_created(self.home, links=True):
+            raise OSError(errno.EIO, "a fixture home could not be removed with the identity that it was made with")
 
 
 def judge_fault(case: Case, code: int, output: str, advanced: bool) -> Observation:
@@ -445,7 +517,7 @@ def judge_fault(case: Case, code: int, output: str, advanced: bool) -> Observati
     failed = sorted(set(FAILED_HOOK.findall(output)))
     summaries = SUMMARY_LINE.findall(output)
     found = all(
-        (bool(summaries) and message.fullmatch(summaries[-1].strip()) is not None) if isinstance(message, re.Pattern) else message in output
+        (bool(summaries) and message.fullmatch(summaries[-1]) is not None) if isinstance(message, re.Pattern) else message in output
         for message in case.messages
     )
     named = f"only {', '.join(case.hooks)} failed" if case.hooks else "no pre-commit hook failed"
@@ -497,10 +569,14 @@ def run_cases(fixture: Fixture, record: Record, log: list[str], shard: tuple[int
     """Run the cases of one shard in the fixture. A set ``stop`` starts no further case."""
     index, count = shard
     fixture.must("git", "init", "--quiet", "--initial-branch", "main")
+    fixture.must("git", "add", "--all")
+    # Setup, not a case: no hook is installed yet. The baseline commit below runs the hooks with this commit as the last one. Its staged-file hooks
+    # (secrets in the diff, credential and data files) see an empty diff, so they do not check the copied tree; hosted `make check` checks every tracked file.
+    fixture.must("git", "commit", "--quiet", "-m", "chore: add the source tree")
     fixture.must(".venv/bin/pre-commit", "install")
     fixture.install_scan_hook()
-    fixture.must("git", "add", "--all")
-    code, output = fixture.run("git", "commit", "-m", "chore: add the source tree")
+    fixture.set_review("resolved")
+    code, output = fixture.run("git", "commit", "--allow-empty", "-m", "chore: check the source tree through every hook")
     log.append(f"== baseline\n{output}")
     record.observations.append(Observation(BASELINE, "control", "exit 0", f"exit {code}", code == 0))
     if code == 0:
@@ -543,10 +619,10 @@ class Worker:
         return f"shard {self.index} of {self.count}"
 
 
-def work(worker: Worker, paths: list[str], fixtures: list[Fixture], stop: threading.Event) -> None:
+def work(worker: Worker, paths: list[str], fixtures: list[Fixture], stop: threading.Event, temporary: Path) -> None:
     """The body of a worker's thread: its fixture, filled and run for its shard. A failure is the worker's own failed observation."""
     try:
-        fixture = Fixture(worker.record)
+        fixture = Fixture(worker.record, temporary)
         worker.fixture = fixture
         fixtures.append(fixture)
         fixture.populate(paths)
@@ -609,7 +685,9 @@ def keep_running_workers(
         log.append(f"{worker.label} was still running after the stop; its repository stays at {getattr(worker.fixture, 'home', 'an unknown place')}")
 
 
-def run_parallel(paths: list[str], record: Record, log: list[str], fixtures: list[Fixture], kept: list[Fixture], workers: int, interrupts: Interrupts) -> None:
+def run_parallel(
+    paths: list[str], record: Record, log: list[str], fixtures: list[Fixture], kept: list[Fixture], workers: int, interrupts: Interrupts, temporary: Path
+) -> None:
     """Run the shards ``1/workers`` to ``workers/workers`` at the same time and merge them into ``record``.
 
     An interrupt stops the workers before any repository is removed: no case or fault starts after it, and each running commit ends first. The shutdown wait
@@ -617,7 +695,9 @@ def run_parallel(paths: list[str], record: Record, log: list[str], fixtures: lis
     """
     team = [Worker(index, workers, Record(feature=record.feature, slug=record.slug, rerun=record.rerun)) for index in range(1, workers + 1)]
     stop = threading.Event()
-    threads = [threading.Thread(target=work, args=(worker, paths, fixtures, stop), name=f"guard_shard_{worker.index}", daemon=True) for worker in team]
+    threads = [
+        threading.Thread(target=work, args=(worker, paths, fixtures, stop, temporary), name=f"guard_shard_{worker.index}", daemon=True) for worker in team
+    ]
     try:
         for thread in threads:
             thread.start()
@@ -723,6 +803,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.compare:
         return compare_command(*args.compare)
+    # The one entry point: the placement check runs before any write (the lock, a fixture, the record), and a refusal is one fixed line and exit 1.
+    return data_cache.started(lambda placement: guarded_run(args, placement.temporary), run_record.ROOT / "runs")
+
+
+def guarded_run(args: argparse.Namespace, temporary: Path) -> int:
+    """The guard run of ``main``, from the placed temporary root: the lock and every fixture are made there."""
     index, count = args.shard or (1, 1)
     cores = os.cpu_count() or 1
     requested = args.parallel or 1
@@ -737,7 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         interrupts = held.enter_context(interrupt_control())
         try:
             if requested > 1:
-                held.enter_context(machine_lock())
+                held.enter_context(machine_lock(temporary))
                 available = available_memory_mib()
                 workers = plan_workers(requested, len(planted_cases()), cores, available)
                 record.limits.append(worker_plan(requested, cores, available, workers))
@@ -747,9 +833,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             describe_run(record)
             record.environment[COPIED_DIGEST] = before
             if workers > 1:
-                run_parallel(paths, record, log, fixtures, kept, workers, interrupts)
+                run_parallel(paths, record, log, fixtures, kept, workers, interrupts, temporary)
             else:
-                fixtures.append(Fixture(record))
+                fixtures.append(Fixture(record, temporary))
                 fixtures[0].populate(paths)
                 run_cases(fixtures[0], record, log, (index, count))
             unchanged = tree_digest(source_files()) == before
@@ -765,11 +851,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             record.expect("run", "protected execution", "every step completes", f"{type(error).__name__}; see log.txt", False)
         finally:
             interrupts.defer()
+            record.require_observation()
             if requested > 1:
                 record_coverage(record)
-            code = record.close_after(
-                lambda: remove_fixtures(fixtures, record, kept), log, blocked=lambda: blocked or ("interrupted" if interrupts.seen else "")
-            )
+            with finalization():
+                code = record.close_after(
+                    lambda: remove_fixtures(fixtures, record, kept), log, blocked=lambda: blocked or ("interrupted" if interrupts.seen else "")
+                )
         interrupts.raise_pending()
     return code
 

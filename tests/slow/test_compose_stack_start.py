@@ -24,9 +24,11 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from scripts import results
 from scripts.project_config import ROOT
+from scripts.stack.limits import load_limits
 from scripts.stack.yaml_text import load_yaml
-from tests.slow.ansible_support import ROLES, load_variable, run_playbook
+from tests.slow.ansible_support import ROLES, failed_command, load_variable, run_playbook
 from tests.slow.openbao_stand_in import Role, StandIn
 
 ROLE = ROLES / "compose_stack"
@@ -40,6 +42,31 @@ store="${DOCKER_CONFIG:-$here/default_config}"
 printf '%s|%s\n' "${DOCKER_CONFIG-unset}" "$(ls -ld "${DOCKER_CONFIG:-/nonexistent}" 2>/dev/null | cut -c1-10)" >> "$here/config.log"
 printf '%s: %s\n' "$1" "$(env | cut -d= -f1 | grep -E '^(IMAGE_|DOCKER_AUTH_CONFIG$)' | sort | tr '\n' ' ')" >> "$here/names.log"
 env >> "$here/env.log"
+# The admission check that the deploy runs inside the code location: the real module over the tracked limits, with the memory figure and the running services of
+# the case. Its only docker call, the listing of the running services, comes back to this stand-in.
+# Containers carry the label of the deploy's project, so a listing of another project finds none. Compose sets COMPOSE_PROJECT_NAME to the effective project for
+# its interpolation (compose-go, loader.projectName), so the check inside the code location knows the project only when the service passes that value on.
+case " $* " in
+  *" ps --filter label=com.docker.compose.project=sample "*) cat "$here/running.txt"; exit 0 ;;
+  *" ps --filter label=com.docker.compose.project="*) exit 0 ;;
+  *" scripts.stack.admission "*)
+    project=""
+    previous=""
+    for word in "$@"; do
+      if [ "$previous" = "--project-name" ]; then project="$word"; fi
+      previous="$word"
+    done
+    unset COMPOSE_PROJECT_NAME
+    service='@ROOT@/compose/services/dagster_code_location.yml'
+    if grep -qF 'COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}' "$service"; then export COMPOSE_PROJECT_NAME="$project"; fi
+    while [ "$1" != "scripts.stack.admission" ]; do shift; done
+    group="$2"
+    if [ "$3 $4" != "--limits /opt/dagster/limits.yml" ]; then echo "unexpected admission command" >&2; exit 99; fi
+    shift 4
+    cd '@ROOT@' || exit 99
+    export PATH="$here:$PATH" OPERATOR_LOCAL_FOLDER="$here/local"
+    exec '@PYTHON@' -m scripts.stack.admission "$group" --limits compose/limits.yml --available-mib "$(cat "$here/available_mib")" "$@" ;;
+esac
 for word in "$@"; do
   case "$word" in
     inspect) verb=inspect ;;
@@ -93,7 +120,7 @@ def prepare(folder: Path) -> Path:
     bin_folder = folder / "bin"
     bin_folder.mkdir()
     stand_in = bin_folder / "docker"
-    stand_in.write_text(STAND_IN)
+    stand_in.write_text(STAND_IN.replace("@ROOT@", str(ROOT)).replace("@PYTHON@", str(ROOT / ".venv" / "bin" / "python")))
     stand_in.chmod(0o755)
     return stand_in
 
@@ -120,7 +147,8 @@ def run_tasks(task_file: str, values: dict[str, object], environment: dict[str, 
 
 @functools.cache
 def unset_prefix() -> tuple[str, ...]:
-    """The words that the role's Compose command starts with, as the group variables define them: ``env`` and one ``-u`` for each project image setting."""
+    """The words that the role's Compose command starts with, as the group variables define them: ``env`` and one ``-u`` for each project image setting and for
+    ``COMPOSE_PROFILES``."""
     found: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_environment_unset")
     return tuple(found)
 
@@ -178,6 +206,16 @@ class StartTest(unittest.TestCase):
         )
         self.assertIn("compose --project-name sample config --services", logged)
 
+    def test_a_start_whose_selection_is_empty_after_the_services_left_out_stops_before_compose_starts_anything(self) -> None:
+        # An up that names no service starts every service, the ones left out too, so an empty answer of config --services or one that names only services
+        # left out must stop the start.
+        for label, names in (("an empty answer", ""), ("only services left out", "trino\nreplay\n")):
+            with self.subTest(label=label):
+                logged, code, output = self.start_except(["trino", "replay"], names=names)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("compose_stack_start_except", output)
+                self.assertEqual([], [line for line in logged if " up " in f" {line} "])
+
     def test_nothing_is_left_out_when_the_list_is_empty_and_the_service_names_are_not_read(self) -> None:
         logged, code, output = self.start_except([])
         self.assertEqual(0, code, output)
@@ -209,6 +247,124 @@ class StartTest(unittest.TestCase):
             code, output = run_tasks("start.yml", values)
         self.assertEqual((0, 0), (first, code), output)
         self.assertRegex(output, CHANGED_NONE)
+
+
+class StreamAdmissionTest(unittest.TestCase):
+    """The orchestration start asks the real admission check whether the streaming job fits before Compose starts it, as every group start does."""
+
+    LISTS: dict[str, object] = {
+        "compose_stack_lake_services": load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_lake_services"),
+        "compose_stack_orchestration_services": ["dagster_code_location"],
+        "compose_stack_stream_services": ["spark_stream"],
+    }
+
+    kept_wait: str | None = None
+
+    def deploy(self, available_mib: int, *, stream: str = "down", lists: dict[str, object] | None = None) -> tuple[list[str], int, str]:
+        """The orchestration start with every other supporting service running. ``stream`` is ``down`` (no container), ``running`` or ``stale`` (running with
+        a mounted file that is newer than its container). ``lists`` replaces the lists of services to start; a list given as None is not defined."""
+        chosen = self.LISTS | (lists or {})
+        limits = load_limits()
+        running = sorted(name for name, entry in limits.services.items() if entry.group == "supporting" and (stream != "down" or name != "spark_stream"))
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            stand_in = prepare(folder)
+            (stand_in.parent / "running.txt").write_text("".join(f"{name}\n" for name in running))
+            (stand_in.parent / "available_mib").write_text(str(available_mib))
+            if stream == "stale":
+                mounted = folder / "client_config"
+                mounted.write_text("x")
+                config = {"services": {"spark_stream": {"configs": ["stream_config"]}}, "configs": {"stream_config": {"file": str(mounted)}}}
+                (stand_in.parent / "config.json").write_text(json.dumps(config))
+                (stand_in.parent / "ps.json").write_text(json.dumps({"Service": "spark_stream", "ID": "id_spark_stream"}) + "\n")
+                (stand_in.parent / "inspect.txt").write_text("id_spark_stream 2026-01-01T00:00:00Z\n")
+                (stand_in.parent / "started").write_text("")
+            values = variables(
+                folder, stand_in, compose_stack_nessie_namespace="surgical_risk", **{name: value for name, value in chosen.items() if value is not None}
+            )
+            code, output = run_tasks("start_orchestration.yml", values)
+            kept = stand_in.parent / "local" / "admission_wait.txt"
+            self.kept_wait = kept.read_text() if kept.exists() else None
+            return calls(stand_in), code, output
+
+    def assert_waits_for_memory(self, code: int, output: str) -> None:
+        """The deploy stops on the check's wait: the one row of a wait for memory (exit status 75) is what the check shows, and the group, the four figures and
+        the shortfall are shown nowhere (lead rule E3: a failure shows no configured group and no figure); the check keeps the code of the wait as its file.
+        The check's own reply is judged on its own: the status of the row, nothing on standard output and the row's line alone on standard error."""
+        self.assertNotEqual(0, code, output)
+        row = results.TABLE["admission_waits_memory"]
+        failed = failed_command(output)
+        # The status is the card's fixed 75 (a wait), written here and not read from the table, so a changed row fails the test.
+        self.assertEqual((75, "", row.advice), (failed["rc"], failed["stdout"], failed["stderr"]))
+        self.assertNotIn("MiB short", output)
+        self.assertNotIn("MiB needed in all", output)
+        self.assertNotIn("group supporting waits", output)
+        self.assertEqual("admission_waits_memory\n", self.kept_wait)
+
+    def needed_mib(self) -> int:
+        limits = load_limits()
+        return limits.host_reserve_mib + limits.services["spark_stream"].memory_limit_mib
+
+    def stream_starts(self, logged: list[str]) -> list[int]:
+        return [index for index, line in enumerate(logged) if " up " in f" {line} " and line.endswith(" spark_stream")]
+
+    def test_a_host_without_room_for_the_stream_stops_the_deploy_with_the_wait_row_before_compose_starts_it(self) -> None:
+        logged, code, output = self.deploy(self.needed_mib() - 1)
+        self.assert_waits_for_memory(code, output)
+        self.assertEqual([], self.stream_starts(logged))
+
+    def test_a_host_with_room_starts_the_stream_after_the_check_and_after_nessie_s_first_commit(self) -> None:
+        logged, code, output = self.deploy(self.needed_mib())
+        self.assertEqual(0, code, output)
+        first_commit = next(index for index, line in enumerate(logged) if "scripts.stack.nessie initialise" in line)
+        (check,) = [index for index, line in enumerate(logged) if "scripts.stack.admission" in line]
+        self.assertTrue(
+            logged[check].endswith(
+                "exec -T dagster_code_location python -m scripts.stack.admission supporting --limits /opt/dagster/limits.yml --starting spark_stream"
+            ),
+            logged[check],
+        )
+        (start,) = self.stream_starts(logged)
+        self.assertLess(first_commit, check)
+        self.assertLess(check, start)
+
+    def test_a_planned_recreation_of_a_running_stream_waits_when_it_does_not_fit_and_nothing_of_it_is_started(self) -> None:
+        logged, code, output = self.deploy(self.needed_mib() - 1, stream="stale")
+        self.assert_waits_for_memory(code, output)
+        self.assertNotIn("nothing to start", output)
+        self.assertEqual([], self.stream_starts(logged))
+        self.assertEqual([], [line for line in logged if "--force-recreate" in line])
+
+    def test_a_planned_recreation_that_fits_follows_the_check(self) -> None:
+        logged, code, output = self.deploy(self.needed_mib(), stream="stale")
+        self.assertEqual(0, code, output)
+        (check,) = [index for index, line in enumerate(logged) if "scripts.stack.admission" in line]
+        (recreation,) = [index for index, line in enumerate(logged) if "--force-recreate" in line]
+        self.assertTrue(logged[recreation].endswith("--no-deps spark_stream"), logged[recreation])
+        self.assertLess(check, recreation)
+
+    def test_the_lake_services_start_first_and_by_name_before_the_code_location(self) -> None:
+        logged, code, output = self.deploy(self.needed_mib())
+        self.assertEqual(0, code, output)
+        ups = [line for line in logged if " up " in f" {line} "]
+        self.assertEqual("compose --project-name sample up --detach --wait --wait-timeout 30 trino replay", ups[0])
+        self.assertTrue(ups[1].endswith(" dagster_code_location"), ups)
+
+    def test_a_list_of_services_that_is_empty_or_not_defined_stops_the_start_before_compose_starts_anything(self) -> None:
+        # Compose starts every service for an up that names none, so an empty list would start the streaming job before its admission check.
+        for name in self.LISTS:
+            empty: tuple[list[str] | None, ...] = ([], None)
+            for value in empty:
+                with self.subTest(name=name, value=value):
+                    logged, code, output = self.deploy(self.needed_mib(), lists={name: value})
+                    self.assertNotEqual(0, code, output)
+                    self.assertIn(name, output)
+                    self.assertEqual([], [line for line in logged if " up " in f" {line} "])
+
+    def test_a_running_stream_is_counted_too_because_compose_can_replace_it_when_its_definition_changed(self) -> None:
+        logged, code, output = self.deploy(self.needed_mib() - 1, stream="running")
+        self.assert_waits_for_memory(code, output)
+        self.assertEqual([], self.stream_starts(logged))
 
 
 class RecreateTest(unittest.TestCase):
@@ -332,13 +488,14 @@ class RecreateTest(unittest.TestCase):
 class CommandVariableTest(unittest.TestCase):
     GROUP_VARIABLES = ROOT / "ansible" / "group_vars" / "all.yml"
 
-    def test_the_compose_command_removes_exactly_the_project_image_settings_with_env_and_the_docker_command_is_its_own_variable(self) -> None:
+    def test_the_compose_command_removes_exactly_the_image_settings_and_the_profiles_with_env_and_the_docker_command_is_its_own_variable(self) -> None:
         from scripts.stack.groups import PROJECT_IMAGE_SETTINGS
 
+        removed = {*PROJECT_IMAGE_SETTINGS, "COMPOSE_PROFILES"}
         prefix = list(unset_prefix())
         self.assertEqual("env", prefix[0])
-        self.assertEqual(["-u"] * len(PROJECT_IMAGE_SETTINGS), prefix[1::2])
-        self.assertEqual(sorted(PROJECT_IMAGE_SETTINGS), sorted(prefix[2::2]))
+        self.assertEqual(["-u"] * len(removed), prefix[1::2])
+        self.assertEqual(sorted(removed), sorted(prefix[2::2]), "a COMPOSE_PROFILES in the environment would win over the profiles file")
         command: Any = load_variable(self.GROUP_VARIABLES, "compose_stack_docker")
         self.assertEqual([*prefix, "docker", "compose"], command[: len(prefix) + 2])
         self.assertEqual("docker", load_variable(self.GROUP_VARIABLES, "compose_stack_docker_command"))
@@ -429,7 +586,8 @@ class PullTest(unittest.TestCase):
     SHAPE = "login.[A-Za-z0-9]+"
     # The services that the stand-in's compose files name. AIStor is left out of the pull: its own step pulls it, and only when its licence is on the host.
     SERVICES = ("postgres", "aistor", "spark_bronze", "grafana")
-    PROFILES = "--profile batch_bronze --profile batch_silver --profile batch_gold --profile batch_maintenance"
+    # The listing and the pull turn every profile on with the one selection '*', which the stand-in logs unquoted.
+    PROFILES = "--profile *"
     LIST_CALL = f"compose --project-name sample {PROFILES} config --services"
     PULL_CALL = f"compose --project-name sample {PROFILES} pull --quiet grafana postgres spark_bronze"
 
@@ -1087,7 +1245,9 @@ class BuiltImagesTest(unittest.TestCase):
         sources = {image["name"]: image["sources"] for image in images}
         self.assertEqual(["tests/fixtures/vitaldb"], [source for source in sources["spark"] if source.split("/")[0] == "tests"])
         self.assertEqual(["spark", "scripts", "replay", "casefile", "features"], [source for source in sources["spark"] if source.split("/")[0] != "tests"])
-        self.assertEqual(["orchestration", "scripts", "compose", "spark", "tests/fixtures/vitaldb"], sources["dagster"])
+        self.assertEqual(
+            ["orchestration", "scripts", "compose", "spark", "tests/fixtures/vitaldb", "ansible/roles/secret_files/module_utils"], sources["dagster"]
+        )
         self.assertEqual(["replay", "casefile", "scripts", "features", "tests"], sources["replay"])
         self.assertTrue((ROOT / "tests" / "fixtures" / "vitaldb" / "release.json").is_file())
 
@@ -1095,7 +1255,13 @@ class BuiltImagesTest(unittest.TestCase):
         images: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_built_images")
         built = {image["name"]: image for image in images}
         self.assertEqual(
-            {"stack_scripts": "scripts", "stack_compose": "compose", "stack_spark": "spark", "stack_fixtures": "tests/fixtures/vitaldb"},
+            {
+                "stack_scripts": "scripts",
+                "stack_compose": "compose",
+                "stack_spark": "spark",
+                "stack_fixtures": "tests/fixtures/vitaldb",
+                "stack_shared_checks": "ansible/roles/secret_files/module_utils",
+            },
             built["dagster"]["build_contexts"],
         )
         self.assertIn("tests/fixtures/vitaldb", built["dagster"]["sources"])

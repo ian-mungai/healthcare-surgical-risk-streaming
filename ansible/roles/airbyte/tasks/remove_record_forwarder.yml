@@ -1,0 +1,39 @@
+# Reads airbyte_postgres_unit_directory. The release before this one forwarded Airbyte's pods to Nessie over the k3s bridge address (airbyte-nessie-route), and an interrupted
+# sync of its record load can run again when Airbyte restarts: without the forwarder it cannot reach Nessie. The host playbook runs this first, before it starts anything, and
+# the Airbyte role runs it again before the release restarts Airbyte. A unit that is there is stopped (the socket also disabled, so that it starts the service no more) before
+# its file is removed; a failure stops the deploy and keeps the file for the next run. A host that never had the route is left as it is.
+- name: Find the unit files of the earlier Nessie forwarder
+  ansible.builtin.stat:
+    path: "{{ airbyte_postgres_unit_directory }}/airbyte-nessie-route.{{ item }}"
+    get_checksum: false
+    get_mime: false
+  loop: [socket, service]
+  register: airbyte_record_old_units
+
+- name: Disable and stop the socket of the earlier Nessie forwarder
+  ansible.builtin.command:
+    argv: [systemctl, disable, --now, airbyte-nessie-route.socket]
+  when: airbyte_record_old_units.results[0].stat.exists
+  changed_when: true
+  timeout: 30
+
+- name: Stop the service of the earlier Nessie forwarder
+  ansible.builtin.command:
+    argv: [systemctl, stop, airbyte-nessie-route.service]
+  when: airbyte_record_old_units.results[1].stat.exists
+  changed_when: true
+  timeout: 30
+
+- name: Remove the unit files of the earlier Nessie forwarder
+  ansible.builtin.file:
+    path: "{{ airbyte_postgres_unit_directory }}/airbyte-nessie-route.{{ item }}"
+    state: absent
+  loop: [socket, service]
+  register: airbyte_record_old_unit_files
+
+- name: Make systemd forget the removed units
+  ansible.builtin.command:
+    argv: [systemctl, daemon-reload]
+  when: airbyte_record_old_unit_files is changed
+  changed_when: true
+  timeout: 30

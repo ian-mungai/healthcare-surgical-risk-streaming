@@ -1,0 +1,32 @@
+# Keeps the k3s pod network from the host's Tailscale address, where the gateway listens, and from every port of the k3s bridge address but PostgreSQL's, from
+# boot. Airbyte's network policy denies the Tailscale address too, but k3s adds a new pod's policy rules only after the pod can send. These tasks run before k3s:
+# their load holds the bridge rules only when an earlier deploy saved the bridge record, and bridge.yml, which the k3s role includes, loads and checks the whole
+# table with a new record and saves it only then. nftables is installed by the metadata guard, which runs first. The table is the project's own, so Tailscale's,
+# Docker's and k3s's tables stay as they are. The unit is never restarted: k3s requires it, so a restart of the unit would restart k3s too. The deploy runs the
+# loader itself, which replaces the whole table at once.
+- name: Write the pod guard's rule, loader and boot unit
+  ansible.builtin.include_tasks: rule.yml
+
+- name: Enable the pod guard at boot
+  ansible.builtin.systemd_service:
+    name: pod-guard.service
+    enabled: true
+    daemon_reload: "{{ pod_guard_unit is changed or pod_guard_dropin is changed }}"
+
+- name: Load the pod guard now
+  ansible.builtin.command:
+    argv: ["{{ pod_guard_loader }}", "{{ pod_guard_directory }}/rule", "{{ pod_guard_directory }}/bridge"]
+  changed_when: false
+  timeout: 60
+
+- name: List the loaded pod guard table
+  ansible.builtin.command:
+    argv: [nft, list, table, inet, pod_guard]
+  register: pod_guard_listing
+  changed_when: false
+  failed_when: false
+  no_log: true
+  timeout: 60
+
+- name: Check the pod guard is loaded
+  ansible.builtin.include_tasks: verify_loaded.yml

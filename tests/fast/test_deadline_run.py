@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.e2e import deadline, run_record
+from tests.fast import data_cache
 
 DENIED_LISTING = "#!/bin/sh\necho 'ps: operation not permitted' >&2\nexit 1\n"
 INTERRUPTING_LISTING = '#!/bin/sh\nkill -INT "$PPID"\nsleep 5\n'
@@ -44,7 +45,8 @@ class CleanupFailureTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="deadline_run_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name) / "root"
+        self.root = Path(scratch.name).resolve() / "root"
+        self.root.mkdir()
         self.denied = Path(scratch.name) / "denied"
         self.denied.mkdir()
         (self.denied / "ps").write_text(DENIED_LISTING)
@@ -58,6 +60,19 @@ class CleanupFailureTest(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_a_refused_placement_is_one_fixed_line_and_exit_one_before_any_write(self) -> None:
+        temporary = self.root.parent / "temporary"
+        temporary.mkdir()
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {data_cache.ENVIRONMENT_VARIABLE: str(temporary / "cache")}),
+            mock.patch.object(data_cache, "refused_roots", lambda: ()),
+            mock.patch.object(data_cache, "temporary_root", lambda: temporary),
+            mock.patch("sys.stderr", err),
+        ):
+            code = deadline.main([])
+        self.assertEqual((1, [data_cache.OVERLAP], [], []), (code, err.getvalue().splitlines(), sorted(self.root.iterdir()), sorted(temporary.iterdir())))
 
     def refuse_listing(self, listing: str = DENIED_LISTING) -> None:
         (self.denied / "ps").write_text(listing)
@@ -86,13 +101,15 @@ class CleanupFailureTest(unittest.TestCase):
         self.assertEqual("pass", record["outcome"])
         self.assertEqual("no process was left", record["cleanup"])
 
-    def test_a_leftover_process_that_the_cleanup_stopped_still_fails_the_run(self) -> None:
+    def test_a_leftover_process_is_not_signalled_and_is_recorded_as_not_stopped_and_fails_the_run(self) -> None:
+        """The cleanup signals nothing: a leftover that the launcher's own stop did not end is named, and the run fails."""
         with mock.patch.object(deadline, "marked_processes", return_value=[4242]), mock.patch.object(os, "kill") as kill:
             self.assertEqual(1, deadline.main())
-        kill.assert_called_once_with(4242, signal.SIGKILL)
+        kill.assert_not_called()
         record = self.record()
         self.assertEqual("fail", record["outcome"])
-        self.assertEqual("stopped 1 leftover processes", record["cleanup"])
+        self.assertEqual("1 leftover processes were not signalled and may still run: 4242", record["cleanup"])
+        self.assertFalse(str(record["cleanup"]).startswith("stopped"))
         self.assertEqual(1, len(self.failed_cleanup(record)))
 
     def test_a_refused_process_listing_still_saves_a_failed_record_with_the_cleanup_failure(self) -> None:
@@ -103,14 +120,6 @@ class CleanupFailureTest(unittest.TestCase):
         self.assertTrue(str(record["cleanup"]).startswith("cleanup failed: CalledProcessError"), record["cleanup"])
         self.assertEqual(1, len(self.failed_cleanup(record)))
         self.assertEqual("passed", next(item["observed"] for item in record["observations"] if item["case"] == "planted case"))  # type: ignore[attr-defined]
-
-    def test_a_leftover_process_that_cannot_be_stopped_still_saves_a_failed_record_with_the_cleanup_failure(self) -> None:
-        with mock.patch.object(deadline, "marked_processes", return_value=[4242]), mock.patch.object(os, "kill", side_effect=PermissionError("not permitted")):
-            self.assertEqual(1, deadline.main())
-        record = self.record()
-        self.assertEqual("fail", record["outcome"])
-        self.assertTrue(str(record["cleanup"]).startswith("cleanup failed: PermissionError"), record["cleanup"])
-        self.assertEqual(1, len(self.failed_cleanup(record)))
 
     def test_an_interrupt_and_a_refused_listing_save_a_blocked_record_and_the_interrupt_propagates(self) -> None:
         self.refuse_listing()

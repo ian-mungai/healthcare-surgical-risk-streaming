@@ -1,0 +1,30 @@
+# Reads pod_guard_full_listing (the result of listing the table), k3s_cluster_cidr, compose_stack_tailscale_address, airbyte_bridge_address, airbyte_database_port and airbyte_aistor_port and airbyte_publisher_proxy_port.
+# The whole listing is the two chains with their hooks and rules, in order, and nothing else: another rule or chain could let a pod through. nft may print the
+# interface's name in quotes.
+- name: Confirm the pod guard is loaded with both chains and nothing else
+  ansible.builtin.assert:
+    that:
+      - pod_guard_full_listing.rc == 0
+      - pod_guard_full_listing.stdout is regex((table_lines | join('\\s+')) ~ '\\s*', match_type='fullmatch')
+    quiet: true
+    fail_msg: >-
+      The pod guard is not loaded: the table inet pod_guard is not exactly the chain that drops all of the k3s pod network's traffic to the host's Tailscale address
+      and the chain that lets a pod only answer the host and open TCP connections to PostgreSQL's port, to the port of the route to AIStor and to the port of the publisher route on the k3s bridge address.
+  vars:
+    from_pods: 'iif != "?lo"? ip saddr {{ k3s_cluster_cidr | regex_escape }} ip daddr'
+    to_bridge: "{{ from_pods }} {{ airbyte_bridge_address | regex_escape }}"
+    table_lines:
+      - table inet pod_guard \{
+      - chain prerouting \{
+      - type filter hook prerouting priority raw; policy accept;
+      - "{{ from_pods }} {{ compose_stack_tailscale_address | regex_escape }} drop"
+      - \}
+      - chain bridge_address \{
+      - type filter hook prerouting priority mangle; policy accept;
+      - "{{ to_bridge }} ct direction reply accept"
+      - "{{ to_bridge }} tcp dport {{ airbyte_database_port | int }} accept"
+      - "{{ to_bridge }} tcp dport {{ airbyte_aistor_port | int }} accept"
+      - "{{ to_bridge }} tcp dport {{ airbyte_publisher_proxy_port | int }} accept"
+      - "{{ to_bridge }} drop"
+      - \}
+      - \}

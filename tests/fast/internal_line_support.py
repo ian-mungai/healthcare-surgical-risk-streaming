@@ -1,4 +1,5 @@
-"""The shape of the one diagnostic line that a sealed job writes to standard error on ``internal_error``, and the checks that tests share."""
+"""The checks that the tests of the sealed jobs share for an ``internal_error``: standard error is the job's one row of the result table, and errors raised in
+a frame of a tracked project file stand in for an error of a job."""
 
 from __future__ import annotations
 
@@ -10,14 +11,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from spark import internal_diagnostic
-from spark.internal_diagnostic import is_diagnostic
-from spark.internal_inventory import INVENTORY
-
-ROOT = Path(internal_diagnostic.__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 TRACKED = "spark/result_file.py"  # a tracked file of the project, standing in for a module of a job
 OWN_FILE = str(ROOT / TRACKED)
-ENTRY = sorted(INVENTORY[TRACKED])[0]  # a name that the inventory holds for that file
+ENTRY = "ending"  # a function of that file
 LINE_MARKER = "7316254"  # a number that a message can carry (PySpark 4 sets the line of a rebuilt frame from one); no line, file or standard error holds it
 ENTRY_FRAME = f"{TRACKED}:{ENTRY}"  # the frame of ``def ENTRY(): raise KeyError``: the path and the function, no line number
 
@@ -30,7 +27,7 @@ def stand_in(case: unittest.TestCase, filename: str, scope: dict[str, Any]) -> N
     if not path.is_relative_to(ROOT):
         return
     relative = path.relative_to(ROOT).as_posix()
-    if relative not in INVENTORY:
+    if not (ROOT / relative).is_file():
         return
     name = relative.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
     module = sys.modules.get(name)
@@ -45,25 +42,11 @@ def stand_in(case: unittest.TestCase, filename: str, scope: dict[str, Any]) -> N
     case.addCleanup(patcher.stop)
 
 
-def split_lines(err: str, job: str) -> tuple[list[str], list[str]]:
-    """The lines of standard error that are not the diagnostic line, and the bodies of the diagnostic lines (without the job prefix)."""
-    prefix = f"{job}: internal_error class="
-    rest = [line for line in err.splitlines() if not line.startswith(prefix)]
-    found = [line[len(job) + 2 :] for line in err.splitlines() if line.startswith(prefix)]
-    return rest, found
-
-
-def assert_internal(case: unittest.TestCase, err: str, job: str, code_line: str | None, classes: tuple[str, ...], marker: str) -> list[str]:
-    """Standard error is the code line (when given) and exactly one diagnostic line of the one shape of the producer (``is_diagnostic``) that names ``classes``
-    first, with no ``marker``. Gives the frames."""
-    rest, found = split_lines(err, job)
-    case.assertEqual([] if code_line is None else [code_line], rest)
-    case.assertEqual(1, len(found), err)
-    case.assertTrue(is_diagnostic(found[0]), found[0])
-    head, _, tail = found[0].partition(" frames=")
-    case.assertEqual(list(classes), head.partition("class=")[2].split(" <- ")[: len(classes)])
+def assert_row_only(case: unittest.TestCase, err: str, code_line: str, marker: str) -> None:
+    """Standard error is the job's one row of the result table and nothing else: the output boundary drops every other line of a failed job, the
+    diagnostic line of its error included (owner, Dec 5 2026: "Error messages use one closed result table"), so no text of the error is shown."""
+    case.assertEqual(f"{code_line}\n", err)
     case.assertNotIn(marker, err)
-    return [frame for frame in tail.split(" | ") if frame]
 
 
 class RaisingLoader:

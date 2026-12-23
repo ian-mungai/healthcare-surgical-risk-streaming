@@ -26,24 +26,41 @@ import json
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from replay.events.event_list import EVENT_LIST_REFUSAL_CODE, EVENT_LIST_VERSION
 from replay.events.formats import INPUT_TOPIC, is_input_topic
 from replay.events.recording import CaseRecording
 from replay.events.schedule import FrozenSchedule, ScheduledOccurrence, admitted_occurrences
 from replay.events.stream import CaseEvent, OutgoingEvent, occurrence_events, outgoing
+from scripts.ingestion.closed import strict_json
+from scripts.ingestion.notice import FixedTextError, Refusal, RefusalCoded
 
 STATE_FORMAT = "replay_state_2"
 OLD_STATE_FORMATS = ("replay_state_1",)
+NOT_A_STATE = "the saved state file is not a state of this format"
+# The fields of the state file, as ``RunState.to_json`` writes them.
+STATE_FIELDS = ("format", "schedule_sha256", "positions", "anchor_wall_us", "first_send", "admissions", "finished", "event_list", "input_topic")
 DEFAULT_CHECKPOINT_EVENTS = 100
 DEFAULT_IDLE_CHECKPOINT_US = 5_000_000
 MIN_SPEED = 0.01
 MAX_SPEED = 1000.0
 
 
-class ReplayError(RuntimeError):
-    """The loop cannot run: a setting that cannot hold, or a saved state that belongs to another schedule."""
+class ReplayError(RefusalCoded, RuntimeError):
+    """The loop cannot run: a setting that cannot hold, or a saved state that belongs to another schedule. Its text can hold a value of the saved state or
+    of the run, so a command shows only its type name and its closed code."""
+
+
+class FixedReplayError(ReplayError, FixedTextError):
+    """A refusal of the loop whose whole text is fixed advice: constants alone. A command shows it."""
+
+
+def saved_instant(value: object) -> int:
+    """A wall time of a saved state, which is a whole number, or the state is refused."""
+    if type(value) is not int:
+        raise FixedReplayError(NOT_A_STATE)
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,9 +75,9 @@ class RunSettings:
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.speed) or not MIN_SPEED <= self.speed <= MAX_SPEED:
-            raise ReplayError(f"the speed must be a finite number from {MIN_SPEED:g} to {MAX_SPEED:,.0f}")
+            raise FixedReplayError(f"the speed must be a finite number from {MIN_SPEED:g} to {MAX_SPEED:,.0f}")
         if self.checkpoint_every < 1 or self.idle_checkpoint_us < 0:
-            raise ReplayError("the checkpoint interval is at least one event and the idle checkpoint is not negative")
+            raise FixedReplayError("the checkpoint interval is at least one event and the idle checkpoint is not negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,37 +120,53 @@ class RunState:
     @classmethod
     def from_json(cls, text: str) -> RunState:
         try:
-            document = json.loads(text)
+            document = strict_json(text)
+        except ValueError:
+            raise FixedReplayError(NOT_A_STATE) from None
+        return cls.from_document(document)
+
+    @classmethod
+    def from_document(cls, document: Any) -> RunState:
+        """The state of the parsed object of a state file."""
+        try:
             if document["format"] in OLD_STATE_FORMATS:
-                raise ReplayError(
+                raise FixedReplayError(
                     f"{EVENT_LIST_REFUSAL_CODE}: the saved state was written before the start marker joined the events of a case, so its position "
                     "counts another list of events and is not resumed: start the run again under a new run ID"
                 )
             if document["format"] != STATE_FORMAT:
-                raise ReplayError("the saved state is not of this format")
+                raise FixedReplayError("the saved state is not of this format")
             if document["event_list"] != EVENT_LIST_VERSION:
                 raise ReplayError(
                     f"{EVENT_LIST_REFUSAL_CODE}: the saved state counts the event list {document['event_list']} and this replay sends "
                     f"{EVENT_LIST_VERSION}: it is not resumed, start the run again under a new run ID"
-                )
-            first = document["first_send"]
+                ).coded(Refusal.REPLAY_EVENT_LIST_REFUSED)
+            sent, positions = document["first_send"], document["positions"]
+            if sent is not None and [type(item) for item in sent] != [str, int]:
+                raise FixedReplayError(NOT_A_STATE)
+            if any(str(int(room)) != room or [type(item) for item in value] != [int, int] for room, value in positions.items()):
+                raise FixedReplayError(NOT_A_STATE)
+            anchor, finished = document["anchor_wall_us"], document["finished"]
+            if type(finished) is not bool:
+                raise FixedReplayError(NOT_A_STATE)
+            first = None if sent is None else FirstSend(*sent)
             topic = document.get("input_topic", INPUT_TOPIC)
             if not is_input_topic(topic):
-                raise ReplayError("the saved state names an input topic that no run may use")
+                raise FixedReplayError("the saved state names an input topic that no run may use")
             return cls(
                 document["schedule_sha256"],
-                {int(room): RoomPosition(*value) for room, value in document["positions"].items()},
-                document["anchor_wall_us"],
-                None if first is None else FirstSend(*first),
-                {key: int(value) for key, value in document["admissions"].items()},
-                bool(document["finished"]),
+                {int(room): RoomPosition(*value) for room, value in positions.items()},
+                None if anchor is None else saved_instant(anchor),
+                first,
+                {key: saved_instant(value) for key, value in document["admissions"].items()},
+                finished,
                 document["event_list"],
                 topic,
             )
-        except (ValueError, KeyError, TypeError) as error:
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
             if isinstance(error, ReplayError):
                 raise
-            raise ReplayError("the saved state file is not a state of this format") from None
+            raise FixedReplayError(NOT_A_STATE) from None
 
 
 class Sink(Protocol):
@@ -212,12 +245,12 @@ class Replayer:
         """Play every admitted occurrence from the saved position to the end, and return what was sent in this call."""
         saved = self.store.load()
         if saved is not None and saved.schedule_sha256 != self.frozen.sha256:
-            raise ReplayError("the saved state belongs to another schedule than the frozen one; it is not resumed")
+            raise FixedReplayError("the saved state belongs to another schedule than the frozen one; it is not resumed")
         if saved is not None and saved.input_topic != self.settings.input_topic:
             raise ReplayError(
                 f"the saved state counts the messages of the input topic {saved.input_topic} and this run's input topic is {self.settings.input_topic}: "
                 "it is not resumed, start the run again under a new run ID"
-            )
+            ).coded(Refusal.REPLAY_STATE_OTHER_TOPIC)
         if saved is not None and saved.finished:
             return RunResult(0, True)
         state = saved or RunState(self.frozen.sha256, {room: RoomPosition(0, 0) for room in self.rooms})

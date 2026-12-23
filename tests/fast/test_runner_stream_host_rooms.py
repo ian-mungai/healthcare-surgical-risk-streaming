@@ -33,6 +33,8 @@ from unittest import mock
 
 from scripts.process import CompletedProcess
 from tests.e2e.run_record import ROOT
+from tests.fast import run_registry
+from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.runner_import import import_runner
 
 BOUNDS = ROOT / "tests" / "e2e" / "stream_stack" / "read_bounds.py"
@@ -215,24 +217,31 @@ class Sampling(RoomsCase):
             self.calls.append(tuple(args))
             return done(0, text)
 
-        sampler = self.host.Sampler(lambda: {}, lambda: {}, {"kafka": "aaaaaaaaaaaa" + "0" * 52, "stream": "bbbbbbbbbbbb" + "1" * 52})
+        sampler = self.host.Sampler(lambda: {}, lambda: {}, {"kafka": "aaaaaaaaaaaa" + "0" * 52, "stream": "bbbbbbbbbbbb" + "1" * 52}, self.host_docker())
         with mock.patch.object(self.host, "run_command", runner):
             usage = sampler.usage()
         self.assertEqual({"kafka": (10.0, 512.0), "stream": (150.0, 2048.0)}, usage)
         command = self.calls[0]
-        self.assertEqual(("-n", "docker", "stats", "--no-stream", "--format", "{{json .}}"), command[:6])
-        self.assertEqual({"aaaaaaaaaaaa" + "0" * 52, "bbbbbbbbbbbb" + "1" * 52}, set(command[6:]))
+        self.assertEqual(("-n", "docker", "--host", run_registry.CONTEXT.endpoint(), "stats", "--no-stream", "--format", "{{json .}}"), command[:8])
+        self.assertEqual({"aaaaaaaaaaaa" + "0" * 52, "bbbbbbbbbbbb" + "1" * 52}, set(command[8:]))
 
     def test_a_container_that_is_not_in_the_map_is_not_counted_even_when_its_name_looks_like_one(self) -> None:
         text = self.stats([{"ID": "dddddddddddd", "Name": "p8-host-ffffffff-stream-1", "CPUPerc": "50.00%", "MemUsage": "1GiB / 4GiB"}])
-        sampler = self.host.Sampler(lambda: {}, lambda: {}, {"stream": "bbbbbbbbbbbb" + "1" * 52})
+        sampler = self.host.Sampler(lambda: {}, lambda: {}, {"stream": "bbbbbbbbbbbb" + "1" * 52}, self.host_docker())
         with mock.patch.object(self.host, "run_command", lambda program, args, **options: done(0, text)):
             self.assertEqual({}, sampler.usage())
 
     def test_a_stats_command_that_fails_is_a_failed_reading(self) -> None:
-        sampler = self.host.Sampler(lambda: {}, lambda: {}, {"stream": "bbbbbbbbbbbb" + "1" * 52})
+        sampler = self.host.Sampler(lambda: {}, lambda: {}, {"stream": "bbbbbbbbbbbb" + "1" * 52}, self.host_docker())
         with mock.patch.object(self.host, "run_command", lambda program, args, **options: done(1)), self.assertRaises(RuntimeError):
             sampler.usage()
+
+    def host_docker(self) -> Any:
+        """The host stack's own Docker command (``HostStack.docker``, through the run's Docker step gate under ``sudo``) over a run record of its own: the
+        sampler reads by it (round 7, rule G1)."""
+        stack = object.__new__(self.host.HostStack)
+        stack.registry = gate_record()
+        return stack.docker
 
     def sampled(self, checkpoint: CompletedProcess[str]) -> Any:
         """One round of the ten-room sampler over the real stack reads: ten broker end offsets and the given answer of the checkpoint command."""

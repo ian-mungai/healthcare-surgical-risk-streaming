@@ -34,8 +34,10 @@ from unittest import mock
 
 from scripts.process import CompletedProcess
 from scripts.stack.yaml_text import load_yaml
-from tests.e2e.run_record import Record
+from tests.fast import docker_gate
+from tests.fast.docker_host_stand_in import without_daemon
 from tests.fast.runner_import import import_runner
+from tests.fast.stream_host_support import host_stack
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNERS = (ROOT / "tests" / "e2e" / "stream_host.py", ROOT / "tests" / "e2e" / "stream_features.py", ROOT / "tests" / "e2e" / "stack_replay.py")
@@ -60,12 +62,12 @@ class ReplayCase(unittest.TestCase):
         self.calls: list[tuple[str, tuple[str, ...]]] = []
 
     def stack(self, answers: dict[str, CompletedProcess[str]] | None = None) -> Any:
-        record = Record(feature="stand-in", slug="stand_in", rerun="none")
-        work = self.scratch / "work"
-        (work / "run").mkdir(parents=True, exist_ok=True)
-
         def runner(program: str, args: list[str], **options: Any) -> CompletedProcess[str]:
+            args = without_daemon(args) if program == "sudo" else args
             self.calls.append((program, tuple(args)))
+            # The claim before a create reads the exact name by the shared rule (``run_registry.name_free``): Docker's missing-name answer.
+            if args[2:4] == ["container", "inspect"]:
+                return CompletedProcess(["docker"], 1, "", "Error: No such container: synthetic\n")
             for word, answer in (answers or {}).items():
                 if word in args or word in " ".join(args):
                     return answer
@@ -74,7 +76,7 @@ class ReplayCase(unittest.TestCase):
         patched = mock.patch.object(self.host, "run_command", runner)
         patched.start()
         self.addCleanup(patched.stop)
-        return self.host.HostStack(record, [], "replay:test", "spark:test", work / "landed", work / "run", work)
+        return host_stack(self, self.host, self.scratch / "work")
 
 
 class ReadAccess(ReplayCase):
@@ -82,7 +84,8 @@ class ReadAccess(ReplayCase):
         stack = self.stack({"cat": done(0, '{"a": 1}')})
         text = stack.read_run_file("control_manifest.json")
         self.assertEqual('{"a": 1}', text)
-        self.assertEqual(("sudo", ("-n", "cat", str(stack.run_dir / "control_manifest.json"))), self.calls[-1])
+        # The gate's host read (round 7) names the reader by its own path.
+        self.assertEqual(("sudo", ("-n", docker_gate.HOST_READERS["cat"], str(stack.run_dir / "control_manifest.json"))), self.calls[-1])
 
     def test_a_name_that_is_not_a_json_file_of_the_run_folder_is_refused_before_anything_is_sent(self) -> None:
         stack = self.stack()
@@ -91,10 +94,11 @@ class ReadAccess(ReplayCase):
                 stack.read_run_file(name)
         self.assertEqual([], self.calls)
 
-    def test_a_read_that_fails_blocks_the_run_with_the_name_of_the_file(self) -> None:
+    def test_a_read_that_fails_blocks_the_run_with_its_exit_code(self) -> None:
         stack = self.stack({"cat": done(1, "", "denied")})
-        with self.assertRaisesRegex(self.replay.Blocked, "control_manifest.json"):
+        with self.assertRaisesRegex(self.replay.Blocked, "run folder cannot be read") as raised:
             stack.read_run_file("control_manifest.json")
+        self.assertEqual(1, raised.exception.exit_code)
 
     def test_no_step_reads_a_file_of_the_replay_straight_from_the_run_folder(self) -> None:
         sources = [
@@ -372,18 +376,18 @@ class PlantTopic(unittest.TestCase):
 @unittest.skipUnless(all(path.is_file() for path in RUNNERS), "the temporary runners are not in this checkout")
 class PlantGuard(ReplayCase):
     def plant(self, topic: str) -> tuple[str, ...]:
-        return ("run", "--rm", "-T", "--no-deps", "--entrypoint", "python", "replay", "/probe/plant_late.py", "kafka:9092", "http://r", "run_a", topic, "run_b")
+        return ("--rm", "-T", "--no-deps", "--entrypoint", "python", "replay", "/probe/plant_late.py", "kafka:9092", "http://r", "run_a", topic, "run_b")
 
     def test_the_host_sends_the_probe_only_with_a_topic_of_its_own_run(self) -> None:
         stack = self.stack()
         for topic in ("replay_events", "feature_ready", "replay_events_p8h_ffffffff_late", f"feature_ready_p8h_{stack.token}_late"):
             with self.subTest(topic=topic), self.assertRaises(self.host.PlatformRefusal):
-                stack.compose(*self.plant(topic))
-        stack.compose(*self.plant(f"replay_events_p8h_{stack.token}_late"))
+                stack.one_off(*self.plant(topic))
+        stack.one_off(*self.plant(f"replay_events_p8h_{stack.token}_late"))
 
     def test_another_probe_is_not_held_to_the_rule(self) -> None:
         stack = self.stack()
-        stack.compose("run", "--rm", "-T", "--no-deps", "--entrypoint", "python", "replay", "/probe/read_ready.py", "kafka:9092", "http://r", "t")
+        stack.one_off("--rm", "-T", "--no-deps", "--entrypoint", "python", "replay", "/probe/read_ready.py", "kafka:9092", "http://r", "t")
 
 
 @unittest.skipUnless(all(path.is_file() for path in RUNNERS), "the temporary runners are not in this checkout")
@@ -410,7 +414,9 @@ class ResentIds(ReplayCase):
     def test_a_missing_or_unexpected_id_is_named(self) -> None:
         found = self.host.resent_problems(set(), {"a": ["x"], "z": ["q"]}, {"a", "b"})
         self.assertTrue(any("missing" in item and "b" in item for item in found))
-        self.assertTrue(any("unexpected" in item and "z" in item for item in found))
+        # An ID that the manifest does not call for is the replay's own text: it is counted and not named.
+        self.assertTrue(any("1 IDs are unexpected" in item for item in found))
+        self.assertFalse(any("z" in item for item in found))
 
     def test_a_fault_that_sent_nothing_proves_nothing(self) -> None:
         self.assertTrue(self.host.resent_problems(set(), {"a": ["x"]}, {"a"}))
@@ -426,7 +432,7 @@ class ResentIds(ReplayCase):
         self.assertEqual(1, len(observes))
 
     def test_the_main_run_uses_the_host_restart_case(self) -> None:
-        source = inspect.getsource(self.host.run_batch)
+        source = inspect.getsource(self.host.play)
         self.assertIn("replay_resent_host(stack", source)
         self.assertNotRegex(source, r"\breplay_resent\(")
 

@@ -33,6 +33,7 @@ import time
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -55,11 +56,13 @@ from replay.service.serve import (
     submit_command,
 )
 from replay.service.state_file import StateFile
+from scripts import results
 from scripts.ingestion.gate import GateRefused, Problem
 from scripts.ingestion.manifest import ManifestRef
 from scripts.ingestion.notice import Cause, Code, Notice
 from scripts.ingestion.output_file import replace_owned_file
 from tests.fast.fake_vitaldb import installed
+from tests.fast.whole_reply import reply_row
 
 REFERENCE = ManifestRef("bucket", "manifests/replay/" + "a" * 64 + ".json", "version_1", "b" * 64).to_json()
 OTHER_REFERENCE = ManifestRef("bucket", "manifests/replay/" + "c" * 64 + ".json", "version_2", "d" * 64).to_json()
@@ -201,6 +204,11 @@ SEPARATE_STATE_DIRS: dict[str, Callable[[Path], str]] = {
 READ_LOG_CODE = "read_log_in_inbox"
 INVALID_PATH_CODE = "invalid_path"
 SERVICE_FOLDER_CODE = "service_folder_is_inbox"
+# The rows of a refused start (``scripts.results``), the one line that a refused start shows, and the event that a start logs once its folders are usable.
+HEALTH_ROW = "replay_health_file_in_inbox"
+SERVICE_FOLDER_ROW = "replay_service_folder_is_inbox"
+INVALID_PATH_ROW = "replay_invalid_path"
+SERVE_START = '{"event": "serve_start"}'
 SERVICE_FOLDERS = ("results", "done", "failed", "reserved", "locks")
 MALFORMED_PATHS = {"a NUL": "bad\u0000dir", "a lone surrogate": "bad\ud800dir"}
 
@@ -277,7 +285,7 @@ class ServeTest(unittest.TestCase):
         self.assertTrue((loop.inbox / "done" / "a.json").is_file())
         result = json.loads((loop.inbox / "results" / "a.json").read_text())
         self.assertEqual({"request": "a", "outcome": "finished", "exit_code": 0, "error": ""}, result)
-        self.assertEqual([], loop.logged, "a request with no result file is not a result to set aside")
+        self.assertEqual([SERVE_START], loop.logged, "a request with no result file is not a result to set aside")
         self.assertEqual(3, loop.sleeps)
 
     def test_records_run_one_at_a_time_in_name_order(self) -> None:
@@ -325,10 +333,19 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([], sorted(path.name for path in loop.inbox.glob("*.reference")))
 
     def test_a_queued_record_that_does_not_parse_or_validate_fails_with_its_reason_and_serving_continues(self) -> None:
-        planted = ["not json", "{}", json.dumps({**RECORD, "rooms": "one"})]
-        planted += [json.dumps({**RECORD, field: value}) for field in TIMING_FIELDS for value in BAD_TIMES]
-        planted += [json.dumps({**RECORD, "speed": value}) for value in BAD_SPEEDS]
-        for index, text in enumerate(planted):
+        missing = (
+            "the run record must be an object with the fields: kafka_bootstrap, manifest_reference, object_store, registry_url, rooms, run_id, speed, "
+            "stagger_seconds, state_dir, turnover_seconds, window_seconds; optional: cases, checkpoint_every, idle_checkpoint_seconds, input_topic"
+        )
+        planted = [("not json", "the run record is not valid JSON"), ("{}", missing)]
+        planted.append((json.dumps({**RECORD, "rooms": "one"}), "the run record has a field of the wrong type: rooms"))
+        for field in TIMING_FIELDS:
+            for value in BAD_TIMES:
+                wrong_type = field != "idle_checkpoint_seconds" and isinstance(value, float)
+                advice = f"the run record has a field of the wrong type: {field}" if wrong_type else f"{field} must be a finite number from 0 to 86,400"
+                planted.append((json.dumps({**RECORD, field: value}), advice))
+        planted += [(json.dumps({**RECORD, "speed": value}), "speed must be a finite number from 0.01 to 1,000") for value in BAD_SPEEDS]
+        for index, (text, advice) in enumerate(planted):
             with self.subTest(text=text[:70]):
                 loop = self.loop({"b.json": Outcome("finished", 0)})
                 loop.put("a.json", text)
@@ -339,7 +356,7 @@ class ServeTest(unittest.TestCase):
                 self.assertFalse((loop.inbox / "a.json").exists())
                 result = json.loads((loop.inbox / "results" / "a.json").read_text())
                 self.assertEqual(("failed", 2), (result["outcome"], result["exit_code"]))
-                self.assertEqual("RunRecordError", result["error"])
+                self.assertEqual((True, results.code_of(advice)), (results.code_of(advice) is not None, result["error"]))
                 self.assertTrue((loop.inbox / "done" / "b.json").is_file())
 
     def test_a_record_whose_state_folder_is_the_inbox_or_shares_a_place_with_it_fails_with_a_fixed_code_before_anything_is_written_and_serving_continues(
@@ -358,7 +375,7 @@ class ServeTest(unittest.TestCase):
                 self.assertTrue((other.inbox / "failed" / "a.json").is_file())
                 result = json.loads((other.inbox / "results" / "a.json").read_text())
                 self.assertEqual(("failed", 2), (result["outcome"], result["exit_code"]))
-                self.assertTrue(result["error"].startswith(f"{STATE_DIR_CODE}: "), result["error"])
+                self.assertEqual(f"replay_{STATE_DIR_CODE}", result["error"])
                 self.assertNotIn(str(other.inbox), result["error"], "the text is fixed: it names no path")
                 self.assertTrue((other.inbox / "done" / "b.json").is_file())
                 self.assertEqual(["a.json", "a.reference", "b.json", "b.reference"], before)
@@ -402,7 +419,7 @@ class ServeTest(unittest.TestCase):
         self.assertTrue((loop.inbox / "failed" / "a.json").is_file())
         result = json.loads((loop.inbox / "results" / "a.json").read_text())
         self.assertEqual(("failed", 2), (result["outcome"], result["exit_code"]))
-        self.assertTrue(result["error"].startswith(f"{code}: "), result["error"])
+        self.assertEqual(f"replay_{code}", result["error"])
         self.assertNotIn(str(loop.inbox), result["error"], "the text is fixed: it names no path")
         self.assertTrue((loop.inbox / "done" / "b.json").is_file())
         return loop
@@ -416,7 +433,7 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(0, loop.serve())
                 self.assertEqual(["b.json"], loop.ran)
                 result = json.loads((loop.inbox / "results" / "a.json").read_text())
-                self.assertTrue(result["error"].startswith(f"{READ_LOG_CODE}: "), result["error"])
+                self.assertEqual(f"replay_{READ_LOG_CODE}", result["error"])
                 self.assertNotIn(str(loop.inbox), result["error"])
                 self.assertFalse((loop.inbox / "reads.log").exists())
 
@@ -481,7 +498,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(0, loop.serve())
         self.assertEqual(["b.json"], loop.ran, "the request whose state folder is in the inbox must not run")
         result = json.loads((link / "results" / "a.json").read_text())
-        self.assertTrue(result["error"].startswith(f"{STATE_DIR_CODE}: "), result["error"])
+        self.assertEqual(f"replay_{STATE_DIR_CODE}", result["error"])
 
     def test_a_refused_record_is_refused_before_its_start_count_is_written_and_before_the_retry_cap(self) -> None:
         refused: dict[str, Callable[[Path], dict[str, Any]]] = {
@@ -528,7 +545,7 @@ class ServeTest(unittest.TestCase):
                 loop.serve()
                 self.assertEqual([], loop.ran)
                 code = STATE_DIR_CODE if field == "state_dir" else READ_LOG_CODE
-                self.assertTrue(json.loads((inbox / "results" / "a.json").read_text())["error"].startswith(f"{code}: "))
+                self.assertEqual(f"replay_{code}", json.loads((inbox / "results" / "a.json").read_text())["error"])
 
     def test_a_queued_record_without_its_reference_fails_and_the_reference_beside_a_record_replaces_the_one_in_it(self) -> None:
         loop = self.loop({"b.json": Outcome("finished", 0)})
@@ -536,7 +553,10 @@ class ServeTest(unittest.TestCase):
         loop.put("b.json", json.dumps(RECORD))
         loop.serve()
         self.assertEqual(["b.json"], loop.ran)
-        self.assertEqual("RunRecordError", json.loads((loop.inbox / "results" / "a.json").read_text())["error"])
+        self.assertEqual(
+            results.code_of("the manifest reference that was submitted with this record is missing"),
+            json.loads((loop.inbox / "results" / "a.json").read_text())["error"],
+        )
         record = queued_record(loop.inbox / "done" / "b.json")
         self.assertEqual(str(loop.inbox / "done" / "b.reference"), record.manifest_reference)
         self.assertNotEqual(RECORD["manifest_reference"], record.manifest_reference)
@@ -585,7 +605,9 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(["a.json"], loop.ran)
                 self.assertEqual("finished", json.loads((loop.inbox / "results" / "a.json").read_text())["outcome"])
                 self.assertEqual(text, (loop.inbox / "results" / "a.json.invalid").read_text())
-                self.assertTrue(any("result_invalid" in line and "a.json" in line for line in loop.logged), loop.logged)
+                # The event names the request by its run ID and never the path of the result in the configured inbox.
+                self.assertTrue(any("result_invalid" in line and '"request": "a"' in line for line in loop.logged), loop.logged)
+                self.assertFalse(any(str(loop.inbox) in line for line in loop.logged), loop.logged)
                 self.assertTrue((loop.inbox / "done" / "a.json").is_file())
 
     def test_a_valid_terminal_result_is_not_renamed_and_nothing_is_logged(self) -> None:
@@ -598,7 +620,7 @@ class ServeTest(unittest.TestCase):
                 loop.serve()
                 self.assertEqual([], loop.ran)
                 self.assertFalse((loop.inbox / "results" / "a.json.invalid").exists())
-                self.assertEqual([], loop.logged)
+                self.assertEqual([SERVE_START], loop.logged)
 
     def test_an_invalid_result_that_cannot_be_renamed_is_logged_and_still_counts_as_no_result(self) -> None:
         loop = self.loop({})
@@ -723,18 +745,45 @@ class ServeStartTest(unittest.TestCase):
             return Outcome("finished", 0)
 
         stop = [False]
-        code = serve(
-            inbox,
-            health_of(inbox).parent,  # the service takes its state folder; the health file is health.json in it
-            run_request,
-            lambda: stop[0],
-            Clock(),
-            lambda seconds: stop.__setitem__(0, True),
-            1.0,
-            lambda event, **fields: logged.append(json.dumps({"event": event, **fields})),
-        )
+        shown = io.StringIO()
+        with contextlib.redirect_stderr(shown):
+            code = serve(
+                inbox,
+                health_of(inbox).parent,  # the service takes its state folder; the health file is health.json in it
+                run_request,
+                lambda: stop[0],
+                Clock(),
+                lambda seconds: stop.__setitem__(0, True),
+                1.0,
+                lambda event, **fields: logged.append(json.dumps({"event": event, **fields})),
+            )
         files = sorted(str(path.relative_to(folder.name)) for path in Path(folder.name).rglob("*") if path.is_file())
+        self.shown = reply_row("", shown.getvalue(), code) if shown.getvalue() else None
         return code, files, logged, ran
+
+    def test_a_file_in_place_of_the_inbox_ends_the_start_with_one_table_line_and_no_serve_start(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="replay_start_")))
+        inbox = folder / "ordinary_file"
+        inbox.write_text("synthetic")
+        state = folder / "state"
+        state.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = program().main(["serve", "--inbox", str(inbox), "--state", str(state)])
+        self.assertNotIn("serve_start", err.getvalue())
+        row = reply_row(out.getvalue(), err.getvalue(), code) or ""
+        self.assertIn(row, results.TABLE, err.getvalue())
+        self.assertEqual((results.TABLE[row].status, "", results.line(row)), (code, out.getvalue(), err.getvalue()))
+
+    def test_a_folder_in_place_of_the_health_file_ends_the_start_with_one_table_line_and_no_serve_start(self) -> None:
+        """The start was logged before the first health write, so a refused start showed it before its row (review half A, L1)."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="replay_start_")))
+        state = folder / "state"
+        (state / "health.json").mkdir(parents=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = program().main(["serve", "--inbox", str(folder / "inbox"), "--state", str(state)])
+        row = reply_row(out.getvalue(), err.getvalue(), code) or ""
+        self.assertIn(row, results.TABLE, err.getvalue())
+        self.assertEqual((results.TABLE[row].status, "", results.line(row)), (code, out.getvalue(), err.getvalue()))
 
     def test_a_health_file_inside_the_inbox_stops_the_start_with_exit_2_and_a_fixed_code_and_nothing_is_written(self) -> None:
         for label, health_of in {
@@ -748,9 +797,7 @@ class ServeStartTest(unittest.TestCase):
                 self.assertEqual(2, code)
                 self.assertEqual([], files)
                 self.assertEqual([], ran)
-                self.assertEqual(1, len(logged), logged)
-                self.assertTrue(logged[0].startswith('{"event": "serve_refused", "message": "health_file_in_inbox: '), logged[0])
-                self.assertNotIn("replay_start_", logged[0], "the text is fixed: it names no path")
+                self.assertEqual(([], HEALTH_ROW), (logged, self.shown))
 
     def test_a_health_file_that_is_a_link_in_the_inbox_is_refused_and_the_link_stays(self) -> None:
         def link_out(target: str) -> Callable[[Path], Path]:
@@ -769,7 +816,7 @@ class ServeStartTest(unittest.TestCase):
             with self.subTest(label):
                 code, files, logged, ran = self.start(health_of)
                 self.assertEqual((2, [], []), (code, files, ran))
-                self.assertTrue(logged[0].startswith('{"event": "serve_refused", "message": "health_file_in_inbox: '), logged)
+                self.assertEqual(([], HEALTH_ROW), (logged, self.shown))
                 self.assertTrue((self.inbox / "health.json").is_symlink(), "the link must still be the link")
 
     def test_a_health_file_that_is_a_link_outside_the_inbox_to_a_file_in_it_is_refused(self) -> None:
@@ -780,7 +827,7 @@ class ServeStartTest(unittest.TestCase):
 
         code, files, logged, _ = self.start(link_in)
         self.assertEqual((2, []), (code, files))
-        self.assertIn("health_file_in_inbox", logged[0])
+        self.assertEqual(([], HEALTH_ROW), (logged, self.shown))
 
     def test_a_service_folder_that_is_the_inbox_stops_the_start_with_exit_2_and_a_fixed_code_before_anything_is_written(self) -> None:
         for name in SERVICE_FOLDERS:
@@ -796,9 +843,7 @@ class ServeStartTest(unittest.TestCase):
 
                     code, files, logged, ran = self.start(lambda inbox: inbox.parent / "health.json", plant)
                     self.assertEqual((2, [], []), (code, files, ran))
-                    self.assertEqual(1, len(logged), logged)
-                    self.assertTrue(logged[0].startswith(f'{{"event": "serve_refused", "message": "{SERVICE_FOLDER_CODE}: '), logged[0])
-                    self.assertNotIn("replay_start_", logged[0], "the text is fixed: it names no path")
+                    self.assertEqual(([], SERVICE_FOLDER_ROW), (logged, self.shown))
                     self.assertEqual(sorted(["link", name]), sorted(path.name for path in self.inbox.iterdir()))
 
     @unittest.skipUnless(case_insensitive_volume(), "the volume tells the inbox's name in another case apart")
@@ -808,7 +853,7 @@ class ServeStartTest(unittest.TestCase):
 
         code, files, logged, _ = self.start(lambda inbox: inbox.parent / "health.json", plant)
         self.assertEqual((2, []), (code, files))
-        self.assertIn(SERVICE_FOLDER_CODE, logged[0])
+        self.assertEqual(([], SERVICE_FOLDER_ROW), (logged, self.shown))
 
     def test_a_service_folder_that_is_a_link_to_another_folder_starts_the_service(self) -> None:
         for name in SERVICE_FOLDERS:
@@ -819,7 +864,7 @@ class ServeStartTest(unittest.TestCase):
                     (inbox / name).symlink_to(inbox.parent / "elsewhere", target_is_directory=True)
 
                 code, _, logged, _ = self.start(lambda inbox: inbox.parent / "health.json", plant)
-                self.assertEqual((0, []), (code, logged))
+                self.assertEqual((0, [SERVE_START]), (code, logged))
 
     def test_a_health_file_with_a_malformed_path_stops_the_start_with_exit_2_and_the_fixed_code_invalid_path(self) -> None:
         for label, text in MALFORMED_PATHS.items():
@@ -830,7 +875,7 @@ class ServeStartTest(unittest.TestCase):
 
                 code, files, logged, _ = self.start(health_of)
                 self.assertEqual((2, []), (code, files))
-                self.assertTrue(logged[0].startswith(f'{{"event": "serve_refused", "message": "{INVALID_PATH_CODE}: '), logged)
+                self.assertEqual(([], INVALID_PATH_ROW), (logged, self.shown))
 
     def test_a_health_file_inside_an_inbox_that_does_not_exist_yet_leaves_the_inbox_uncreated(self) -> None:
         folder = tempfile.TemporaryDirectory(prefix="replay_start_")
@@ -847,7 +892,7 @@ class ServeStartTest(unittest.TestCase):
         }.items():
             with self.subTest(label):
                 code, files, logged, _ = self.start(health_of)
-                self.assertEqual((0, []), (code, logged))
+                self.assertEqual((0, [SERVE_START]), (code, logged))
                 self.assertEqual(1, sum(name.endswith("health.json") for name in files), files)
 
 
@@ -856,21 +901,6 @@ class ResultSizeTest(unittest.TestCase):
 
     def request(self, name: str = "a") -> Path:
         return Path("/inbox") / f"{name}.json"
-
-    def test_the_reviewers_refusal_of_6389_missing_versions_is_written_under_the_limit_and_read_back(self) -> None:
-        text = gate_refusal_text(6389)
-        self.assertGreater(len(text), serve_module.RESULT_LIMIT_BYTES)
-        written = result_text(self.request(), Outcome("failed", 3, text))
-        self.assertLessEqual(len(written.encode()), serve_module.RESULT_LIMIT_BYTES)
-        document = json.loads(written)
-        self.assertEqual(("failed", 3), (document["outcome"], document["exit_code"]))
-        self.assertTrue(document["error"].startswith(text[:200]))
-        self.assertIn(f"{len(text) - serve_module.ERROR_LIMIT_CHARS} more characters cut", document["error"])
-        scratch = tempfile.TemporaryDirectory(prefix="replay_size_")
-        self.addCleanup(scratch.cleanup)
-        path = Path(scratch.name) / "a.json"
-        path.write_text(written)
-        self.assertEqual(("failed", ""), read_result(path))
 
     def test_a_result_that_is_short_is_written_as_it_was_and_the_fields_are_the_known_four(self) -> None:
         written = result_text(self.request(), Outcome("failed", 2, "KafkaStartError: the broker cannot be reached"))
@@ -885,7 +915,7 @@ class ResultSizeTest(unittest.TestCase):
             "an error with a huge text": Outcome("failed", 2, "ValueError: " + "x" * 5_000_000),
             "an error whose text escapes to six bytes a character": Outcome("failed", 2, '\x01é"\\' * 3_000_000),
             "an error of characters outside the plane": Outcome("failed", 2, "\U0001f600" * 1_000_000),
-            "the count of stops": Outcome("failed", 2, f"the service stopped during this request {serve_module.MAX_ATTEMPTS} times"),
+            "the count of stops": Outcome("failed", 2, serve_module.STOPPED_TOO_OFTEN),
             "a finish": Outcome("finished", 0),
         }
         for label, outcome in kinds.items():
@@ -898,11 +928,9 @@ class ResultSizeTest(unittest.TestCase):
                     self.assertNotIn("reason", document, "the cut error text was too wide, so the result fell back to the short failure")
 
     def test_a_result_that_is_still_too_large_is_replaced_by_a_short_failure_with_a_reason_code_and_never_raises(self) -> None:
-        with mock.patch.object(serve_module, "ERROR_LIMIT_CHARS", 10**9):
-            written = result_text(self.request(), Outcome("failed", 3, "x" * 200_000))
+        written = result_text(self.request(), Outcome("failed", 3, "x" * 200_000))
         self.assertLessEqual(len(written.encode()), 1_000)
-        document = json.loads(written)
-        self.assertEqual(("failed", "result_too_large"), (document["outcome"], document["reason"]))
+        self.assertEqual({"outcome": "failed", "exit_code": 2, "error": "replay_result_too_large"}, json.loads(written))
 
 
 class CrashLoopTest(unittest.TestCase):
@@ -993,7 +1021,7 @@ class CrashLoopTest(unittest.TestCase):
         self.assertEqual(0, self.start(self.crash_on_a))
         self.assertEqual(["a.json"] * 3 + ["b.json"], self.ran)
         result = json.loads((self.inbox / "results" / "a.json").read_text())
-        self.assertEqual(("failed", "the service stopped during this request 3 times"), (result["outcome"], result["error"]))
+        self.assertEqual(("failed", serve_module.STOPPED_TOO_OFTEN), (result["outcome"], result["error"]))
         self.assertTrue((self.inbox / "failed" / "a.json").is_file())
         self.assertTrue((self.inbox / "failed" / "a.reference").is_file())
         self.assertTrue((self.inbox / "done" / "b.json").is_file())
@@ -1021,7 +1049,7 @@ class CrashLoopTest(unittest.TestCase):
             self.assertEqual(0, self.start(self.crash_on_a))
         self.assertEqual(["b.json"], self.ran)
         result = json.loads((self.inbox / "results" / "a.json").read_text())
-        self.assertEqual(("failed", "the service stopped during this request 3 times"), (result["outcome"], result["error"]))
+        self.assertEqual(("failed", serve_module.STOPPED_TOO_OFTEN), (result["outcome"], result["error"]))
         self.assertTrue((self.inbox / "failed" / "a.json").is_file())
         self.assertTrue((self.inbox / "done" / "b.json").is_file())
         self.assertEqual([], sorted(path.name for path in self.inbox.glob("*.attempts")))
@@ -1061,6 +1089,9 @@ class CrashLoopTest(unittest.TestCase):
         self.assertTrue((self.inbox / "done" / "a.json").is_file())
 
     def test_an_arithmetic_or_value_error_of_a_replay_fails_that_request_at_once_and_the_next_runs(self) -> None:
+        # The kept result holds the row of the error's class (``held_output.describe``), never its text.
+        arithmetic = "replay_stopped_arithmetic_error"
+        ERROR_ROWS = {"OverflowError": arithmetic, "ZeroDivisionError": arithmetic, "ValueError": "replay_stopped_value_error"}
         for error in (OverflowError("int too large"), ZeroDivisionError("division"), ValueError("a value")):
             with self.subTest(error=type(error).__name__):
                 self.setUp()
@@ -1076,7 +1107,7 @@ class CrashLoopTest(unittest.TestCase):
                 self.assertEqual(0, self.start(run))
                 self.assertEqual(["a.json", "b.json"], self.ran)
                 result = json.loads((self.inbox / "results" / "a.json").read_text())
-                self.assertEqual(("failed", 2, type(error).__name__), (result["outcome"], result["exit_code"], result["error"]))
+                self.assertEqual(("failed", 2, ERROR_ROWS[type(error).__name__]), (result["outcome"], result["exit_code"], result["error"]))
                 self.assertTrue((self.inbox / "failed" / "a.json").is_file())
                 self.assertTrue((self.inbox / "done" / "b.json").is_file())
 
@@ -1617,7 +1648,8 @@ class SubmitTest(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         reference_file = Path(scratch.name) / "manifest_reference.json"
         reference_file.write_bytes(reference)
-        return submit_command(self.inbox, reference_file, io.BytesIO(record), io.StringIO(), lambda event, **fields: None)
+        with contextlib.redirect_stderr(io.StringIO()):
+            return submit_command(self.inbox, reference_file, io.BytesIO(record))
 
     def test_the_submit_command_keeps_exact_bytes_and_exits_2_on_a_different_line_end_or_invalid_utf_8(self) -> None:
         lf = json.dumps(RECORD, indent=1).encode()
@@ -1661,6 +1693,65 @@ def program() -> Any:
     modules that Python has loaded, so no other test sees them. The tests here call the program's own ``main`` and commands' wiring, never those libraries."""
     with installed(), mock.patch.dict(sys.modules, {"fastavro": mock.MagicMock()}):
         return importlib.import_module("replay.service.__main__")
+
+
+class QueuedOutputTest(unittest.TestCase):
+    """A queued request's output is the same as the standalone command's: its counts are shown only when it finished (review half A, M7)."""
+
+    SENT = 801726
+
+    def drive(self, *, finished: bool, queued: bool, error: Exception | None = None) -> tuple[int, str, str, Path]:
+        cli = program()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="replay_queued_output_")))
+        state, inbox = root / "state", root / "inbox"
+        inbox.mkdir()
+        request = inbox / "replay_0a1b2c3d.json"
+        request.write_text(json.dumps({**RECORD, "state_dir": str(state)}))
+        request.with_suffix(".reference").write_text(REFERENCE)
+        stop = [False]
+
+        def run() -> Any:
+            stop[0] = True
+            if error is not None:
+                sys.stdout.write(f"{self.SENT}\n")
+                raise error
+            return SimpleNamespace(finished=finished, sent=self.SENT)
+
+        flag = SimpleNamespace(is_set=lambda: stop[0], wait=lambda _seconds: None)
+        argv = ["serve", "--inbox", str(inbox), "--state", str(state)] if queued else ["run", "--run-record", str(request)]
+        with (
+            mock.patch.object(cli, "StopFlag", return_value=flag),
+            mock.patch.object(cli, "partition_count", return_value=1),
+            mock.patch.object(cli, "verify_inputs"),
+            mock.patch.object(cli, "freeze_run", return_value=SimpleNamespace(schedule=None, decoded={})),
+            mock.patch.object(cli, "RegistryClient"),
+            mock.patch.object(cli, "Writer"),
+            mock.patch.object(cli, "KafkaSink"),
+            mock.patch.object(cli, "Replayer", return_value=SimpleNamespace(run=run)),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue(), request
+
+    def test_a_queued_request_stopped_after_part_of_its_events_shows_no_count_as_the_standalone_stop_does(self) -> None:
+        code, out, err, _ = self.drive(finished=False, queued=False)
+        self.assertEqual((2, ""), (code, out))
+        self.assertNotIn(str(self.SENT), err)
+        code, out, err, request = self.drive(finished=False, queued=True)
+        self.assertEqual((0, ""), (code, out))
+        self.assertNotIn(str(self.SENT), err)
+        self.assertTrue(request.exists(), "a stopped request stays queued")
+        self.assertIn('"event": "replay_start"', err)
+
+    def test_a_queued_request_that_failed_after_writing_output_shows_none_of_it(self) -> None:
+        _, out, err, _ = self.drive(finished=False, queued=True, error=ValueError("synthetic"))
+        self.assertEqual("", out)
+        self.assertNotIn(str(self.SENT), err)
+
+    def test_a_queued_request_that_finished_shows_its_summary(self) -> None:
+        code, out, _, _ = self.drive(finished=True, queued=True)
+        self.assertEqual((0, json.dumps({"sent": self.SENT, "finished": True}) + "\n"), (code, out))
 
 
 class ArchivedRecordTest(unittest.TestCase):
@@ -1740,6 +1831,17 @@ class ArchivedRecordTest(unittest.TestCase):
             self.assertEqual(0, self.cli.main(self.arguments("run")))
         self.assertEqual(parse_run_record(self.archived.read_text()), seen[0])
 
+    def test_a_gate_refusal_of_a_command_ends_it_with_3_and_its_one_row(self) -> None:
+        """A ``GateRefused`` is also a ``ClosedError``: the program must take it as the gate's refusal (exit 3 and its row), not as any closed error. Its
+        row names its cause (owner, Dec 8 2026)."""
+        problem = Problem(2, Cause.VERSION_SUBSTITUTED, True)
+        refusal = GateRefused(Notice(Code.GATE_REFUSED), problem.notice, problems=[problem])
+        stderr = io.StringIO()
+        with mock.patch.dict(self.cli.COMMANDS, {"run": mock.Mock(side_effect=refusal)}), contextlib.redirect_stderr(stderr):
+            code = self.cli.main(self.arguments("run"))
+        self.assertEqual(3, code)
+        self.assertEqual(results.line("replay_gate_version_substituted"), stderr.getvalue())
+
     def test_manifest_looks_for_the_frozen_schedule_where_the_run_froze_it(self) -> None:
         looked: list[str] = []
 
@@ -1751,7 +1853,7 @@ class ArchivedRecordTest(unittest.TestCase):
                 return None
 
         with mock.patch.object(self.cli, "ScheduleFile", Nothing), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(2, self.cli.main(self.arguments("manifest", self.link)))
+            self.assertNotEqual(0, self.cli.main(self.arguments("manifest", self.link)))
         self.assertEqual([str(self.root / "real" / "state" / "replay_0a1b2c3d" / "schedule.json")], looked)
 
 

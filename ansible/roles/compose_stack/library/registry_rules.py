@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.exact_framing import WholeResponse, json_value, strict_json, whole_reply
 
 API = "/apis/registry/v3"
 RULE = "COMPATIBILITY"
@@ -111,11 +112,13 @@ class Registry:
     def request(self, method: str, path: str, body: dict[str, str] | None) -> tuple[int, Any]:
         data = None if body is None else json.dumps(body)
         connection = http.client.HTTPConnection(self.host, self.port, timeout=TIMEOUT_SECONDS)
+        connection.response_class = WholeResponse.within(TIMEOUT_SECONDS)
         try:
             connection.request(method, path, body=data, headers={"Content-Type": "application/json"})
-            response = connection.getresponse()
-            text = response.read().decode()
-            return response.status, json.loads(text) if text and response.status == 200 else None
+            with connection.getresponse() as response:
+                status, raw = whole_reply(response)
+            text = raw.decode()
+            return status, strict_json(text) if text and status == 200 else None
         except (OSError, http.client.HTTPException, ValueError) as error:
             raise RuleError(f"the registry at {self.host}:{self.port} gave no usable answer: {type(error).__name__}") from error
         finally:
@@ -125,9 +128,12 @@ class Registry:
         status, body = self.send("GET", path, None)
         if status == 404:
             return None
-        if status != 200 or not isinstance(body, dict):
+        if status != 200 or json_value(body, dict) is None:
             raise RuleError(f"GET {path} answered {status}")
-        return str(body["config"])
+        config = json_value(body, str, "config")
+        if not isinstance(config, str):
+            raise RuleError(f"GET {path} answered with no rule text")
+        return config
 
     def state(self, rules: list[Rule]) -> tuple[str | None, dict[str, str | None]]:
         global_setting = self.setting(f"{API}/admin/rules/{RULE}")

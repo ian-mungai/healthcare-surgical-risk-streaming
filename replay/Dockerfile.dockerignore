@@ -4,7 +4,12 @@
 !casefile
 !replay
 !scripts/__init__.py
+!scripts/cleanup_engine.py
+!scripts/exact_framing.py
+!scripts/held_output.py
+!scripts/results.py
 !scripts/process.py
+!scripts/operator_output.py
 !scripts/project_config.py
 !scripts/sample
 !tests/fixtures/vitaldb/release.json

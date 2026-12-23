@@ -32,10 +32,21 @@ from pathlib import Path
 
 from casefile.decoding import NUMERIC, WAVEFORM
 from casefile.decoding import STRING as TEXT
+from scripts.ingestion.notice import Refusal
 
 CARRIED_TYPES = (WAVEFORM, NUMERIC, TEXT)
 MARK = b"VITA"
 CUT_SHORT = "the file ends inside its header or inside a packet, so it is cut short"
+GZIP_INCOMPLETE = "the file is not a complete gzip stream: it is cut short, damaged or not a gzip file"
+PACKET_OVER_LIMIT = "a packet is over the library's limit of one million bytes, so the library stops reading there and drops what follows"
+NUMERIC_VALUE_LENGTH = "a numeric record's value is not as long as its track's format"
+# The causes that have a code of their own. Every other cause is the general code, CASE_FILE_REFUSED.
+CODED_CAUSES = {
+    CUT_SHORT: Refusal.CASE_FILE_CUT_SHORT,
+    GZIP_INCOMPLETE: Refusal.CASE_FILE_GZIP_INCOMPLETE,
+    PACKET_OVER_LIMIT: Refusal.PACKET_TOO_LARGE,
+    NUMERIC_VALUE_LENGTH: Refusal.NUMERIC_RECORD_LENGTH,
+}
 PACKET_HEAD_BYTES = 5
 DEVICE_PACKET, TRACK_PACKET, RECORD_PACKET = 9, 0, 1
 RECORD_TIME_START, RECORD_TRACK_START, RECORD_FIXED_BYTES = 2, 10, 12
@@ -63,8 +74,24 @@ class WalkedTrack:
 
 @dataclass(slots=True)
 class Walk:
+    """The walk of one file. ``cause`` is the fixed text of the cause where ``problem`` adds the name of a track to it, and is ``None`` otherwise."""
+
     problem: str | None = None
     tracks: dict[str, WalkedTrack] = field(default_factory=dict)
+    cause: str | None = None
+
+    @property
+    def refusal(self) -> Refusal | None:
+        """The fixed code of the cause that the walk refuses the file for, or ``None`` for a file with no problem."""
+        return None if self.problem is None else CODED_CAUSES.get(self.cause or self.problem, Refusal.CASE_FILE_REFUSED)
+
+
+@dataclass(frozen=True, slots=True)
+class CaseProblem:
+    """Why one case file is refused: ``text``, which names the case and the cause, and the fixed code of the cause, ``refusal``."""
+
+    text: str
+    refusal: Refusal
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +160,7 @@ def record_problem(track: WalkedTrack, body: bytes) -> str | None:
     size = len(body) - 2 - infolen
     payload = body[2 + infolen :]
     if track.track_type == NUMERIC and size != SAMPLE_BYTES[track.fmt]:
-        return "a numeric record's value is not as long as its track's format"
+        return NUMERIC_VALUE_LENGTH
     if track.track_type == TEXT:
         if size < 8 or 8 + struct.unpack_from("<I", payload, 4)[0] > size:
             return "a text record's text is not inside its packet"
@@ -179,7 +206,7 @@ def walk_file(path: Path, values_for: Collection[str] = ()) -> Walk:
                     return walk
                 kind, length = struct.unpack("<BI", head)
                 if length > MAX_PACKET_BYTES and not packed:
-                    walk.problem = "a packet is over the library's limit of one million bytes, so the library stops reading there and drops what follows"
+                    walk.problem = PACKET_OVER_LIMIT
                     return walk
                 body = read_exactly(stream, length)
                 if body is None:
@@ -224,7 +251,7 @@ def walk_file(path: Path, values_for: Collection[str] = ()) -> Walk:
                     track_walked = walk.tracks[name]
                     found = record_problem(track_walked, body)
                     if found:
-                        walk.problem = f"{found} (the track {name})"
+                        walk.cause, walk.problem = found, f"{found} (the track {name})"
                         return walk
                     held[tid] += PACKET_HEAD_BYTES + length
                     track_walked.count += 1
@@ -235,7 +262,7 @@ def walk_file(path: Path, values_for: Collection[str] = ()) -> Walk:
                         (value,) = struct.unpack_from(OWN_FORMATS[track_walked.fmt], body, len(body) - SAMPLE_BYTES[track_walked.fmt])
                         track_walked.values.append((time, float(value)))
     except OSError, EOFError, zlib.error:
-        walk.problem = "the file is not a complete gzip stream: it is cut short, damaged or not a gzip file"
+        walk.problem = GZIP_INCOMPLETE
         return walk
     except struct.error:
         walk.problem = "a packet is too short for the fields that its type holds"

@@ -28,6 +28,7 @@ from pathlib import Path
 
 from scripts.infra import runner_place
 from scripts.process import CompletedProcess, run_command
+from tests.fast import own_process
 from tests.fast.ansible_paths import GROUP_VARIABLES, group_variables
 from tests.slow.ansible_support import ROLES, environment
 
@@ -668,7 +669,7 @@ def timeout_signals_the_whole_group() -> bool:
 class DeadlineTest(unittest.TestCase):
     """A command that never ends is stopped where it runs, with the processes ``timeout`` reaches, and nothing is cleaned up while one still works."""
 
-    WAITER = "sleep 7003 & wait" if timeout_signals_the_whole_group() else "exec sleep 7003"
+    WAITER = "sleep 120 & echo $! >> 'OWN_IDS'; wait" if timeout_signals_the_whole_group() else "echo $$ >> 'OWN_IDS'; exec sleep 120"
     STUB = (
         "#!/bin/sh\n"
         'case "$1" in\n'
@@ -681,14 +682,21 @@ class DeadlineTest(unittest.TestCase):
         "esac\n"
     )
 
-    def stub_interpreter(self, scratch: Scratch) -> None:
+    def own_ids_file(self) -> Path:
+        """A file where the stand-in interpreter's children write their process IDs, one a line. The role's own ``timeout`` stops them, and a child that
+        a failing role leaves ends by itself (``sleep 120``, or the release file that ``release_file`` names); no test signals a process by its ID."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.own = folder / "own_ids.txt"
+        self.release_file = folder / "release"
+        self.addCleanup(self.release_file.touch)
+        return self.own
+
+    def stub_interpreter(self, scratch: Scratch, stub: str | None = None) -> None:
         interpreter = scratch.python_root / VERSION / "bin" / f"python{VERSION.rsplit('.', 1)[0]}"
         interpreter.unlink()
-        interpreter.write_text(self.STUB)
+        interpreter.write_text((stub or self.STUB).replace("OWN_IDS", str(self.own_ids_file())).replace("RELEASE_FILE", str(self.release_file)))
         interpreter.chmod(0o755)
-
-    def pgrep(self, pattern: str) -> int:
-        return run_command("pgrep", ["-f", pattern], timeout=10).returncode
 
     def test_an_install_that_never_ends_is_stopped_at_its_deadline_with_its_processes_and_leaves_no_finished_folder_and_no_archive(self) -> None:
         scratch = Scratch(self)
@@ -698,7 +706,8 @@ class DeadlineTest(unittest.TestCase):
         self.assertNotEqual(0, code)
         self.assertLess(time.monotonic() - started, 120)
         self.assertRegex(output, r'"rc": 124|rc=124')
-        self.assertEqual(1, self.pgrep("sleep 7003"), "the install's process group is gone")
+        self.assertEqual(1, len(own_process.own_ids(self.own)), "the install started its one child")
+        self.assertTrue(own_process.gone_within(self.own, 5), "the install's process group is gone")
         self.assertFalse((scratch.folder(scratch.commit_a) / MARKER).exists())
         self.assertFalse(Path(f"{scratch.folder(scratch.commit_a)}.tar").exists())
         self.assertEqual([], list(scratch.scratch_root.iterdir()), "the controller's scratch folder is removed")
@@ -736,7 +745,8 @@ class DeadlineTest(unittest.TestCase):
         f"  --version) echo 'Python {VERSION}' ;;\n"
         '  -m) case "$2" in\n'
         '        venv) mkdir -p "$3/bin" && cp "$0" "$3/bin/python" ;;\n'
-        '        pip) cd "${0%/.venv/bin/python}" && { sleep 7005 </dev/null >/dev/null 2>&1 & } ; exit 1 ;;\n'
+        "        pip) cd \"${0%/.venv/bin/python}\" && { (n=0; while [ ! -e 'RELEASE_FILE' ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done) "
+        "</dev/null >/dev/null 2>&1 & echo $! >> 'OWN_IDS'; } ; exit 1 ;;\n"
         "        *) exit 0 ;;\n"
         "      esac ;;\n"
         "esac\n"
@@ -744,16 +754,15 @@ class DeadlineTest(unittest.TestCase):
 
     def orphan_interpreter(self, scratch: Scratch) -> None:
         """An interpreter whose install step leaves a process behind that works in the checkout (its working folder) and names no path in its command line."""
-        self.stub_interpreter(scratch)
-        (scratch.python_root / VERSION / "bin" / f"python{VERSION.rsplit('.', 1)[0]}").write_text(self.ORPHAN)
-        self.addCleanup(run_command, "pkill", ["-f", "sleep 7005"], timeout=10)
+        self.stub_interpreter(scratch, self.ORPHAN)
 
     def test_a_process_that_the_build_started_and_that_works_in_the_checkout_stops_the_cleanup_even_when_its_command_line_names_no_path(self) -> None:
         scratch = Scratch(self)
         self.orphan_interpreter(scratch)
         code, output = scratch.run(scratch.commit_a, runner_checkout_stop_check_retries=1)
         self.assertNotEqual(0, code)
-        self.assertEqual(0, self.pgrep("sleep 7005"), "the process of the failed install is still there")
+        self.assertEqual(1, len(own_process.own_ids(self.own)), "the failed install started its one child")
+        self.assertTrue(all(own_process.alive(pid) for pid in own_process.own_ids(self.own)), "the process of the failed install is still there")
         self.assertIn("so nothing was cleaned up", output)
         self.assertTrue(Path(f"{scratch.folder(scratch.commit_a)}.tar").exists(), "nothing was cleaned up while the process worked")
 
@@ -770,11 +779,9 @@ class DeadlineTest(unittest.TestCase):
         self.assertIn("so nothing was cleaned up", output)
         self.assertEqual(before, sorted(path.name for path in scratch.runner_root.iterdir()), "the retry pruned nothing before it looked for the process")
         self.assertEqual("keep\n", (stale / "keep.txt").read_text())
-        run_command("pkill", ["-f", "sleep 7005"], timeout=10)
-        for _ in range(50):
-            if self.pgrep("sleep 7005") == 1:
-                break
-            time.sleep(0.1)
+        self.assertEqual(1, len(own_process.own_ids(self.own)), "the failed install started its one child, and the retry started none")
+        self.release_file.touch()
+        self.assertTrue(own_process.gone_within(self.own, 5), "the process of the failed install ended once it was released")
         interpreter = scratch.python_root / VERSION / "bin" / f"python{VERSION.rsplit('.', 1)[0]}"
         interpreter.unlink()
         interpreter.symlink_to(Path(sys.executable))

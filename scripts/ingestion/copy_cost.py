@@ -17,8 +17,8 @@ connection does not set, so the record gives a lowest count (one request for eac
 the smallest part S3 allows, and a complete). The reads of the publisher's public bucket and the data it sends to another region are billed to the
 publisher, the bucket's owner, because the bucket is not a Requester Pays bucket (a Requester Pays bucket refuses anonymous requests, which the publisher's
 bucket accepts, and its owner pays the data transfer and the requests otherwise). So the transfer billed to the project is zero. The record also states what
-the same bytes would cost at the price of inter-region transfer if that were wrong; the bill reading is the check of it: a Cost Explorer line of usage type
-``USE1-USW2-AWS-Out-Bytes`` in the project's account would show it.
+the same bytes would cost at the price of inter-region transfer if that were wrong. The project profile holds no billing grant, so the check of it is the
+owner's own reading of the AWS Billing console: a line of usage type ``USE1-USW2-AWS-Out-Bytes`` in the project's account would show it.
 
 Prices. Read on Nov 23 2026 from the AWS Price List files (the machine-readable form of the S3 and the data transfer pricing pages):
 
@@ -46,10 +46,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from scripts.ingestion.check import CheckResult
+from scripts.held_output import show_error, show_notices
+from scripts.ingestion.check import RESULT_LIMIT_BYTES, CheckResult
 from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import ClosedError, Code, Notice, describe_error, render
+from scripts.ingestion.notice import ClosedError, Code, FixedTextError, Notice
 from scripts.ingestion.output_file import check_new_output, write_new_file
+from scripts.operator_output import operator_command
+from scripts.sample.candidates import read_own_file
 from scripts.sample.publisher import REGION as PUBLISHER_REGION
 
 COST_FORMAT = "copy_cost_1"
@@ -73,7 +76,7 @@ NOT_COUNTED = (
 )
 
 
-class CostError(RuntimeError):
+class CostError(FixedTextError, RuntimeError):
     """The estimate cannot be made from the input. The message holds no value of the input."""
 
 
@@ -166,6 +169,7 @@ def instant_argument(text: str) -> datetime:
         raise argparse.ArgumentTypeError("a time is an ISO 8601 time with a zone") from None
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None) -> int:
     command = QuietParser(prog="python -m scripts.ingestion.copy_cost", description=(__doc__ or "").split("\n\n")[0])
     command.add_argument("--result", type=Path, required=True, help="the passed check result of the copy")
@@ -185,7 +189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         check_new_output(arguments.output)
         try:
-            text = arguments.result.read_text(encoding="utf-8")
+            text = read_own_file(arguments.result, limit_bytes=RESULT_LIMIT_BYTES, text=True).decode("utf-8")
         except OSError, UnicodeDecodeError:
             raise CostError("the check result cannot be read") from None
         document = estimate(
@@ -193,11 +197,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         write_record(arguments.output, document)
     except ClosedError as error:
-        sys.stderr.write("".join(f"{render(notice)}\n" for notice in error.notices))
-        return 1
+        return show_notices(error.notices)
     except CostError as error:
-        sys.stderr.write(f"copy cost: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     sys.stdout.write(
         f"copy cost: {document['copy']['payload_objects']} payload objects written of {document['copy']['verified_objects']} verified, "
         f"{document['copy']['payload_bytes']} bytes; "

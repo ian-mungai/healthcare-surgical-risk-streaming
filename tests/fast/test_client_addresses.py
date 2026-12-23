@@ -74,7 +74,7 @@ class Addresses(unittest.TestCase):
         for next_uri in (f"http://[{MARKER}/v1/statement/x", f"http://trino:8080//[{MARKER}/x", f"http://tri\u2100{MARKER}:8080/v1/x"):
             with self.subTest(next_uri=next_uri):
                 client = Answering("http://trino:8080", deadline_seconds=0.3)
-                client.answer = json.dumps({"nextUri": next_uri}).encode()
+                client.answer = json.dumps({"id": "q1", "nextUri": next_uri}).encode()
                 with self.assertRaises(TrinoError) as caught:
                     client.query("SELECT 1")
                 self.assertNotIn(MARKER, str(caught.exception))

@@ -11,18 +11,28 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import sys
 import unittest
-from collections.abc import Sequence
+from argparse import Namespace
+from collections.abc import Callable, Sequence
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
-from scripts.stack.nessie import NessieClient, NessieError
+from scripts.stack.nessie import PAGE_SIZE, NessieClient, NessieError
 from spark.bronze.checks import Check, CheckResult
+from spark.bronze.quality import column_checks
 from spark.bronze_clinical_lab import BronzeRulesError, TableContent
-from spark.bronze_clinical_lab_run import HISTORY_PAGE_SIZE, NessieAdapter
+from spark.bronze_clinical_lab_cli import ending
+from spark.bronze_clinical_lab_run import NessieAdapter
 from spark.bronze_clinical_lab_spark import SparkAdapter, job_session_settings
+from tests.fast.test_bronze_job_sequence import BRANCH, FakeSpark, Harness
 
 HASH = "a" * 64
 OTHER_HASH = "b" * 64
+HEAD = "d" * 64
+EMPTY = "0" * 64
 LAB_COLUMNS = ["caseid", "dt", "name", "result"]
 CLINICAL_COLUMNS = ["caseid", "subjectid", "age"]
 LOCATION = "file:/warehouse/raw_records/clinical_data_x/metadata/00000-y.metadata.json"
@@ -42,12 +52,22 @@ class ScriptedWire(NessieClient):
         return status, json.dumps(document).encode()
 
 
-def entry(commit_hash: str) -> dict[str, Any]:
-    return {"commitMeta": {"hash": commit_hash}}
+def entry(commit_hash: str, parent: str) -> dict[str, Any]:
+    return {"commitMeta": {"hash": commit_hash, "message": "commit"}, "parentCommitHash": parent}
 
 
-def content_answer(location: str | None = LOCATION, snapshot: int | None = 7) -> tuple[int, Any]:
-    return 200, {"content": {"type": "ICEBERG_TABLE", "metadataLocation": location, "snapshotId": snapshot, "schemaId": 0}}
+def content_answer(location: str | None = LOCATION, snapshot: int | None = 7, at: tuple[str, str] = ("run", HASH)) -> tuple[int, Any]:
+    """A content answer that names the branch ``at`` (its name and hash) as its effective reference, as Nessie names the reference that it read."""
+    content = {"type": "ICEBERG_TABLE", "metadataLocation": location, "snapshotId": snapshot, "schemaId": 0}
+    return 200, {"content": content, "effectiveReference": {"type": "BRANCH", "name": at[0], "hash": at[1]}}
+
+
+def pinned_script(name: str, answer: tuple[int, Any], table: str = "t") -> dict[str, tuple[int, Any]]:
+    """The two calls of a content read of the bare name ``name``: the read of its head (``HASH``) and the content at that hash."""
+    return {
+        f"GET /api/v2/trees/{name}": (200, {"reference": {"type": "BRANCH", "name": name, "hash": HASH}}),
+        f"GET /api/v2/trees/{name}@{HASH}/contents/{table}": answer,
+    }
 
 
 class NessieAdapterTest(unittest.TestCase):
@@ -62,58 +82,78 @@ class NessieAdapterTest(unittest.TestCase):
             with self.subTest(document), self.assertRaisesRegex(NessieError, "no default branch"):
                 NessieAdapter(wire).default_branch()
 
-    def test_the_history_of_the_branch_is_read_and_a_hash_in_it_is_found(self) -> None:
-        target = f"/api/v2/trees/trunk/history?max-records={HISTORY_PAGE_SIZE}"
-        wire = ScriptedWire({f"GET {target}": (200, {"logEntries": [entry(OTHER_HASH), entry(HASH)], "token": None})})
+    def history_wire(self, pages: list[dict[str, Any]]) -> tuple[ScriptedWire, list[str]]:
+        """A wire whose ``trunk`` is at ``HEAD`` and whose log from that head is ``pages``, read page by page with the tokens ``1``, ``2`` and so on."""
+        first = f"/api/v2/trees/trunk@{HEAD}/history?max-records={PAGE_SIZE}"
+        targets = [first, *(f"{first}&page-token={number}" for number in range(1, len(pages)))]
+        script: dict[str, tuple[int, Any]] = {
+            "GET /api/v2/trees/trunk": (200, {"reference": {"type": "BRANCH", "name": "trunk", "hash": HEAD}}),
+            "GET /api/v2/config": (200, {"defaultBranch": "trunk", "noAncestorHash": EMPTY}),
+        }
+        script.update({f"GET {target}": (200, page) for target, page in zip(targets, pages, strict=True)})
+        return ScriptedWire(script), targets
+
+    def test_the_log_from_the_verified_head_of_the_branch_is_read_and_a_hash_in_it_is_found(self) -> None:
+        wire, targets = self.history_wire([{"logEntries": [entry(HEAD, OTHER_HASH), entry(OTHER_HASH, HASH), entry(HASH, EMPTY)], "hasMore": False}])
         self.assertTrue(NessieAdapter(wire).history_contains("trunk", HASH))
-        self.assertEqual([("GET", target, None)], wire.requests)
+        self.assertEqual(targets, [request[1] for request in wire.requests if "/history" in request[1]])
 
-    def test_a_hash_that_the_history_does_not_hold_is_not_found_so_an_unmerged_load_is_refused(self) -> None:
-        target = f"/api/v2/trees/trunk/history?max-records={HISTORY_PAGE_SIZE}"
-        wire = ScriptedWire({f"GET {target}": (200, {"logEntries": [entry(OTHER_HASH)], "token": None})})
+    def test_a_hash_that_the_log_does_not_hold_is_not_found_so_an_unmerged_load_is_refused(self) -> None:
+        wire, targets = self.history_wire([{"logEntries": [entry(HEAD, OTHER_HASH), entry(OTHER_HASH, EMPTY)], "hasMore": False}])
         self.assertFalse(NessieAdapter(wire).history_contains("trunk", HASH))
-        self.assertEqual(1, len(wire.requests))
+        self.assertEqual(targets, [request[1] for request in wire.requests if "/history" in request[1]])
 
-    def test_the_history_is_read_page_by_page_until_the_hash_is_found(self) -> None:
-        first = f"/api/v2/trees/trunk/history?max-records={HISTORY_PAGE_SIZE}"
-        second = f"{first}&page-token=next"
-        wire = ScriptedWire(
-            {f"GET {first}": (200, {"logEntries": [entry(OTHER_HASH)], "token": "next"}), f"GET {second}": (200, {"logEntries": [entry(HASH)], "token": None})}
+    def test_the_log_is_read_page_by_page_until_the_hash_is_found(self) -> None:
+        wire, targets = self.history_wire(
+            [{"logEntries": [entry(HEAD, OTHER_HASH)], "hasMore": True, "token": "1"}, {"logEntries": [entry(OTHER_HASH, HASH)], "hasMore": True, "token": "2"}]
         )
-        self.assertTrue(NessieAdapter(wire).history_contains("trunk", HASH))
-        self.assertEqual([first, second], [request[1] for request in wire.requests])
+        self.assertTrue(NessieAdapter(wire).history_contains("trunk", OTHER_HASH))
+        self.assertEqual(targets, [request[1] for request in wire.requests if "/history" in request[1]])
 
-    def test_the_history_that_ends_without_the_hash_stops_asking(self) -> None:
-        first = f"/api/v2/trees/trunk/history?max-records={HISTORY_PAGE_SIZE}"
-        second = f"{first}&page-token=next"
-        wire = ScriptedWire({f"GET {first}": (200, {"logEntries": [], "token": "next"}), f"GET {second}": (200, {"logEntries": [], "token": None})})
+    def test_the_log_that_ends_without_the_hash_stops_asking(self) -> None:
+        wire, targets = self.history_wire(
+            [{"logEntries": [entry(HEAD, OTHER_HASH)], "hasMore": True, "token": "1"}, {"logEntries": [entry(OTHER_HASH, EMPTY)], "hasMore": False}]
+        )
         self.assertFalse(NessieAdapter(wire).history_contains("trunk", HASH))
-        self.assertEqual(2, len(wire.requests))
+        self.assertEqual(targets, [request[1] for request in wire.requests if "/history" in request[1]])
 
     def test_the_content_of_a_table_at_a_hash_holds_the_metadata_location_and_the_snapshot_nessie_reports(self) -> None:
-        wire = ScriptedWire({f"GET /api/v2/trees/trunk@{HASH}/contents/raw_records.clinical_data": content_answer()})
+        wire = ScriptedWire(
+            {
+                "GET /api/v2/trees/trunk": (200, {"reference": {"type": "BRANCH", "name": "trunk", "hash": HEAD}}),
+                f"GET /api/v2/trees/trunk@{HASH}/contents/raw_records.clinical_data": content_answer(at=("trunk", HASH)),
+            }
+        )
         found = NessieAdapter(wire).content(f"trunk@{HASH}", "raw_records.clinical_data")
         self.assertEqual(TableContent(LOCATION, 7), found)
-        self.assertEqual([("GET", f"/api/v2/trees/trunk@{HASH}/contents/raw_records.clinical_data", None)], wire.requests)
+        self.assertEqual([("GET", "/api/v2/trees/trunk", None), ("GET", f"/api/v2/trees/trunk@{HASH}/contents/raw_records.clinical_data", None)], wire.requests)
 
     def test_two_locations_give_two_contents_so_a_metadata_only_change_shows(self) -> None:
         other = "file:/warehouse/raw_records/clinical_data_x/metadata/00001-z.metadata.json"
-        wire = ScriptedWire({"GET /api/v2/trees/run/contents/t": content_answer(LOCATION), "GET /api/v2/trees/other/contents/t": content_answer(other)})
+        wire = ScriptedWire(pinned_script("run", content_answer(LOCATION)) | pinned_script("other", content_answer(other, at=("other", HASH))))
         adapter = NessieAdapter(wire)
         self.assertNotEqual(adapter.content("run", "t"), adapter.content("other", "t"))
 
     def test_a_table_that_the_reference_does_not_hold_is_none(self) -> None:
-        wire = ScriptedWire({"GET /api/v2/trees/run/contents/t": (404, {"errorCode": "CONTENT_NOT_FOUND", "message": "no"})})
+        wire = ScriptedWire(pinned_script("run", (404, {"errorCode": "CONTENT_NOT_FOUND", "message": "no"})))
         self.assertIsNone(NessieAdapter(wire).content("run", "t"))
 
     def test_an_answer_without_a_location_or_a_snapshot_is_refused(self) -> None:
         for answer in (content_answer(None, 7), content_answer(LOCATION, None)):
-            wire = ScriptedWire({"GET /api/v2/trees/run/contents/t": answer})
+            wire = ScriptedWire(pinned_script("run", answer))
             with self.subTest(answer), self.assertRaisesRegex(NessieError, "no metadata location and snapshot"):
                 NessieAdapter(wire).content("run", "t")
 
+    def test_a_404_that_does_not_name_a_missing_content_is_no_evidence_that_the_table_is_missing(self) -> None:
+        # Only Nessie's own whole refusal that names CONTENT_NOT_FOUND says the table is not there: a 404 of another code, of no code or of a body that is
+        # not JSON (a proxy's page) is an error, never a missing table.
+        for document in ({"errorCode": "REFERENCE_NOT_FOUND", "message": "no"}, {"message": "no"}, "<html>not found</html>"):
+            wire = ScriptedWire(pinned_script("run", (404, document)))
+            with self.subTest(document), self.assertRaises(NessieError):
+                NessieAdapter(wire).content("run", "t")
+
     def test_another_refusal_is_not_taken_for_a_missing_table(self) -> None:
-        wire = ScriptedWire({"GET /api/v2/trees/run/contents/t": (500, {"message": "boom"})})
+        wire = ScriptedWire(pinned_script("run", (500, {"message": "boom"})))
         with self.assertRaises(NessieError):
             NessieAdapter(wire).content("run", "t")
 
@@ -296,10 +336,11 @@ class RecordingSession:
 class RecordingColumnChecks:
     """The column checks that production runs in Great Expectations: each call is recorded with the table's text and the names of the checks.
 
-    The unexpected count of each check is answered from a script by check name (zero when it has none).
+    The reply of each check is answered from a script by check name: a count, whose flag agrees with it, or a pair of a flag and a count, which may
+    disagree as a reply that contradicts itself does. A check with no script passes with a count of zero.
     """
 
-    def __init__(self, unexpected: dict[str, list[int]] | None = None) -> None:
+    def __init__(self, unexpected: dict[str, list[int | tuple[bool, int]]] | None = None) -> None:
         self.unexpected = unexpected or {}
         self.calls: list[tuple[str, list[str]]] = []
 
@@ -308,12 +349,13 @@ class RecordingColumnChecks:
         results = []
         for check in checks:
             scripted = self.unexpected.get(check.name, [])
-            count = scripted.pop(0) if scripted else 0
-            results.append(CheckResult(check, count == 0, count))
+            reply = scripted.pop(0) if scripted else 0
+            passed, count = reply if isinstance(reply, tuple) else (reply == 0, reply)
+            results.append(CheckResult(check, passed, count))
         return results
 
 
-def adapter(session: RecordingSession, column_checks: RecordingColumnChecks | None = None) -> SparkAdapter:
+def adapter(session: RecordingSession, column_checks: Callable[[Any, Sequence[Check]], list[CheckResult]] | None = None) -> SparkAdapter:
     return SparkAdapter(session, RecordingFunctions(), RecordingWindow, MissingTable, column_checks or RecordingColumnChecks())
 
 
@@ -379,7 +421,7 @@ class ReadsAndWritesTest(QuietCase):
             subject.source_count(kind, columns)
             subject.difference(kind, columns)
             subject.write(kind, columns)
-            subject.null_keys(kind, columns)
+            subject.keys_not_null(kind, columns)
         self.assertEqual([], [name for name in session.tables_read if name.startswith("lake.raw_records")])
         self.assertTrue(all(name.startswith(("source.raw_records.", "lake.bronze.")) for name in session.tables_read))
 
@@ -481,7 +523,7 @@ class KeyChecksTest(QuietCase):
     def test_the_null_keys_of_the_loaded_table_and_of_bronze_are_judged_by_the_column_checks_on_their_own_key_columns(self) -> None:
         session = RecordingSession()
         runner = RecordingColumnChecks({"caseid not null": [1, 0], "dt not null": [0, 0], "name not null": [0, 0], "source_occurrence not null": [2]})
-        self.assertEqual((1, 2), adapter(session, runner).null_keys("lab", LAB_COLUMNS))
+        self.assertFalse(adapter(session, runner).keys_not_null("lab", LAB_COLUMNS))
         self.assertEqual(
             [
                 ("table(source.raw_records.lab_data)", ["caseid not null", "dt not null", "name not null"]),
@@ -491,17 +533,34 @@ class KeyChecksTest(QuietCase):
         )
         self.assertEqual([], session.executed)
 
+    def test_the_keys_hold_only_when_every_not_null_check_of_both_tables_passes_with_no_null(self) -> None:
+        for loaded, bronze, held in ((0, 0, True), (2, 0, False), (0, 3, False)):
+            runner = RecordingColumnChecks({"caseid not null": [loaded, bronze]})
+            with self.subTest(loaded=loaded, bronze=bronze):
+                self.assertEqual(held, adapter(RecordingSession(), runner).keys_not_null("clinical", CLINICAL_COLUMNS))
+
+    def test_a_not_null_reply_whose_flag_and_count_disagree_fails_the_key_check(self) -> None:
+        replies: tuple[tuple[bool, int], ...] = ((False, 0), (True, 4))
+        for reply in replies:
+            scripts: tuple[list[int | tuple[bool, int]], ...] = ([reply, 0], [0, reply])
+            for script in scripts:
+                runner = RecordingColumnChecks({"caseid not null": list(script)})
+                with self.subTest(script=script):
+                    self.assertFalse(adapter(RecordingSession(), runner).keys_not_null("clinical", CLINICAL_COLUMNS))
+
     def test_the_clinical_key_is_the_case_only(self) -> None:
         runner = RecordingColumnChecks({"caseid not null": [0, 3]})
-        self.assertEqual((0, 3), adapter(RecordingSession(), runner).null_keys("clinical", CLINICAL_COLUMNS))
+        self.assertFalse(adapter(RecordingSession(), runner).keys_not_null("clinical", CLINICAL_COLUMNS))
         self.assertEqual(["caseid not null"], [name for _, names in runner.calls for name in names][:1])
         self.assertTrue(all(names == ["caseid not null"] for _, names in runner.calls))
 
-    def test_the_duplicate_keys_are_the_unexpected_rows_of_the_unique_check_over_the_whole_key_of_bronze(self) -> None:
-        session = RecordingSession()
-        runner = RecordingColumnChecks({"key unique": [5]})
-        self.assertEqual(5, adapter(session, runner).key_duplicates("lab"))
-        self.assertEqual([(BRONZE_LAB, ["key unique"])], runner.calls)
+    def test_the_key_is_unique_only_when_the_unique_check_over_the_whole_key_of_bronze_passes_with_no_row(self) -> None:
+        for reply, held in ((0, True), (5, False), ((False, 0), False), ((True, 5), False)):
+            session = RecordingSession()
+            runner = RecordingColumnChecks({"key unique": [reply]})
+            with self.subTest(reply=reply):
+                self.assertEqual(held, adapter(session, runner).key_unique("lab"))
+                self.assertEqual([(BRONZE_LAB, ["key unique"])], runner.calls)
 
     def test_the_unique_check_is_over_the_key_columns_that_bronze_holds(self) -> None:
         seen: list[dict[str, object]] = []
@@ -510,8 +569,9 @@ class KeyChecksTest(QuietCase):
             seen.extend(check.kwargs for check in checks)
             return [CheckResult(check, True, 0) for check in checks]
 
-        adapter(RecordingSession(), runner).key_duplicates("lab")  # type: ignore[arg-type]
-        self.assertEqual([{"column_list": ["caseid", "dt", "name", "source_occurrence"]}], seen)
+        adapter(RecordingSession(), runner).key_unique("lab")
+        adapter(RecordingSession(), runner).key_unique("clinical")
+        self.assertEqual([{"column_list": ["caseid", "dt", "name", "source_occurrence"]}, {"column": "caseid"}], seen)
 
     def test_the_groups_with_a_gap_are_counted_from_the_minimum_and_the_maximum_of_each_group(self) -> None:
         session = RecordingSession()
@@ -523,6 +583,72 @@ class KeyChecksTest(QuietCase):
             ],
             session.executed,
         )
+
+
+def library(target: str, reply: SimpleNamespace) -> SimpleNamespace:
+    """A stand-in for the expectation library: every expectation named ``target`` gets ``reply``, every other one passes with a count of zero."""
+
+    def validate(expectation: SimpleNamespace, *, result_format: dict[str, Any]) -> SimpleNamespace:
+        return reply if expectation.name == target else SimpleNamespace(success=True, result={"unexpected_count": 0})
+
+    def expectation(name: str) -> Callable[..., SimpleNamespace]:
+        return lambda **kwargs: SimpleNamespace(name=name, kwargs=kwargs)
+
+    context = mock.Mock()
+    source = context.data_sources.add_spark.return_value
+    source.add_dataframe_asset.return_value.add_batch_definition_whole_dataframe.return_value.get_batch.return_value.validate.side_effect = validate
+    names = ("ExpectColumnValuesToNotBeNull", "ExpectColumnValuesToBeUnique", "ExpectCompoundColumnsToBeUnique")
+    return SimpleNamespace(expectations=SimpleNamespace(**{name: expectation(name) for name in names}), get_context=lambda **_: context)
+
+
+class AdapterKeys(FakeSpark):
+    """The job's Spark operations with the key checks of the production adapter."""
+
+    def __init__(self, calls: list[str], subject: SparkAdapter) -> None:
+        super().__init__(calls)
+        self.subject = subject
+
+    def keys_not_null(self, kind: str, columns: list[str]) -> bool:
+        return bool(self.subject.keys_not_null(kind, columns))
+
+    def key_unique(self, kind: str) -> bool:
+        return bool(self.subject.key_unique(kind))
+
+
+class LibraryRepliesTest(QuietCase):
+    """A reply of the expectation library, read by the production ``column_checks``, through the adapter's key checks to the ending of the job."""
+
+    MARKER = "synthetic-reply-key"
+
+    def ended(self, target: str, success: bool, count: int) -> tuple[int, dict[str, Any], list[str], set[tuple[str, str]]]:
+        reply = SimpleNamespace(success=success, result={"unexpected_count": count, "partial_unexpected_list": [self.MARKER]})
+        harness = Harness()
+        subject = adapter(RecordingSession(), column_checks)
+        harness.spark = AdapterKeys(harness.calls, subject)
+        with mock.patch.dict(sys.modules, {"great_expectations": library(target, reply)}), mock.patch.dict(os.environ):
+            status, document, lines = ending(Namespace(command="verify", branch=BRANCH), lambda arguments: harness.run("verify"))
+        failed = {(table, check["name"]) for table, entry in document.get("tables", {}).items() for check in entry["checks"] if not check["passed"]}
+        return status, document, lines, failed
+
+    def test_replies_that_agree_with_their_counts_pass_the_key_checks(self) -> None:
+        status, document, _, failed = self.ended("ExpectColumnValuesToBeUnique", True, 0)
+        self.assertEqual((0, True, set()), (status, document["passed"], failed))
+
+    def test_a_reply_whose_flag_and_count_disagree_fails_its_key_check_and_the_job(self) -> None:
+        cases = (
+            ("ExpectColumnValuesToBeUnique", False, 0, {("clinical_cases", "key unique")}),
+            ("ExpectColumnValuesToBeUnique", True, 3, {("clinical_cases", "key unique")}),
+            ("ExpectCompoundColumnsToBeUnique", False, 0, {("lab_results", "key unique")}),
+            ("ExpectCompoundColumnsToBeUnique", True, 3, {("lab_results", "key unique")}),
+            ("ExpectColumnValuesToNotBeNull", False, 0, {("clinical_cases", "key not null"), ("lab_results", "key not null")}),
+            ("ExpectColumnValuesToNotBeNull", True, 3, {("clinical_cases", "key not null"), ("lab_results", "key not null")}),
+        )
+        for target, success, count, expected in cases:
+            with self.subTest(target=target, success=success, count=count):
+                status, document, lines, failed = self.ended(target, success, count)
+                self.assertEqual((1, False, expected), (status, document["passed"], failed))
+                self.assertEqual([{"code": "checks_failed"}], document["diagnostics"])
+                self.assertNotIn(self.MARKER, json.dumps(document) + "".join(lines))
 
 
 if __name__ == "__main__":

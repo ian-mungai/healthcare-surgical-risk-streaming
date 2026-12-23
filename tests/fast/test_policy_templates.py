@@ -7,9 +7,11 @@ any call: the rendered documents and the plan computed from them.
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any
 
 from infra.iam.scripts.manage_policies import LiveState, Names, Step, differences, plan_steps, policy_arn, unchanged_differences
@@ -97,38 +99,88 @@ class TemplateTest(unittest.TestCase):
             render_template(template({"Sid": "A", "Effect": "Allow", "Action": actions, "Resource": "arn:aws:s3:::x/*"}), VALUES)
 
 
-class CostReadTest(unittest.TestCase):
-    """The project profile may read the cost and usage of its account, to read the copy's bill, and may do nothing else with Cost Explorer.
+def allow_cost_and_usage() -> dict[str, Any]:
+    return {"Version": "2012-10-17", "Statement": [{"Sid": "ReadCostAndUsage", "Effect": "Allow", "Action": "ce:GetCostAndUsage", "Resource": "*"}]}
 
-    AWS's service authorization reference for AWS Cost Explorer lists ``ce:GetCostAndUsage`` at the Read access level, with the optional resource type
-    ``billingview`` and no required one, so a call that names no billing view is allowed only on ``*``
-    (https://docs.aws.amazon.com/service-authorization/latest/reference/list_ce.html, read Nov 23 2026).
-    """
 
-    def statements(self) -> list[dict[str, Any]]:
-        documents = load_documents(VALUES)
-        self.assertIn("ce", documents, "a Cost Explorer policy template exists")
-        return list(documents["ce"]["Statement"])
+def every_document(policies: Path = POLICIES_DIRECTORY, boundaries: Path = BOUNDARY_DIRECTORY) -> list[tuple[str, dict[str, Any]]]:
+    """Each rendered policy and each rendered boundary as its own entry, so a policy never hides a boundary of the same name."""
+    return [(f"policy {name}", document) for name, document in load_documents(VALUES, policies).items()] + [
+        (f"boundary {name}", document) for name, document in load_documents(VALUES, boundaries, suffix="_boundary").items()
+    ]
 
-    def test_one_statement_allows_only_the_read_of_cost_and_usage_on_every_resource(self) -> None:
-        statements = self.statements()
-        self.assertEqual(1, len(statements))
-        self.assertEqual(
-            {"Sid": "ReadCostAndUsage", "Effect": "Allow", "Action": "ce:GetCostAndUsage", "Resource": "*"},
-            statements[0],
+
+def cost_explorer_grants(document: Mapping[str, Any]) -> list[str]:
+    """What in one document could allow a Cost Explorer action: any NotAction, any wildcard action or any ce: action of an Allow statement, in any case."""
+    found: list[str] = []
+    for statement in document["Statement"]:
+        if str(statement.get("Effect")).lower() != "allow":
+            continue
+        if "NotAction" in statement:
+            found.append(f"NotAction {as_list(statement['NotAction'])}")
+        found += [action for action in as_list(statement.get("Action", [])) if "*" in action or "?" in action or action.lower().startswith("ce:")]
+    return found
+
+
+class CostExplorerGrantRemovedTest(unittest.TestCase):
+    """The project profile holds no Cost Explorer grant: the home server has no AWS bill, and the owner reads any bill in the console."""
+
+    def test_no_policy_and_no_boundary_document_can_allow_a_cost_explorer_action(self) -> None:
+        documents = every_document()
+        self.assertEqual(["boundary role", "policy ec2", "policy iam", "policy s3"], sorted(label for label, _ in documents))
+        for label, document in documents:
+            with self.subTest(document=label):
+                self.assertEqual([], cost_explorer_grants(document))
+
+    def test_each_way_to_allow_a_cost_explorer_action_is_found_and_a_deny_or_another_service_is_not(self) -> None:
+        def allow(**statement: Any) -> dict[str, Any]:
+            return {"Version": "2012-10-17", "Statement": [{"Sid": "A", "Effect": "Allow", "Resource": "*"} | statement]}
+
+        plants = {
+            "the action": allow(Action="ce:GetCostAndUsage"),
+            "the action in another case": allow(Action="CE:getcostandusage"),
+            "the action in a list": allow(Action=["ec2:DescribeVpcs", "ce:GetCostAndUsage"]),
+            "a service wildcard": allow(Action="ce:*"),
+            "a prefix wildcard": allow(Action="c*"),
+            "every action": allow(Action="*"),
+            "a single-character wildcard": allow(Action="c?:GetCostAndUsage"),
+            "every action but one other": allow(NotAction="iam:*", Condition={"StringEquals": {"aws:RequestedRegion": "us-west-2"}}),
+            "every action but one other in a list": allow(NotAction=["iam:*"]),
+        }
+        for label, document in plants.items():
+            with self.subTest(plant=label):
+                self.assertNotEqual([], cost_explorer_grants(document))
+        for label, document in {
+            "a deny of the action": {"Version": "2012-10-17", "Statement": [{"Sid": "D", "Effect": "Deny", "Action": "ce:*", "Resource": "*"}]},
+            "a deny of every action but one": {"Version": "2012-10-17", "Statement": [{"Sid": "D", "Effect": "Deny", "NotAction": "iam:*", "Resource": "*"}]},
+            "another service": allow(Action="ec2:DescribeVpcs"),
+        }.items():
+            with self.subTest(control=label):
+                self.assertEqual([], cost_explorer_grants(document))
+
+    def test_a_policy_that_grants_the_action_is_found_when_it_shares_its_name_with_the_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            policies = Path(folder)
+            (policies / "healthcare_surgical_risk_streaming_role_policy.json").write_text(json.dumps(allow_cost_and_usage()))
+            found = {label: cost_explorer_grants(document) for label, document in every_document(policies)}
+        self.assertEqual(["boundary role", "policy role"], sorted(found))
+        self.assertEqual({"boundary role": [], "policy role": ["ce:GetCostAndUsage"]}, found)
+
+    def test_a_live_account_that_still_holds_the_cost_explorer_policy_is_reported_and_the_tool_never_removes_it(self) -> None:
+        wanted = {NAMES.policy(service): document for service, document in load_documents(VALUES).items()}
+        ce_name = NAMES.policy("ce")
+        live = live_account(
+            {
+                **wanted,
+                ce_name: allow_cost_and_usage(),
+            },
+            frozenset({policy_arn(ACCOUNT, name) for name in [*wanted, ce_name]}),
         )
-
-    def test_the_grant_passes_the_scope_rules_because_the_action_is_a_read(self) -> None:
-        document = load_documents(VALUES)["ce"]
-        self.assertEqual([], scope_problems(document))
-        self.assertEqual(["ce:GetCostAndUsage"], [action for statement in document["Statement"] for action in as_list(statement["Action"])])
-
-    def test_no_other_template_and_no_boundary_statement_grants_a_cost_explorer_action(self) -> None:
-        others = {name: document for name, document in load_documents(VALUES).items() if name != "ce"}
-        boundary = load_documents(VALUES, BOUNDARY_DIRECTORY, suffix="_boundary")
-        for name, document in {**others, **boundary}.items():
-            with self.subTest(template=name):
-                self.assertEqual([], [a for s in document["Statement"] for a in as_list(s.get("Action", [])) if str(a).startswith("ce:") or a == "*"])
+        steps = plan_steps(NAMES, wanted, live, account=ACCOUNT)
+        expected = [Step("report-unexpected-attachment", f"policy/{ce_name}"), Step("report-unlisted", ce_name)]
+        self.assertEqual(expected, steps)
+        self.assertEqual(expected[:1], differences(steps))
+        self.assertEqual(expected, unchanged_differences(steps))
 
 
 def resources(document: Mapping[str, Any], *sids: str) -> list[str]:
@@ -142,36 +194,16 @@ def resources(document: Mapping[str, Any], *sids: str) -> list[str]:
 class BucketScopeTest(unittest.TestCase):
     BUCKETS = ["arn:aws:s3:::example-project", "arn:aws:s3:::example-project-test-*"]
 
-    PUBLISHER_SIDS = ("ListPublisherDataset", "ReadPublisherDataset")
-
-    def test_the_projects_user_reaches_only_the_one_bucket_and_its_test_buckets_and_the_publishers_release(self) -> None:
+    def test_the_projects_user_reaches_only_the_one_bucket_and_its_test_buckets(self) -> None:
         document = load_documents(VALUES)["s3"]
-        project = [statement["Sid"] for statement in document["Statement"] if statement["Sid"] not in self.PUBLISHER_SIDS]
-        every = sorted({item for sid in project for item in resources(document, sid)})
+        every = sorted({item for statement in document["Statement"] for item in as_list(statement["Resource"])})
         self.assertEqual(sorted([*self.BUCKETS, *(f"{bucket}/*" for bucket in self.BUCKETS)]), every)
         self.assertEqual(sorted(f"{bucket}/*" for bucket in self.BUCKETS), resources(document, "ReadAndWriteProjectObjects"))
-        self.assertEqual(["arn:aws:s3:::physionet-open", "arn:aws:s3:::physionet-open/vitaldb/1.0.0/*"], resources(document, *self.PUBLISHER_SIDS))
 
-    def test_the_publishers_release_is_listed_under_its_prefix_and_read_only(self) -> None:
-        statements = {statement["Sid"]: statement for statement in load_documents(VALUES)["s3"]["Statement"]}
-        listing, reading = statements["ListPublisherDataset"], statements["ReadPublisherDataset"]
-        self.assertEqual(("Allow", "s3:ListBucket", "arn:aws:s3:::physionet-open"), (listing["Effect"], listing["Action"], listing["Resource"]))
-        self.assertEqual({"StringLike": {"s3:prefix": ["vitaldb/1.0.0/*"]}}, listing["Condition"])
-        self.assertEqual(("Allow", "s3:GetObject", "arn:aws:s3:::physionet-open/vitaldb/1.0.0/*"), (reading["Effect"], reading["Action"], reading["Resource"]))
-        self.assertNotIn("Condition", reading)
-
-    def test_no_statement_writes_to_or_lists_the_publishers_bucket_beyond_the_release(self) -> None:
-        for statement in load_documents(VALUES)["s3"]["Statement"]:
-            if not any("physionet-open" in item for item in as_list(statement["Resource"])):
-                continue
-            with self.subTest(statement=statement["Sid"]):
-                self.assertEqual(["s3:GetObject"] if statement["Sid"] == "ReadPublisherDataset" else ["s3:ListBucket"], as_list(statement["Action"]))
-                self.assertTrue(
-                    all(
-                        item == "arn:aws:s3:::physionet-open" or item.startswith("arn:aws:s3:::physionet-open/vitaldb/1.0.0/")
-                        for item in as_list(statement["Resource"])
-                    )
-                )
+    def test_no_statement_names_the_publishers_bucket_because_airbytes_source_reads_it_with_no_key(self) -> None:
+        document = load_documents(VALUES)["s3"]
+        self.assertEqual([], [statement["Sid"] for statement in document["Statement"] if "physionet" in json.dumps(statement)])
+        self.assertNotIn("PublisherDataset", json.dumps(document))
 
     def test_no_role_reaches_objects_outside_the_data_prefixes(self) -> None:
         document = load_documents(VALUES, BOUNDARY_DIRECTORY, suffix="_boundary")["role"]

@@ -113,52 +113,64 @@ def call_lines(function: ast.FunctionDef, name: str) -> list[int]:
     ]
 
 
+def entry_problems(entry: ast.FunctionDef, check: ast.FunctionDef) -> list[str]:
+    """``source_preflight`` calls ``sealed_start`` before anything else, goes on only when it gave no refusal and else gives exit 2; ``main`` hands it to the
+    one minimal run as its preflight, which runs it before the steps, and reads the Git state and runs only inside those steps."""
+    body = check.body[1:] if isinstance(check.body[0], ast.Expr) and isinstance(check.body[0].value, ast.Constant) else check.body
+    shape = [
+        len(body) >= 3,
+        bool(body) and ast.unparse(body[0]) == "refused = sealed_start()",
+        len(body) > 1 and isinstance(body[1], ast.If) and ast.unparse(body[1].test) == "refused is None",
+        len(body) > 1 and isinstance(body[1], ast.If) and [ast.unparse(item) for item in body[1].body] == ["return None"] and not body[1].orelse,
+        bool(body) and ast.unparse(body[-1]) == "return 2",
+        not any(isinstance(node, ast.Return) for item in body[2:-1] for node in ast.walk(item)),
+    ]
+    problems = [] if all(shape) else ["source_preflight does not give exit 2 at once for every refusal of sealed_start"]
+    runs = [node for node in ast.walk(entry) if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "minimal_run"]
+    given = [ast.unparse(word.value) for node in runs for word in node.keywords if word.arg == "preflight"]
+    if len(runs) != 1 or given != ["source_preflight"] or call_lines(entry, "sealed_start") or call_lines(entry, "source_preflight"):
+        problems.append("main does not hand source_preflight to its one minimal run as the preflight")
+    steps = [node for node in entry.body if isinstance(node, ast.FunctionDef) and node.name == "steps"]
+    inside = {line for node in steps for name in ("recorded_state", "run_local") for line in call_lines(node, name)}
+    read = {line for name in ("recorded_state", "run_local") for line in call_lines(entry, name)}
+    if not read or read - inside or not call_lines(entry, "MinimalRecord"):
+        problems.append("main reads the Git state or runs outside the steps of the minimal run, or makes no record")
+    return problems
+
+
 def order_problems(source: str) -> list[str]:
-    """``main`` stops at a refusal of ``sealed_start`` before anything else, ``sealed_start`` resolves both pinned sources and then checks the whole checkout
-    against the resolved list, nothing else resolves or checks them, the pins are not read at import, and ``run_prepared`` copies the Compose tree with its
-    links kept and checks the copy's links before it creates the stack."""
+    """``source_preflight`` stops the run at a refusal of ``sealed_start`` before anything else (``entry_problems``), ``sealed_start`` resolves both pinned
+    sources and then checks the whole checkout against the resolved list, nothing else resolves or checks them, the pins are not read at import, and
+    ``run_local`` copies the Compose tree with its links kept and checks the copy's links before it creates the stack."""
     tree = ast.parse(source)
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     problems: list[str] = []
-    local, prepared = functions.get("run_local"), functions.get("run_prepared")
-    if local is None or prepared is None:
-        return ["run_local or run_prepared is missing"]
-    for name, function in (("run_local", local), ("run_prepared", prepared)):
-        if call_lines(function, "resolve_pinned_mounts") or call_lines(function, "check_checkout_source"):
-            problems.append(f"{name} resolves or checks the sources again: that is done once, at the entry")
-    entry, start = functions.get("main"), functions.get("sealed_start")
-    if entry is None or start is None:
-        return [*problems, "main or sealed_start is missing"]
-    started = call_lines(entry, "sealed_start")
-    recorded = call_lines(entry, "recorded_state") + call_lines(entry, "Record") + call_lines(entry, "run_local")
-    if len(started) != 1 or not recorded:
-        return [*problems, "main does not resolve and check the sources once and then record the Git state, make the record and run"]
-    if started[0] >= min(recorded):
-        problems.append("main does not resolve and check the sources before it records the Git state, makes the record or runs")
-    stops = [
-        node
-        for node in entry.body
-        if isinstance(node, ast.If) and node.body and isinstance(node.body[-1], ast.Return) and node.lineno > started[0] - 1 and node.lineno <= min(recorded)
-    ]
-    if len(stops) != 1 or ast.unparse(stops[0].test) != "refused is not None":
-        problems.append("main does not return at once when sealed_start refuses")
+    local = functions.get("run_local")
+    if local is None:
+        return ["run_local is missing"]
+    if call_lines(local, "resolve_pinned_mounts") or call_lines(local, "check_checkout_source"):
+        problems.append("run_local resolves or checks the sources again: that is done once, at the entry")
+    entry, start, check = functions.get("main"), functions.get("sealed_start"), functions.get("source_preflight")
+    if entry is None or start is None or check is None:
+        return [*problems, "main, sealed_start or source_preflight is missing"]
+    problems += entry_problems(entry, check)
     resolved, checked = call_lines(start, "resolve_pinned_mounts"), call_lines(start, "check_checkout_source")
     if len(resolved) != 1 or len(checked) != 1 or resolved[0] >= checked[0]:
         problems.append("sealed_start does not resolve both sources and then check the checkout, once each")
     calls = [part for part in ast.walk(start) if isinstance(part, ast.Call) and getattr(part.func, "id", None) == "check_checkout_source"]
     if len(calls) != 1 or [ast.unparse(argument) for argument in calls[0].args] != ["ROOT", "RESOLVED_SOURCES"]:
         problems.append("the checkout guard is not given the repository root and the resolved list of sources")
-    copies = [part for part in ast.walk(prepared) if isinstance(part, ast.Call) and getattr(part.func, "attr", "") == "copytree"]
+    copies = [part for part in ast.walk(local) if isinstance(part, ast.Call) and getattr(part.func, "attr", "") in ("copytree", "copy_tree")]
     if len(copies) != 1:
-        problems.append("run_prepared does not copy the Compose tree exactly once")
+        problems.append("run_local does not copy the Compose tree exactly once")
     elif not any(keyword.arg == "symlinks" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True for keyword in copies[0].keywords):
         problems.append("the Compose tree is copied without keeping its links")
-    checks = call_lines(prepared, "check_tree_links")
-    stacks = call_lines(prepared, "Stack")
+    checks = call_lines(local, "check_tree_links")
+    stacks = call_lines(local, "Stack")
     if len(checks) != 1 or not copies or not stacks or not (copies[0].lineno < checks[0] < min(stacks)):
         problems.append("the links of the copied tree are not checked after the copy and before the stack")
-    if call_lines(prepared, "resolve_source") or call_lines(prepared, "mount_for") or call_lines(prepared, "resolve_pinned_mounts"):
-        problems.append("run_prepared resolves a pinned source again")
+    if call_lines(local, "resolve_source") or call_lines(local, "mount_for"):
+        problems.append("run_local resolves a pinned source again")
     pins = functions.get("release_pins")
     if pins is None or not any(ast.unparse(decorator) in ("functools.cache", "cache") for decorator in pins.decorator_list):
         problems.append("release_pins is not cached")
@@ -188,22 +200,26 @@ def sealed_start():
     return None
 
 
-def main():
+def source_preflight():
     refused = sealed_start()
-    if refused is not None:
-        sys.stderr.write(refused)
-        return 2
-    record = Record()
-    record.revision = recorded_state(ROOT)
-    run_local(record, [], cache)
+    if refused is None:
+        return None
+    sys.stderr.write(refused)
+    return 2
 
 
-def run_local(record, log, cache):
-    scratch = Path(tempfile.mkdtemp())
-    run_prepared(record, log, cache, scratch)
+def main():
+    record = run_minimal.MinimalRecord()
+
+    def steps():
+        record.revision = recorded_state(ROOT)
+        run_local(run, cache)
+
+    return run_minimal.minimal_run(run, steps, teardown, read_back, preflight=source_preflight)
 
 
-def run_prepared(record, log, cache, scratch):
+def run_local(run, cache):
+    scratch = scratch_folder()
     shutil.copytree(ROOT / "compose", scratch, symlinks=True, dirs_exist_ok=True)
     check_tree_links(scratch)
     stack = Stack(scratch)
@@ -299,26 +315,21 @@ class Order(unittest.TestCase):
         self.assertEqual([], order_problems(ORDER_GOOD))
 
     def test_each_other_order_is_refused(self) -> None:
-        start = "    refused = sealed_start()\n    if refused is not None:\n        sys.stderr.write(refused)\n        return 2\n"
+        check = "    refused = sealed_start()\n    if refused is None:\n        return None\n    sys.stderr.write(refused)\n    return 2\n"
+        run = "    return run_minimal.minimal_run(run, steps, teardown, read_back, preflight=source_preflight)\n"
         for old, new in (
-            (
-                start + "    record = Record()\n    record.revision = recorded_state(ROOT)\n",
-                "    record = Record()\n    record.revision = recorded_state(ROOT)\n" + start,
-            ),
-            (
-                start + "    record = Record()\n    record.revision = recorded_state(ROOT)\n",
-                "    record = Record()\n" + start + "    record.revision = recorded_state(ROOT)\n",
-            ),
-            (start, "    sealed_start()\n"),
-            (start, "    refused = sealed_start()\n    if refused is not None:\n        sys.stderr.write(refused)\n"),
-            (start, start.replace("return 2", "log(refused)")),
-            (start, "    refused = sealed_start()\n    if refused is None:\n        return 2\n"),
-            ("def run_local(record, log, cache):\n", "def run_local(record, log, cache):\n    resolve_pinned_mounts()\n"),
-            ("def run_local(record, log, cache):\n", "def run_local(record, log, cache):\n    check_checkout_source(ROOT, RESOLVED_SOURCES)\n"),
-            (
-                "def run_prepared(record, log, cache, scratch):\n",
-                "def run_prepared(record, log, cache, scratch):\n    check_checkout_source(ROOT, RESOLVED_SOURCES)\n",
-            ),
+            (check, "    log()\n" + check),
+            (check, "    sealed_start()\n    return None\n"),
+            (check, check.replace("    return 2\n", "    return None\n")),
+            (check, check.replace("return 2", "log(refused)")),
+            (check, check.replace("if refused is None:", "if refused is not None:")),
+            (check, check.replace("    sys.stderr.write(refused)\n", "    if quiet:\n        return None\n")),
+            (run, "    return run_minimal.minimal_run(run, steps, teardown, read_back)\n"),
+            (run, "    source_preflight()\n" + run),
+            (run, "    run_local(run, cache)\n" + run),
+            (run, "    record.revision = recorded_state(ROOT)\n" + run),
+            ("def run_local(run, cache):\n", "def run_local(run, cache):\n    resolve_pinned_mounts()\n"),
+            ("def run_local(run, cache):\n", "def run_local(run, cache):\n    check_checkout_source(ROOT, RESOLVED_SOURCES)\n"),
             (
                 "        resolve_pinned_mounts()\n        check_checkout_source(ROOT, RESOLVED_SOURCES)\n",
                 "        check_checkout_source(ROOT, RESOLVED_SOURCES)\n        resolve_pinned_mounts()\n",
@@ -336,7 +347,7 @@ class Order(unittest.TestCase):
             ("\n\ndef sealed_start", "\n\nPINS = release_pins()\n\n\ndef sealed_start"),
             ("\n\ndef sealed_start", "\n\nMANIFEST = json.loads(RELEASE_FILE.read_text())\nPINS = None\n\n\ndef sealed_start"),
             ("    refused = sealed_start()\n", "    refused = None\n"),
-            ("    record = Record()\n    record.revision = recorded_state(ROOT)\n    run_local(record, [], cache)\n", "    pass\n"),
+            ("    record = run_minimal.MinimalRecord()\n\n", "\n"),
         ):
             with self.subTest(change=new[:50]):
                 self.assertNotEqual(ORDER_GOOD, ORDER_GOOD.replace(old, new), "the change equals the good order")

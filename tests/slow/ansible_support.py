@@ -11,6 +11,7 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from scripts.process import CompletedProcess, run_command
 from scripts.project_config import ROOT
@@ -20,6 +21,8 @@ from tests.fast.ansible_paths import SHARED_MODULE_UTILS as SHARED_MODULE_UTILS
 from tests.fast.ansible_paths import shared_module as shared_module
 
 PLAYBOOK_SECONDS = 120
+# The line that Ansible's ``-v`` output gives a failed task: the whole result of the task as one JSON object.
+FAILED_TASK = re.compile(r"^fatal: \[[^\]]*\]: FAILED! => (\{.*\})$", re.MULTILINE)
 
 
 def environment(folder: Path) -> dict[str, str]:
@@ -39,6 +42,21 @@ def run_playbook(folder: Path, playbook: Path, extra: list[str], cwd: Path | Non
     return run_command(
         str(ROOT / ".venv" / "bin" / "ansible-playbook"), [*extra, str(playbook)], cwd=cwd or folder, env=environment(folder), timeout=PLAYBOOK_SECONDS
     )
+
+
+def failed_command(output: str) -> dict[str, Any]:
+    """The result of the one command task that failed in a ``-v`` run of a playbook, as the child gave it: ``rc``, ``stdout`` and ``stderr`` (Ansible removes
+    the final line break of each stream). A case that judges the child's own reply reads these and not the whole text of the run, which also holds the
+    task's name, its command and the playbook's own lines, so a line of the child's that shows beside its row cannot hide in it.
+
+    Raises ValueError unless exactly one task failed, so a run that failed in another way, or in two places, is no answer."""
+    failed = FAILED_TASK.findall(output)
+    if len(failed) != 1:
+        raise ValueError(f"expected one failed task in the output, found {len(failed)}:\n{output}")
+    result = json.loads(failed[0])
+    if not isinstance(result, dict):
+        raise ValueError("the failed task's result is not an object")
+    return result
 
 
 def run_task_files(role: str, task_files: list[str], variables: dict[str, object], *, verbose: bool = False) -> CompletedProcess[str]:

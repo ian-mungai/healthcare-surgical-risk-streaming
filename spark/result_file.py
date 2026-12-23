@@ -8,8 +8,8 @@ fails when the path exists), so that a reader sees no file or the whole file and
 ``release_reserved`` so that the job it stops leaves no part file, not even one that holds a result (the stop may come right before the link).
 ``run_sealed`` is the whole ending of a job whose failures are problems of the form ``code: failed`` (the patient split job and the Silver cases job; the Silver
 signals and hypotension jobs use the same reserve, write and release in ``spark/silver/cli.py``): every line that it prints for a refusal is a fixed code and
-the flag, never a count. An ``internal_error`` adds one line of the classes and code frames of the error and nothing it holds
-(``spark/internal_diagnostic.py``). This module imports no Spark.
+the flag, never a count, and the job shows the one row of the result table (``scripts/results.py``) that its first line picks. This module imports
+no Spark.
 """
 
 from __future__ import annotations
@@ -18,15 +18,15 @@ import argparse
 import contextlib
 import json
 import os
-import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from scripts import results
+from scripts.held_output import show
 from scripts.ingestion.closed import ClosedInputError
 from scripts.ingestion.output_file import check_new_output, publish_reserved, write_new_file
 from scripts.stack.nessie import NessieError
-from spark.internal_diagnostic import internal_error_line
 from spark.settings import SettingsError
 
 RESULT_PATH_LIMIT = 4096
@@ -110,6 +110,19 @@ def problem_code(problem: str) -> str:
     return problem.partition(":")[0]
 
 
+# The job's row of the result table for each exit status of ``ending``: the codes and their flags stay in the result file.
+STATUS_ROWS = {1: "refused", 2: "settings", INTERNAL_EXIT_CODE: "internal_error"}
+
+
+def job_row(job: str, status: int, lines: Sequence[str]) -> str:
+    """The job's one row of the result table (``scripts.results``) for an ending that is not a clean run: the job's row of its first code when the table names
+    one (``catalog_error``, ``branch_missing``, ``checks_failed``), and otherwise the row of the exit status."""
+    first = problem_code(lines[0]) if lines else ""
+    if f"{job}_{first}" in results.TABLE and results.TABLE[f"{job}_{first}"].status == status:
+        return f"{job}_{first}"
+    return f"{job}_{STATUS_ROWS.get(status, 'refused')}"
+
+
 def line_of(code: str) -> str:
     """The one form of every refusal that a stream shows: the fixed code and the flag."""
     return f"{code}: {FLAG}"
@@ -122,7 +135,7 @@ def failure(job: str, arguments: argparse.Namespace, codes: Sequence[str]) -> di
 
 def ending(arguments: argparse.Namespace, execute: Callable[[argparse.Namespace], dict[str, Any]], job: str) -> tuple[int, dict[str, Any], list[str]]:
     """Run ``execute`` and return the exit code, the document of the result file and the lines for standard error. No text of an error is used: an unexpected
-    error is the code and the one line of ``internal_error_line`` (its classes and frames)."""
+    error is the code ``internal_error``."""
     try:
         result = execute(arguments)
     except SealedError as error:
@@ -133,8 +146,8 @@ def ending(arguments: argparse.Namespace, execute: Callable[[argparse.Namespace]
         return 1, failure(job, arguments, [code]), [line_of(code)]
     except SettingsError:
         return 2, failure(job, arguments, ["settings"]), [line_of("settings")]
-    except Exception as error:
-        return INTERNAL_EXIT_CODE, failure(job, arguments, ["internal_error"]), [line_of("internal_error"), internal_error_line(error)]
+    except Exception:  # noqa: BLE001 - no text of the error is shown: the job's row of the table
+        return INTERNAL_EXIT_CODE, failure(job, arguments, ["internal_error"]), [line_of("internal_error")]
     return 0, {**result, "diagnostics": []}, []
 
 
@@ -151,18 +164,13 @@ def run_sealed(
     the document and the lines (a job with its own list of codes passes its own)."""
     arguments = command.parse_args(argv)
     if reserve(arguments.result) is None:
-        sys.stderr.write(f"{job}: usage\n")
-        return 2
+        return show(f"{job}_usage")
     try:
         status, document, lines = close(arguments, execute, job)
         try:
             write_reserved(arguments.result, document)
-        except Exception as error:
-            diagnostic = internal_error_line(error)
-            sys.stderr.write(f"{job}: {line_of('internal_error')}\n{job}: {diagnostic}\n")
-            return INTERNAL_EXIT_CODE
+        except Exception:  # noqa: BLE001 - no text of the error is shown: the job's row of the table
+            return show(f"{job}_internal_error")
     finally:
         release_reserved()
-    for line in lines:
-        sys.stderr.write(f"{job}: {line}\n")
-    return status
+    return show(job_row(job, status, lines)) if status else status

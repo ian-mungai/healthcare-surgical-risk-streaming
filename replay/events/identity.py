@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from replay.events.errors import EventModelError
+from scripts.ingestion.notice import FixedTextError, Refusal, RefusalCoded
 
 Marker = Literal["op_start", "final_score", "case_end"]
 
@@ -37,20 +38,25 @@ RUN_ID = re.compile(r"[a-z][a-z0-9_]*_[0-9a-f]{8}(?:_[2-9]|_[1-9][0-9]+)?")
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 
-class IdentityError(EventModelError):
-    """A run ID, an occurrence or an event ID component that the identities do not allow."""
+class IdentityError(RefusalCoded, EventModelError):
+    """A run ID, an occurrence or an event ID component that the identities do not allow. Its text can hold a room or a partition count, so a command shows
+    only its type name and its closed code."""
+
+
+class FixedIdentityError(IdentityError, FixedTextError):
+    """An identity refusal whose whole text is fixed advice: constants and the name of the part of an event ID. A command shows it."""
 
 
 def run_id(name: str, seed: str) -> str:
     """A run ID from its name and a seed text: the same seed gives the same run, as a scheduled run needs."""
     if not RUN_NAME.fullmatch(name):
-        raise IdentityError("a run name is lower-case letters, digits and underscores, starts with a letter and has at most 32 characters")
+        raise FixedIdentityError("a run name is lower-case letters, digits and underscores, starts with a letter and has at most 32 characters")
     return f"{name}_{hashlib.sha256(seed.encode()).hexdigest()[:8]}"
 
 
 def check_run_id(text: str) -> str:
     if not RUN_ID.fullmatch(text):
-        raise IdentityError("a run ID is a name, an underscore and 8 hex digits, then optionally an underscore and an attempt number from 2")
+        raise FixedIdentityError("a run ID is a name, an underscore and 8 hex digits, then optionally an underscore and an attempt number from 2")
     return text
 
 
@@ -71,35 +77,36 @@ class Occurrence:
 def room_of(sequence: int, rooms: int) -> int:
     """The room of the occurrence at ``sequence`` in the play order."""
     if rooms < 1 or sequence < 0:
-        raise IdentityError("a room needs at least one room and a sequence from zero")
+        raise FixedIdentityError("a room needs at least one room and a sequence from zero")
     return sequence % rooms
 
 
 def partition_of(room: int, partitions: int) -> int:
     """The partition of a room in the input topic: the room's own number. A room that has no partition of its own is refused."""
     if partitions < 1 or not 0 <= room < partitions:
-        raise IdentityError(
+        refusal = IdentityError(
             f"room {room} has no partition of its own in a topic of {partitions} partitions: the room count must not exceed the partition count"
         )
+        raise refusal.coded(Refusal.ROOMS_OVER_PARTITIONS)
     return room
 
 
 def occurrence_for(sequence: int, case_ids: Sequence[int], rooms: int) -> Occurrence:
     """The occurrence at ``sequence`` when the cases are played in turn, over and over, in the rooms in turn."""
     if not case_ids or len(set(case_ids)) != len(case_ids) or any(case < 1 for case in case_ids):
-        raise IdentityError("the sample needs at least one case, each case once, each with a positive case number")
+        raise FixedIdentityError("the sample needs at least one case, each case once, each with a positive case number")
     return Occurrence(sequence, case_ids[sequence % len(case_ids)], sequence // len(case_ids), room_of(sequence, rooms))
 
 
 def component(text: str, what: str) -> str:
     if not text or DELIMITER in text or CONTROL_CHARACTER.search(text):
-        raise IdentityError(f"the {what} of an event ID must not be empty and must not hold the delimiter or a control character")
+        raise FixedIdentityError(f"the {what} of an event ID must not be empty and must not hold the delimiter or a control character")
     return text
 
 
 def event_id_text(run: str, room: int, occurrence_id: str, track: str, case_time_us: int, discriminator: int) -> str:
     if room < 0 or discriminator < 0:
-        raise IdentityError("a room and a discriminator are zero or more")
+        raise FixedIdentityError("a room and a discriminator are zero or more")
     parts = (component(run, "run"), str(room), component(occurrence_id, "occurrence"), component(track, "track"), str(case_time_us), str(discriminator))
     return DELIMITER.join(parts)
 
@@ -107,7 +114,7 @@ def event_id_text(run: str, room: int, occurrence_id: str, track: str, case_time
 def source_event_id(run: str, room: int, occurrence_id: str, track: str, case_time_us: int, discriminator: int) -> str:
     """The ID of one source reading or string event. A reserved track name is refused: it belongs to the markers."""
     if track.startswith(RESERVED_PREFIX):
-        raise IdentityError(f"a source track must not start with {RESERVED_PREFIX!r}: that prefix belongs to the generated markers")
+        raise FixedIdentityError(f"a source track must not start with {RESERVED_PREFIX!r}: that prefix belongs to the generated markers")
     return event_id_text(run, room, occurrence_id, track, case_time_us, discriminator)
 
 

@@ -60,9 +60,9 @@ class RepositoryFormTest(unittest.TestCase):
 
     def test_the_placeholder_of_the_example_file_is_a_value_that_the_validator_accepts(self) -> None:
         text = (ROOT / ".env.example").read_text()
-        found = re.findall(r"(?m)^# IMAGE_REPOSITORY=(\S+)$", text)
-        self.assertEqual(1, len(found), "one commented placeholder line")
-        self.assertIsNotNone(OPTIONAL_PATTERNS["IMAGE_REPOSITORY"].fullmatch(found[0]), "a copy that only removes the comment mark must be accepted")
+        found = re.findall(r"(?m)^IMAGE_REPOSITORY=(\S+)$", text)
+        self.assertEqual(1, len(found), "one placeholder line")
+        self.assertIsNotNone(OPTIONAL_PATTERNS["IMAGE_REPOSITORY"].fullmatch(found[0]), "a copy of the line must be accepted")
 
 
 if __name__ == "__main__":

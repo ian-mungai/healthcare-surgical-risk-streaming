@@ -18,10 +18,10 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.infra import state_bootstrap
-from scripts.infra.state_bootstrap import RunBinding
+from scripts.infra.state_bootstrap import RunBinding, state_file
 
-KEYS = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
-BOUND = RunBinding("20260101t0000-abcdef", "c0ffee", "s3", "us-west-2", "example-project", "default", KEYS, "verified", bucket_creation="created")
+KEYS = [str(state_file("dev"))]
+BOUND = RunBinding("20260101t0000-abcdef", "c0ffee", "environment", "us-west-2", "example-project", "default", KEYS, "verified", bucket_creation="created")
 CONFIGURATION = {
     "S3_BUCKET": "example-project",
     "AWS_REGION": "us-west-2",

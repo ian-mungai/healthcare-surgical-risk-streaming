@@ -94,13 +94,13 @@ class GroupMemoryTest(unittest.TestCase):
         self.assertEqual({}, heavy_job_tags("edge", path, {HEAVY_MEMORY_ENVIRONMENT: str(FIGURE)}))
         self.assertEqual({HEAVY_TAG_KEY: HEAVY_TAG_VALUE}, heavy_job_tags("edge", path, {HEAVY_MEMORY_ENVIRONMENT: str(FIGURE - 1)}))
 
-    def test_an_unknown_group_is_refused_by_name_and_not_taken_as_light(self) -> None:
+    def test_an_unknown_group_is_refused_in_fixed_text_and_not_taken_as_light(self) -> None:
         path = self.write(limits_text({"batch": [1024]}))
-        with self.assertRaisesRegex(ConcurrencyError, "no_such_group"):
+        with self.assertRaisesRegex(ConcurrencyError, "^the limits file holds no service of the group of a job$"):
             heavy_job_tags("no_such_group", path, ENVIRONMENT)
 
     def test_a_missing_or_malformed_limits_file_is_refused(self) -> None:
-        with self.assertRaisesRegex(ConcurrencyError, "absent.yml"):
+        with self.assertRaisesRegex(ConcurrencyError, r"^the limits file cannot be read \(FileNotFoundError\)$"):
             heavy_job_tags("batch", self.folder / "absent.yml", ENVIRONMENT)
         with self.assertRaisesRegex(ConcurrencyError, "services"):
             heavy_job_tags("batch", self.write("host_reserve_mib: 4096\n"), ENVIRONMENT)

@@ -37,11 +37,13 @@ A run in which a check fails merges nothing and leaves the load branch for inspe
 merged, and ends as ``merge_outcome_open`` or ``merge_not_found``: the history of main is then the only record of whether it did. A rerun after a merge runs
 nothing and merges nothing more. A rerun after a failed check checks again and replaces the result. Messages name no data value.
 
-The job's own output is never kept: a refused or failed run keeps only a fixed refusal code and numbers in ``job_output.txt``, and the reply of the job holds
-its exit code and its standard output only. A ``job_output.txt`` of any other form (one that an earlier controller wrote from the job's output) is removed under
-the lock once the run folder holds this load's receipt or none, before the run goes on, whatever it ends as; a folder refused as another load's is left
-untouched. A saved receipt's checks that are not a result of the current form (an earlier format, or a count of a
-clinical table) are removed when the receipt is returned or rebuilt, and the receipt says so.
+The job's own output is never kept: a refused or failed run keeps only the code of each problem kind in ``job_output.txt``. The reply of the job holds its
+exit code, its standard output and the codes of the kinds of its failed checks, and the controller credits it only when the job's standard error holds
+exactly one terminal row of the table whose status is the exit code, and no other line, no failed check beside a success row and a result line with its
+line break (rule E9, ``scripts.reply_reader.process_reply``): any other reply is no result, and nothing is merged. A ``job_output.txt`` of any other form
+(one that an earlier controller wrote from the job's output) is removed under the lock once the run folder holds this load's receipt or none, before the
+run goes on, whatever it ends as; a folder refused as another load's is left untouched. A saved receipt's checks that are not a result of the current form (an
+earlier format, or a count of a clinical table) are removed when the receipt is returned or rebuilt, and the receipt says so.
 """
 
 from __future__ import annotations
@@ -59,22 +61,23 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from scripts.ingestion.folder import list_files
 from scripts.ingestion.gate import verify_before_read
 from scripts.ingestion.manifest import ManifestRef
+from scripts.ingestion.notice import FixedTextError, Refusal, RefusalCoded, describe_error
 from scripts.ingestion.output_file import replace_owned_file
 from scripts.ingestion.selection import pinned_release
 from scripts.ingestion.store import ObjectStore
 from scripts.process import TimeoutExpired
-from scripts.sample.candidates import RELEASE_FILE
+from scripts.reply_reader import Invalid, Pass, process_reply
+from scripts.sample.candidates import INPUT_FILE_LIMIT_BYTES, RELEASE_FILE, read_own_file
 from scripts.stack.groups import Settings, compose_arguments, rendered_environment, running_services
 from scripts.stack.job_workloads import job_command, profile_of_job
 from scripts.stack.limits import load_limits
-from scripts.stack.nessie import NessieClient, NessieError
+from scripts.stack.nessie import CONTENT_NOT_FOUND, TOO_MANY_PAGES, NessieClient, NessieError, OtherAnswer, PageRefused, Reference, absent, log_entries
 from scripts.stack.spark_slot import Running, SlotError, run_in_slot
-from scripts.stack.tags import paged
+from scripts.stack.tags import EntryRefused, entries, pinned
 from spark import table_checks as rules
 
 LOAD_RECORD_FORMAT = "load_record_2"
@@ -84,16 +87,13 @@ RESULT_FILE = "table_checks.json"
 PLAN_FILE = "plan.json"
 RESULT_PREFIX = "RESULT "
 JOB_OUTPUT_FILE = "job_output.txt"
-# The only refusals that ``JOB_OUTPUT_FILE`` can name. The job's own text is never kept: it can hold counts and values of a held-out patient's rows.
-REFUSAL_CODES = ("no_result", "several_results", "result_refused", "exit_code_disagrees", "checks_failed")
-# The bounds of the two numbers of ``JOB_OUTPUT_FILE``: an exit code of a process, and the number of result lines. A larger number is never kept.
-MAX_EXIT_CODE = 255
-MAX_RESULT_LINES = 9999
-KEPT_OUTPUT_FORM = re.compile(
-    rb"refusal: (" + b"|".join(code.encode() for code in REFUSAL_CODES) + rb")\nexit code: (-?[0-9]{1,3})\nresult lines: ([0-9]{1,4})\n"
-)
-# The longest file of the form is 64 bytes, so a file that is not of the form is never read past this many bytes.
-KEPT_OUTPUT_LIMIT = 80
+# The codes that ``JOB_OUTPUT_FILE`` can hold (owner, Dec 8 2026): one for each way the job's reply is refused and one for each check kind that failed,
+# never a number or the job's text, which can hold counts and values of a held-out patient's rows.
+JOB_CODES = (Refusal.JOB_NO_RESULT, Refusal.JOB_SEVERAL_RESULTS, Refusal.JOB_RESULT_REFUSED, Refusal.JOB_EXIT_DISAGREES)
+CHECK_KINDS = (*rules.FAILED_CHECK_CODES.values(), Refusal.CHECK_FAILED_MISSING)
+KEPT_CODES = tuple(sorted(code.value for code in (*JOB_CODES, *CHECK_KINDS)))
+# One byte past the longest file of the form, so a file that is not of the form is never read past this many bytes.
+KEPT_OUTPUT_LIMIT = sum(len(code) + 1 for code in KEPT_CODES) + 1
 SAVED_CHECKS_REMOVED_NOTE = (
     "the saved checks of this receipt were removed: they were not a result of the current form, which holds no count of a clinical table"
 )
@@ -114,6 +114,9 @@ STAGING_VOLUME = "table_check_staging"
 PENDING_FORMAT = "merge_pending_2"
 HISTORY_PAGE_SIZE = 100
 HISTORY_PAGE_LIMIT = 50
+# Fixed text of a log of main that is not the log of the hash that was asked for: it names no hash of the reply.
+LOG_NOT_CHAINED = "Nessie's answer for the log of the default branch is not one chain of parents from the hash that was asked for"
+LOG_NOT_WHOLE = "Nessie's answer for the log of the default branch is not in the expected form: a page, an entry or a token for the next page"
 TRACKED_RELEASE_FILE = RELEASE_FILE
 MANIFEST_LINE_PREFIX = "records-manifest: "
 SOURCE_LINE_PREFIX = "records-source: "
@@ -123,15 +126,40 @@ LOAD_RECORD_FIELDS: Mapping[str, type] = {"format": str, "branch": str, "branch_
 FILE_TABLES = tuple(spec.name for spec in rules.TABLES if spec.source == "file")
 
 
-class TableChecksError(RuntimeError):
-    """A step of the table checks cannot go on. The message names the step and never holds a value of the data."""
+class TableChecksError(RefusalCoded, RuntimeError):
+    """A step of the table checks cannot go on. The message names the step and never holds a value of the data, but it can name a key of the catalog, so
+    a command shows only its type name and its closed code."""
 
 
-class MergeOutcomeOpen(TableChecksError):
-    """``merge_outcome_open``: a merge request may still be applied and is not in the history yet. Nothing is sent again, by this run or any later one."""
+class FixedTableChecksError(TableChecksError, FixedTextError):
+    """A refusal of the table checks whose whole text is fixed advice: constants, the names of the fixed table list (a load record names exactly those), a
+    job's exit code, a type name and the text that ``describe_error`` shows for an error. A command shows it."""
 
 
-class MergeNotFound(TableChecksError):
+class MergeOutcomeOpen(FixedTableChecksError):
+    """``merge_outcome_open``: a merge request may still be applied and is not in the history yet. Nothing is sent again, by this run or any later one. The
+    text is fixed recovery advice that names the lines and the file by what they are, never by a branch, a hash or a path."""
+
+
+MERGE_OPEN_ADVICE = (
+    "merge_outcome_open: a merge request of this load was sent and the history of main does not hold its merge commit; this step never sends it again. "
+    "Check the history of main for a commit whose last three lines name the load branch, its source hash and the manifest's SHA-256 (the load record names "
+    "all three). If it is there, run the step again and it writes the receipt. If it is not there and you are sure that no request is still in flight, "
+    "remove the pending merge record <manifest SHA-256>.pending.json in the state folder of the table checks: the next run then sends one new request"
+)
+MERGE_NOT_FOUND_ADVICE = (
+    "merge_not_found: Nessie answered that the merge succeeded and the history of main holds no merge of this load; no receipt was written and the pending "
+    "merge record stays. Check the history of main for a commit whose last three lines name the load branch, its source hash and the manifest's SHA-256 "
+    "(the load record names all three). If it is there, run the step again and it writes the receipt; if it is not, the next run ends as "
+    "merge_outcome_open and shows what to do"
+)
+MERGE_OPEN_OTHER_ADVICE = (
+    "merge_outcome_open: the pending merge record of another load of this manifest is in the state folder of the table checks; this run leaves it as it is "
+    "and sends nothing"
+)
+
+
+class MergeNotFound(FixedTableChecksError):
     """``merge_not_found``: Nessie answered that the merge succeeded and the history holds no commit of this load. No receipt is written."""
 
 
@@ -187,10 +215,14 @@ class LoadRecord:
 
 @dataclass(frozen=True, slots=True)
 class RunnerReply:
-    """What the Spark job's process ended with: its exit code and its standard output. Its standard error is never read."""
+    """What the Spark job's process ended with: its exit code, its product (the standard output of a reply that passed) and the kinds of the checks that
+    failed. The launcher drops the output of a job that failed, so a failed check is named on standard error by the line of the table of its kind. Only those
+    lines are read from it, and only from a reply that ``scripts.reply_reader.process_reply`` passes or refuses (rule E9): any other reply holds the exit code
+    alone, no output and no kind, so no result of it is read."""
 
     exit_code: int
-    stdout: str
+    product: str
+    failed_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +235,17 @@ class Outcome:
 
 
 Runner = Callable[[Path], RunnerReply]
+
+
+def reply_of(returncode: int, stdout: bytes | str, stderr: bytes | str) -> RunnerReply:
+    """The reply of the job's process: every runner of the job, the controller's own and the test runners that start it through the launcher, takes it from
+    here. A reply that ``process_reply`` does not pass or refuse, or a product whose last line is cut, holds the exit code alone (rule E9)."""
+    verdict = process_reply(stdout, stderr, returncode)
+    if isinstance(verdict, Invalid) or (isinstance(verdict, Pass) and verdict.whole_lines() is None):
+        return RunnerReply(returncode, "")
+    kinds = {kind.value for kind in CHECK_KINDS}
+    product = verdict.product if isinstance(verdict, Pass) else ""
+    return RunnerReply(returncode, product, tuple(code for code in verdict.warnings if code in kinds))
 
 
 def compose_runner(
@@ -232,7 +275,7 @@ def compose_runner(
 
     def start(staging: Path) -> RunnerReply:
         if staging.parent != root:
-            raise TableChecksError("the staging folder is not a folder of the staging volume, which the job could not see")
+            raise FixedTableChecksError("the staging folder is not a folder of the staging volume, which the job could not see")
 
         def arguments(options: Sequence[str]) -> list[str]:
             return compose_arguments(
@@ -242,14 +285,14 @@ def compose_runner(
                 *job_command(JOB, "--staging", f"/staging/{staging.name}"),
             )
 
-        environment = rendered_environment(load_limits(settings.limits_file))
+        environment = rendered_environment(settings, load_limits(settings.limits_file))
         try:
             result = run_in_slot(arguments, running=read_running, deadline_seconds=deadline_seconds, env=environment)
         except SlotError as error:
-            raise TableChecksError(f"the table checks do not start: {error}") from None
+            raise TableChecksError(f"the table checks do not start: {error}").coded(Refusal.TABLE_CHECKS_NOT_STARTED) from None
         except TimeoutExpired:
             return RunnerReply(124, "")
-        return RunnerReply(result.returncode, result.stdout)
+        return reply_of(result.returncode, result.stdout, result.stderr)
 
     return start
 
@@ -258,7 +301,7 @@ def closed(value: Any, fields: Mapping[str, type], what: str) -> dict[str, Any]:
     try:
         return rules.closed(value, fields, what)
     except rules.RulesError as error:
-        raise TableChecksError(str(error)) from None
+        raise FixedTableChecksError(describe_error(error)) from None
 
 
 def parse_load_record(text: str) -> LoadRecord:
@@ -269,68 +312,69 @@ def parse_load_record(text: str) -> LoadRecord:
     try:
         document = json.loads(text, object_pairs_hook=rules.reject_repeats)
     except rules.RulesError as error:
-        raise TableChecksError(str(error)) from None
+        raise FixedTableChecksError(describe_error(error)) from None
     except ValueError:
-        raise TableChecksError("the load record is not JSON") from None
+        raise FixedTableChecksError("the load record is not JSON") from None
     if isinstance(document, dict) and document.get("format") == LEGACY_LOAD_RECORD_FORMAT:
-        raise TableChecksError("the load record is of version 1 and names no base head: the load step makes it again from its run record")
+        raise FixedTableChecksError("the load record is of version 1 and names no base head: the load step makes it again from its run record")
     fields = closed(document, LOAD_RECORD_FIELDS, "the load record")
     manifest = closed(fields["manifest"], MANIFEST_FIELDS, "the load record's manifest")
     tables = fields["tables"]
     names = [spec.name for spec in rules.TABLES]
     if fields["format"] != LOAD_RECORD_FORMAT or not BRANCH_NAME.fullmatch(fields["branch"]) or fields["branch"] == "main":
-        raise TableChecksError("the load record has another format or names no load branch")
+        raise FixedTableChecksError("the load record has another format or names no load branch")
     if not all(rules.HASH.fullmatch(fields[name]) for name in ("branch_hash", "base_hash")) or not rules.HASH.fullmatch(manifest["sha256"]):
-        raise TableChecksError("the load record holds a hash that is not 64 lower-case hex digits")
+        raise FixedTableChecksError("the load record holds a hash that is not 64 lower-case hex digits")
     if sorted(tables) != sorted(names) or any(type(snapshot) is not int for snapshot in tables.values()):
-        raise TableChecksError(f"the load record must give an integer snapshot ID for exactly the tables {', '.join(names)}")
+        raise FixedTableChecksError(f"the load record must give an integer snapshot ID for exactly the tables {', '.join(names)}")
     return LoadRecord(fields["branch"], fields["branch_hash"], ManifestRef(**manifest), {name: tables[name] for name in names}, fields["base_hash"])
 
 
 def manifest_line(sha256: str) -> str:
     """The last line of a merge commit's message: it names the manifest the merged load read. The load step reads it to skip a manifest main holds."""
     if rules.HASH.fullmatch(sha256) is None:
-        raise TableChecksError("a manifest SHA-256 is 64 lower-case hex digits")
+        raise FixedTableChecksError("a manifest SHA-256 is 64 lower-case hex digits")
     return f"{MANIFEST_LINE_PREFIX}{sha256}"
 
 
 def source_line(sha256: str) -> str:
     """The line of a merge commit's message that names the hash of the load branch that was checked and merged."""
     if rules.HASH.fullmatch(sha256) is None:
-        raise TableChecksError("a source hash is 64 lower-case hex digits")
+        raise FixedTableChecksError("a source hash is 64 lower-case hex digits")
     return f"{SOURCE_LINE_PREFIX}{sha256}"
 
 
 def branch_line(branch: str) -> str:
     """The line of a merge commit's message that names the load branch that was checked and merged."""
     if BRANCH_NAME.fullmatch(branch) is None:
-        raise TableChecksError("a load branch name is letters, digits, dots, underscores, dashes and slashes")
+        raise FixedTableChecksError("a load branch name is letters, digits, dots, underscores, dashes and slashes")
     return f"{BRANCH_LINE_PREFIX}{branch}"
 
 
 def read_track_pin(path: Path = TRACKED_RELEASE_FILE) -> rules.TrackPin:
     """The track list's pinned row count and digest from the tracked release file, whose path is fixed in code. The default is the only caller's path."""
     try:
-        return rules.track_pin(json.loads(path.read_text(encoding="utf-8")))
+        return rules.track_pin(json.loads(read_own_file(path, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True).decode("utf-8")))
     except (OSError, ValueError) as error:
-        raise TableChecksError(f"the release file cannot be used for the track list's pin: {type(error).__name__}") from None
+        raise FixedTableChecksError(f"the release file cannot be used for the track list's pin: {type(error).__name__}") from None
 
 
 def table_snapshot(nessie: NessieClient, branch: str, branch_hash: str, table: str) -> int | None:
-    """The snapshot ID that Nessie holds for the table on the branch at exactly that hash, or None when Nessie says the table is not there (404).
+    """The snapshot ID that Nessie holds for the table on the branch at exactly that hash, or None when Nessie says the table is not there: its own whole
+    refusal of status 404 that names ``CONTENT_NOT_FOUND`` (``absent``). A 404 of another code or of a body that is not whole JSON is an error.
 
-    Any other answer must hold ``content.snapshotId`` as a whole number: an answer of another form is an error and never a missing table.
+    Any other answer must name the branch at that hash (the client's ``content``) and hold ``content.snapshotId`` as a whole number: an answer of another
+    form is an error and never a missing table.
     """
     try:
-        document = nessie.request("GET", f"/trees/{quote(f'{branch}@{branch_hash}', safe='@')}/contents/{rules.NAMESPACE}.{table}")
+        content = nessie.content(Reference("BRANCH", branch, branch_hash), f"{rules.NAMESPACE}.{table}")
     except NessieError as error:
-        if error.status == 404:
+        if absent(error, CONTENT_NOT_FOUND):
             return None
         raise
-    content = document.get("content") if isinstance(document, dict) else None
-    snapshot = content.get("snapshotId") if isinstance(content, dict) else None
+    snapshot = content.get("snapshotId")
     if type(snapshot) is not int:
-        raise TableChecksError("Nessie's answer for a table is not in the expected form")
+        raise FixedTableChecksError("Nessie's answer for a table is not in the expected form")
     return snapshot
 
 
@@ -338,13 +382,13 @@ def confirm_load(nessie: NessieClient, record: LoadRecord) -> None:
     """The branch is at the recorded hash and holds each table at the recorded snapshot. Raise ``TableChecksError`` otherwise."""
     head = nessie.reference(record.branch)
     if head.kind != "BRANCH" or head.hash != record.branch_hash:
-        raise TableChecksError("the load branch has moved since the load step recorded its hash")
+        raise FixedTableChecksError("the load branch has moved since the load step recorded its hash")
     for table, snapshot in record.tables.items():
         found = table_snapshot(nessie, record.branch, record.branch_hash, table)
         if found is None:
-            raise TableChecksError(f"the table {table} is not on the load branch at the recorded hash")
+            raise FixedTableChecksError(f"the table {table} is not on the load branch at the recorded hash")
         if found != snapshot:
-            raise TableChecksError(f"the snapshot of {table} at the recorded hash is not the recorded one")
+            raise FixedTableChecksError("the snapshot of a table at the recorded hash is not the recorded one")
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,7 +406,7 @@ def secure(path: Path, mode: int, gid: int) -> None:
         try:
             os.chown(path, -1, gid)
         except OSError:
-            raise TableChecksError("the staged files could not be given the group that the job reads them through") from None
+            raise FixedTableChecksError("the staged files could not be given the group that the job reads them through") from None
 
 
 def stage_verified_files(store: ObjectStore, reference: ManifestRef, staging: Path, gid: int = STAGING_GID) -> list[Staged]:
@@ -383,14 +427,14 @@ def stage_verified_files(store: ObjectStore, reference: ManifestRef, staging: Pa
         for name, entry in zip(FILE_TABLES, entries, strict=True):
             version = versions.get((entry.key, entry.version_id))
             if version is None:
-                raise TableChecksError(f"the manifest's version of the file for {name} is no longer listed")
+                raise FixedTableChecksError(f"the manifest's version of the file for {name} is no longer listed")
             digest, blocks = hashlib.sha256(), []
             for block in store.iter_version(version):
                 digest.update(block)
                 blocks.append(block)
             data = b"".join(blocks)
             if digest.hexdigest() != entry.sha256 or len(data) != entry.size:
-                raise TableChecksError(f"the bytes read for {name} are not the verified file of the manifest")
+                raise FixedTableChecksError(f"the bytes read for {name} are not the verified file of the manifest")
             path = staging / f"{name}.csv"
             replace_owned_file(path, data, state_root=staging, mode=STAGING_FILE_MODE)
             secure(path, STAGING_FILE_MODE, gid)
@@ -440,33 +484,30 @@ def build_plan(record: LoadRecord, staged: list[Staged], pin: rules.TrackPin, em
     }
 
 
-def keep_output(run_folder: Path, code: str, exit_code: int, result_lines: int) -> None:
-    """Keep a fixed refusal code, the job's exit code and the number of result lines in a private file of the run folder.
+def keep_output(run_folder: Path, codes: Sequence[str]) -> None:
+    """Keep ``codes``, each of ``KEPT_CODES``, once each and in one order, in a private file of the run folder.
 
     The job's standard output and error are never kept: they can hold a count or a value of a held-out patient's rows, and the clinical tables seal both
-    (the owner's decision D). The two numbers are read by this controller and not copied from the job's text.
+    (the owner's decision D). No exit code and no number of lines is kept (owner, Dec 8 2026).
     """
-    if code not in REFUSAL_CODES or type(exit_code) is not int or type(result_lines) is not int:
-        raise TableChecksError("the job output file takes a code of the table of refusals and two whole numbers")
-    if not -MAX_EXIT_CODE <= exit_code <= MAX_EXIT_CODE or not 0 <= result_lines <= MAX_RESULT_LINES:
-        raise TableChecksError("the job output file takes an exit code and a number of result lines that are within their bounds")
+    if not codes or any(code not in KEPT_CODES for code in codes):
+        raise FixedTableChecksError("the job output file takes only the codes of its problem kinds")
     run_folder.mkdir(parents=True, exist_ok=True)
-    replace_owned_file(run_folder / JOB_OUTPUT_FILE, output_text(code, exit_code, result_lines), state_root=run_folder, mode=0o600)
+    replace_owned_file(run_folder / JOB_OUTPUT_FILE, output_text(codes), state_root=run_folder, mode=0o600)
 
 
-def output_text(code: str, exit_code: int, result_lines: int) -> str:
-    """The text of ``JOB_OUTPUT_FILE`` that ``keep_output`` writes for these values."""
-    return f"refusal: {code}\nexit code: {exit_code}\nresult lines: {result_lines}\n"
+def output_text(codes: Sequence[str]) -> str:
+    """The text of ``JOB_OUTPUT_FILE`` that ``keep_output`` writes for these codes."""
+    return "".join(f"{code}\n" for code in sorted(set(codes)))
 
 
 def written_by_keep_output(content: bytes) -> bool:
-    """True only for the exact bytes that ``keep_output`` writes for some values within its bounds: no leading zero, no ``-0``, no number out of bounds."""
-    found = KEPT_OUTPUT_FORM.fullmatch(content)
-    if found is None:
+    """True only for the exact bytes that ``keep_output`` writes for some codes of ``KEPT_CODES``: each once, in order, each ended by its line break."""
+    try:
+        codes = content.decode("ascii").split("\n")[:-1]
+    except UnicodeDecodeError:
         return False
-    code, exit_code, result_lines = found.group(1).decode(), int(found.group(2)), int(found.group(3))
-    within = -MAX_EXIT_CODE <= exit_code <= MAX_EXIT_CODE and 0 <= result_lines <= MAX_RESULT_LINES
-    return within and output_text(code, exit_code, result_lines).encode() == content
+    return bool(codes) and all(code in KEPT_CODES for code in codes) and output_text(codes).encode() == content
 
 
 def drop_unfixed_output(run_folder: Path) -> None:
@@ -481,7 +522,7 @@ def drop_unfixed_output(run_folder: Path) -> None:
     except FileNotFoundError:
         return
     if stat.S_ISDIR(status.st_mode):
-        raise TableChecksError(f"{JOB_OUTPUT_FILE} in the run folder is a folder, so this run did nothing; remove it and run again")
+        raise FixedTableChecksError(f"{JOB_OUTPUT_FILE} in the run folder is a folder, so this run did nothing; remove it and run again")
     if stat.S_ISREG(status.st_mode):
         with path.open("rb") as handle:
             if written_by_keep_output(handle.read(KEPT_OUTPUT_LIMIT)):
@@ -493,29 +534,33 @@ def read_result(reply: RunnerReply, plan: rules.Plan, run_folder: Path) -> tuple
     """The job's one result held to the plan it was run for, with pass or fail derived from its checks, and an exit code that agrees with it.
 
     The output must hold exactly one ``RESULT`` line. The document kept is the validated one (``JobResult.document``), never the job's own text. Every message
-    here is fixed text and numbers. A refused or failed run keeps ``JOB_OUTPUT_FILE`` in the run folder: a fixed refusal code and numbers, never the output.
+    here is fixed text. A refused or failed run keeps ``JOB_OUTPUT_FILE`` in the run folder: the code of each problem kind, never the output. A job that
+    exited 1 with no result and named its failed checks, as the launcher gives it, is a failed check: those kinds are kept and no result is saved.
     """
-    lines = [line for line in reply.stdout.splitlines() if line.startswith(RESULT_PREFIX)]
-    if len(lines) != 1:
-        keep_output(run_folder, "no_result" if not lines else "several_results", reply.exit_code, len(lines))
-        what = "printed no result" if not lines else "printed more than one result"
-        raise TableChecksError(
-            f"the table checks job ended with exit code {reply.exit_code} and {what}; its refusal code is in {JOB_OUTPUT_FILE} of the run folder"
+    lines = [line for line in reply.product.splitlines() if line.startswith(RESULT_PREFIX)]
+    if not lines and reply.exit_code == 1 and reply.failed_checks:
+        keep_output(run_folder, reply.failed_checks)
+        raise FixedTableChecksError(
+            f"a table check failed and nothing was merged; the kinds of the checks that failed are in {JOB_OUTPUT_FILE} of the run folder"
         )
+    if len(lines) != 1:
+        keep_output(run_folder, [(Refusal.JOB_SEVERAL_RESULTS if lines else Refusal.JOB_NO_RESULT).value])
+        what = "printed no result" if not lines else "printed more than one result"
+        raise FixedTableChecksError(f"the table checks job {what}; its refusal code is in {JOB_OUTPUT_FILE} of the run folder")
     try:
         result = rules.parse_result(lines[0].removeprefix(RESULT_PREFIX), plan)
     except rules.RulesError:
-        keep_output(run_folder, "result_refused", reply.exit_code, len(lines))
-        raise TableChecksError(
+        keep_output(run_folder, [Refusal.JOB_RESULT_REFUSED.value])
+        raise FixedTableChecksError(
             f"the table checks job's result is not a result for this plan; its refusal code is in {JOB_OUTPUT_FILE} of the run folder"
         ) from None
     if reply.exit_code != (0 if result.passed else 1):
-        keep_output(run_folder, "exit_code_disagrees", reply.exit_code, len(lines))
-        raise TableChecksError(
-            f"the table checks job ended with exit code {reply.exit_code}, which does not agree with its result; its refusal code is in {JOB_OUTPUT_FILE}"
+        keep_output(run_folder, [Refusal.JOB_EXIT_DISAGREES.value])
+        raise FixedTableChecksError(
+            f"the exit code of the table checks job does not agree with its result; its refusal code is in {JOB_OUTPUT_FILE} of the run folder"
         )
     if not result.passed:
-        keep_output(run_folder, "checks_failed", reply.exit_code, len(lines))
+        keep_output(run_folder, rules.failed_codes(result.tables))
     return result, result.document()
 
 
@@ -538,7 +583,7 @@ def load_lock(manifest_sha256: str, directory: Path = STATE_DIRECTORY) -> Iterat
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         handle.close()
-        raise TableChecksError("another run of this load holds its lock, so this run did nothing") from None
+        raise FixedTableChecksError("another run of this load holds its lock, so this run did nothing") from None
     try:
         yield
     finally:
@@ -548,30 +593,14 @@ def load_lock(manifest_sha256: str, directory: Path = STATE_DIRECTORY) -> Iterat
 def default_branch(nessie: NessieClient) -> str:
     name = nessie.config().get("defaultBranch")
     if type(name) is not str or not name:
-        raise TableChecksError("Nessie names no default branch to merge into")
+        raise FixedTableChecksError("Nessie names no default branch to merge into")
     return name
 
 
-def history_page(document: Any) -> tuple[list[tuple[str, str, str]], str]:
-    """The ``(hash, message, parent)`` entries of a log page, newest first, and the token of the next page or "" for the last.
-
-    The page must hold ``logEntries`` (a list of entries with ``commitMeta`` holding a commit hash and a message, and ``parentCommitHash``) and a boolean
-    ``hasMore``; a page with more pages must name a token. Fields that Nessie adds beyond these are not read. Any other form is an error, never an empty log.
-    """
-    if not isinstance(document, dict) or not isinstance(document.get("logEntries"), list) or type(document.get("hasMore")) is not bool:
-        raise TableChecksError("Nessie's answer for the log is not in the expected form")
-    entries: list[tuple[str, str, str]] = []
-    for entry in document["logEntries"]:
-        meta = entry.get("commitMeta") if isinstance(entry, dict) else None
-        commit, message = (meta.get("hash"), meta.get("message")) if isinstance(meta, dict) else (None, None)
-        parent = entry.get("parentCommitHash") if isinstance(entry, dict) else None
-        if not all(isinstance(value, str) and rules.HASH.fullmatch(value) for value in (commit, parent)) or not isinstance(message, str):
-            raise TableChecksError("Nessie's answer for the log is not in the expected form")
-        entries.append((str(commit), message, str(parent)))
-    token = document.get("token")
-    if document["hasMore"] and (not isinstance(token, str) or not token):
-        raise TableChecksError("Nessie's answer for the log has more pages but names no token for the next")
-    return entries, token if document["hasMore"] and isinstance(token, str) else ""
+def has_message(entry: dict[str, Any]) -> bool:
+    """Whether a log entry's ``commitMeta`` holds a text ``message``, which the merge search reads."""
+    meta = entry.get("commitMeta")
+    return isinstance(meta, dict) and type(meta.get("message")) is str
 
 
 def merged_commit(nessie: NessieClient, record: LoadRecord, at: str, until: tuple[Callable[[], float], float] | None = None) -> MergeCommit | None:
@@ -579,28 +608,36 @@ def merged_commit(nessie: NessieClient, record: LoadRecord, at: str, until: tupl
 
     Only the final three lines of a commit's message identify a load, compared as one ordered unit: this load's ``records-branch`` line, ``records-source``
     line and ``records-manifest`` line. A commit whose last line is this load's manifest line and whose three lines are anything else is the merge of another
-    load of this manifest, or one written in an older form: it is refused. The log is read newest first, page by page, and a log too long to read within
-    ``HISTORY_PAGE_LIMIT`` pages is refused, never taken for a log with no merge. With ``until`` (a clock and a deadline on it) the whole search, every page
-    of it, ends by ``SearchTimeout`` at the deadline.
+    load of this manifest, or one written in an older form: it is refused. The log is read newest first by the client's ``log_entries``, which checks each
+    page whole, its token included, before any entry of it counts, and a log too long to read within ``HISTORY_PAGE_LIMIT`` pages is refused, never taken
+    for a log with no merge. Every page must continue one chain of parents from ``at``: a log whose first commit is not ``at``, whose chain breaks on a page or
+    across pages, or that is empty for a commit is refused, so a log of another head never proves or denies a merge. A call that fails stays a
+    ``NessieError``. With ``until`` (a clock and a deadline on it) the whole search ends by ``SearchTimeout`` at the deadline: the clock is read before each
+    entry is taken, so before each page is asked for.
     """
     wanted = [branch_line(record.branch), source_line(record.branch_hash), manifest_line(record.manifest.sha256)]
-    default = quote(default_branch(nessie), safe="")
-    token = ""
-    for _ in range(HISTORY_PAGE_LIMIT):
-        if until is not None and until[0]() >= until[1]:
-            raise SearchTimeout("the search of the history of main ran past its deadline")
-        query = {"max-records": str(HISTORY_PAGE_SIZE), **({"page-token": token} if token else {})}
-        entries, token = history_page(nessie.request("GET", f"/trees/{default}@{at}/history", query=query))
-        for commit, message, parent in entries:
-            lines = message.split("\n")
+    entries = log_entries(nessie, default_branch(nessie), at, page_size=HISTORY_PAGE_SIZE, max_pages=HISTORY_PAGE_LIMIT, form=has_message)
+    try:
+        while True:
+            if until is not None and until[0]() >= until[1]:
+                raise SearchTimeout("the search of the history of main ran past its deadline")
+            entry = next(entries, None)
+            if entry is None:
+                return None
+            lines = entry["commitMeta"]["message"].split("\n")
             if lines[-1] != wanted[-1]:
                 continue
             if lines[-3:] != wanted:
-                raise TableChecksError("main already holds a merge of another load of this manifest: another branch or source hash, or an older merge message")
-            return MergeCommit(commit, parent)
-        if not token:
-            return None
-    raise TableChecksError("the log of the default branch is too long to search for an earlier merge of this load")
+                raise FixedTableChecksError(
+                    "main already holds a merge of another load of this manifest: another branch or source hash, or an older merge message"
+                )
+            return MergeCommit(entry["commitMeta"]["hash"], entry["parentCommitHash"])
+    except OtherAnswer:
+        raise FixedTableChecksError(LOG_NOT_CHAINED) from None
+    except PageRefused as refused:
+        if str(refused) == TOO_MANY_PAGES:
+            raise FixedTableChecksError("the log of the default branch is too long to search for an earlier merge of this load") from None
+        raise FixedTableChecksError(LOG_NOT_WHOLE) from None
 
 
 def read_pending(state_directory: Path, record: LoadRecord) -> Pending | None:
@@ -619,11 +656,11 @@ def read_pending(state_directory: Path, record: LoadRecord) -> Pending | None:
             "the pending merge record",
         )
     except ValueError:
-        raise TableChecksError("the pending merge record is not JSON") from None
+        raise FixedTableChecksError("the pending merge record is not JSON") from None
     if pending["format"] != PENDING_FORMAT or not math.isfinite(pending["started"]) or not rules.RUN_ID.fullmatch(pending["run_id"]):
-        raise TableChecksError("the pending merge record has another format, a time that is not a finite number or a run ID that is not one")
+        raise FixedTableChecksError("the pending merge record has another format, a time that is not a finite number or a run ID that is not one")
     if (pending["manifest"], pending["branch"], pending["source"]) != (record.manifest.sha256, record.branch, record.branch_hash):
-        raise MergeOutcomeOpen(f"merge_outcome_open: {path} is the pending merge record of another load of this manifest; this run leaves it as it is")
+        raise MergeOutcomeOpen(MERGE_OPEN_OTHER_ADVICE)
     return Pending(float(pending["started"]), pending["run_id"])
 
 
@@ -646,16 +683,6 @@ def write_pending(state_directory: Path, record: LoadRecord, started: float, run
     replace_owned_file(pending_path(record.manifest.sha256, state_directory), json.dumps(document, indent=2, sort_keys=True) + "\n", state_root=state_directory)
 
 
-def open_message(record: LoadRecord, state_directory: Path) -> str:
-    """The text of ``merge_outcome_open``: what the operator checks, and the one file that the operator removes by hand."""
-    return (
-        "merge_outcome_open: a merge request of this load was sent and the history of main does not hold its merge commit; this step never sends it again. "
-        f"Check the history of main for a commit whose last three lines are {branch_line(record.branch)}, {source_line(record.branch_hash)} and "
-        f"{manifest_line(record.manifest.sha256)}. If it is there, run the step again and it writes the receipt. If it is not there and you are sure that no "
-        f"request is still in flight, remove {pending_path(record.manifest.sha256, state_directory)}: the next run then sends one new request"
-    )
-
-
 def write_result(run_folder: Path, document: Mapping[str, Any]) -> None:
     """Save the result in the run folder in one step, so a reader never sees half of it."""
     run_folder.mkdir(parents=True, exist_ok=True)
@@ -666,7 +693,7 @@ def write_result(run_folder: Path, document: Mapping[str, Any]) -> None:
         except ValueError, AttributeError:
             was_merged = False
         if was_merged:
-            raise TableChecksError("the receipt of this load says merged, and a receipt that says merged is never replaced by one that says it is not")
+            raise FixedTableChecksError("the receipt of this load says merged, and a receipt that says merged is never replaced by one that says it is not")
     replace_owned_file(run_folder / RESULT_FILE, json.dumps(document, indent=2, sort_keys=True) + "\n", state_root=run_folder, mode=0o644)
 
 
@@ -681,7 +708,7 @@ def saved_result(run_folder: Path, record: LoadRecord) -> dict[str, Any] | None:
     except ValueError, KeyError, TypeError:
         same = False
     if not same:
-        raise TableChecksError("the run folder already holds table check results of another load")
+        raise FixedTableChecksError("the run folder already holds table check results of another load")
     held: dict[str, Any] = document
     return held
 
@@ -690,14 +717,14 @@ def confirm_main(nessie: NessieClient, record: LoadRecord, default: str, merged:
     """The default branch at the merge commit holds each table at the recorded snapshot."""
     for table, snapshot in record.tables.items():
         if table_snapshot(nessie, default, merged, table) != snapshot:
-            raise TableChecksError(f"the default branch at the merge commit does not hold {table} at the recorded snapshot")
+            raise FixedTableChecksError(f"the default branch at the merge commit does not hold {table} at the recorded snapshot")
 
 
 def main_head(nessie: NessieClient, default: str) -> str:
     """The hash of the default branch now, as a commit hash."""
     head = nessie.reference(default)
     if rules.HASH.fullmatch(head.hash) is None:
-        raise TableChecksError("Nessie's hash for the default branch is not a commit hash")
+        raise FixedTableChecksError("Nessie's hash for the default branch is not a commit hash")
     return head.hash
 
 
@@ -723,22 +750,18 @@ Key = tuple[str, ...]
 
 
 def reference_contents(nessie: NessieClient, reference: str) -> dict[Key, str]:
-    """Every content of ``reference`` (a name or ``name@hash``) by the name parts that Nessie gave, each as its type and whole content in canonical JSON.
+    """Every content of ``reference`` (``name@hash`` of a branch) by the name parts that Nessie gave, each as its type and whole content in canonical JSON.
 
-    An entry with no name parts of text, no type or no content object is an error and never an empty content: two listings that both leave the content out
-    would otherwise look equal.
+    The listing is the checked one of ``scripts.stack.tags.entries``: every page names that branch at that hash, or the call is a ``NessieError``. An entry
+    with no name parts of text, no content type that its content agrees with or no content object is an error and never an empty content: two listings that
+    both leave the content out would otherwise look equal.
     """
-    found: dict[Key, str] = {}
-    for item in paged(nessie, f"/trees/{quote(reference, safe='@')}/entries", "entries", {"content": "true"}):
-        name = item.get("name")
-        elements = name.get("elements") if isinstance(name, dict) else None
-        kind, content = item.get("type"), item.get("content")
-        if not isinstance(elements, list) or not elements or not all(isinstance(part, str) and part for part in elements):
-            raise TableChecksError("Nessie's answer for the contents is not in the expected form")
-        if not isinstance(kind, str) or not isinstance(content, dict) or tuple(elements) in found:
-            raise TableChecksError("Nessie's answer for the contents is not in the expected form")
-        found[tuple(elements)] = json.dumps({"type": kind, "content": content}, sort_keys=True)
-    return found
+    name, at = pinned(reference)
+    try:
+        listed = entries(nessie, name, at)
+    except EntryRefused as error:
+        raise FixedTableChecksError("Nessie's answer for the contents is not in the expected form") from error
+    return {item.key: json.dumps({"type": item.kind, "content": item.content}, sort_keys=True) for item in listed}
 
 
 def parent_namespaces(keys: Iterable[Key]) -> set[Key]:
@@ -755,8 +778,7 @@ def output_problem(base: Mapping[Key, str], branch: Mapping[Key, str], written: 
 
     The keys whose content differs, or that only one side holds, must be the tables that the load wrote and the namespaces that hold them and the default
     branch lacks. An edit or a removal of an existing namespace is a change like any other. A table of the load that the default branch already holds as the
-    branch has it was not written by this load. The rule is the one of ``spark.bronze.publication.output_problem``, over contents given as text and keys
-    given as name parts.
+    branch has it was not written by this load. The rule is the one of ``spark.publication.output_problem``, over contents given as text.
     """
     expected = set(written)
     changed = {key for key in base.keys() | branch.keys() if base.get(key) != branch.get(key)}
@@ -771,7 +793,7 @@ def output_problem(base: Mapping[Key, str], branch: Mapping[Key, str], written: 
     return None
 
 
-class StaleBaseError(TableChecksError):
+class StaleBaseError(FixedTableChecksError):
     """The default branch is not at the head that the load branch was made from. Nothing is saved for the load, so a fresh load can use the folder."""
 
 
@@ -799,7 +821,7 @@ def merge_branch(nessie: NessieClient, record: LoadRecord, state_directory: Path
     The design does not rely on it, because a request that timed out can still be applied later: only the history says what happened.
     """
     if nessie.reference(record.branch).hash != record.branch_hash:
-        raise TableChecksError("the load branch moved after the checks, so what was checked is not what would be merged")
+        raise FixedTableChecksError("the load branch moved after the checks, so what was checked is not what would be merged")
     default = default_branch(nessie)
     head = main_head(nessie, default)
     earlier = merged_commit(nessie, record, head, deadline_for(nessie, timing))
@@ -813,7 +835,7 @@ def merge_branch(nessie: NessieClient, record: LoadRecord, state_directory: Path
         ((rules.NAMESPACE, table) for table in record.tables),
     )
     if problem is not None:
-        raise TableChecksError(problem)
+        raise TableChecksError(problem).coded(Refusal.TABLE_CHECKS_OUTPUT_DIFFERS)
     message = "\n".join(
         [f"merge {record.branch}: table checks passed", "", branch_line(record.branch), source_line(record.branch_hash), manifest_line(record.manifest.sha256)]
     )
@@ -823,14 +845,12 @@ def merge_branch(nessie: NessieClient, record: LoadRecord, state_directory: Path
     except NessieError:
         found = wait_for_merge(nessie, record, default, timing)
         if found is None:
-            raise MergeOutcomeOpen(open_message(record, state_directory)) from None
+            raise MergeOutcomeOpen(MERGE_OPEN_ADVICE) from None
         confirm_main(nessie, record, default, found.hash)
         return found
     found = merged_commit(nessie, record, main_head(nessie, default), deadline_for(nessie, timing))
     if found is None:
-        raise MergeNotFound(
-            "merge_not_found: Nessie answered that the merge succeeded and the history of main holds no merge of this load; no receipt was written"
-        )
+        raise MergeNotFound(MERGE_NOT_FOUND_ADVICE)
     confirm_main(nessie, record, default, found.hash)
     return found
 
@@ -838,7 +858,7 @@ def merge_branch(nessie: NessieClient, record: LoadRecord, state_directory: Path
 def check_pin(pin: rules.TrackPin) -> None:
     """The pin is a positive row count and a SHA-256, checked before anything is staged."""
     if type(pin.rows) is not int or pin.rows <= 0 or type(pin.sha256) is not str or rules.HASH.fullmatch(pin.sha256) is None:
-        raise TableChecksError("the track list's pin is not a positive row count and a SHA-256")
+        raise FixedTableChecksError("the track list's pin is not a positive row count and a SHA-256")
 
 
 def run_table_checks(
@@ -857,7 +877,7 @@ def run_table_checks(
 ) -> Outcome:
     """Run the table checks for one load in the order of the module's description. Raise ``TableChecksError`` for a step that cannot go on."""
     if empty_form not in rules.EMPTY_FORMS:
-        raise TableChecksError(f"the empty form must be one of {', '.join(rules.EMPTY_FORMS)}")
+        raise FixedTableChecksError(f"the empty form must be one of {', '.join(rules.EMPTY_FORMS)}")
     check_pin(track_pin)
     with load_lock(record.manifest.sha256, state_directory):
         return run_locked(store, nessie, record, track_pin, staging, run_folder, runner, empty_form, staging_gid, state_directory, timing)
@@ -969,7 +989,7 @@ def run_locked(
             document["notes"].append(REBUILT_NOTE)
         return record_merge(run_folder, state_directory, record, document, default, found)
     if pending is not None:
-        raise MergeOutcomeOpen(open_message(record, state_directory))
+        raise MergeOutcomeOpen(MERGE_OPEN_ADVICE)
     confirm_load(nessie, record)
     require_base(main_head(nessie, default), record)
     try:
@@ -978,7 +998,7 @@ def run_locked(
         try:
             plan = rules.parse_plan(json.dumps(plan_document))
         except rules.RulesError:
-            raise TableChecksError("the plan cannot be built from the inputs of this run") from None
+            raise FixedTableChecksError("the plan cannot be built from the inputs of this run") from None
         write_plan(staging, plan_document, staging_gid)
         reply = runner(staging)
     finally:

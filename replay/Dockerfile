@@ -44,7 +44,7 @@ RUN pip install --require-hashes --only-binary :all: --no-deps --requirement /op
 COPY features/__init__.py features/sampling.py /opt/replay/app/features/
 COPY casefile /opt/replay/app/casefile
 COPY replay /opt/replay/app/replay
-COPY scripts/__init__.py scripts/process.py scripts/project_config.py /opt/replay/app/scripts/
+COPY scripts/__init__.py scripts/cleanup_engine.py scripts/exact_framing.py scripts/held_output.py scripts/operator_output.py scripts/process.py scripts/project_config.py scripts/results.py /opt/replay/app/scripts/
 COPY scripts/ingestion /opt/replay/app/scripts/ingestion
 COPY scripts/sample /opt/replay/app/scripts/sample
 COPY tests/fixtures/vitaldb/release.json /opt/replay/app/tests/fixtures/vitaldb/release.json

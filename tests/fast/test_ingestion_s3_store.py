@@ -32,7 +32,7 @@ class StubAws:
         self.raw_reply: Any = None
         self.version_missing = False
 
-    def call(self, *arguments: str, missing: Sequence[str] = (), timeout: float = 0) -> Any:
+    def call(self, *arguments: str, missing: Sequence[str] = (), timeout: float = 0, pass_fds: tuple[int, ...] = ()) -> Any:
         self.calls.append(arguments)
         name = arguments[1]
         if name == "get-bucket-versioning":
@@ -72,7 +72,7 @@ class WriteStubAws:
         self.lose_first_reply = False
         self.refuse_every_write = False
 
-    def call(self, *arguments: str, missing: Sequence[str] = (), timeout: float = 0) -> Any:
+    def call(self, *arguments: str, missing: Sequence[str] = (), timeout: float = 0, pass_fds: tuple[int, ...] = ()) -> Any:
         self.calls.append(arguments)
         name = arguments[1]
         options = {arguments[index]: arguments[index + 1] for index in range(2, len(arguments) - 1) if arguments[index].startswith("--")}

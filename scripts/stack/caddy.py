@@ -16,8 +16,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.ingestion.notice import describe_error
+from scripts.held_output import advise, show_error
+from scripts.ingestion.notice import FixedTextError, Refusal, RefusalCoded
 from scripts.ingestion.output_file import replace_owned_file
+from scripts.operator_output import operator_command
 from scripts.project_config import ROOT
 
 CADDY_FOLDER = ROOT / "compose" / "caddy"
@@ -40,8 +42,13 @@ GLOBAL_OPTIONS = "{\n\tadmin off\n\tauto_https disable_redirects\n\tservers {\n\
 REQUIRED_GLOBAL = (("admin off", "admin"), ("auto_https disable_redirects", "redirect"), ("protocols h1 h2", "protocols"))
 
 
-class RoutesError(ValueError):
-    """The route list is malformed or repeats a name or a port."""
+class RoutesError(RefusalCoded, ValueError):
+    """The route list is malformed or repeats a name or a port. The text names the line and can hold a name, a port or an address of the list, so a command
+    shows the type name and the closed code that each raise gives it."""
+
+
+class FixedRoutesError(RoutesError, FixedTextError):
+    """A refusal of the route list whose whole text is fixed advice. A command shows it."""
 
 
 class RenderError(ValueError):
@@ -63,21 +70,23 @@ def valid_port(text: str) -> bool:
 def parse_route(number: int, line: str) -> Route:
     fields = line.split()
     if len(fields) != 4:
-        raise RoutesError(f"line {number}: a route has four fields, name, port, upstream and health path")
+        raise RoutesError(f"line {number}: a route has four fields, name, port, upstream and health path").coded(Refusal.ROUTE_FIELDS)
     name, port, upstream, health = fields
     if not NAME.fullmatch(name):
-        raise RoutesError(f"line {number}: name {name!r} must be lower case letters, digits and underscores, starting with a letter")
+        raise RoutesError(f"line {number}: name {name!r} must be lower case letters, digits and underscores, starting with a letter").coded(Refusal.ROUTE_NAME)
     if not valid_port(port):
-        raise RoutesError(f"line {number}: port {port!r} must be a whole number from 1024 to 65535")
+        raise RoutesError(f"line {number}: port {port!r} must be a whole number from 1024 to 65535").coded(Refusal.ROUTE_PORT)
     if not GATEWAY_PORT <= int(port) <= GATEWAY_LAST_PORT:
         raise RoutesError(
             f"line {number}: port {port} must be inside the gateway's range, {GATEWAY_PORT} to {GATEWAY_LAST_PORT}, which the Tailscale grant admits"
-        )
+        ).coded(Refusal.ROUTE_PORT_RANGE)
     match = UPSTREAM.fullmatch(upstream)
     if match is None or not valid_port(match[1]):
-        raise RoutesError(f"line {number}: upstream {upstream!r} must be {LOCAL_ADDRESS} and a port from 1024 to 65535")
+        raise RoutesError(f"line {number}: upstream {upstream!r} must be {LOCAL_ADDRESS} and a port from 1024 to 65535").coded(Refusal.ROUTE_UPSTREAM)
     if not HEALTH_PATH.fullmatch(health):
-        raise RoutesError(f"line {number}: health path {health!r} must start with a slash and hold only letters, digits and . _ ~ / -")
+        raise RoutesError(f"line {number}: health path {health!r} must start with a slash and hold only letters, digits and . _ ~ / -").coded(
+            Refusal.ROUTE_HEALTH_PATH
+        )
     return Route(name, int(port), upstream, health)
 
 
@@ -90,20 +99,20 @@ def parse_routes(text: str) -> list[Route]:
             continue
         route = parse_route(number, line)
         if route.name in {item.name for item in routes}:
-            raise RoutesError(f"line {number}: name {route.name} is used twice")
+            raise RoutesError(f"line {number}: name {route.name} is used twice").coded(Refusal.ROUTE_NAME_TWICE)
         if route.port in {item.port for item in routes} | {GATEWAY_PORT}:
-            raise RoutesError(f"line {number}: port {route.port} is used twice or is the gateway port {GATEWAY_PORT}")
+            raise RoutesError(f"line {number}: port {route.port} is used twice or is the gateway port {GATEWAY_PORT}").coded(Refusal.ROUTE_PORT_TAKEN)
         routes.append(route)
     if not routes:
-        raise RoutesError("the list holds no route")
+        raise FixedRoutesError("the route list holds no route")
     return routes
 
 
 def load_routes(path: Path = ROUTES_FILE) -> list[Route]:
     try:
         return parse_routes(path.read_text())
-    except OSError as error:
-        raise RoutesError(f"cannot read the routes file ({type(error).__name__})") from None
+    except OSError:
+        raise FixedRoutesError("cannot read the routes file") from None
 
 
 def site(address_port: int, body: list[str]) -> str:
@@ -170,23 +179,23 @@ def verify_rendered(text: str) -> None:
         raise RenderError("the global options hold an address literal")
 
 
+@operator_command
 def main() -> int:
     arguments = sys.argv[1:]
     verb = arguments[0] if arguments else ""
     if verb not in ("render", "write", "check") or len(arguments) > (2 if verb == "render" else 1):
-        sys.stderr.write("usage: python -m scripts.stack.caddy render [ROUTES_FILE] | write | check\n")
+        advise("usage: python -m scripts.stack.caddy render [ROUTES_FILE] | write | check\n")
         return 2
     try:
         text = render(load_routes(Path(arguments[1]) if len(arguments) == 2 else ROUTES_FILE))
     except (RoutesError, RenderError) as error:
-        sys.stderr.write(f"caddy: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     if verb == "render":
         sys.stdout.write(text)
     elif verb == "write":
         replace_owned_file(CADDYFILE, text, state_root=CADDY_FOLDER, mode=0o644)
     elif not CADDYFILE.exists() or CADDYFILE.read_text() != text:
-        sys.stderr.write("caddy: compose/caddy/Caddyfile differs from the list; run `python -m scripts.stack.caddy write`\n")
+        advise("caddy: compose/caddy/Caddyfile differs from the list; run `python -m scripts.stack.caddy write`\n")
         return 1
     return 0
 

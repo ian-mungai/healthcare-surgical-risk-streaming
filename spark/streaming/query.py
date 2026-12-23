@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from scripts.ingestion.notice import FixedTextError
 from spark.streaming.decode import decode_row, registry_reader
 from spark.streaming.processor import STATE_PROVIDER, make_processor
 from spark.streaming.rows import INPUT_DDL, KEY_COLUMNS, OUTPUT_DDL, record_from_row
@@ -30,12 +31,15 @@ SESSION_OPTIONS: Mapping[str, str] = {
 }
 
 
-class QueryEnded(RuntimeError):
+class QueryEnded(FixedTextError, RuntimeError):
     """The query is no longer active, nobody stopped it and Spark kept no exception."""
 
 
-def wait_for_query(query: Any, deadline: float | None, stop_requested: Callable[[], bool], slice_seconds: float) -> BaseException | None:
+def wait_for_query(
+    query: Any, deadline: float | None, stop_requested: Callable[[], bool], slice_seconds: float, on_active: Callable[[], None] | None = None
+) -> BaseException | None:
     """Wait in short slices until the deadline passes, a stop is requested or the query ends. Returns the failure of a query that ended, or None.
+    ``on_active`` is called after each slice at whose end the query is still active, and its failure is the failure of the wait.
 
     A query that is no longer active has failed whenever Spark stored an exception for it, also when a stop request or the deadline came at the same moment.
     A query that ended with no exception and no stop is a failure as well.
@@ -43,6 +47,8 @@ def wait_for_query(query: Any, deadline: float | None, stop_requested: Callable[
     try:
         while query.isActive and not stop_requested() and (deadline is None or time.monotonic() < deadline):
             query.awaitTermination(slice_seconds if deadline is None else min(slice_seconds, max(0.1, deadline - time.monotonic())))
+            if on_active is not None and query.isActive:
+                on_active()
     except BaseException as error:
         return error
     try:
@@ -92,18 +98,27 @@ def shut_down(query: Any, session: Any, failure: BaseException | None) -> BaseEx
     return first
 
 
-def run_query(query: Any, session: Any, deadline: float | None, stop_requested: Callable[[], bool], slice_seconds: float) -> tuple[Any, BaseException | None]:
-    """Wait for the query, read its last progress, stop the query and then the session. Returns the progress and the first failure, in that order of time.
+def run_query(
+    query: Any,
+    session: Any,
+    deadline: float | None,
+    stop_requested: Callable[[], bool],
+    slice_seconds: float,
+    on_active: Callable[[], None] | None = None,
+    on_end: Callable[[], None] | None = None,
+) -> BaseException | None:
+    """Wait for the query, call ``on_end``, then stop the query and then the session. Returns the first failure, in that order of time.
 
-    The error of the wait comes first. A progress lookup that raises is a failure only when nothing failed before, and the stops run whatever happened.
+    ``on_end`` runs as soon as the wait ends, however it ended, and before the stops, which can take long. The error of the wait comes first. A failure of
+    ``on_end`` is the failure only when nothing failed before, and the stops run whatever happened.
     """
-    failure = wait_for_query(query, deadline, stop_requested, slice_seconds)
-    progress: Any = None
-    try:
-        progress = query.lastProgress
-    except BaseException as error:
-        failure = failure or error
-    return progress, shut_down(query, session, failure)
+    failure = wait_for_query(query, deadline, stop_requested, slice_seconds, on_active)
+    if on_end is not None:
+        try:
+            on_end()
+        except BaseException as error:
+            failure = failure or error
+    return shut_down(query, session, failure)
 
 
 def batch_handler(sinks: BatchSinks, settings: StreamSettings) -> Callable[[Any, int], None]:
@@ -113,7 +128,7 @@ def batch_handler(sinks: BatchSinks, settings: StreamSettings) -> Callable[[Any,
         nonlocal commits
         commits += 1
         if settings.test_exit_after_sink == commits:
-            os.write(2, f"stream_features: test input: stopping after sink commit {commits}\n".encode())
+            os.write(2, b"stream_features: test input: stopping after a sink commit\n")
             os._exit(TEST_EXIT_CODE)
 
     def handle(batch: Any, batch_id: int) -> None:

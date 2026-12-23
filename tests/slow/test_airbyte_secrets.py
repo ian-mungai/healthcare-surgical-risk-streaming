@@ -121,21 +121,41 @@ class FilesStepTest(unittest.TestCase):
         self.assertIn("airbyte.password", output)
 
 
+def secret_reply(name: str, data: dict[str, str], namespace: str = "airbyte") -> dict[str, Any]:
+    """kubectl's whole JSON reply of a Secret, as ``kubectl get secret --output json`` prints it (no managedFields)."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "uid": "00000000-0000-0000-0000-000000000001",
+            "resourceVersion": "1",
+            "creationTimestamp": "2026-12-10T00:00:00Z",
+        },
+        "data": {key: base64.b64encode(value.encode()).decode() for key, value in data.items()},
+    }
+
+
 class FakeCluster:
-    """A cluster that keeps secrets and records each call, with the argument list and the data on standard input."""
+    """A cluster that keeps secrets and records each call, with the argument list and the data on standard input. A read with ``--ignore-not-found`` of a
+    secret that is not there prints nothing and exits 0, as kubectl does (kubectl/pkg/cmd/get/get.go, printGeneric); ``reply`` changes a whole reply."""
 
     def __init__(self, existing: dict[str, dict[str, str]] | None = None, fail_apply: bool = False) -> None:
         self.stored: dict[str, dict[str, str]] = {name: dict(data) for name, data in (existing or {}).items()}
         self.calls: list[tuple[list[str], str | None]] = []
         self.fail_apply = fail_apply
+        self.reply: Any = None
 
     def __call__(self, args: list[str], data: str | None) -> tuple[int, str, str]:
         self.calls.append((args, data))
         if args[len(KUBECTL)] == "get":
             name = args[len(KUBECTL) + 2]
             if name not in self.stored:
-                return 1, "", f'Error from server (NotFound): secrets "{name}" not found'
-            return 0, json.dumps({"data": {key: base64.b64encode(value.encode()).decode() for key, value in self.stored[name].items()}}), ""
+                return (0, "", "") if "--ignore-not-found" in args else (1, "", f'Error from server (NotFound): secrets "{name}" not found')
+            whole = secret_reply(name, self.stored[name])
+            return 0, json.dumps(self.reply(whole) if self.reply is not None else whole), ""
         if self.fail_apply:
             return 1, "", f"error applying {data}"
         document = json.loads(data or "{}")
@@ -282,6 +302,85 @@ class ClusterStepTest(unittest.TestCase):
                 self.assertRegex(message, rf"^cannot {step} the secret airbyte-[a-z-]+ \(reason: {reason}\)$")
                 for leaked in (leaked_path, leaked_token, "nobody", "yaml", "bad token", text):
                     self.assertNotIn(leaked, message)
+
+
+class StoredReplyTest(unittest.TestCase):
+    """Lead rule C11: the read of a stored secret is taken only when kubectl's whole reply fits its one declaration; absence is only the empty output of a
+    read with ``--ignore-not-found``, never a NotFound text on standard error."""
+
+    def run_with(self, change: Any) -> tuple[FakeCluster, Any]:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            store_with_files(folder)
+            cluster = FakeCluster()
+            secrets.apply_secrets(cluster, KUBECTL, "airbyte", secrets.SecretFiles(folder / "secrets"), "airbyte")
+            before = len(cluster.calls)
+            cluster.reply = change
+            try:
+                secrets.apply_secrets(cluster, KUBECTL, "airbyte", secrets.SecretFiles(folder / "secrets"), "airbyte")
+            except secrets.SecretError as error:
+                return cluster, error
+            finally:
+                cluster.calls = cluster.calls[before:]
+        return cluster, None
+
+    def test_a_reply_with_an_error_an_unknown_field_or_a_field_of_another_type_is_refused_and_nothing_is_applied(self) -> None:
+        for label, change in (
+            ("errors beside the secret", lambda reply: reply | {"errors": ["synthetic"]}),
+            ("error beside the secret", lambda reply: reply | {"error": "synthetic"}),
+            ("an error key in the data", lambda reply: reply | {"data": reply["data"] | {"error": "c3ludGhldGlj"}}),
+            ("an error inside the metadata", lambda reply: reply | {"metadata": reply["metadata"] | {"errors": []}}),
+            ("an unknown field", lambda reply: reply | {"synthetic": 1}),
+            ("an unknown field in the metadata", lambda reply: reply | {"metadata": reply["metadata"] | {"synthetic": 1}}),
+            ("a data value of another type", lambda reply: reply | {"data": {key: 5 for key in reply["data"]}}),
+            ("data of another type", lambda reply: reply | {"data": list(reply["data"])}),
+            ("a reply of another kind", lambda reply: reply | {"kind": "ConfigMap"}),
+            ("a reply without its kind", lambda reply: {key: value for key, value in reply.items() if key != "kind"}),
+            ("a reply of another name", lambda reply: reply | {"metadata": reply["metadata"] | {"name": "synthetic-other"}}),
+            ("a reply of another namespace", lambda reply: reply | {"metadata": reply["metadata"] | {"namespace": "default"}}),
+            ("a list in place of the secret", lambda reply: {"apiVersion": "v1", "kind": "List", "items": [reply], "metadata": {}}),
+            # Round 2 (R4): a data value that is not base64 is no value of a Secret, so it may not authorize a write.
+            ("a data value that is not base64", lambda reply: reply | {"data": {key: "not-base64!" for key in reply["data"]}}),
+            ("a data value of base64 with a line break", lambda reply: reply | {"data": {key: value + "\n" for key, value in reply["data"].items()}}),
+            (
+                "a data value of base64 without its padding",
+                lambda reply: reply | {"data": {key: value.rstrip("=") + "A" for key, value in reply["data"].items()}},
+            ),
+            # Round 3 (S3): padded base64 whose unused bits are set decodes to the same bytes as the API's own text (YR== and YQ== are b"a"), so it is not
+            # the text that the API prints for any value.
+            ("a padded base64 value that is not canonical", lambda reply: reply | {"data": dict.fromkeys(reply["data"], "YR==")}),
+            ("a two-byte base64 value that is not canonical", lambda reply: reply | {"data": dict.fromkeys(reply["data"], "YWJ=")}),
+            ("a reply with no object", lambda reply: None),
+        ):
+            with self.subTest(label):
+                cluster, error = self.run_with(change)
+                self.assertIsNotNone(error, "the reply was taken")
+                self.assertEqual("the cluster answered with a secret that cannot be read", str(error))
+                self.assertEqual([], [args for args, _ in cluster.calls if "apply" in args])
+
+    def test_the_whole_reply_is_taken_and_a_matching_secret_is_left_alone(self) -> None:
+        cluster, error = self.run_with(lambda reply: reply)
+        self.assertIsNone(error)
+        self.assertEqual(3, len(cluster.calls))
+        self.assertEqual([], [args for args, _ in cluster.calls if "apply" in args])
+
+    def test_each_read_asks_for_no_error_when_the_secret_is_absent_and_a_not_found_text_is_no_absence(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            store_with_files(folder)
+            cluster = FakeCluster()
+            secrets.apply_secrets(cluster, KUBECTL, "airbyte", secrets.SecretFiles(folder / "secrets"), "airbyte")
+            reads = [args for args, _ in cluster.calls if args[len(KUBECTL)] == "get"]
+
+            def not_found(args: list[str], data: str | None) -> tuple[int, str, str]:
+                return 1, "", f'Error from server (NotFound): secrets "{args[len(KUBECTL) + 2]}" not found'
+
+            with self.assertRaises(secrets.SecretError) as caught:
+                secrets.apply_secrets(not_found, KUBECTL, "airbyte", secrets.SecretFiles(folder / "secrets"), "airbyte")
+        self.assertEqual(3, len(reads))
+        for args in reads:
+            self.assertIn("--ignore-not-found", args)
+        self.assertRegex(str(caught.exception), r"^cannot read the secret airbyte-[a-z-]+ \(reason: not found\)$")
 
 
 if __name__ == "__main__":

@@ -34,7 +34,9 @@ import yaml
 from scripts.images import pins
 from scripts.process import run_command
 from scripts.stack.job_workloads import SPARK_SERVICES
+from tests.fast import data_cache, run_minimal
 from tests.fast.runner_import import import_runner
+from tests.fast.temporary_folders import outside_repositories
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E = ROOT / "tests" / "e2e"
@@ -169,8 +171,8 @@ class CommittedReferences(unittest.TestCase):
             self.module.committed_references(self.repository)
 
     def test_a_folder_that_is_no_repository_refuses(self) -> None:
-        with tempfile.TemporaryDirectory() as folder, self.assertRaises(self.module.PinnedImagesError):
-            self.module.committed_references(Path(folder))
+        with self.assertRaises(self.module.PinnedImagesError):
+            self.module.committed_references(outside_repositories(self, "no_repository_"))
 
     def test_a_committed_pin_file_without_the_spark_pin_refuses(self) -> None:
         found = {name: value for name, value in pins.load().items() if name != "spark"}
@@ -238,7 +240,7 @@ class HostModesNameNoLocalTag(unittest.TestCase):
             with self.subTest(runner=name):
                 source = self.source(name)
                 self.assertNotIn('.replace("image: surgical-risk-spark', source)
-                self.assertIn("local_spark_image(spark_file.read_text(), IMAGE)", source)
+                self.assertRegex(source, r"local_spark_image\(spark_file\.read_text\(\), (IMAGE|image)\)")
 
 
 def unset_variables(compose: Path, host_env: str) -> set[str]:
@@ -263,7 +265,8 @@ class ScratchProject(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.compose = Path(scratch.name) / "compose"
-        shutil.copytree(ROOT / "compose", self.compose)
+        # The copy is made through the layer, so that it is the run's own folder and the runner's rewrites of its files are the run's too.
+        data_cache.copy_tree(ROOT / "compose", self.compose)
 
     def included(self) -> list[str]:
         return [Path(entry).stem for entry in yaml.safe_load((self.compose / "compose.yml").read_text())["include"]]
@@ -329,7 +332,6 @@ SCRATCH_RUNNERS = (
     "bronze_decode",
     "catalog_proof",
     "gold_dimensions",
-    "retention_stack",
     "signal_profile",
     "silver_cases",
     "silver_hypotension",
@@ -402,25 +404,31 @@ class CatalogProofHostSetup(unittest.TestCase):
         self.module: ModuleType = import_runner("catalog_proof")
 
     def setup_run(self, rendered: Any, config_exit: int = 0) -> tuple[list[tuple[str, bool]], list[str]]:
-        """Run the host mode up to its first expectation, which stops it. ``rendered`` is the Spark image that ``docker compose config`` gives on the host (or
-        None for no image line). Returns the expectations that were recorded and the images that the host was asked about."""
+        """Run the host mode up to its first check, which stops it. ``rendered`` is the Spark image that ``docker compose config`` gives on the host (or None
+        for no image line). Returns the checks that were recorded after the check of the one-off images, which must pass first, and the images that the host
+        was asked about after the AWS CLI image of that check."""
         shown: list[tuple[str, bool]] = []
+        images_held: list[bool] = []
         inspected: list[str] = []
         document: dict[str, Any] = {"services": {"spark_maintenance": {} if rendered is None else {"image": rendered}}}
 
         def docker(*arguments: str) -> tuple[int, str]:
             inspected.append(arguments[-1])
-            return 0, ""
+            return 0, "sha256:" + "c" * 64 + "\n"
 
-        def expect(_: str, __: str, ___: str, observed: str, passed: bool) -> bool:
-            shown.append((observed, passed))
+        def check(case: str, _: str, __: str, passed: bool, **___: Any) -> bool:
+            if case == run_minimal.IMAGES_CASE:
+                images_held.append(passed)
+                return passed
+            shown.append((case, passed))
             return False
 
-        stack = SimpleNamespace(health=lambda _: "healthy", docker=docker, compose_out=lambda *_: (config_exit, json.dumps(document)))
-        record = SimpleNamespace(expect=expect)
+        def expect(case: str, step: str, expected: str, _: str, passed: bool) -> bool:
+            return check(case, step, expected, passed)
+
+        stack = SimpleNamespace(health=lambda _: "healthy", docker=docker, docker_out=docker, compose_out=lambda *_: (config_exit, json.dumps(document)))
+        held = SimpleNamespace(record=SimpleNamespace(check=check, expect=expect), registry=None, **{"token": "0a1b2c3d"})
         with (
-            mock.patch.object(self.module, "Remote", lambda: SimpleNamespace()),
-            mock.patch.object(self.module, "Stack", lambda *_: stack),
             mock.patch.object(self.module, "load_configuration", lambda: {"S3_BUCKET": "bucket"}),
             mock.patch.object(self.module, "configured_warehouse_location", lambda: "s3://example/"),
             mock.patch.object(self.module, "ExecNessie", lambda *_: SimpleNamespace()),
@@ -429,8 +437,9 @@ class CatalogProofHostSetup(unittest.TestCase):
             mock.patch.object(self.module, "engine_locations", lambda _: {"trino": "s3://example/", "spark": "s3://example/"}),
             mock.patch.object(self.module, "committed_reference", lambda _: self.PINNED),
         ):
-            self.module.run_host(record, [])
-        return shown, inspected
+            self.module.run_host(held, stack)
+        self.assertEqual(([True], self.module.CLI_IMAGE), (images_held, inspected[0]))
+        return shown, inspected[1:]
 
     def test_a_host_that_renders_the_pinned_image_passes_the_setup(self) -> None:
         shown, inspected = self.setup_run(self.PINNED)
@@ -490,19 +499,20 @@ class BronzeHostMode(unittest.TestCase):
 
         def docker(*arguments: str) -> tuple[int, str]:
             inspected.append(arguments[-1])
-            return 0, ""
+            return 0, "sha256:" + "c" * 64 + "\n"
 
-        def expect(_: str, __: str, ___: str, observed: str, passed: bool) -> bool:
-            shown.append((observed, passed))
+        def check(case: str, _: str, __: str, passed: bool, **___: Any) -> bool:
+            shown.append((case, passed))
             return False
 
         stack = SimpleNamespace(
             health=lambda _: "healthy",
             docker=docker,
+            docker_out=docker,
             compose_out=lambda *_: (config_exit, json.dumps(document)),
             target=SimpleNamespace(run=lambda *_: (0, "AWS_REGION=example-region\n")),
         )
-        run = SimpleNamespace(stack=stack, record=SimpleNamespace(expect=expect))
+        run = SimpleNamespace(stack=stack, record=SimpleNamespace(check=check))
         with (
             mock.patch.object(self.module, "committed_reference", reference),
             mock.patch.object(self.module.proof, "committed_reference", reference),

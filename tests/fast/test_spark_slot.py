@@ -14,6 +14,12 @@ from __future__ import annotations
 import ast
 import contextlib
 import io
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
 import unittest
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
@@ -22,8 +28,9 @@ from typing import Any
 from unittest import mock
 
 from orchestration.surgical_risk.concurrency import JOB_GROUPS, SPARK_TAG_KEY, SPARK_TAG_VALUE, heavy_job_tags, job_tags
+from scripts import cleanup_engine, operator_output, process
 from scripts.ingestion import table_checks as run
-from scripts.process import TimeoutExpired
+from scripts.process import TimeoutExpired, run_command
 from scripts.stack import groups, spark_run
 from scripts.stack import spark_slot as slot
 from scripts.stack.admission import decide, describe
@@ -31,7 +38,8 @@ from scripts.stack.job_workloads import SPARK_GROUPS, SPARK_SERVICES
 from scripts.stack.limits import LIMITS_FILE, load_limits
 from scripts.stack.spark_slot import SlotBusy, SlotError, run_in_slot, spark_holders
 from scripts.stack.yaml_text import load_yaml
-from tests.fast.spark_engine import CONFLICT, OWNER_LABEL, SLOT_NAME, Box, Engine, finishes
+from tests.fast import run_save
+from tests.fast.spark_engine import CONFLICT, OWNER_LABEL, SLOT_NAME, Box, Engine, finishes, separate_runs
 
 ROOT = Path(__file__).resolve().parents[2]
 CODE_FOLDER = ROOT / "orchestration" / "surgical_risk"
@@ -41,6 +49,12 @@ PLENTY = 10**6
 def killed(engine: Engine, box: Box) -> CompletedProcess[str]:
     """The client is killed while the container runs: ``run_command`` raises the deadline, and the container is not stopped by that."""
     raise TimeoutExpired("docker", 5)
+
+
+# Two whole container IDs, as a whole listing names them.
+ID_ONE, ID_TWO = f"{1:064x}", f"{2:064x}"
+# A slow engine call: long enough that a cleanup whose removal keeps failing reaches its deadline in its second retry, which then gets less than its limit.
+SLOW_CALL_SECONDS = 40.0
 
 
 class AdmissionTest(unittest.TestCase):
@@ -84,6 +98,7 @@ class SlotTest(unittest.TestCase):
     """``run_in_slot`` over the engine stand-in: the name is the lock."""
 
     def setUp(self) -> None:
+        separate_runs(self)
         self.engine = Engine()
         self.now = 0.0
         self.reads: list[float] = []
@@ -240,6 +255,8 @@ class SlotTest(unittest.TestCase):
             ("a cut refusal", 1, "", exact.split(" You have")[0]),
             ("another name", 1, "", CONFLICT.format(name="another", other="a" * 64)),
             ("a short ID", 1, "", CONFLICT.format(name=SLOT_NAME, other="a" * 12)),
+            ("an unrelated error that quotes the whole refusal in its line", 1, "", f"unrelated failure: {exact}\n"),
+            ("an unrelated error after the whole refusal", 1, "", f"{exact}\nunrelated failure\n"),
         ):
             with self.subTest(label):
                 self.assertFalse(slot.refused_by_name(CompletedProcess([], code, out, err)))
@@ -342,20 +359,23 @@ class SlotTest(unittest.TestCase):
         return docker
 
     def test_a_created_job_that_prints_the_refusal_keeps_its_own_result_when_the_owner_check_cannot_run(self) -> None:
-        """The probe: the wait is used up, or the owner check fails, so only the cleanup's own read can find the job's container."""
-        for label, taken, broken, removal_fails in (
-            ("the wait is used up", 1.0, False, False),
-            ("the owner check fails", 0.0, True, False),
-            ("the wait is used up and the removal fails", 1.0, False, True),
-        ):
-            self.now, self.engine = 0.0, Engine(on_start=self.job_that_prints_the_refusal(taken), removal_fails=removal_fails)
+        """The probe: the wait is used up, or the owner check fails, so only the cleanup's own read can find the job's container. When its removal fails
+        too, the launch fails with the container named in its ``SlotError``."""
+        for label, taken, broken in (("the wait is used up", 1.0, False), ("the owner check fails", 0.0, True)):
+            self.now, self.engine = 0.0, Engine(on_start=self.job_that_prints_the_refusal(taken))
             docker = self.reread_fails() if broken else self.engine.docker
             with self.subTest(label), contextlib.redirect_stderr(io.StringIO()) as error:
                 result = run_in_slot(self.build, running=lambda _: [], deadline_seconds=100, wait_seconds=1, clock=self.clock, sleep=self.sleep, docker=docker)
                 self.assertEqual((1, f"{CONFLICT.format(name=SLOT_NAME, other='f' * 64)}\n"), (result.returncode, result.stderr))
                 self.assertEqual(1, len(self.engine.launches()))
-                self.assertEqual(1 if removal_fails else 0, len(self.engine.boxes))
-                self.assertEqual(removal_fails, f"container {1:064x} (exited)" in error.getvalue())
+                self.assertEqual({}, self.engine.boxes)
+                self.assertEqual("", error.getvalue())
+        self.now, self.engine = 0.0, Engine(on_start=self.job_that_prints_the_refusal(1.0), removal_fails=True)
+        with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaisesRegex(SlotError, f"still there.*{1:064x}"):
+            run_in_slot(self.build, running=lambda _: [], deadline_seconds=100, wait_seconds=1, clock=self.clock, sleep=self.sleep, docker=self.engine.docker)
+        self.assertEqual(1, len(self.engine.launches()))
+        self.assertEqual(1, len(self.engine.boxes))
+        self.assertEqual("", error.getvalue())
 
     def test_a_failed_owner_check_stays_an_error_when_the_cleanup_confirms_no_container_of_this_launch(self) -> None:
         """Another launch holds the name when the wait is used up, or no later read works: nothing shows that this launch's job ran."""
@@ -373,7 +393,7 @@ class SlotTest(unittest.TestCase):
         self.now, self.engine = 0.0, Engine(on_start=self.job_that_prints_the_refusal(0.0))
         with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaisesRegex(SlotError, "cannot be read"):
             run_in_slot(self.build, running=lambda _: [], deadline_seconds=100, docker=self.reread_fails(later_reads_fail=True))
-        self.assertIn("may still hold the slot", error.getvalue())
+        self.assertEqual("", error.getvalue())
 
     def test_no_launch_is_dispatched_at_or_after_the_deadline_when_the_arguments_use_up_the_wait(self) -> None:
         """The probe: building the arguments came after the last clock check, so a launch started at exactly the deadline."""
@@ -399,14 +419,17 @@ class SlotTest(unittest.TestCase):
                 self.assertEqual({}, self.engine.boxes)
                 self.assertIn(["container", "rm", "--force", "--volumes", f"{1:064x}"], self.engine.calls)
 
-    def test_a_finished_job_whose_container_cannot_be_removed_keeps_its_result_and_reports_the_holder(self) -> None:
-        self.engine.on_start = finishes(3)
-        self.engine.removal_fails = True
-        with contextlib.redirect_stderr(io.StringIO()) as error:
-            self.assertEqual(3, self.go().returncode)
-        self.assertIn(f"{1:064x} (exited)", error.getvalue())
+    def test_a_finished_job_whose_container_cannot_be_removed_fails_whatever_it_returned(self) -> None:
+        """A job that succeeded and one that failed: the launch raises ``SlotError`` with the container that is left, and its result is not returned. The
+        standard error holds nothing of the engine's reply."""
+        for code in (0, 3):
+            self.engine = Engine(on_start=finishes(code), removal_fails=True)
+            with self.subTest(code=code), contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaisesRegex(SlotError, f"still there.*{1:064x}"):
+                self.go()
+            self.assertEqual("", error.getvalue())
+            self.assertEqual(1, len(self.engine.boxes))
 
-    def test_an_interrupt_or_a_failure_whose_cleanup_fails_reports_the_surviving_container_and_its_state(self) -> None:
+    def test_an_interrupt_or_a_failure_whose_cleanup_fails_says_so_in_fixed_text(self) -> None:
         """The probe: an interrupt while the removal fails. The old code hid the cleanup error and said nothing."""
         for kind in (KeyboardInterrupt, OSError):
             self.engine = Engine(removal_fails=True)
@@ -417,8 +440,7 @@ class SlotTest(unittest.TestCase):
             self.engine.on_start = end
             with self.subTest(kind=kind.__name__), contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(kind):
                 self.go()
-            self.assertIn(f"{1:064x} (exited)", error.getvalue())
-            self.assertIn(SLOT_NAME, error.getvalue())
+            self.assertEqual(slot.UNPROVEN_LINE, error.getvalue())
 
     def test_a_deadline_whose_cleanup_fails_names_the_surviving_container_and_its_state(self) -> None:
         self.engine.on_start = killed
@@ -620,6 +642,497 @@ class SlotTest(unittest.TestCase):
                 run_in_slot(self.build, running=lambda _: [], deadline_seconds=1, docker=docker)
 
 
+class WarnedReadTest(unittest.TestCase):
+    """A listing of the slot with a diagnostic beside it can be cut or stale, so it is no answer: it admits no launch and names no container."""
+
+    def test_a_warned_listing_is_no_answer_whether_it_names_a_container_or_not(self) -> None:
+        row = f"{'0' * 64}|running|{'1' * 32}\n"
+        for case, out in {"empty": "", "a container": row}.items():
+
+            def docker(words: Sequence[str], timeout: float, out: str = out) -> CompletedProcess[str]:
+                return CompletedProcess(list(words), 0, out, "synthetic slot read incomplete\n")
+
+            for read in (slot.slot_container, slot.require_free):
+                with self.subTest(case=case, read=read.__name__):
+                    with self.assertRaises(SlotError) as refused:
+                        read(docker)
+                    self.assertNotIsInstance(refused.exception, SlotBusy)
+                    self.assertNotIn("synthetic slot read incomplete", str(refused.exception))
+
+
+class CleanupRetryTest(unittest.TestCase):
+    """The cleanup of a launch reads and removes again within its one deadline, keeps every ID it listed and calls the slot free only after a clean listing
+    that came back before the deadline. Failed listings and removals have attempts of their own, an interrupt is raised after the cleanup ends, and a kept ID
+    that a newer listing gives another owner is not removed.
+
+    The stand-in engine fails chosen listings and removals that come after the launch. Each call takes the seconds it is given on the test's clock, so the
+    deadline of the cleanup is the only thing that ends it."""
+
+    def setUp(self) -> None:
+        self.engine = Engine()
+        self.now = 0.0
+        self.starts: list[tuple[float, list[str], float]] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def flaky(self, *, failed_listings: Collection[int] = (), failed_removals: Collection[int] = (), slow: bool = False) -> slot.Docker:
+        """An engine whose listings and removals after the launch fail at the given positions (0 is the first); ``slow`` calls take ``SLOW_CALL_SECONDS``."""
+        counts = {"ls": 0, "rm": 0}
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            self.starts.append((self.now, words, timeout))
+            if slow and words[0] != "compose":
+                self.now += min(timeout, SLOW_CALL_SECONDS)
+            kind = words[1] if words[0] == "container" else ""
+            if kind in counts and self.engine.launches():
+                position = counts[kind]
+                counts[kind] += 1
+                if position in (failed_listings if kind == "ls" else failed_removals):
+                    return CompletedProcess(words, 1, "", "")
+            return self.engine.docker(words, timeout)
+
+        return docker
+
+    def go(self, docker: slot.Docker) -> CompletedProcess[str]:
+        return run_in_slot(
+            lambda options: ["compose", "run", *options, "spark_maintenance", "table_maintenance"],
+            running=lambda _: [],
+            deadline_seconds=100,
+            clock=self.clock,
+            sleep=self.sleep,
+            docker=docker,
+        )
+
+    def removals(self) -> list[list[str]]:
+        return [words for _, words, _ in self.starts if words[:2] == ["container", "rm"]]
+
+    def test_a_failed_first_listing_and_a_failed_first_removal_are_tried_again_and_the_job_keeps_its_result(self) -> None:
+        for start in (finishes(3), killed):
+            self.engine, self.starts = Engine(on_start=start), []
+            with self.subTest(start=start.__name__), contextlib.redirect_stderr(io.StringIO()) as error:
+                if start is killed:
+                    with self.assertRaises(TimeoutExpired):
+                        self.go(self.flaky(failed_listings={0}, failed_removals={0}))
+                else:
+                    self.assertEqual(3, self.go(self.flaky(failed_listings={0}, failed_removals={0})).returncode)
+                self.assertEqual({}, self.engine.boxes)
+                self.assertEqual("", error.getvalue())
+                self.assertEqual([["container", "rm", "--force", "--volumes", ID_ONE]] * 2, self.removals())
+                (first, second) = [at for at, words, _ in self.starts if words[:2] == ["container", "rm"]]
+                self.assertEqual(slot.RETRY_PAUSE_SECONDS, second - first, "a retry waits its pause after a failure")
+
+    def test_after_a_failed_removal_the_id_is_removed_again_only_after_a_listing_names_it_again(self) -> None:
+        """Listing 0 finds the container and removal 0 fails. Listings 1 and 2 fail: no removal follows them, because no fresh listing says whose the
+        container is. Listing 3 names it as this launch's again, removal 1 follows it, and listing 4 is clean."""
+        self.engine.on_start = finishes()
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(0, self.go(self.flaky(failed_listings={1, 2}, failed_removals={0})).returncode)
+        self.assertEqual({}, self.engine.boxes)
+        self.assertEqual("", error.getvalue())
+        launch = next(number for number, (_, words, _) in enumerate(self.starts) if words[0] == "compose")
+        cleanup = [words[1] for _, words, _ in self.starts[launch + 1 :] if words[0] == "container"]
+        self.assertEqual(["ls", "rm", "ls", "ls", "ls", "rm", "ls"], cleanup)
+
+    def test_a_removal_that_worked_is_not_called_free_until_a_listing_is_clean(self) -> None:
+        """Every listing after the removal fails: the container is gone, but nothing shows it, so the launch does not end as if the slot were free."""
+        self.engine.on_start = killed
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(SlotError, "cannot be read"):
+            self.go(self.flaky(failed_listings=set(range(1, 100))))
+        self.assertEqual({}, self.engine.boxes)
+
+    def test_a_removal_that_keeps_failing_ends_at_the_cleanup_deadline_and_names_the_container(self) -> None:
+        self.engine.on_start = killed
+        with self.assertRaisesRegex(SlotError, f"still there.*{ID_ONE} \\(exited\\)"):
+            self.go(self.flaky(failed_removals=set(range(100)), slow=True))
+        self.assertEqual(1, len(self.engine.boxes))
+        self.assertGreater(len(self.removals()), 1)
+        cleanup = [(at, timeout) for at, words, timeout in self.starts if words[0] == "container" and at >= self.starts_of_cleanup()]
+        ends = cleanup[0][0] + slot.CLEANUP_SECONDS
+        # Each call leaves the time of the stop of its own processes: KILL_WAIT_SECONDS, or half of the time that is left when that is less.
+        allowed = [ends - min(process.KILL_WAIT_SECONDS, (ends - at) / 2) for at, _ in cleanup]
+        for (at, timeout), end in zip(cleanup, allowed, strict=True):
+            self.assertLess(at, ends)
+            self.assertLessEqual(at + timeout, end + 1e-9)
+        self.assertAlmostEqual(allowed[-1], cleanup[-1][0] + cleanup[-1][1])
+
+    def starts_of_cleanup(self) -> float:
+        return next(at for at, words, _ in self.starts if words[0] == "compose")
+
+    def test_failed_listings_use_no_removal_attempt_and_the_removals_keep_their_own(self) -> None:
+        """Listings 0 and 1 fail before any ID is known, and removal 0 fails: the removal is still tried again, so the slot ends free."""
+        self.engine.on_start = killed
+        with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(TimeoutExpired):
+            self.go(self.flaky(failed_listings={0, 1}, failed_removals={0}))
+        self.assertEqual({}, self.engine.boxes)
+        self.assertEqual("", error.getvalue())
+        self.assertEqual([["container", "rm", "--force", "--volumes", ID_ONE]] * 2, self.removals())
+
+    def test_an_interrupt_during_a_removal_is_raised_after_the_cleanup_ends(self) -> None:
+        """The first removal is interrupted (after the stop of the live container) and the next two listings fail: nothing is removed until listing 3
+        names the container, now exited, as this launch's again, its removal works, a clean listing ends the cleanup, and only then is the interrupt
+        raised, with no warning, because the slot is free."""
+        self.engine.on_start = killed
+        removals: list[str] = []
+        failed: list[int] = []
+        order: list[str] = []
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            if words[0] == "container" and removals:
+                order.append(words[1])
+            if words[:2] == ["container", "ls"] and self.engine.launches() and self.engine.boxes and removals and len(failed) < 2:
+                failed.append(1)
+                return CompletedProcess(words, 1, "", "")
+            if words[:2] == ["container", "rm"]:
+                removals.append(words[-1])
+                if len(removals) == 1:
+                    raise KeyboardInterrupt
+            return self.engine.docker(words, timeout)
+
+        with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(KeyboardInterrupt):
+            self.go(docker)
+        self.assertEqual({}, self.engine.boxes)
+        self.assertEqual("", error.getvalue())
+        self.assertEqual([ID_ONE, ID_ONE], removals)
+        self.assertEqual(["ls", "ls", "ls", "rm", "ls"], order, "after the interrupted removal, the next removal follows listing 3")
+
+    def test_an_interrupted_removal_is_not_sent_again_while_no_listing_names_the_container(self) -> None:
+        """The first removal is interrupted and every later listing fails: no listing after it says whose the container is, so nothing is removed again,
+        the slot is not free, and the interrupt is raised after the warning."""
+        self.engine.on_start = killed
+        removals: list[str] = []
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            if words[:2] == ["container", "ls"] and self.engine.launches() and removals:
+                return CompletedProcess(words, 1, "", "")
+            if words[:2] == ["container", "rm"]:
+                removals.append(words[-1])
+                raise KeyboardInterrupt
+            return self.engine.docker(words, timeout)
+
+        with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(KeyboardInterrupt):
+            self.go(docker)
+        self.assertEqual(1, len(self.engine.boxes))
+        self.assertIn(slot.UNPROVEN_TEXT, error.getvalue())
+        self.assertEqual([ID_ONE], removals)
+
+    def test_a_newer_listing_that_names_another_owner_blocks_the_removal_and_the_slot_is_not_free(self) -> None:
+        """Listing 0 names the container as this launch's and its removal fails. Listing 1 names the same ID with another launch's owner: nothing removes
+        it, and the cleanup reports it."""
+        self.engine.hold(owner="another-run", state="exited")
+        listings: list[int] = []
+        removals: list[str] = []
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            if words[:2] == ["container", "ls"]:
+                listings.append(1)
+                if len(listings) == 1:
+                    return CompletedProcess(words, 0, f"{ID_ONE}|exited|this-run\n", "")
+            if words[:2] == ["container", "rm"]:
+                removals.append(words[-1])
+                if len(removals) == 1:
+                    return CompletedProcess(words, 1, "", "")
+            return self.engine.docker(words, timeout)
+
+        report = slot.clear_owned(docker, "this-run", teardown=cleanup_engine.Teardown(slot.CLEANUP_SECONDS, clock=self.clock, sleep=self.sleep))
+        self.assertEqual([ID_ONE], removals)
+        self.assertEqual(1, len(self.engine.boxes))
+        self.assertIsNotNone(report)
+        self.assertRegex(report or "", f"another launch.*{ID_ONE}")
+        self.assertEqual(2, len(listings), "a conflict ends the cleanup: no listing follows it")
+
+    def test_a_clean_listing_that_comes_back_after_the_deadline_does_not_free_the_slot(self) -> None:
+        self.engine.on_start = killed
+        reads: list[float] = []
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            if words[:2] == ["container", "ls"] and self.engine.launches():
+                reads.append(self.now)
+                if len(reads) == 2:
+                    self.now = reads[0] + slot.CLEANUP_SECONDS + 1
+            return self.engine.docker(words, timeout)
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SlotError):
+            self.go(docker)
+
+    def test_no_call_starts_when_a_pause_ends_at_the_deadline(self) -> None:
+        """The first listing fails and takes all but one pause of the cleanup's time: the pause before the retry ends at the deadline, so no listing starts
+        after it and the slot is not called free."""
+        self.engine.on_start = killed
+        listings: list[float] = []
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            if words[:2] == ["container", "ls"] and self.engine.launches():
+                listings.append(self.now)
+                if len(listings) == 1:
+                    self.now += slot.CLEANUP_SECONDS - slot.RETRY_PAUSE_SECONDS
+                    return CompletedProcess(words, 1, "", "")
+            return self.engine.docker(words, timeout)
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(SlotError, "cannot be read"):
+            self.go(docker)
+        self.assertEqual(1, len(listings))
+
+    def test_the_cleanup_runs_its_commands_after_a_stop_that_came_before_it(self) -> None:
+        """A stop arrived before the cleanup, so the stop rule refuses every new command but a cleanup's: each command of the slot's cleanup runs, and the
+        container is removed."""
+        self.engine.hold(owner="this-run", state="exited")
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            run_command("true", [], timeout=10)
+            return self.engine.docker(list(arguments), timeout)
+
+        with run_save.stop_rule() as controller:
+            controller.arrived.append(signal.SIGTERM)
+            report = slot.clear_owned(docker, "this-run", teardown=cleanup_engine.Teardown(slot.CLEANUP_SECONDS, clock=self.clock, sleep=self.sleep))
+        self.assertIsNone(report)
+        self.assertEqual({}, self.engine.boxes)
+
+    def test_an_interrupted_cleanup_goes_on_within_its_one_deadline(self) -> None:
+        """The first removal is interrupted, and every later removal fails; each call takes all the time that it is given: no call of the cleanup ends
+        after the deadline that was set when it began."""
+        self.engine.on_start = killed
+        flaky = self.flaky(failed_removals=set(range(100)), slow=True)
+        removals: list[str] = []
+
+        def docker(arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+            if list(arguments[:2]) == ["container", "rm"]:
+                removals.append(arguments[-1])
+                if len(removals) == 1:
+                    self.starts.append((self.now, list(arguments), 0.0))
+                    raise KeyboardInterrupt
+            return flaky(arguments, timeout)
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            self.go(docker)
+        cleanup = [(at, timeout) for at, words, timeout in self.starts if words[0] == "container" and at >= self.starts_of_cleanup()]
+        first = cleanup[0][0]
+        self.assertGreater(len(removals), 1)
+        self.assertLessEqual(max(at + timeout for at, timeout in cleanup), first + slot.CLEANUP_SECONDS)
+
+
+OURS, OTHER = "1" * 32, "2" * 32
+
+
+class ReadEngine:
+    """One container of the slot's name, ``ID_ONE``, owned by ``owner``: read ``n`` (from 1) gives the owner ``replies[n]``, or fails for ``None``; the first
+    ``fail_removals`` removals fail, and a removal that works takes the container away. ``present`` says whether the container is there."""
+
+    def __init__(self, replies: dict[int, str | None] | None = None, fail_removals: int = 0, *, owner: str = OURS, present: bool = True) -> None:
+        self.replies, self.fail_removals, self.owner = replies or {}, fail_removals, owner
+        self.present = present
+        self.reads = 0
+        self.removed_after: list[int] = []
+
+    def docker(self, arguments: Sequence[str], timeout: float) -> CompletedProcess[str]:
+        words = list(arguments)
+        if words[:2] == ["container", "ls"]:
+            self.reads += 1
+            label = self.replies.get(self.reads, self.owner if self.present else "")
+            if label is None:
+                return CompletedProcess(words, 1, "", "")
+            return CompletedProcess(words, 0, f"{ID_ONE}|exited|{label}\n" if label else "", "")
+        if words[:2] == ["container", "rm"] and words[-1] == ID_ONE:
+            self.removed_after.append(self.reads)
+            if len(self.removed_after) <= self.fail_removals:
+                return CompletedProcess(words, 1, "", "")
+            self.present = False
+            return CompletedProcess(words, 0, "", "")
+        raise AssertionError(f"an unexpected command: {words[:2]}")
+
+
+class TeardownStateTest(unittest.TestCase):
+    """One cleanup state per teardown (``cleanup_engine.Teardown``): every retry of the teardown uses it, a removal follows only a fresh listing that agrees,
+    and listings go on after the removals are used up."""
+
+    def setUp(self) -> None:
+        separate_runs(self)
+        self.now = 0.0
+
+    def teardown(self) -> cleanup_engine.Teardown:
+        return cleanup_engine.Teardown(slot.CLEANUP_SECONDS, clock=lambda: self.now, sleep=self.sleep)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def test_a_conflict_that_one_cleanup_recorded_blocks_every_later_cleanup_of_the_same_teardown(self) -> None:
+        engine = ReadEngine(replies={2: OTHER}, fail_removals=1)
+        teardown = self.teardown()
+        first = slot.settle_owned(engine.docker, OURS, teardown=teardown)
+        second = slot.settle_owned(engine.docker, OURS, teardown=teardown)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertRegex(second or "", "another launch")
+        self.assertEqual([1], engine.removed_after)
+        self.assertEqual(2, engine.reads, "no call of the teardown follows the conflict")
+        self.assertTrue(engine.present)
+
+    def test_a_final_cleanup_that_names_no_teardown_takes_the_runs_teardown_and_its_conflict(self) -> None:
+        """A runner's final cleanup (``settle_owned`` with only the owner) takes the teardown of the owner's run: a conflict that an earlier cleanup of the
+        run recorded fails it and nothing more is sent, so the other launch's container is never removed."""
+        owner = slot.new_owner()
+        engine = ReadEngine(replies={2: OTHER}, fail_removals=1)
+        engine.owner = owner
+        self.assertIsNotNone(slot.settle_owned(engine.docker, owner))
+        reads = engine.reads
+        self.assertIsNotNone(slot.settle_owned(engine.docker, owner))
+        self.assertEqual(reads, engine.reads, "the final cleanup sends nothing after the run's conflict")
+        self.assertTrue(engine.present)
+
+    def test_after_a_failed_removal_no_removal_follows_until_a_fresh_listing_agrees(self) -> None:
+        """Removal 1 fails and listing 2 fails: the next removal waits for listing 3, which names the container as this launch's again."""
+        engine = ReadEngine(replies={2: None}, fail_removals=1)
+        self.assertIsNone(slot.clear_owned(engine.docker, OURS, teardown=self.teardown()))
+        self.assertEqual([1, 3], engine.removed_after)
+        self.assertFalse(engine.present)
+
+    def test_a_failed_stop_is_followed_by_a_listing_and_not_by_the_removal(self) -> None:
+        """The first stop of the live container fails: the removal waits for a listing that names the container as this launch's again."""
+        calls: list[str] = []
+
+        def docker(arguments: Sequence[str], _timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            calls.append(words[1])
+            if words[1] == "ls":
+                return CompletedProcess(words, 0, "" if "rm" in calls else f"{ID_ONE}|running|{OURS}\n", "")
+            return CompletedProcess(words, 1 if words[1] == "stop" and calls.count("stop") == 1 else 0, "", "")
+
+        self.assertIsNone(slot.clear_owned(docker, OURS, teardown=self.teardown()))
+        self.assertEqual(["ls", "stop", "ls", "stop", "rm", "ls"], calls)
+
+    def test_a_client_stop_that_was_not_confirmed_keeps_the_teardown_not_clean_after_a_clean_listing(self) -> None:
+        """The removal's own client process may survive its stop (``ProcessGroupSurvived``), and the next listing shows the slot free: the teardown is still
+        not clean, because a stop that it attempted was not confirmed."""
+        calls: list[str] = []
+
+        def docker(arguments: Sequence[str], _timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            calls.append(words[1])
+            if words[1] == "ls":
+                return CompletedProcess(words, 0, "" if "rm" in calls else f"{ID_ONE}|exited|{OURS}\n", "")
+            raise process.ProcessGroupSurvived("a process of the stand-in client may be left")
+
+        report = slot.settle_owned(docker, OURS)
+        self.assertEqual(["ls", "rm", "ls"], calls)
+        self.assertIsNotNone(report)
+        self.assertIn("process", report or "")
+
+    def test_two_cleanups_of_one_teardown_in_two_threads_run_one_after_the_other(self) -> None:
+        """A stall watch's cleanup still runs when the launch's own cleanup starts in another thread: the second waits until the first ends, so their
+        listings and removals never interleave, and the second sees the slot free."""
+        teardown = cleanup_engine.Teardown(slot.CLEANUP_SECONDS)
+        present = [True]
+        calls: list[tuple[str, str]] = []
+        removing, second_started = threading.Event(), threading.Event()
+
+        def docker(arguments: Sequence[str], _timeout: float) -> CompletedProcess[str]:
+            words = list(arguments)
+            calls.append((threading.current_thread().name, words[1]))
+            if words[1] == "rm":
+                removing.set()
+                second_started.wait(5)
+                time.sleep(0.2)
+                present[0] = False
+            elif present[0]:
+                return CompletedProcess(words, 0, f"{ID_ONE}|exited|{OURS}\n", "")
+            return CompletedProcess(words, 0, "", "")
+
+        reports: dict[str, str | None] = {}
+
+        def cleanup() -> None:
+            reports[threading.current_thread().name] = slot.settle_owned(docker, OURS, teardown=teardown)
+
+        watch = threading.Thread(target=cleanup, name="watch")
+        watch.start()
+        self.assertTrue(removing.wait(5))
+        launch = threading.Thread(target=cleanup, name="launch")
+        launch.start()
+        second_started.set()
+        for thread in (watch, launch):
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual([("watch", "ls"), ("watch", "rm"), ("watch", "ls"), ("launch", "ls")], calls)
+        self.assertEqual({"watch": None, "launch": None}, reports)
+
+    def test_listings_go_on_after_the_removals_are_used_up(self) -> None:
+        """Removals 1 and 2 fail and removal 3 works; listing 4 fails: listing 5 still runs and shows the slot free."""
+        engine = ReadEngine(replies={4: None}, fail_removals=2)
+        self.assertIsNone(slot.clear_owned(engine.docker, OURS, teardown=self.teardown()))
+        self.assertEqual([1, 2, 3], engine.removed_after)
+        self.assertEqual(5, engine.reads)
+
+    def test_the_failed_listings_of_a_phase_are_counted_across_its_retries(self) -> None:
+        engine = ReadEngine(replies=dict.fromkeys(range(1, 100)))
+        teardown = self.teardown()
+        with teardown.phase():
+            self.assertIsNotNone(slot.settle_owned(engine.docker, OURS, teardown=teardown))
+            self.assertIsNotNone(slot.settle_owned(engine.docker, OURS, teardown=teardown))
+        self.assertEqual(slot.CLEANUP_ATTEMPTS, engine.reads)
+
+    def test_the_deadline_of_a_phase_is_set_once_and_holds_for_its_later_cleanups(self) -> None:
+        engine = ReadEngine(present=False)
+        teardown = self.teardown()
+        with teardown.phase():
+            self.assertIsNone(slot.settle_owned(engine.docker, OURS, teardown=teardown))
+            self.now += slot.CLEANUP_SECONDS
+            self.assertIsNotNone(slot.settle_owned(engine.docker, OURS, teardown=teardown))
+        self.assertEqual(1, engine.reads, "no call starts after the phase's one deadline")
+
+    def test_each_command_of_the_cleanup_runs_under_the_cleanup_s_deadline(self) -> None:
+        """The launcher's stop of each command's processes takes the cleanup's teardown (``cleanup_engine.current``) and so its deadline: it cannot end
+        after it."""
+        seen: list[float | None] = []
+
+        def docker(words: Sequence[str], _seconds: float) -> CompletedProcess[str]:
+            seen.append(getattr(cleanup_engine.current(), "deadline", None))
+            return CompletedProcess(list(words), 0, "", "")
+
+        started = time.monotonic()
+        self.assertIsNone(slot.clear_owned(docker, OURS))
+        self.assertEqual(1, len(seen))
+        self.assertAlmostEqual(started + slot.CLEANUP_SECONDS, seen[0] or 0.0, delta=1.0)
+
+    def test_a_command_of_the_cleanup_and_the_stop_of_its_process_end_by_the_cleanup_deadline(self) -> None:
+        """Each Docker command of the cleanup runs through the launcher and never ends by itself: its own deadline and the stop of its program (the
+        enumerations of the processes included) end before the cleanup's deadline, and the command's process is gone."""
+        recorded = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="slot_cli_"))) / "pids"
+        program = "import os, sys, time; open(sys.argv[1], 'a').write(str(os.getpid()) + chr(10)); time.sleep(30)"
+        reads: list[tuple[float, float]] = []
+        real_members = cleanup_engine.session_members
+
+        def members(session: int, check: Callable[[], None]) -> list[int]:
+            cleanup = cleanup_engine.current()
+            reads.append((time.monotonic(), cleanup.begin() if cleanup is not None else 0.0))
+            return real_members(session, check)
+
+        def docker(_words: Sequence[str], seconds: float) -> CompletedProcess[str]:
+            return run_command(sys.executable, ["-c", program, str(recorded)], timeout=seconds)
+
+        self.enterContext(mock.patch.object(process, "KILL_WAIT_SECONDS", 0.5))
+        self.enterContext(mock.patch.object(slot, "CLEANUP_SECONDS", 2.0))
+        self.enterContext(mock.patch.object(cleanup_engine, "session_members", members))
+        started = time.monotonic()
+        report = slot.clear_owned(docker, OURS)
+        ended = time.monotonic()
+        self.assertIsNotNone(report)
+        self.assertTrue(reads, "the command's stop enumerated the processes")
+        self.assertEqual([], [(at, ends) for at, ends in reads if at >= ends], "no read starts at or after the cleanup's deadline")
+        self.assertLess(max(ends for _, ends in reads), started + 2.0 + 0.1, "the stop's deadline is the cleanup's, not its own")
+        self.assertLess(ended - started, 2.0 + 0.3)
+        for pid in (int(line) for line in recorded.read_text().split()):
+            with self.subTest(pid=pid), self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
 class OccupancyTest(unittest.TestCase):
     """A container that is alive holds the slot, whatever an older container of the same service name says."""
 
@@ -644,8 +1157,8 @@ class OccupancyTest(unittest.TestCase):
 
     def test_the_running_services_hold_the_service_of_a_live_one_off_next_to_an_exited_one(self) -> None:
         settings = groups.Settings(compose_directory=ROOT / "compose", project="stack_example")
-        listing = "id_one id_two"
-        inspected = f"{self.ROWS['exited']}\n{self.ROWS['running']}\n"
+        listing = f"{ID_ONE}\n{ID_TWO}\n"
+        inspected = f"{ID_ONE}|stack_example|False|{self.ROWS['exited']}\n{ID_TWO}|stack_example|True|{self.ROWS['running']}\n"
         with mock.patch.object(groups, "docker", side_effect=[listing, inspected]):
             self.assertIn("spark_silver", groups.running_services(settings, load_limits(LIMITS_FILE)))
             self.assertEqual({"spark_silver"}, set(spark_holders({"spark_silver"})))
@@ -656,7 +1169,7 @@ class PausedTest(unittest.TestCase):
 
     def alive(self, state: str, timeout: float | None = None) -> frozenset[str]:
         settings = groups.Settings(compose_directory=ROOT / "compose", project="stack_example")
-        with mock.patch.object(groups, "docker", side_effect=["id_one", f"spark_silver|{state}|none|0|false|0\n"]) as asked:
+        with mock.patch.object(groups, "docker", side_effect=[f"{ID_ONE}\n", f"{ID_ONE}|stack_example|False|spark_silver|{state}|none|0|false|0\n"]) as asked:
             found = (
                 groups.running_services(settings, load_limits(LIMITS_FILE))
                 if timeout is None
@@ -682,7 +1195,7 @@ class PausedTest(unittest.TestCase):
             self.assertEqual(frozenset(), groups.running_services(settings, load_limits(LIMITS_FILE), 3))
         ticks = iter([0.0, 5.0])
         with (
-            mock.patch.object(groups, "docker", return_value="id_one"),
+            mock.patch.object(groups, "docker", return_value=f"{ID_ONE}\n"),
             mock.patch("scripts.stack.groups.time.monotonic", side_effect=lambda: next(ticks)),
             self.assertRaisesRegex(groups.GroupError, "timed out after 3 seconds"),
         ):
@@ -745,6 +1258,8 @@ class OneOffTest(unittest.TestCase):
         self.engine = Engine()
         self.enterContext(mock.patch.object(slot, "run_command", self.engine.run_command))
         self.settings = groups.Settings(compose_directory=ROOT / "compose", project="stack_example")
+        # The manual launcher keeps the output of a job in a local file; a temporary folder stands in for runs/local.
+        self.enterContext(mock.patch.object(operator_output, "LOCAL_FOLDER", Path(self.enterContext(tempfile.TemporaryDirectory()))))
         self.staging = Path("/opt/dagster/staging/run_one")
 
     def runner(self, running: list[str] | None = None) -> run.Runner:
@@ -781,7 +1296,7 @@ class OneOffTest(unittest.TestCase):
         self.engine.on_start = container
         self.assertEqual(0, self.runner()(self.staging).exit_code)
         self.assertEqual(1, seen[0][0])
-        self.assertIn(SLOT_NAME, seen[0][1])
+        self.assertEqual("refused: spark slot busy\n", seen[0][1])
         self.assertEqual(0, self.manual()[0])
 
     def test_a_job_that_passes_its_deadline_returns_124_after_its_container_is_removed(self) -> None:
@@ -876,6 +1391,12 @@ class DagsterTagTest(unittest.TestCase):
                 self.assertIsInstance(tags, ast.Call)
                 self.assertEqual("job_tags", getattr(getattr(tags, "func", None), "id", ""))
         self.assertIn(SPARK_TAG_KEY, job_tags("table_checks_job", LIMITS_FILE, JOB_GROUPS, {"HEAVY_MEMORY_MIB": "10000"}))
+
+    def test_the_record_load_runs_in_the_records_group_and_takes_the_one_spark_tag(self) -> None:
+        """Its group is its own, so only the Spark tag keeps the run queue from starting it beside another Spark run."""
+        self.assertEqual("batch_records", JOB_GROUPS["record_load_job"])
+        self.assertIn(SPARK_TAG_KEY, job_tags("record_load_job", LIMITS_FILE, JOB_GROUPS, {"HEAVY_MEMORY_MIB": "10000"}))
+        self.assertEqual(("spark_records",), spark_holders({"spark_records", "nessie"}))
 
     def test_the_scan_finds_a_spark_launching_job_with_no_tag(self) -> None:
         decorator = ast.parse("@job(executor_def=in_process_executor)\ndef untagged(): ...").body[0].decorator_list[0]  # type: ignore[attr-defined]

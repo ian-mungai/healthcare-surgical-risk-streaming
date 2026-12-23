@@ -14,13 +14,13 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import tempfile
 import unittest
-from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests.fast.framing_wire import declared, response_of
 from tests.fast.header_secret_support import everything_said_about
+from tests.fast.temporary_folders import own_folder
 from tests.fast.test_openbao_bootstrap import MAX_TTL, TTL, bootstrap
 
 MARKER = "hvs.synthetic-secret-shaped-marker-0123456789"
@@ -63,7 +63,7 @@ class Server:
 
             def getresponse(self) -> Any:
                 status, document = self.reply
-                return mock.Mock(status=status, read=mock.Mock(return_value=json.dumps(document).encode()))
+                return response_of(declared(status, json.dumps(document).encode()))
 
             def close(self) -> None:
                 return
@@ -73,9 +73,7 @@ class Server:
 
 class VisibleOutputCase(unittest.TestCase):
     def setUp(self) -> None:
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.folder = Path(scratch.name)
+        self.folder = own_folder(self, "visible_output_")
         (self.folder / "secrets" / "openbao").mkdir(parents=True)
         for name in ("bootstrap", "nessie"):
             path = self.folder / "secrets" / "openbao" / f"{name}.secret_id"

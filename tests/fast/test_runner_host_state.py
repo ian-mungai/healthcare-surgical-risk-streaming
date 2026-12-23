@@ -40,7 +40,7 @@ def host_at(module: ModuleType, host: DockerHost) -> Iterator[None]:
         mock.patch.object(module, "load_configuration", return_value={"ENVIRONMENT": "dev"}),
         mock.patch.object(module, "load_run", return_value=SimpleNamespace(run_id="r")),
         mock.patch.object(module, "host_peer", return_value=SimpleNamespace(address="192.0.2.7")),
-        mock.patch.object(module, "ssh_arguments", return_value=["-o", "x"]),
+        mock.patch.object(module, "ssh_arguments", return_value=["-o", "BatchMode=yes"]),
         mock.patch.object(module, "run_command", host.run_command),
     ):
         yield
@@ -56,7 +56,7 @@ class MonitoringHostState(unittest.TestCase):
         module = runner("stack_monitoring")
         host = DockerHost()
         with host_at(module, host):
-            stack = module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), [])
+            stack = module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), "0a1b2c3d")
             states = {service: stack.health(service) for service in SERVICES}
         self.assertEqual(states, {service: "running/healthy" for service in SERVICES})
 
@@ -65,13 +65,14 @@ class MonitoringHostState(unittest.TestCase):
         host = DockerHost({**HEALTHY, "loki": "unhealthy"})
         del host.services["alloy"]
         with host_at(module, host):
-            stack = module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), [])
+            stack = module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), "0a1b2c3d")
             self.assertEqual((stack.health("alloy"), stack.health("loki")), ("absent", "running/unhealthy"))
 
-    def test_the_local_mode_keeps_its_own_project(self) -> None:
+    def test_the_local_mode_has_a_project_of_its_own_that_holds_the_runs_token(self) -> None:
         module = runner("stack_monitoring")
-        self.assertEqual(module.Local.project, module.PROJECT)
-        self.assertNotEqual(module.PROJECT, PROJECT)
+        project = module.project_of("0a1b2c3d")
+        self.assertIn("0a1b2c3d", project)
+        self.assertNotEqual(project, PROJECT)
 
     def test_the_host_names_the_project_of_the_deployed_file(self) -> None:
         module = runner("stack_monitoring")
@@ -81,7 +82,7 @@ class MonitoringHostState(unittest.TestCase):
 class CaddyHostState(unittest.TestCase):
     def stack(self, module: ModuleType, host: DockerHost) -> object:
         target = module.Remote()
-        return module.Stack(target, Record(feature="x", slug="x", rerun="x"), [], ["docker", "compose", "--project-name", module.compose_project_name()])
+        return module.Stack(target, Record(feature="x", slug="x", rerun="x"), ["docker", "compose", "--project-name", module.compose_project_name()])
 
     def test_the_running_interfaces_are_read_from_the_deployed_project(self) -> None:
         module = runner("stack_caddy")

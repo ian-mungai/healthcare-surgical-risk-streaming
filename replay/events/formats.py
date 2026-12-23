@@ -11,11 +11,12 @@ with a default is accepted. Adding a field with no default or changing a type is
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from scripts.ingestion.closed import strict_json
 
 SCHEMA_FOLDER = Path(__file__).resolve().parent / "schemas"
 COMPATIBILITY_RULE = "BACKWARD"
@@ -62,9 +63,9 @@ KIND_FORMAT: dict[str, str] = {
 
 
 def schema_text(key: str) -> str:
-    return (SCHEMA_FOLDER / FORMATS[key].schema_file).read_text()
+    return (SCHEMA_FOLDER / FORMATS[key].schema_file).read_bytes().decode("utf-8")
 
 
 def schema_of(key: str) -> dict[str, Any]:
-    schema: dict[str, Any] = json.loads(schema_text(key))
+    schema: dict[str, Any] = strict_json(schema_text(key))
     return schema

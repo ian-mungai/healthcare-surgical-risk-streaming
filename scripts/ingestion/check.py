@@ -5,6 +5,9 @@ that version and compares its SHA-256 with the pinned checksum list, which it fi
 fault of the set in one run, each as a ``Finding``: the file's place in the sorted selection, its ``Cause`` and, only when the pinned list names the
 file's path, its source key, which is then the tracked pin's release path and a path of the pinned list. A new landed version of a key that was
 already verified is a new check of that version.
+
+The result file of a failed check holds one code of the result table for each kind of fault (``FAULT_ROWS``) and nothing else: no source key, place,
+bucket, version ID or count (owner, Dec 8 2026). Only the file of a passed check holds the versions that the manifest binds.
 """
 
 from __future__ import annotations
@@ -26,6 +29,9 @@ from scripts.ingestion.store import NULL_VERSION_IDS, ObjectStore, ObjectVersion
 
 LIST_LINE = re.compile(r"([0-9a-f]{64}) ([A-Za-z0-9._/-]+)")
 RESULT_FORMAT = "check_result_3"
+FAILED_FORMAT = "check_failed_1"
+# The most that a check result file may hold: the result of the whole release is about 3.1 MB.
+RESULT_LIMIT_BYTES = 8 * 1024 * 1024
 RESULT_FIELDS: Mapping[str, type] = MappingProxyType(
     {
         "format": str,
@@ -38,7 +44,19 @@ RESULT_FIELDS: Mapping[str, type] = MappingProxyType(
         "result_sha256": str,
     }
 )
-FINDING_FIELDS: Mapping[str, type] = MappingProxyType({"position": int, "cause": str, "source_key": str})
+# The code that the result file of a failed check holds for each kind of fault that a check finds.
+FAULT_ROWS: Mapping[Cause, str] = MappingProxyType(
+    {
+        Cause.MISSING: "ingestion_check_missing",
+        Cause.DUPLICATE_PAIRING: "ingestion_check_duplicate_pairing",
+        Cause.LANDED_OBJECT_MISSING: "ingestion_check_landed_object_missing",
+        Cause.PAIRING_SIZE_DIFFERS: "ingestion_check_pairing_size_differs",
+        Cause.CHECKSUM_DIFFERS: "ingestion_check_checksum_differs",
+        Cause.NOT_IN_CHECKSUM_LIST: "ingestion_check_not_in_checksum_list",
+        Cause.NULL_VERSION_ID: "ingestion_check_null_version_id",
+        Cause.LANDED_SHARED: "ingestion_check_landed_shared",
+    }
+)
 
 
 class PinnedListError(ClosedError, ValueError):
@@ -46,7 +64,7 @@ class PinnedListError(ClosedError, ValueError):
 
 
 class ResultFormatError(ClosedError, ValueError):
-    """A check result file is not valid JSON or has an unknown, missing or mistyped field."""
+    """A check result file is not that of a passed check, is not valid JSON or has an unknown, missing or mistyped field."""
 
 
 class ChecksumListError(ClosedError, ValueError):
@@ -68,12 +86,6 @@ class Finding:
     position: int
     cause: Cause
     source_key: str = ""
-
-    @property
-    def notice(self) -> Notice:
-        if self.source_key:
-            return Notice(Code.FINDING_KEY, key=self.source_key, cause=self.cause)
-        return Notice(Code.FINDING_POSITION, position=self.position, cause=self.cause)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +118,18 @@ def result_digest(selection_sha256: str, list_sha256: str, files: Iterable[Mappi
     return sha256_of(canonical({"selection_sha256": selection_sha256, "list_sha256": list_sha256, "files": ordered}))
 
 
+def failed_result_text(causes: Iterable[Cause]) -> str:
+    """The whole result file of a failed check with these kinds of fault: each code once, in one order."""
+    problems = sorted({FAULT_ROWS[cause] for cause in causes})
+    return json.dumps({"format": FAILED_FORMAT, "problems": problems}, indent=1, sort_keys=True) + "\n"
+
+
+def failed_causes(text: str) -> frozenset[Cause] | None:
+    """The kinds of fault that ``text`` names when it is, whole, the result file of a failed check with at least one kind; None for any other text."""
+    named = frozenset(cause for cause, row in FAULT_ROWS.items() if f'"{row}"' in text)
+    return named if named and text == failed_result_text(named) else None
+
+
 @dataclass(frozen=True, slots=True)
 class CheckResult:
     selection_name: str
@@ -125,6 +149,8 @@ class CheckResult:
         return result_digest(self.selection_sha256, self.list_sha256, (asdict(file) for file in self.files))
 
     def to_json(self) -> str:
+        if not self.passed:
+            return failed_result_text(finding.cause for finding in self.findings)
         document = {
             "format": RESULT_FORMAT,
             "selection_name": self.selection_name,
@@ -132,28 +158,30 @@ class CheckResult:
             "list_sha256": self.list_sha256,
             "file_count": self.file_count,
             "files": [asdict(file) for file in self.files],
-            "findings": [asdict(finding) for finding in self.findings],
+            "findings": [],
             "result_sha256": self.claimed_sha256,
         }
         return json.dumps(document, indent=1, sort_keys=True) + "\n"
 
     @classmethod
     def from_json(cls, text: str) -> CheckResult:
+        """The result of a passed check. The file of a failed check is refused as a check that did not pass."""
+        if failed_causes(text) is not None:
+            raise ResultFormatError(Notice(Code.NOT_PASSED))
         try:
             parsed = parse_json(text, Subject.RESULT)
             if type(parsed) is dict and parsed.get("format") != RESULT_FORMAT:
                 raise ResultFormatError(Notice(Code.RESULT_EARLIER))
             document = closed_object(parsed, RESULT_FIELDS, Subject.RESULT)
-            findings = [closed_object(finding, FINDING_FIELDS, Subject.RESULT_FINDING) for finding in document["findings"]]
-            if any(finding["cause"] not in set(Cause) for finding in findings):
-                raise ResultFormatError(Notice(Code.FINDING_CAUSE))
+            if document["findings"]:
+                raise ResultFormatError(Notice(Code.NOT_PASSED))
             return cls(
                 document["selection_name"],
                 document["selection_sha256"],
                 document["list_sha256"],
                 document["file_count"],
                 tuple(checked_file_from(file, Subject.RESULT_FILE) for file in document["files"]),
-                tuple(Finding(finding["position"], Cause(finding["cause"]), finding["source_key"]) for finding in findings),
+                (),
                 document["result_sha256"],
             )
         except ClosedInputError as error:

@@ -34,7 +34,7 @@ from tests.fast.traceback_support import traceback_text
 BUCKET = "example-private-bucket"
 ROLE = "private_role_name"
 PRIVATE_ARGUMENTS = ["--bucket", BUCKET, "--role-name", ROLE]
-RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "s3", "us-west-2", "example-project", "default", ["a", "b"], "verified", bucket_creation="created")
+RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "local", "us-west-2", "example-project", "default", ["a"], "verified", bucket_creation="created")
 
 
 def raised(call: Callable[[], Any]) -> Exception:
@@ -65,7 +65,8 @@ class AwsCallTest(Boundary):
     def setUp(self) -> None:
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(aws_cli, "RAW_ERRORS", self.scratch / "runs" / "raw_errors"))
-        self.aws = Aws("profile", "us-west-2")
+        # The operational commands under scripts/infra keep the AWS error text as their debugging copy (lead rule E4, item 3).
+        self.aws = Aws("profile", "us-west-2", keeps_errors=True)
 
     def test_a_call_with_an_attempt_limit_sets_the_tool_retry_setting_and_keeps_the_rest_of_the_environment(self) -> None:
         with (
@@ -173,7 +174,7 @@ class TerraformCallTest(Boundary):
     def run_terraform(self, outcome: Any, *, saved: Any = None) -> Exception:
         patches = (
             mock.patch.object(
-                terraform_wrapper, "run_command", **({"side_effect": outcome} if isinstance(outcome, BaseException) else {"return_value": outcome})
+                terraform_wrapper, "run_bytes", **({"side_effect": outcome} if isinstance(outcome, BaseException) else {"return_value": outcome})
             ),
             mock.patch.object(terraform_wrapper, "save_raw", **({"side_effect": saved} if saved else {})),
             mock.patch.object(terraform_wrapper, "configuration_folder", return_value=Path("configuration")),
@@ -184,15 +185,15 @@ class TerraformCallTest(Boundary):
         self.save = save
         return error
 
-    def test_a_failed_call_gives_the_exit_status_and_names_the_file_that_keeps_the_output(self) -> None:
-        error = self.run_terraform(CompletedProcess(["terraform"], 43, "", f"Error: {ROLE} {BUCKET}"))
-        self.assertEqual("terraform apply failed with exit status 43; its full output is in the run's raw folder as terraform_apply_failure.txt", str(error))
+    def test_a_failed_call_shows_no_exit_status_and_names_the_file_that_keeps_the_output(self) -> None:
+        error = self.run_terraform(CompletedProcess(["terraform"], 43, b"", f"Error: {ROLE} {BUCKET}".encode()))
+        self.assertEqual("terraform apply failed; its full output is in the run's raw folder as terraform_apply_failure.txt", str(error))
         self.save.assert_called_once_with(RUN.run_id, "terraform_apply_failure.txt", f"Error: {ROLE} {BUCKET}")
 
-    def test_a_failed_write_of_the_private_file_still_gives_the_exit_status(self) -> None:
-        error = self.run_terraform(CompletedProcess(["terraform"], 43, "", f"Error: {ROLE}"), saved=OSError(BUCKET))
+    def test_a_failed_write_of_the_private_file_still_fails_with_fixed_text(self) -> None:
+        error = self.run_terraform(CompletedProcess(["terraform"], 43, b"", f"Error: {ROLE}".encode()), saved=OSError(BUCKET))
         self.assertIsInstance(error, WrapperError)
-        self.assertEqual("terraform apply failed with exit status 43; its full output could not be kept", str(error))
+        self.assertEqual("terraform apply failed; its full output could not be kept", str(error))
         self.assert_private_values_absent(error, "terraform")
 
     def test_a_timeout_names_the_command_word_and_the_deadline_and_keeps_the_partial_output_privately(self) -> None:
@@ -245,7 +246,7 @@ class HostCallTest(Boundary):
 
     def test_a_tailscale_timeout_is_not_ready_and_shows_no_argument(self) -> None:
         timeout = TimeoutExpired(["/Applications/Tailscale", "status", "--json", *PRIVATE_ARGUMENTS], 20)
-        with mock.patch.object(host, "run_command", side_effect=timeout):
+        with mock.patch.object(host, "run_bytes", side_effect=timeout):
             error = raised(lambda: host.tailscale_status(20))
         self.assertIsInstance(error, host.NoPeerError)
         self.assertEqual("tailscale status timed out after 20 seconds", str(error))

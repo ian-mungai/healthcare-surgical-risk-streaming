@@ -24,14 +24,13 @@ from typing import Any
 from unittest import mock
 
 from scripts.infra import teardown, terraform_wrapper
-from scripts.infra.state_bootstrap import RunBinding, bucket_problem
+from scripts.infra.state_bootstrap import RunBinding, bucket_problem, state_file
 from scripts.infra.terraform_wrapper import (
     HEAVY_INPUT_NAMES,
     WrapperError,
     apply_plan,
     approved_plan_copy,
     backend_arguments,
-    backend_override,
     binding_problems,
     clean_environment,
     configuration_files,
@@ -52,40 +51,17 @@ from scripts.infra.terraform_wrapper import (
     write_private,
 )
 
-RUN = RunBinding(
-    "20260101t0000-abcdef",
-    "c0ffee",
-    "s3",
-    "us-west-2",
-    "example-project",
-    "default",
-    ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"],
-    "verified",
-)
-LOCAL = RunBinding(
-    "20260101t0000-abcdef", "c0ffee", "local", "us-west-2", "example-project", "default", ["/srv/run/terraform.tfstate"], "verified", provision_host=False
-)
+RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "local", "us-west-2", "example-project", "default", ["/srv/run/terraform.tfstate"], "verified")
+ENVIRONMENT = RunBinding("20260101t0000-abcdef", "c0ffee", "environment", "us-west-2", "example-project", "default", [str(state_file("dev"))], "verified")
+LOCAL = replace(RUN, provision_host=False)
 PLAN = b"saved plan bytes"
 CODE = hashlib.sha256(PLAN).hexdigest()[:12]
 
 
 class PlanBindingTest(unittest.TestCase):
-    def test_backend_arguments_come_from_the_run_binding(self) -> None:
-        expected = [
-            "-backend-config=bucket=example-project",
-            "-backend-config=key=state/dev/terraform.tfstate",
-            "-backend-config=region=us-west-2",
-            "-backend-config=profile=example_project_dev",
-            "-backend-config=use_lockfile=true",
-        ]
-        self.assertEqual(expected, backend_arguments(RUN, "example_project_dev"))
-
-    def test_local_backend_is_rendered_as_an_override_and_takes_no_backend_arguments(self) -> None:
-        self.assertEqual([], backend_arguments(LOCAL, "example_project_dev"))
-        self.assertEqual('terraform {\n  backend "local" {\n    path = "/srv/run/terraform.tfstate"\n  }\n}\n', backend_override(LOCAL))
-
-    def test_s3_backend_renders_no_override(self) -> None:
-        self.assertIsNone(backend_override(RUN))
+    def test_the_only_backend_argument_is_the_path_of_the_bound_state_file(self) -> None:
+        self.assertEqual(["-backend-config=path=/srv/run/terraform.tfstate"], backend_arguments(RUN))
+        self.assertEqual([f"-backend-config=path={ENVIRONMENT.state_keys[0]}"], backend_arguments(ENVIRONMENT))
 
     def test_local_backend_preserves_the_host_it_was_given(self) -> None:
         self.assertEqual("false", run_variables(LOCAL, {"AWS_PROFILE": "example_project_dev"})["provision_host"])
@@ -120,10 +96,10 @@ class PlanBindingTest(unittest.TestCase):
         self.assertEqual("the run is bound to a region other than the AWS_REGION of .env; bind the run again or correct AWS_REGION", problem)
         self.assertNotIn("eu-west-1", problem or "")
 
-    def test_plan_saved_for_the_s3_backend_is_refused_under_the_local_backend(self) -> None:
+    def test_plan_saved_for_the_environments_state_is_refused_under_a_state_file_of_a_run_alone(self) -> None:
         self.assertEqual(
             ["the plan was saved for a different state location than this run's"],
-            binding_problems(LOCAL, plan_binding(RUN, PLAN, "apply"), PLAN, CODE, "apply"),
+            binding_problems(LOCAL, plan_binding(ENVIRONMENT, PLAN, "apply"), PLAN, CODE, "apply"),
         )
 
     def test_a_later_plan_with_no_change_keeps_the_record_of_the_reviewed_plan(self) -> None:
@@ -156,14 +132,15 @@ class PlanBindingTest(unittest.TestCase):
         )
 
     def test_other_action_is_refused(self) -> None:
-        self.assertEqual(["the plan was saved as destroy, not apply"], binding_problems(RUN, plan_binding(RUN, PLAN, "destroy"), PLAN, CODE, "apply"))
+        self.assertEqual(
+            ["the plan was saved for another action; save a plan for this one"], binding_problems(RUN, plan_binding(RUN, PLAN, "destroy"), PLAN, CODE, "apply")
+        )
 
     def test_unverified_run_is_refused(self) -> None:
         planned = RunBinding(**{**RUN.__dict__, "status": "planned"})
         self.assertEqual(["the run's state location is not verified"], binding_problems(planned, plan_binding(planned, PLAN, "apply"), PLAN, CODE, "apply"))
 
 
-S3_RECORD = {"backend": {"type": "s3", "config": {"bucket": RUN.bucket, "key": RUN.state_keys[0], "region": RUN.region}}}
 LOCAL_RECORD = {"backend": {"type": "local", "config": {"path": LOCAL.state_keys[0]}}}
 
 
@@ -211,6 +188,10 @@ services:
   spark_maintenance:
     runtime: compose
     group: batch_maintenance
+    memory_limit_mib: 4096
+  spark_records:
+    runtime: compose
+    group: batch_records
     memory_limit_mib: 4096
 """
 HEAVY_INPUTS = {"host_reserve_mib": 4096, "always_on_limits_mib": 3072, "spark_limit_mib": 4096}
@@ -277,7 +258,7 @@ class PrivateFilesTest(unittest.TestCase):
             with (
                 self.subTest(action=action),
                 mock.patch.object(terraform_wrapper, "bucket_problem", return_value=None),
-                mock.patch.object(terraform_wrapper, "run_command", side_effect=AssertionError("Terraform started")),
+                mock.patch.object(terraform_wrapper, "run_bytes", side_effect=AssertionError("Terraform started")),
                 self.assertRaisesRegex(WrapperError, "limits.*memory_limit_mib"),
             ):
                 save_plan(RUN, {"AWS_PROFILE": "example_project_dev", "AWS_REGION": "us-west-2"}, action)
@@ -287,7 +268,7 @@ class PrivateFilesTest(unittest.TestCase):
         self.prepare_source()
         record = configuration_folder_of(self.root) / ".terraform" / "terraform.tfstate"
         record.parent.mkdir(parents=True)
-        record.write_text(json.dumps(S3_RECORD))
+        record.write_text(json.dumps(LOCAL_RECORD))
         staged: dict[str, dict[str, int] | None] = {}
         plan_arguments: list[str] = []
 
@@ -328,7 +309,7 @@ class PrivateFilesTest(unittest.TestCase):
         self.refuse_limits()
         record = configuration_folder_of(self.root) / ".terraform" / "terraform.tfstate"
         record.parent.mkdir(parents=True)
-        record.write_text(json.dumps(S3_RECORD))
+        record.write_text(json.dumps(LOCAL_RECORD))
         answers = {"init": "", "workspace": f"{RUN.workspace}\n", "show": '{"values": {}}'}
         with (
             mock.patch.object(terraform_wrapper, "bucket_problem", return_value=None),
@@ -649,6 +630,10 @@ class ConfirmedPlanTest(unittest.TestCase):
                     apply_plan(RUN, CODE, ENV)
                 self.assertNotIn("apply", self.calls)
 
+    def kept(self, name: str) -> str:
+        """The run file in which a refusal kept its figures."""
+        return (self.root / "runs" / RUN.run_id / "raw" / name).read_text()
+
     def saved_for(self, run: RunBinding) -> None:
         """The saved plan and its binding for ``run``, which Terraform's JSON of the plan names as made for us-west-2."""
         folder = self.root / "runs" / run.run_id / "plans"
@@ -658,16 +643,18 @@ class ConfirmedPlanTest(unittest.TestCase):
         elsewhere = replace(RUN, region="eu-west-1")
         self.saved_for(elsewhere)
         with self.assertRaisesRegex(
-            WrapperError, r"refused before any change: the plan was made for the region 'us-west-2' and the run is bound to 'eu-west-1'; save a new plan"
+            WrapperError, r"^refused before any change: the plan was made for another region than the run is bound to; save a new plan"
         ):
             apply_plan(elsewhere, CODE, ENV | {"AWS_REGION": "eu-west-1"})
+        self.assertIn("the plan was made for the region 'us-west-2' and the run is bound to 'eu-west-1'; save a new plan", self.kept("plan_region.txt"))
         self.assertNotIn("apply", self.calls)
 
     def test_a_host_plan_of_another_region_that_the_pin_does_not_name_is_refused_for_its_region_and_not_for_its_image(self) -> None:
         """The region is the first cause: a plan made for a region the run is not bound to says so, even when the pin has no image for that region."""
         self.plan_text = json.dumps(host_plan(PINNED_AMI, region="ap-south-1"))
-        with self.assertRaisesRegex(WrapperError, r"the plan was made for the region 'ap-south-1' and the run is bound to 'us-west-2'; save a new plan"):
+        with self.assertRaisesRegex(WrapperError, "the plan was made for another region than the run is bound to; save a new plan"):
             apply_plan(RUN, CODE, ENV)
+        self.assertIn("the plan was made for the region 'ap-south-1' and the run is bound to 'us-west-2'; save a new plan", self.kept("plan_region.txt"))
         self.assertNotIn("apply", self.calls)
 
     def test_a_plan_whose_json_names_no_text_region_is_refused_before_any_apply(self) -> None:
@@ -683,8 +670,9 @@ class ConfirmedPlanTest(unittest.TestCase):
             with self.subTest(plan=label):
                 self.calls.clear()
                 self.plan_text = json.dumps(document)
-                with self.assertRaisesRegex(WrapperError, "the plan was made for the region .* save a new plan"):
+                with self.assertRaisesRegex(WrapperError, "the plan was made for another region than the run is bound to; save a new plan"):
                     apply_plan(RUN, CODE, ENV)
+                self.assertRegex(self.kept("plan_region.txt"), "the plan was made for the region .* save a new plan")
                 self.assertNotIn("apply", self.calls)
 
     def test_an_env_region_changed_after_the_plan_is_refused_before_terraform_starts(self) -> None:
@@ -716,7 +704,7 @@ class CallerVariableTest(unittest.TestCase):
                     self.subTest(name=name),
                     mock.patch.object(terraform_wrapper, "ROOT", root),
                     mock.patch.object(terraform_wrapper, "bucket_problem", return_value=None),
-                    mock.patch.object(terraform_wrapper, "run_command", side_effect=AssertionError("Terraform started")),
+                    mock.patch.object(terraform_wrapper, "run_bytes", side_effect=AssertionError("Terraform started")),
                     mock.patch.dict(os.environ, {f"TF_VAR_{name}": "1"}),
                     self.assertRaisesRegex(WrapperError, f"TF_VAR_{name}"),
                 ):
@@ -750,7 +738,7 @@ class SavedPlanTest(unittest.TestCase):
         )
         record = configuration_folder_of(self.root) / ".terraform" / "terraform.tfstate"
         record.parent.mkdir(parents=True)
-        record.write_text(json.dumps(S3_RECORD))
+        record.write_text(json.dumps(LOCAL_RECORD))
         self.plan_inputs: Mapping[str, object] = dict(HEAVY_INPUTS)
         self.calls: list[list[str]] = []
         self.plans = self.root / "runs" / RUN.run_id / "plans"
@@ -777,7 +765,7 @@ class SavedPlanTest(unittest.TestCase):
     def test_the_plan_gets_the_bound_region_after_the_variable_file_so_the_variable_file_never_names_the_region(self) -> None:
         elsewhere = replace(RUN, region="eu-west-1", state_keys=RUN.state_keys)
         record = configuration_folder_of(self.root) / ".terraform" / "terraform.tfstate"
-        record.write_text(json.dumps({"backend": {"type": "s3", "config": {"bucket": RUN.bucket, "key": RUN.state_keys[0], "region": "eu-west-1"}}}))
+        record.write_text(json.dumps(LOCAL_RECORD))
         save_plan(elsewhere, self.CONFIGURATION | {"AWS_REGION": "eu-west-1"}, "apply")
         arguments = next(call for call in self.calls if call[0] == "plan")
         self.assertIn("-var=aws_region=eu-west-1", arguments)
@@ -796,8 +784,11 @@ class SavedPlanTest(unittest.TestCase):
                 self.output.truncate(0)
                 with self.assertRaises(WrapperError) as caught:
                     save_plan(RUN, self.CONFIGURATION, "apply")
-                for text in ("overrode", str(HEAVY_INPUTS[name]), str(HEAVY_INPUTS[name] + 1)):
-                    self.assertIn(text, str(caught.exception))
+                self.assertIn("overrode", str(caught.exception))
+                kept = (self.root / "runs" / RUN.run_id / "raw" / "overridden_inputs.txt").read_text()
+                for text in (str(HEAVY_INPUTS[name]), str(HEAVY_INPUTS[name] + 1)):
+                    self.assertIn(text, kept)
+                    self.assertNotIn(text, str(caught.exception))
                 self.assertNotIn("--confirm", self.output.getvalue())
                 self.assertEqual(["apply_candidate.tfplan"], sorted(path.name for path in self.plans.iterdir()))
 
@@ -864,25 +855,26 @@ class EffectiveLocationTest(unittest.TestCase):
         cleaned = clean_environment({"PATH": "/bin", "HOME": "/srv/example", "TF_WORKSPACE": "other", "TF_VAR_run_id": "x", "TF_CLI_ARGS": "-lock=false"})
         self.assertEqual({"PATH": "/bin", "HOME": "/srv/example", "TF_IN_AUTOMATION": "1"}, cleaned)
 
-    def test_bound_location_names_the_region_and_every_state_key(self) -> None:
-        self.assertEqual({"backend": "s3", "bucket": RUN.bucket, "workspace": "default", "keys": RUN.state_keys, "region": "us-west-2"}, state_location(RUN))
+    def test_bound_location_names_the_backend_the_region_and_the_state_file(self) -> None:
+        self.assertEqual({"backend": "local", "bucket": RUN.bucket, "workspace": "default", "keys": RUN.state_keys, "region": "us-west-2"}, state_location(RUN))
+        self.assertEqual("environment", state_location(ENVIRONMENT)["backend"])
 
     def test_matching_effective_backend_passes(self) -> None:
-        self.assertEqual([], effective_location_problems(RUN, S3_RECORD, "default"))
-        self.assertEqual([], effective_location_problems(LOCAL, LOCAL_RECORD, "default"))
+        self.assertEqual([], effective_location_problems(RUN, LOCAL_RECORD, "default"))
+        environment = {"backend": {"type": "local", "config": {"path": ENVIRONMENT.state_keys[0]}}}
+        self.assertEqual([], effective_location_problems(ENVIRONMENT, environment, "default"))
 
     def test_other_workspace_is_refused(self) -> None:
-        self.assertEqual(["Terraform selected the workspace other, not default"], effective_location_problems(RUN, S3_RECORD, "other"))
+        self.assertEqual(["Terraform selected the workspace other, not default"], effective_location_problems(RUN, LOCAL_RECORD, "other"))
 
     def test_other_backend_values_are_refused(self) -> None:
-        moved = {"backend": {"type": "s3", "config": {"bucket": "other-bucket", "key": RUN.state_keys[0], "region": RUN.region}}}
-        self.assertEqual(["Terraform's backend bucket differs from this run's binding"], effective_location_problems(RUN, moved, "default"))
-        self.assertEqual(["Terraform's backend type is local, not s3"], effective_location_problems(RUN, LOCAL_RECORD, "default"))
         elsewhere = {"backend": {"type": "local", "config": {"path": "/srv/other/terraform.tfstate"}}}
         self.assertEqual(["Terraform's backend path differs from this run's binding"], effective_location_problems(LOCAL, elsewhere, "default"))
+        remote = {"backend": {"type": "s3", "config": {"bucket": RUN.bucket, "key": "state/dev/terraform.tfstate", "region": RUN.region}}}
+        self.assertEqual(["Terraform's backend type is s3, not local"], effective_location_problems(RUN, remote, "default"))
 
     def test_missing_backend_record_is_refused(self) -> None:
-        self.assertEqual(["Terraform's backend type is missing, not s3"], effective_location_problems(RUN, {}, "default"))
+        self.assertEqual(["Terraform's backend type is missing, not local"], effective_location_problems(RUN, {}, "default"))
 
 
 class SanitizedOutputTest(unittest.TestCase):

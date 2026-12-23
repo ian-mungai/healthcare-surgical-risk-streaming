@@ -1,4 +1,4 @@
-"""The copy of the object versions that the manifest binds, to the run's own read keys, for the record connections.
+"""The copy of the object versions that the manifest binds, to the run's own read keys, for the record load.
 
 A read key holds the verified content hash and the run ID, ``records_input/<run ID>/<SHA-256>/<table>.csv``, so a key is unique to its content and its run. The
 gate runs first, so a manifest that is missing or edited, a missing version or a substituted version is refused before any copy is made. Each copy is checked
@@ -9,10 +9,17 @@ version at a read key that the ledger does not name is refused and never deleted
 from __future__ import annotations
 
 import hashlib
+import subprocess
+import tempfile
 import unittest
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from scripts.aws_cli import Answer, Aws, AwsError
+from scripts.infra.state_bootstrap import bucket_exists
+from scripts.infra.teardown import removal_check
 from scripts.ingestion.gate import GateRefused
 from scripts.ingestion.manifest import ManifestRef
 from scripts.ingestion.notice import Code, Notice
@@ -160,6 +167,23 @@ class CopyTest(unittest.TestCase):
         self.assertIn((LAB_KEY, wrong), landed.store.deletes)
         self.assertEqual(1, len(landed.store.list_versions(LAB_KEY)), "the wrong copy is gone, so exactly one version holds the key")
         self.assertEqual({copied[1].version_id}, set(ledger.versions(LAB_KEY)))
+
+    def test_a_retry_whose_delete_of_the_wrong_copy_is_acknowledged_and_not_applied_keeps_it_in_the_ledger_and_stops(self) -> None:
+        landed, reference = landed_records()
+        ledger = MemoryLedger()
+        landed.store.corrupt.add(landed.keys["lab_data.csv"])
+        with self.assertRaises(CopyError):
+            copy(landed, reference, ledger)
+        wrong = next(iter(ledger.versions(LAB_KEY)))
+        landed.store.corrupt.clear()
+        landed.store.unapplied_deletes = {wrong}
+        copies = len(landed.store.copies)
+        with self.assertRaises(CopyError) as caught:
+            copy(landed, reference, ledger)
+        self.assertIn("acknowledged", str(caught.exception))
+        self.assertIn(wrong, ledger.versions(LAB_KEY), "the version that is still there stays owned")
+        self.assertTrue(landed.store.version_exists(LAB_KEY, wrong))
+        self.assertEqual(copies, len(landed.store.copies), "no new copy is made beside a version that is still there")
 
     def test_a_recorded_older_version_beside_a_good_current_copy_is_deleted_by_its_recorded_ID_and_the_good_copy_is_kept(self) -> None:
         landed, reference = landed_records()
@@ -415,6 +439,22 @@ class ExactDeleteTest(unittest.TestCase):
         self.assertEqual({(item.key, item.version_id) for item in copied}, set(landed.store.deletes))
         self.assertEqual(set(), set(ledger.keys()))
 
+    def test_a_delete_that_the_store_acknowledged_and_did_not_apply_keeps_the_version_in_the_ledger(self) -> None:
+        landed, reference = landed_records()
+        ledger = MemoryLedger()
+        copied = copy(landed, reference, ledger)
+        kept, other = copied[0], copied[1]
+        landed.store.unapplied_deletes = {kept.version_id}
+        with self.assertRaises(CopyError) as caught:
+            remove_copies(landed.store, RUN, ledger)
+        self.assertIn("acknowledged", str(caught.exception))
+        self.assertEqual(frozenset({kept.version_id}), ledger.versions(kept.key), "the version that is still there stays owned")
+        self.assertTrue(landed.store.version_exists(kept.key, kept.version_id))
+        landed.store.unapplied_deletes = set()
+        remove_copies(landed.store, RUN, ledger)
+        self.assertEqual(set(), set(ledger.keys()))
+        self.assertFalse(landed.store.version_exists(other.key, other.version_id))
+
     def test_a_recorded_version_that_is_outside_the_read_prefix_is_not_deleted_or_forgotten(self) -> None:
         landed, _ = landed_records()
         ledger = MemoryLedger()
@@ -429,9 +469,14 @@ class FakeAws:
         self.replies = replies
         self.calls: list[tuple[str, ...]] = []
 
-    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 0) -> Any:
+    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 0, pass_fds: tuple[int, ...] = ()) -> Any:
         self.calls.append(arguments)
         return self.replies.pop(0)
+
+    def answer(self, *arguments: str, absent: tuple[str, ...], timeout: float = 0, pass_fds: tuple[int, ...] = ()) -> Answer:
+        """A None reply stands for an error code of ``absent``."""
+        reply = self.call(*arguments, timeout=timeout, pass_fds=pass_fds)
+        return Answer(absent=reply is None, reply=reply)
 
 
 class S3CopyTest(unittest.TestCase):
@@ -492,6 +537,200 @@ class S3CopyTest(unittest.TestCase):
         landed, _ = landed_records()
         version = self.version(landed)
         self.store([None])[0].delete_version(version.key, version.version_id)
+
+    def test_the_read_back_of_one_version_reads_its_first_byte_by_its_version_id_and_a_missing_version_is_absent(self) -> None:
+        landed, _ = landed_records()
+        version = self.version(landed)
+        store, aws = self.store([{"VersionId": version.version_id, "ContentLength": 1}, None])
+        self.assertTrue(store.version_exists(version.key, version.version_id))
+        self.assertFalse(store.version_exists(version.key, version.version_id))
+        for arguments in aws.calls:
+            self.assertEqual(("s3api", "get-object"), arguments[:2])
+            self.assertEqual(
+                (version.key, version.version_id, "bytes=0-0"),
+                tuple(arguments[arguments.index(option) + 1] for option in ("--key", "--version-id", "--range")),
+            )
+        for name, reply in (("other version", {"VersionId": "other"}), ("no version", {}), ("not an object", ["x"])):
+            with self.subTest(name), self.assertRaises(CopyError):
+                self.store([reply])[0].version_exists(version.key, version.version_id)
+
+
+def gone(code: str) -> str:
+    return f"\nAn error occurred ({code}) when calling the GetObject operation: The specified version does not exist.\n"
+
+
+class ReadBackAnswerTest(unittest.TestCase):
+    """The read of one version by its ID, through the AWS command line itself. Only the CLI's error code NoSuchVersion or NoSuchKey proves that the version is
+    gone; any other answer keeps the version in the ledger and stops the run. A failed read keeps no text of the service and names no code of it."""
+
+    def answer(self, reply: Any) -> tuple[Any, list[Path]]:
+        with tempfile.TemporaryDirectory() as scratch:
+            raw = Path(scratch) / "raw_errors"
+            store = S3CopyStore(Aws("default", "us-east-1", endpoint="http://aistor:9000"), "example-bucket")
+            effect = {"side_effect": reply} if isinstance(reply, BaseException) else {"return_value": reply}
+            with mock.patch("scripts.aws_cli.run_command", **effect), mock.patch("scripts.aws_cli.RAW_ERRORS", raw):
+                try:
+                    outcome: Any = store.version_exists(CLINICAL_KEY, "v1")
+                except Exception as error:
+                    outcome = error
+            kept = sorted(raw.rglob("*")) if raw.exists() else []
+        return outcome, kept
+
+    @staticmethod
+    def failed(stderr: str, status: int = 254) -> Any:
+        return subprocess.CompletedProcess(["aws"], status, "", stderr)
+
+    def test_the_cli_error_code_no_such_version_or_no_such_key_is_absence(self) -> None:
+        for code in ("NoSuchVersion", "NoSuchKey"):
+            with self.subTest(code=code):
+                self.assertEqual((False, []), self.answer(self.failed(gone(code))))
+
+    def test_a_null_reply_another_code_an_empty_404_or_an_absence_word_in_a_message_is_never_absence_and_keeps_no_text(self) -> None:
+        for name, reply in (
+            ("a null reply", subprocess.CompletedProcess(["aws"], 0, "null\n", "")),
+            (
+                "AccessDenied whose message names NoSuchVersion",
+                self.failed("An error occurred (AccessDenied) when calling the GetObject operation: NoSuchVersion\n"),
+            ),
+            ("AccessDenied", self.failed("An error occurred (AccessDenied) when calling the GetObject operation: Access Denied\n")),
+            ("an empty 404", self.failed("An error occurred (404) when calling the GetObject operation: Not Found\n")),
+            ("an absence word with no error line", self.failed("NoSuchKey\n")),
+            (
+                "another error before an absence code",
+                self.failed("An error occurred (InternalError) when calling the GetObject operation: x\n" + gone("NoSuchKey")),
+            ),
+            ("a timeout with partial text", subprocess.TimeoutExpired(["aws"], 5, output=b"", stderr=b"An error occurred (AccessDenied) partial")),
+        ):
+            with self.subTest(name):
+                outcome, kept = self.answer(reply)
+                self.assertIsInstance(outcome, CopyError)
+                self.assertEqual([], kept, "a failed read keeps no text of the service")
+                for word in ("AccessDenied", "404", "NoSuch", "InternalError", "Not Found", "raw_errors"):
+                    self.assertNotIn(word, str(outcome))
+
+
+class AbsenceCodeTest(unittest.TestCase):
+    """The AWS command line's absence is its own error code, never a word in a message, for every call that names what is absent."""
+
+    def run_aws(self, stderr: str, call: Callable[[Aws], Any]) -> Any:
+        reply = subprocess.CompletedProcess(["aws"], 254, "", stderr)
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            mock.patch("scripts.aws_cli.RAW_ERRORS", Path(scratch) / "raw_errors"),
+            mock.patch("scripts.aws_cli.run_command", return_value=reply),
+        ):
+            try:
+                return call(Aws("default", "us-east-1"))
+            except AwsError as error:
+                return error
+
+    def test_a_call_counts_only_the_cli_error_code_as_absence(self) -> None:
+        def delete(aws: Aws) -> Any:
+            return aws.call("s3api", "delete-object", missing=("NoSuchVersion", "(404)"))
+
+        self.assertIsNone(
+            self.run_aws("\nAn error occurred (NoSuchVersion) when calling the DeleteObject operation: The specified version does not exist.\n", delete)
+        )
+        self.assertIsNone(self.run_aws("An error occurred (404) when calling the DeleteObject operation: Not Found\n", delete))
+        for stderr in ("An error occurred (AccessDenied) when calling the DeleteObject operation: NoSuchVersion (404)\n", "NoSuchVersion\n"):
+            with self.subTest(stderr=stderr):
+                self.assertIsInstance(self.run_aws(stderr, delete), AwsError)
+
+
+def whole_line(code: str, operation: str) -> str:
+    return f"\nAn error occurred ({code}) when calling the {operation} operation: Not Found\n"
+
+
+# Error outputs that are not one whole answer for the request sent, with an absence code in each: none of them proves absence.
+NOT_A_WHOLE_ANSWER = (
+    ("a fragment after other text", "check failed: An error occurred (NoSuchVersion)\n"),
+    ("a fragment alone", "An error occurred (NoSuchVersion)\n"),
+    ("the answer of another operation", whole_line("NoSuchVersion", "HeadObject")),
+    ("two whole errors", whole_line("NoSuchVersion", "GetObject") + whole_line("NoSuchVersion", "GetObject")),
+    ("a whole error and a line of other text", whole_line("NoSuchVersion", "GetObject") + "retrying the request\n"),
+    ("a second error inside the message", "An error occurred (NoSuchVersion) when calling the GetObject operation: An error occurred (InternalError)\n"),
+)
+
+
+class WholeAnswerTest(unittest.TestCase):
+    """Absence is decided only by one complete AWS CLI error line for the operation that was sent, with an absence code of that operation, through the real
+    callers: the removal of the run's copies, the state bootstrap's bucket read and the teardown's check of a removed bucket."""
+
+    def remove(self, *replies: Any) -> tuple[Any, MemoryLedger, list[Path]]:
+        ledger = MemoryLedger()
+        ledger.add(CLINICAL_KEY, "v1")
+        with tempfile.TemporaryDirectory() as scratch:
+            raw = Path(scratch) / "raw_errors"
+            store = S3CopyStore(Aws("default", "us-east-1", endpoint="http://aistor:9000"), "example-bucket")
+            with mock.patch("scripts.aws_cli.run_command", side_effect=list(replies)), mock.patch("scripts.aws_cli.RAW_ERRORS", raw):
+                try:
+                    outcome: Any = remove_copies(store, RUN, ledger)
+                except Exception as error:
+                    outcome = error
+            kept = sorted(raw.rglob("*")) if raw.exists() else []
+        return outcome, ledger, kept
+
+    @staticmethod
+    def deleted() -> Any:
+        return subprocess.CompletedProcess(["aws"], 0, '{"VersionId": "v1"}', "")
+
+    @staticmethod
+    def failed(stderr: str) -> Any:
+        return subprocess.CompletedProcess(["aws"], 254, "", stderr)
+
+    def test_control_one_whole_absence_line_of_the_read_operation_forgets_the_version(self) -> None:
+        outcome, ledger, kept = self.remove(self.deleted(), self.failed(whole_line("NoSuchVersion", "GetObject")))
+        self.assertEqual((1, frozenset(), []), (outcome, ledger.versions(CLINICAL_KEY), kept))
+
+    def test_an_error_output_that_is_not_one_whole_answer_for_the_read_keeps_the_version_and_names_no_word_of_the_service(self) -> None:
+        for name, stderr in NOT_A_WHOLE_ANSWER:
+            with self.subTest(name):
+                outcome, ledger, kept = self.remove(self.deleted(), self.failed(stderr))
+                self.assertIsInstance(outcome, CopyError)
+                self.assertEqual(frozenset({"v1"}), ledger.versions(CLINICAL_KEY))
+                self.assertEqual([], kept)
+                for word in ("NoSuch", "InternalError", "HeadObject", "retrying"):
+                    self.assertNotIn(word, str(outcome))
+
+    def test_a_failed_delete_of_a_copy_keeps_the_version_and_no_text_of_the_service_on_disk_or_in_the_message(self) -> None:
+        private = "An error occurred (AccessDenied) when calling the DeleteObject operation: synthetic-private-setting-value\n"
+        outcome, ledger, kept = self.remove(self.failed(private))
+        self.assertIsInstance(outcome, CopyError)
+        self.assertEqual(frozenset({"v1"}), ledger.versions(CLINICAL_KEY))
+        self.assertEqual([], kept, "the service's error text is written to no file")
+        for word in ("AccessDenied", "synthetic-private-setting-value", "raw_errors"):
+            self.assertNotIn(word, str(outcome))
+
+    def bucket_read(self, stderr: str) -> Any:
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            mock.patch("scripts.aws_cli.RAW_ERRORS", Path(scratch) / "raw_errors"),
+            mock.patch("scripts.aws_cli.run_command", return_value=self.failed(stderr)),
+        ):
+            answers: list[Any] = []
+            for read in (
+                lambda aws: bucket_exists(aws, "example-bucket"),
+                lambda aws: removal_check(aws, {"type": "aws_s3_bucket", "service_id": "example-bucket"}, 30),
+            ):
+                try:
+                    answers.append(read(Aws("default", "us-east-1")))
+                except AwsError as error:
+                    answers.append(error)
+        return answers
+
+    def test_control_the_bootstrap_and_the_teardown_take_one_whole_head_bucket_404_as_no_bucket(self) -> None:
+        self.assertEqual([False, "gone"], self.bucket_read(whole_line("404", "HeadBucket")))
+
+    def test_the_bootstrap_and_the_teardown_take_a_stray_404_or_another_operation_s_404_as_a_failed_read(self) -> None:
+        for name, stderr in (
+            ("a stray 404", "An error occurred (404)\n"),
+            ("a 404 after other text", "warning: An error occurred (404)\n"),
+            ("another operation", whole_line("404", "HeadObject")),
+            ("two whole errors", whole_line("404", "HeadBucket") + whole_line("404", "HeadBucket")),
+        ):
+            with self.subTest(name):
+                answers = self.bucket_read(stderr)
+                self.assertTrue(all(isinstance(answer, AwsError) for answer in answers), answers)
 
 
 class ReleasePrefixTest(unittest.TestCase):

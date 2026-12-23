@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import sys
 
-from scripts.ingestion.notice import FixedTextError, describe_error
+from scripts.held_output import show_error
+from scripts.ingestion.notice import FixedTextError
+from scripts.operator_output import operator_command
 from scripts.project_config import PATTERNS, ConfigurationError, load_configuration
 
 WAREHOUSE_PREFIX = "warehouse"
@@ -35,12 +37,12 @@ def configured_warehouse_location() -> str:
     return warehouse_location(load_configuration()["S3_BUCKET"])
 
 
+@operator_command
 def main() -> int:
     try:
         sys.stdout.write(configured_warehouse_location() + "\n")
     except (ConfigurationError, WarehouseError) as error:
-        sys.stderr.write(f"warehouse: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     return 0
 
 

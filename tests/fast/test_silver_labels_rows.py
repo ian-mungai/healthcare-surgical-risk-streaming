@@ -415,9 +415,10 @@ class Wiring(unittest.TestCase):
 class CommandLine(unittest.TestCase):
     def test_the_job_prints_its_own_name_on_its_codes(self) -> None:
         err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
-            main(["build"])
-        self.assertEqual((2, "silver_labels: usage\n"), (stop.exception.code, err.getvalue()))
+        # The job's ``main`` holds its call in the output boundary (rule E9.9): the usage refusal is its one row and its status, with no exception left.
+        with contextlib.redirect_stderr(err):
+            code = main(["build"])
+        self.assertEqual((2, "silver_labels: usage\n"), (code, err.getvalue()))
 
 
 if __name__ == "__main__":

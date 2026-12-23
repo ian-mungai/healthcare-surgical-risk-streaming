@@ -1,0 +1,11 @@
+# The helper's configuration. workload_access_region and workload_access_workloads (each with its name and group ID) come from the host command (scripts/infra/host.py).
+# The helper reaches AIStor on the host's own loopback address (the port that the AIStor service publishes) and reads each workload's key from OpenBao as its own AppRole.
+workload_access_endpoint: "127.0.0.1:9000"
+workload_access_openbao_role: workload_access
+workload_access_configuration:
+  endpoint: "{{ workload_access_endpoint }}"
+  region: "{{ workload_access_region }}"
+  openbao_address: "http://127.0.0.1:{{ openbao_port }}"
+  openbao_role: "{{ workload_access_openbao_role }}"
+  secret_id_file: "{{ compose_stack_secrets_directory }}/openbao/{{ workload_access_openbao_role }}.secret_id"
+  workloads: "{{ workload_access_workloads }}"

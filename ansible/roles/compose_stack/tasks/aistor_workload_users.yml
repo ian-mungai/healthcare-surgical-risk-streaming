@@ -1,0 +1,63 @@
+# The AIStor step for the workloads. Reads workload_access_workloads (the host command gives each workload's name and group ID from compose/workload_grants.json),
+# compose_stack_docker, compose_stack_aistor_service, compose_stack_compose_directory, compose_stack_secrets_directory, openbao_port, aistor_bucket,
+# compose_stack_aistor_audit_user, compose_stack_aistor_audit_openbao_path, compose_stack_aistor_workloads_marker, compose_stack_aistor_workload_openbao_path,
+# compose_stack_aistor_workloads_first_bootstrap_record (the record of a first bootstrap, which storage.yml writes before the project user's step),
+# compose_stack_aistor_workloads_legacy_pending_marker (the earlier release's record, which a repair wrote too: it stops every run but a repair) and aistor_workload_repair_once (the owner's approval of a repair of the workload accounts alone, never the project user or the audit identity).
+# Each workload has one AIStor user and one policy of the same name, made only from the grants file. They are made with the root pair on the first bootstrap of a
+# host or on the one run that the owner approved with --aistor-workload-repair, and every other deploy only reads the live state as the audit identity and as each workload
+# user. The password files are generated, root-only, and are read by this step alone.
+- name: Create each missing password file of a workload's AIStor user for root
+  secret_file:
+    path: "{{ compose_stack_secrets_directory }}/aistor/workload_{{ item.name }}_password"
+    owner: "{{ secret_files_root_owner }}"
+    refuse_edge_whitespace: true
+  loop: "{{ workload_access_workloads }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+
+# The owner is compared by number and a link is not followed. File content is never read, and no checksum of it is made: a checksum is a value of the secret.
+- name: Read the status of each workload's password file
+  ansible.builtin.stat:
+    path: "{{ compose_stack_secrets_directory }}/aistor/workload_{{ item.name }}_password"
+    follow: false
+    get_checksum: false
+    get_mime: false
+  register: compose_stack_aistor_workload_password_status
+  loop: "{{ workload_access_workloads }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Confirm each password file is a plain file with content that root alone reads
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg | default(false)
+      - item.stat.size | default(0) | int > 0
+      - item.stat.mode == '0400'
+      - item.stat.uid == (secret_files_root_owner.split(':')[0] | int)
+      - item.stat.gid == (secret_files_root_owner.split(':')[1] | int)
+    quiet: true
+    fail_msg: "The password file of the AIStor user of {{ item.item.name }} is missing, is empty, is not a plain file, is readable by anyone but root or can be written."
+  loop: "{{ compose_stack_aistor_workload_password_status.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Make each workload's AIStor user on the first bootstrap or an approved repair, and afterwards check the live state as the audit identity and each user
+  aistor_workload_users:
+    compose_command: "{{ compose_stack_docker }}"
+    service: "{{ compose_stack_aistor_service }}"
+    grants_file: "{{ compose_stack_compose_directory }}/workload_grants.json"
+    bucket: "{{ aistor_bucket }}"
+    password_directory: "{{ compose_stack_secrets_directory }}/aistor"
+    audit_user: "{{ compose_stack_aistor_audit_user }}"
+    audit_openbao_path: "{{ compose_stack_aistor_audit_openbao_path }}"
+    workload_openbao_path: "{{ compose_stack_aistor_workload_openbao_path }}"
+    marker_file: "{{ compose_stack_aistor_workloads_marker }}"
+    first_bootstrap_record_file: "{{ compose_stack_aistor_workloads_first_bootstrap_record }}"
+    legacy_pending_marker_file: "{{ compose_stack_aistor_workloads_legacy_pending_marker }}"
+    openbao_address: "http://127.0.0.1:{{ openbao_port }}"
+    openbao_secret_id_file: "{{ compose_stack_secrets_directory }}/openbao/bootstrap.secret_id"
+    repair: "{{ aistor_workload_repair_once | default(false) | bool }}"
+  timeout: 180
+  no_log: true

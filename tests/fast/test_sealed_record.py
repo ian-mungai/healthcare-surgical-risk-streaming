@@ -25,6 +25,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import importlib
 import io
 import json
 import tempfile
@@ -38,6 +39,11 @@ from tests.fast.sealed_record import ConfirmedId, Sealed, confirm_id, confirm_id
 from tests.fast.silver_accept import NOT_CLOSED, WRONG_EXIT
 
 HASH = "a" * 64
+
+
+def setUpModule() -> None:
+    """The shared save copies ``ROOT`` when it is first imported, and a record imports it only when it closes, so it is imported before a test moves it."""
+    importlib.import_module("tests.fast.run_save")
 
 
 def made(reported: object, held: object) -> ConfirmedId:
@@ -359,10 +365,14 @@ class RecordClose(unittest.TestCase):
                 if closer == "close_after":
                     self.assertEqual("scratch folder removed True", document["cleanup"])
 
-    def test_the_saved_observation_is_plain_text_that_carries_no_facts(self) -> None:
+    def test_the_saved_observation_is_plain_text_that_carries_no_facts_and_the_record_keeps_its_sealed_type(self) -> None:
         record = run_record.Record(feature="feature", slug="slug", rerun="rerun")
-        record.expect("a case", "a step", "the flag is True", sealed_observed({"x": True}), True)
-        self.assertIs(str, type(record.observations[0].observed))
+        sealed = sealed_observed({"x": True})
+        record.expect("a case", "a step", "the flag is True", sealed, True)
+        self.assertIs(sealed, record.observations[0].observed)
+        self.assertIs(sealed, dataclasses.asdict(record)["observations"][0]["observed"])
+        saved = json.loads(json.dumps(dataclasses.asdict(record)))["observations"][0]["observed"]
+        self.assertEqual((str, str(sealed)), (type(saved), saved))
 
 
 if __name__ == "__main__":

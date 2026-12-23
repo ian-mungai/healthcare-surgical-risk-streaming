@@ -2,8 +2,12 @@ services:
   dagster_code_location:
     image: ${IMAGE_DAGSTER:?render the image pins first}
     platform: linux/amd64
+    # Out of Compose's default selection: only the deploy's profiles file turns this profile on, written by the connection playbook after its own check of the bucket (compose_stack_profiles_file).
+    profiles: [lake]
     mem_limit: ${MEM_LIMIT_DAGSTER_CODE_LOCATION:?render the limits first}
-    restart: unless-stopped
+    # The connection step starts this service only on a check of the bucket in the same run (compose_stack_orchestration_services), so Docker never starts it on its
+    # own, at the start of its daemon or after an exit: a host that started again runs it after the next make host-up.
+    restart: "no"
     init: true
     user: "10001:10001"
     group_add:
@@ -19,16 +23,21 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      # Compose sets this value to the project it runs under (also one given with --project-name), so the group commands, the Spark launches and the admission
+      # check inside this container look up and start the containers of that project.
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}
       PLATFORM_COMMIT: ${PLATFORM_COMMIT:-unknown}
       NESSIE_URI: ${NESSIE_URI:-http://nessie:19120/api/v2}
       AIRBYTE_API_URL_FILE: /run/secrets/airbyte_api_url
-      AIRBYTE_NESSIE_URL_FILE: /run/secrets/airbyte_nessie_url
       AIRBYTE_CLIENT_ID_FILE: /run/secrets/airbyte_client_id
       AIRBYTE_CLIENT_SECRET_FILE: /run/secrets/airbyte_client_secret
-      AIRBYTE_AWS_ACCESS_KEY_ID_FILE: /run/secrets/airbyte_aws_access_key_id
-      AIRBYTE_AWS_SECRET_ACCESS_KEY_FILE: /run/secrets/airbyte_aws_secret_access_key
+      AIRBYTE_AISTOR_ENDPOINT_FILE: /run/secrets/airbyte_aistor_endpoint
+      AIRBYTE_PUBLISHER_ENDPOINT_FILE: /run/secrets/airbyte_publisher_endpoint
+      # The AIStor step's current record. Its folder is mounted, so a record that the step replaces is read as it is now.
+      AIRBYTE_AISTOR_STATE_FILE: /run/secrets/aistor_state/state
       AWS_CONFIG_FILE: /etc/workload_access/client_config
       AWS_EC2_METADATA_DISABLED: "true"
+      AWS_ENDPOINT_URL_S3: http://aistor:9000
     configs:
       - source: dagster_limits
         target: /opt/dagster/limits.yml
@@ -41,11 +50,11 @@ services:
       - k3s_token
       - k3s_ca
       - airbyte_api_url
-      - airbyte_nessie_url
       - airbyte_client_id
       - airbyte_client_secret
-      - airbyte_aws_access_key_id
-      - airbyte_aws_secret_access_key
+      - airbyte_aistor_endpoint
+      - airbyte_publisher_endpoint
+      - aistor_state
     tmpfs:
       - /run/dagster:uid=10001,gid=10001,mode=0700
     volumes:
@@ -77,16 +86,16 @@ secrets:
     file: ${SECRETS_DIR:?render the host settings first}/k3s/ca.crt
   airbyte_api_url:
     file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/api_url
-  airbyte_nessie_url:
-    file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/nessie_url
   airbyte_client_id:
     file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/client_id
   airbyte_client_secret:
     file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/client_secret
-  airbyte_aws_access_key_id:
-    file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/aws_access_key_id
-  airbyte_aws_secret_access_key:
-    file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/aws_secret_access_key
+  airbyte_aistor_endpoint:
+    file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/aistor_endpoint
+  airbyte_publisher_endpoint:
+    file: ${SECRETS_DIR:?render the host settings first}/airbyte_api/publisher_endpoint
+  aistor_state:
+    file: ${SECRETS_DIR:?render the host settings first}/aistor_state
 
 volumes:
   dagster_data:

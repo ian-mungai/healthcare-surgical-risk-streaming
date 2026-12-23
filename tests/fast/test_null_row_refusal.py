@@ -223,10 +223,9 @@ class ALabResultWithANullOccurrence(unittest.TestCase):
         wanted = InputFacts(5, 0, 0, (), 3, unusable_results=1)
         lake = silver_labels.LabelsLake(mock.MagicMock(), mock.MagicMock(), "b", {"nessie_uri": "u", "warehouse": "w", "region": "r"})
         with (
-            mock.patch.object(lake, "cases", return_value=(cases, "c")),
-            mock.patch.object(lake, "lab", return_value=(lab, "l")),
-            mock.patch.object(lake, "split", return_value=(split, "s")),
-            mock.patch.object(lake, "snapshot_id", return_value=1),
+            mock.patch.object(lake, "cases", return_value=(cases, 1)),
+            mock.patch.object(lake, "lab", return_value=(lab, 1)),
+            mock.patch.object(lake, "split", return_value=(split, 1)),
             mock.patch.object(lake, "split_problems", return_value=[]),
             mock.patch.object(label_frames, "ownership_flag", return_value=0),
             mock.patch.object(label_frames, "input_facts", return_value=wanted) as read,

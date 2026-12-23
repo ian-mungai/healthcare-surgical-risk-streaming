@@ -53,7 +53,10 @@ def entered(module: ModuleType, *arguments: str) -> Iterator[SimpleNamespace]:
         mock.patch.object(module, "Remote", calls.remote),
         mock.patch.object(module, "run_host", calls.host),
         mock.patch.object(module, "run_command", lambda *a, **k: calls.commands.append(a) or SimpleNamespace(returncode=0, stdout="", stderr="")),
-        mock.patch.object(Record, "close", return_value=0),
+        # The run's own end is not under test here: only whether the arguments let the steps of the mode start.
+        mock.patch.object(module.run_minimal, "minimal_run", lambda run, steps, teardown, read_back: steps() or 0),
+        mock.patch.object(module, "recorded_state", return_value=("a" * 40, "b" * 64)),
+        mock.patch.object(module.run_data, "admit_no_case_tables"),
         mock.patch("sys.stderr", calls.errors),
     ):
         yield calls
@@ -163,7 +166,7 @@ class FailingPs(DockerHost):
 
 class Discovery(unittest.TestCase):
     def stack(self, module: ModuleType, host: DockerHost) -> Any:
-        return module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), [], ["docker", "compose"])
+        return module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), ["docker", "compose"])
 
     def test_a_docker_error_is_not_an_empty_list_of_running_interfaces(self) -> None:
         module = runner("stack_caddy")
@@ -182,7 +185,7 @@ class Discovery(unittest.TestCase):
         record = Record(feature="x", slug="x", rerun="x")
         arguments = SimpleNamespace(running="", public_address="192.0.2.7")
         with host_at(module, FailingPs()), mock.patch.object(module, "host_facts", return_value=("host-a.ts.net", "100.64.0.1")), no_network(module):
-            module.run_host(record, [], arguments)
+            module.run_host(record, arguments)
         self.assertEqual([(item.case, item.step, item.passed) for item in record.observations], [("interfaces that run", "setup", False)])
 
     def test_the_host_mode_with_a_working_docker_reads_the_interfaces(self) -> None:
@@ -195,10 +198,10 @@ class Discovery(unittest.TestCase):
             mock.patch.object(module.Stack, "health", return_value="unhealthy"),
             no_network(module),
         ):
-            module.run_host(record, [], arguments)
+            module.run_host(record, arguments)
         first = record.observations[0]
         self.assertEqual((first.case, first.passed), ("interfaces that run", True))
-        self.assertIn("grafana", first.observed)
+        self.assertIn("some run: True", first.observed)
 
 
 if __name__ == "__main__":

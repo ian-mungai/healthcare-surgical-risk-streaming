@@ -16,8 +16,7 @@ from typing import Any
 from unittest import mock
 
 from scripts.stack.nessie import CONFLICT_TEXT, NessieConflict
-from spark.bronze.publication import PublicationError
-from spark.bronze.quality import QualityError
+from spark.publication import PublicationError
 from tests.fast.fake_vitaldb import installed
 
 MARKER = "marker_value_x9"
@@ -45,11 +44,10 @@ DECODE = ["write", "--branch", f"{MARKER}_branch", "--manifest-reference", f"{MA
 
 
 class DecodeMessageTest(unittest.TestCase):
-    def test_a_refused_publication_or_a_failed_check_library_shows_the_type_name_and_no_text(self) -> None:
-        for error in (PublicationError(f"{MARKER}_branch is not a branch"), QualityError(f"the check {MARKER} of {MARKER} failed")):
-            with self.subTest(error=type(error).__name__):
-                code, _, err = run_main(bronze_decode, DECODE, raises=error)
-                self.assertEqual((1, f"bronze_decode: {type(error).__name__}\n"), (code, err))
+    def test_a_refused_publication_shows_the_type_name_and_no_text(self) -> None:
+        error = PublicationError(f"{MARKER}_branch is not a branch")
+        code, _, err = run_main(bronze_decode, DECODE, raises=error)
+        self.assertEqual((1, "bronze_decode: the publication was refused\n"), (code, err))
 
     def test_a_nessie_conflict_shows_a_fixed_line_and_no_word_of_nessies_error_code(self) -> None:
         """Join round 1, finding 4: the error code is a value of Nessie's reply and is not checked, so no job prints it."""
@@ -68,7 +66,7 @@ class DecodeMessageTest(unittest.TestCase):
         )
         self.assertEqual(1, code)
         self.assertNotIn(MARKER, err)
-        self.assertEqual("bronze_decode: the checks stopped the job and the base is unchanged: tracks: key unique (key guard, 2 unexpected)\n", err)
+        self.assertEqual("bronze_decode: the checks stopped the job and the base is unchanged\n", err)
 
 
 if __name__ == "__main__":

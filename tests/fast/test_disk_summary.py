@@ -323,7 +323,7 @@ class CommandTest(unittest.TestCase):
             path = Path(folder) / "disk.json"
             document = json.loads(path.read_text())
             mode = stat.S_IMODE(path.stat().st_mode)
-        self.assertEqual((0, ""), (code, err))
+        self.assertEqual((0, "the command finished\n"), (code, err))
         self.assertEqual(0o600, mode)
         self.assertEqual(4 * GIB + GIB // 2, document["phases"]["copy"]["staging"][0]["peak_allocated_bytes"])
         self.assertIn("copy", out)
@@ -344,7 +344,7 @@ class CommandTest(unittest.TestCase):
             code, _, err = run(*self.arguments(folder))
             self.assertEqual("kept", existing.read_text())
         self.assertEqual(1, code)
-        self.assertIn("SummaryError", err)
+        self.assertEqual("the output path is held or its folder does not exist\n", err)
 
     def test_a_refused_file_leaves_no_output(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -353,14 +353,14 @@ class CommandTest(unittest.TestCase):
             code, _, err = run(*arguments)
             self.assertFalse((Path(folder) / "disk.json").exists())
         self.assertEqual(1, code)
-        self.assertIn("SummaryError", err)
+        self.assertEqual("refused: summary error\n", err)
 
     def test_the_same_file_for_two_phases_writes_no_record(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             one = write(folder, "one.jsonl", copy_lines())
             code, _, err = run("--phase", f"copy={one}", "--phase", f"retry={one}", "--output", str(Path(folder) / "disk.json"))
             self.assertEqual((1, False), (code, (Path(folder) / "disk.json").exists()))
-        self.assertIn("SummaryError", err)
+        self.assertEqual("one sampler file is named for two phases\n", err)
 
     def test_an_option_the_command_does_not_know_is_refused_without_repeating_its_value(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

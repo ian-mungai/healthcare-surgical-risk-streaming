@@ -24,6 +24,7 @@ from orchestration.surgical_risk.run_folder import (
     left_running_tag_value,
     write_record,
 )
+from scripts import results
 
 NOW = datetime(2026, 11, 21, 12, 0, 30, tzinfo=UTC)
 START = datetime(2026, 11, 21, 12, 0, 0, tzinfo=UTC).timestamp()
@@ -76,7 +77,7 @@ class RecordFieldsTest(unittest.TestCase):
         record = build_record(failed, commit="0123abc", environment=ENVIRONMENT, recorded=NOW)
         self.assertEqual("fail", record["outcome"])
         self.assertEqual([False], [item["passed"] for item in record["assertions"]])
-        self.assertEqual("RuntimeError: ping was asked to fail", record["outputs"]["error"])
+        self.assertEqual("ping_planted", record["outputs"]["error"])
 
     def test_a_failed_run_with_no_failed_step_is_still_a_fail(self) -> None:
         for steps in ((), (StepFacts("ping", "SUCCESS", START + 1, START + 2),)):
@@ -145,14 +146,30 @@ class SecretTest(unittest.TestCase):
         config = {"ops": {"load": {"config": {"password": MARKER}}}}
         text = self.serialised(run_config=config, error=f"RuntimeError: login failed with {MARKER}", tags={"note": f"used {MARKER}"})
         self.assertNotIn(MARKER, text)
-        self.assertIn("login failed with " + REDACTED, text)
+        self.assertNotIn("login failed", text)
+        self.assertIn("used " + REDACTED, text)
 
     def test_a_secret_looking_tag_key_is_replaced(self) -> None:
         self.assertNotIn(MARKER, self.serialised(tags={"deploy_token": MARKER}))
 
-    def test_an_error_text_is_cut_to_a_bounded_length(self) -> None:
-        record = build_record(facts(status="FAILURE", error="x" * 5000), commit="0123abc", environment=ENVIRONMENT, recorded=NOW)
-        self.assertLessEqual(len(record["outputs"]["error"]), 1000)
+    def test_the_record_keeps_only_the_code_of_the_closed_result_of_an_error(self) -> None:
+        """The record kept the error's text, so a description with input text stayed in a kept file (review half A, M5). It holds a code of the table."""
+        advice = results.TABLE["groups_waits_memory"].advice
+        for error, code in (
+            (f"dagster._core.definitions.events.Failure: {results.TABLE['op_failed'].advice}", "op_failed"),
+            (f"scripts.stack.group_errors.FixedGroupError: {advice}\n", "groups_waits_memory"),
+            (f"dagster._core.definitions.events.Failure: {MARKER}", "op_failed"),
+            (f"RuntimeError: ping was asked to fail {MARKER}", results.RAISED["RuntimeError"]),
+            (f"OSError: {MARKER}", results.RAISED["OSError"]),
+            (f"{MARKER}: {MARKER}", results.UNEXPECTED),
+            (f"{MARKER}\nping was asked to fail", results.UNEXPECTED),
+            (MARKER + "x" * 5000, results.UNEXPECTED),
+            ("", ""),
+        ):
+            with self.subTest(error=error[:80]):
+                record = build_record(facts(status="FAILURE", error=error), commit="0123abc", environment=ENVIRONMENT, recorded=NOW)
+                self.assertEqual(code, record["outputs"]["error"])
+                self.assertNotIn(MARKER, json.dumps(record))
 
 
 class WriteTest(unittest.TestCase):

@@ -178,7 +178,7 @@ ON_TRIGGERS = {"push": {"branches": ["**"]}, "pull_request": None, "workflow_dis
 PINNED_JOBS: dict[str, dict[str, Any]] = {
     "hooks": {
         "name": "Hooks on every file and the commit messages",
-        "timeout-minutes": 10,
+        "timeout-minutes": 20,
         "steps": [
             {"uses": CHECKOUT, "with": {"fetch-depth": 0, "persist-credentials": False}},
             PYTHON_STEP,
@@ -208,12 +208,12 @@ PINNED_JOBS: dict[str, dict[str, Any]] = {
     },
     "slow": {
         "name": "The slow tests: Ansible roles, local servers and stand-ins, and planted workflow faults",
-        "timeout-minutes": 45,
+        "timeout-minutes": 100,
         "steps": [CHECKOUT_STEP, PYTHON_STEP, {"run": "make setup"}, {"run": "make test-slow"}],
     },
     "guards": {
         "name": "Planted faults through the real commit path, shard ${{ matrix.shard }} of 8",
-        "timeout-minutes": 25,
+        "timeout-minutes": 90,
         "outputs": GUARD_OUTPUTS,
         "steps": [
             CHECKOUT_STEP,
@@ -915,7 +915,8 @@ LEG_YAML = (
     "        env:\n          SHARD: ${{ matrix.shard }}\n"
 )
 GUARD_NAME = "    name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8\n"
-GUARD_RUNS = "    runs-on: ubuntu-24.04\n    timeout-minutes: 25"
+INFRASTRUCTURE_HEAD = "    name: Static checks of the Terraform and Ansible code\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10"
+GUARD_RUNS = "    runs-on: ubuntu-24.04\n    timeout-minutes: 90"
 HEADROOM_TOP = "    needs: [hooks, infrastructure, slow, guards, deadline, required]\n    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10"
 HEADROOM_RUN = "      - run: make headroom\n"
 LEG_FUNCTION_END = "              failed=1\n            fi\n          }\n          check_leg 1"
@@ -1020,13 +1021,13 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     ),
     "a key set twice": (
         GUARD_NAME + GUARD_RUNS,
-        GUARD_NAME + "    runs-on: ubuntu-24.04\n    timeout-minutes: 99\n    timeout-minutes: 25",
+        GUARD_NAME + "    runs-on: ubuntu-24.04\n    timeout-minutes: 99\n    timeout-minutes: 90",
         "a key is set twice",
     ),
     "the guards job's timeout changed": (
         GUARD_NAME + GUARD_RUNS,
-        GUARD_NAME + GUARD_RUNS.replace("minutes: 25", "minutes: 30"),
-        "guards: its timeout is 30 minutes, not 25",
+        GUARD_NAME + GUARD_RUNS.replace("minutes: 90", "minutes: 120"),
+        "guards: its timeout is 120 minutes, not 90",
     ),
     "the hooks job renamed": (
         "    name: Hooks on every file and the commit messages\n",
@@ -1525,8 +1526,8 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "an anchor on a step": ("      - run: make check\n", "      - &anchored\n        run: make check\n", "it uses an anchor"),
     "an alias in needs": (NEEDS_LINE, "needs: [hooks, &second infrastructure, *second]", ("it uses an anchor", "it uses an alias")),
     "an alias of a timeout": (
-        ("    timeout-minutes: 10", "    timeout-minutes: 10"),
-        ("    timeout-minutes: &limit 10", "    timeout-minutes: *limit"),
+        (INFRASTRUCTURE_HEAD, HEADROOM_TOP),
+        (INFRASTRUCTURE_HEAD.replace("minutes: 10", "minutes: &limit 10"), HEADROOM_TOP.replace("minutes: 10", "minutes: *limit")),
         "it uses an alias",
     ),
     "an explicit tag on a value": ("name: ci\n", "name: !!str ci\n", "it uses the tag"),
@@ -1614,24 +1615,24 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertEqual(duration_problems(WORKFLOW_TEXT), [])
 
     def test_a_timeout_under_twice_its_duration_or_without_one_is_named(self) -> None:
-        """The plants of the duration rule: the guards limit cut below twice the hosted 11 minutes, a duration removed and a job without a limit."""
-        guards_line = "    timeout-minutes: 25 # measured 11 min"
-        self.assertEqual(WORKFLOW_TEXT.count(guards_line), 1, "the guards job's timeout line, with its hosted duration")
+        """The plants of the duration rule: the guards limit cut below twice its 41 recorded minutes, a duration removed and a job without a limit."""
+        guards_line = "    timeout-minutes: 90 # measured 41 min"
+        self.assertEqual(WORKFLOW_TEXT.count(guards_line), 1, "the guards job's timeout line, with its recorded duration")
         planted = {
             "the guards limit below twice its duration": (
                 guards_line,
-                guards_line.replace("minutes: 25", "minutes: 21"),
-                "guards: its timeout of 21 minutes is less than 2 times",
+                guards_line.replace("minutes: 90", "minutes: 81"),
+                "guards: its timeout of 81 minutes is less than 2 times",
             ),
             "the guards duration removed": (
                 guards_line,
-                "    timeout-minutes: 25 # (hosted)\n    # was:",
-                "guards: its timeout of 25 minutes has no 'measured N min' duration",
+                "    timeout-minutes: 90 # (hosted)\n    # was:",
+                "guards: its timeout of 90 minutes has no 'measured N min' duration",
             ),
             "the guards duration raised past half the limit": (
                 guards_line,
-                guards_line.replace("measured 11", "measured 13"),
-                "guards: its timeout of 25 minutes is less than 2 times",
+                guards_line.replace("measured 41", "measured 46"),
+                "guards: its timeout of 90 minutes is less than 2 times",
             ),
         }
         for label, (old, new, diagnostic) in planted.items():

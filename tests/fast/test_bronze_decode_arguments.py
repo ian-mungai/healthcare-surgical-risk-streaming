@@ -112,7 +112,7 @@ class DecodeArgumentsTest(unittest.TestCase):
             code = bronze_decode.main(
                 ["write", "--branch", "b", "--manifest-reference", str(self.reference), "--landed-folder", str(self.folder), "--cases", "marker_value_x9"]
             )
-        self.assertEqual((1, "", f"bronze_decode: refused: {render(Notice(Code.USAGE))}\n"), (code, out.getvalue(), err.getvalue()))
+        self.assertEqual((1, "", "bronze_decode: refused\n"), (code, out.getvalue(), err.getvalue()))
 
     def test_a_reference_that_cannot_be_read_is_the_manifest_refusal_and_shows_no_file_name(self) -> None:
         unreadable = self.folder / "marker_value_x9.json"
@@ -127,9 +127,7 @@ class DecodeArgumentsTest(unittest.TestCase):
                 with mock.patch.object(bronze_decode, "start_deadline"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     code = bronze_decode.main(["write", "--branch", "b", "--manifest-reference", str(path)])
                 self.assertEqual(1, code)
-                self.assertEqual(
-                    f"bronze_decode: the manifest cannot be trusted: {render(Notice(Code.CANNOT_READ, subject=Subject.REFERENCE))}\n", err.getvalue()
-                )
+                self.assertEqual("bronze_decode: the manifest cannot be trusted\n", err.getvalue())
                 self.assertNotIn("marker_value_x9", err.getvalue() + out.getvalue())
 
 

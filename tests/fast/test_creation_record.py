@@ -15,12 +15,12 @@ from pathlib import Path
 
 from scripts.infra import state_bootstrap
 from scripts.infra.created import created_entries, device_entries, merge_created, run_inventory
-from scripts.infra.state_bootstrap import RunBinding, adoption_problem, bucket_problem, short_lived_bucket_name, state_keys
+from scripts.infra.state_bootstrap import RunBinding, adoption_problem, bucket_problem, short_lived_bucket_name, state_file
 from scripts.ingestion.closed import ClosedInputError
 from scripts.project_config import ConfigurationError
 
-KEYS = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
-RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "s3", "us-west-2", "example-project", "default", KEYS, "verified", bucket_creation="created")
+KEYS = [str(state_file("dev"))]
+RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "environment", "us-west-2", "example-project", "default", KEYS, "verified", bucket_creation="created")
 
 
 def resource(address: str, kind: str, identifier: str, **values: object) -> dict[str, object]:
@@ -173,8 +173,11 @@ class BucketModeTest(unittest.TestCase):
 
 
 class BucketLayoutTest(unittest.TestCase):
-    def test_state_lives_under_its_own_prefix_for_the_environment(self) -> None:
-        self.assertEqual(KEYS, state_keys("dev"))
+    def test_the_state_file_of_an_environment_is_in_its_own_folder_outside_the_repository(self) -> None:
+        path = state_file("dev")
+        self.assertEqual(("dev", "terraform.tfstate"), path.parts[-2:])
+        self.assertEqual([str(path)], KEYS)
+        self.assertNotIn(str(Path(__file__).resolve().parents[2]), str(path))
 
     def test_a_tests_bucket_carries_the_test_suffix_and_the_run(self) -> None:
         self.assertEqual("example-project-test-01010000abcdef", short_lived_bucket_name("example-project", RUN.run_id))

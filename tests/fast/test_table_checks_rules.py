@@ -297,6 +297,7 @@ class DetailTest(unittest.TestCase):
             {
                 "ok": (),
                 "bytes_differ": (),
+                "csv_unsupported": (),
                 "table_missing": (),
                 "snapshot_differs": (),
                 "columns_differ": ("missing", "extra", "repeated", "order", "not_string"),
@@ -372,7 +373,7 @@ class DetailTest(unittest.TestCase):
     def test_a_check_passes_exactly_when_the_rule_of_its_code_holds_for_its_counts(self) -> None:
         zeros = {"columns_differ": dict.fromkeys(rules.DETAIL_CODES["columns_differ"], 0)}
         self.assertTrue(rules.detail_holds(rules.detail("ok")))
-        for code in ("bytes_differ", "table_missing", "snapshot_differs"):
+        for code in ("bytes_differ", "csv_unsupported", "table_missing", "snapshot_differs"):
             self.assertFalse(rules.detail_holds(rules.detail(code)), code)
         self.assertTrue(rules.detail_holds(rules.detail("digest_compared", equal=1)))
         self.assertFalse(rules.detail_holds(rules.detail("digest_compared", equal=0)))
@@ -616,6 +617,7 @@ class ResultTest(unittest.TestCase):
         examples = {
             "ok": [rules.detail("ok")],
             "bytes_differ": [rules.detail("bytes_differ")],
+            "csv_unsupported": [rules.detail("csv_unsupported")],
             "table_missing": [rules.detail("table_missing")],
             "snapshot_differs": [rules.detail("snapshot_differs")],
             "digest_compared": [rules.detail("digest_compared", equal=1), rules.detail("digest_compared", equal=0)],

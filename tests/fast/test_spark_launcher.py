@@ -1,9 +1,9 @@
 """A Spark job service runs a job only when the job's module is mapped to the service's workload, and its default command runs nothing.
 
-Each of the four Spark services has the same entry point, ``python -m spark.launcher``, and the environment variable ``SPARK_WORKLOAD`` that names its workload.
-The launcher refuses a job that ``scripts/stack/job_workloads.py`` does not map to that workload, before Spark starts, so a job cannot run under the identity
-of another layer by a typed service name. With no job it prints its usage and exits 2, so a service that starts with no job
-starts no rewrite. The checks run the real launcher in a child process, with no Spark in it, so a refusal that came too late would fail on the missing Spark.
+Each of the four batch Spark services has the same entry point, ``python -m spark.launcher``, and the environment variable ``SPARK_WORKLOAD`` that names its
+workload. The launcher refuses a job that ``scripts/stack/job_workloads.py`` does not map to that workload, before Spark starts, so a job cannot run under the
+identity of another layer by a typed service name. With no job it prints its usage and exits 2, so a service that starts with no job starts no rewrite. The
+checks run the real launcher in a child process, with no Spark in it, so a refusal that came too late would fail on the missing Spark.
 """
 
 from __future__ import annotations
@@ -12,12 +12,14 @@ import io
 import os
 import sys
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import mock
 
+from scripts import results
 from scripts.process import run_command
+from scripts.reply_reader import Invalid, process_reply
 from scripts.stack.job_workloads import JOB_WORKLOADS, SERVICE_WORKLOADS, job_command, refusal_of, service_of
 from spark import launcher
 from tests.fast.test_spark_service import service
@@ -37,7 +39,7 @@ def launch(*arguments: str, workload: str | None = None) -> CompletedProcess[str
 class RefusalTest(unittest.TestCase):
     def test_every_job_is_accepted_by_its_own_workload_and_by_no_other(self) -> None:
         for job, owner in JOB_WORKLOADS.items():
-            for workload in ("bronze", "silver", "gold", "maintenance", "stream"):
+            for workload in ("records", "bronze", "silver", "gold", "maintenance", "stream"):
                 with self.subTest(job=job, workload=workload):
                     self.assertEqual(None if workload == owner else "wrong_workload", refusal_of(job, workload))
 
@@ -81,6 +83,100 @@ class LauncherTest(unittest.TestCase):
             status = launcher.main(["silver_signals"], {})
         self.assertEqual((2, "spark_launcher: no_workload\n"), (status, error.getvalue()))
         started.assert_not_called()
+
+
+class JobErrorOutputTest(unittest.TestCase):
+    """The one closed result table (owner, Dec 5 2026): everything that the job writes is held; it follows a job that succeeded, and every launch ends with
+    one row of the table, the job's own row passed through unchanged, and the row's exit status. Descriptors 1 and 2, which the JVM inherits, are /dev/null
+    while the job runs."""
+
+    def run_job(self, ending: BaseException | None, row: str | None = None) -> tuple[list[str], str, BaseException | int]:
+        live: list[str] = []
+
+        def job(*_: object, **__: object) -> None:
+            sys.stderr.write("table_maintenance: the job's own line\n")
+            live.append(error.getvalue())
+            if row is not None:
+                sys.stderr.write(results.line(row))
+            sys.stderr.write("a library warning\nan unfinished ")
+            os.write(2, b"native output of the JVM\n")
+            if ending is not None:
+                raise ending
+
+        with (
+            mock.patch("runpy.run_module", side_effect=job),
+            mock.patch("sys.argv", ["launcher"]),
+            redirect_stdout(io.StringIO()) as shown,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            try:
+                outcome: BaseException | int = launcher.main(["table_maintenance"], {launcher.WORKLOAD_VARIABLE: "maintenance"})
+            except SystemExit as leaving:
+                outcome = leaving
+        self.product = shown.getvalue()
+        return live, error.getvalue(), outcome
+
+    def test_a_job_that_returned_drops_its_error_lines_and_shows_its_row_alone_on_standard_error(self) -> None:
+        live, text, outcome = self.run_job(None)
+        self.assertEqual([""], live)
+        self.assertEqual((0, results.line("exited_0"), ""), (outcome, text, self.product))
+
+    def test_a_job_that_exited_with_0_drops_its_error_lines_and_shows_its_row_alone_on_standard_error(self) -> None:
+        _, text, outcome = self.run_job(SystemExit(0))
+        self.assertEqual((0, results.line("exited_0"), ""), (outcome, text, self.product))
+
+    def test_a_job_that_exited_nonzero_shows_only_the_row_of_its_exit_status_and_keeps_it(self) -> None:
+        _, text, outcome = self.run_job(SystemExit(3))
+        self.assertEqual((3, results.line("exited_3")), (outcome, text))
+
+    def test_the_job_s_own_row_and_its_status_pass_through_unchanged(self) -> None:
+        _, text, outcome = self.run_job(SystemExit(1), row="table_maintenance_branches_in_flight")
+        self.assertEqual((1, "table_maintenance: branches_in_flight\n"), (outcome, text))
+
+    def test_a_job_that_showed_a_refusal_row_and_exited_0_keeps_its_status_0_and_shows_the_conflict_for_its_readers(self) -> None:
+        # Owner Q2 (Dec 5 2026): the original exit status is preserved, including zero. The row of status 1 beside the status 0 is a conflict that every reader
+        # of the reply refuses by rule E9 (``scripts.reply_reader.process_reply``): the launcher gives no status of its own for it.
+        _, text, outcome = self.run_job(SystemExit(0), row="table_maintenance_branches_in_flight")
+        self.assertEqual((0, results.line("table_maintenance_branches_in_flight")), (outcome, text))
+        status = outcome if isinstance(outcome, int) else -1
+        self.assertEqual(Invalid(status), process_reply("", text, status))
+
+    def test_a_job_that_showed_a_success_row_and_then_exited_nonzero_keeps_its_status_and_shows_no_line(self) -> None:
+        _, text, outcome = self.run_job(SystemExit(137), row="exited_0")
+        self.assertEqual((137, results.line("exited_137")), (outcome, text))
+
+    def test_an_exception_shows_only_the_row_of_its_class(self) -> None:
+        _, text, outcome = self.run_job(RuntimeError("a library warning"))
+        self.assertEqual((1, results.line(results.UNEXPECTED)), (outcome, text))
+
+    def test_descriptors_1_and_2_and_the_streams_are_given_back(self) -> None:
+        before = os.fstat(1), os.fstat(2)
+        held = sys.stdout, sys.stderr
+        self.run_job(RuntimeError("x"))
+        self.assertTrue(os.path.samestat(before[0], os.fstat(1)))
+        self.assertTrue(os.path.samestat(before[1], os.fstat(2)))
+        self.assertEqual(held, (sys.stdout, sys.stderr))
+
+    def child(self, body: str) -> CompletedProcess[str]:
+        code = (
+            "import os, sys, runpy, threading\n"
+            "from spark import launcher\n"
+            "from spark.session import start_deadline\n"
+            "def job(*_a, **_k):\n" + "".join(f"    {line}\n" for line in body.splitlines()) + "runpy.run_module = job\n"
+            "sys.exit(launcher.main(['table_maintenance'], {'SPARK_WORKLOAD': 'maintenance'}))\n"
+        )
+        return run_command(sys.executable, ["-c", code], timeout=60, cwd=ROOT)
+
+    def test_a_child_launcher_sends_no_native_output_and_no_job_line_of_a_failed_job_to_either_stream(self) -> None:
+        result = self.child(
+            "os.write(1, b'native progress of the JVM\\n')\nos.write(2, b'native output of the JVM\\n')\n"
+            "sys.stderr.write('table_maintenance: fixed\\n')\nraise SystemExit(4)"
+        )
+        self.assertEqual((4, "", results.line("exited_4")), (result.returncode, result.stdout, result.stderr))
+
+    def test_a_child_launcher_shows_the_deadline_row_of_its_job_and_exits_124(self) -> None:
+        result = self.child("sys.stderr.write('progress\\n')\nstart_deadline(0.02, 'table_maintenance')\nthreading.Event().wait(5)\nraise RuntimeError('late')")
+        self.assertEqual((124, "", "table_maintenance: timeout\n"), (result.returncode, result.stdout, result.stderr))
 
 
 class ChildProcessTest(unittest.TestCase):

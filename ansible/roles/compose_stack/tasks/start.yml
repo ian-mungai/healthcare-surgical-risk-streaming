@@ -35,6 +35,17 @@
       {{ compose_stack_start_services | default([]) if (compose_stack_start_services | default([])) | length > 0
       else (compose_stack_service_names.stdout_lines | difference(compose_stack_start_except) | sort if (compose_stack_start_except | default([])) | length > 0 else []) }}
 
+# An up that names no service starts every service, the ones left out too, so a start that leaves services out and finds none to start stops here: an
+# empty answer of config --services, or one that names only services left out, never starts what was left out.
+- name: Refuse a start that leaves services out and has no service left to start
+  ansible.builtin.assert:
+    that:
+      - (compose_stack_start_except | default([])) | length == 0 or compose_stack_to_start | length > 0
+    fail_msg: >-
+      No service is left to start after the services of compose_stack_start_except, and an up that names no service would start every service, those left out
+      too. Read the answer of the Compose command config --services on the host.
+    quiet: true
+
 - name: Read which of the services to start run with an older copy of a placed configuration or secret file
   stale_services:
     compose_command: "{{ compose_stack_docker }}"

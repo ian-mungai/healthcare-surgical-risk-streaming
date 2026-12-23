@@ -44,9 +44,10 @@ class LoadTest(unittest.TestCase):
         self.assertEqual(["postgres", "airbyte_server"], list(limits.services))
         self.assertEqual(("k3s", "ingestion", 2048), tuple(vars(limits.services["airbyte_server"]).values()))
 
-    def test_a_missing_file_is_refused_by_name(self) -> None:
-        with self.assertRaisesRegex(LimitsError, "does_not_exist.yml"):
-            load_limits(LIMITS_FILE.parent / "does_not_exist.yml")
+    def test_a_missing_file_is_refused_with_fixed_advice_and_never_its_path(self) -> None:
+        with self.assertRaises(LimitsError) as refused:
+            load_limits(LIMITS_FILE.parent / "planted_marker.yml")
+        self.assertEqual("cannot read the limits file: it is missing or not readable", str(refused.exception))
 
 
 class RefusalTest(unittest.TestCase):
@@ -70,24 +71,24 @@ class RefusalTest(unittest.TestCase):
         for value in ("0", "-512", "1.5", "big", "true", "'1024'"):
             with self.subTest(value=value):
                 message = refused(GOOD.replace("memory_limit_mib: 1024", f"memory_limit_mib: {value}"))
-                self.assertIn("postgres", message)
-                self.assertIn("memory_limit_mib", message)
+                self.assertEqual("a service of the limits file: memory_limit_mib must be a positive whole number", message)
 
     def test_an_unknown_runtime_is_refused_with_the_service_named(self) -> None:
-        message = refused(GOOD.replace("runtime: compose", "runtime: swarm"))
-        self.assertIn("postgres", message)
-        self.assertIn("runtime", message)
+        message = refused(GOOD.replace("runtime: compose", "runtime: planted_marker"))
+        self.assertEqual("a service of the limits file: runtime must be one of compose, k3s", message)
 
     def test_a_missing_field_or_an_unknown_field_of_a_service_is_refused(self) -> None:
         for field in ("runtime: compose", "group: supporting", "memory_limit_mib: 1024"):
             with self.subTest(missing=field):
                 self.assertIn(field.split(":")[0], refused(GOOD.replace(f"    {field}\n", "", 1)))
-        self.assertIn("mem_limit", refused(GOOD.replace("    group: supporting\n", "    group: supporting\n    mem_limit: 1g\n")))
+        message = refused(GOOD.replace("    group: supporting\n", "    group: supporting\n    planted_marker: 1g\n"))
+        self.assertEqual("a service of the limits file: the entry must hold exactly group, memory_limit_mib, runtime", message)
 
     def test_a_service_name_that_cannot_make_a_variable_is_refused(self) -> None:
         for name in ("Postgres", "post-gres", "1postgres", "post gres"):
             with self.subTest(name=name):
-                self.assertIn(name, refused(GOOD.replace("  postgres:", f"  '{name}':")))
+                message = refused(GOOD.replace("  postgres:", f"  '{name}':"))
+                self.assertEqual("a service name must be lower case letters, digits and underscores, starting with a letter", message)
 
     def test_an_empty_group_is_refused(self) -> None:
         self.assertIn("group", refused(GOOD.replace("group: supporting", "group: ''")))

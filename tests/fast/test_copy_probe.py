@@ -1,15 +1,22 @@
 """The copy probe's checks: the pinned selection, the landed payloads against the pins, the Airbyte job and its log, and the Platform sample.
 
+A landed row's arterial flag must be the one of its hash-verified case file, so a restored web flag reaches no sample.
+
 Each refusal has a passing control and is judged by its own notice code, so a test fails for its intended cause only. The stand-in store records every read,
 so a case also proves that no payload was read after the manifest check, and that nothing is derived before the passed manifest exists.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
+from unittest import mock
 
 from scripts.ingestion import copy_probe
 from scripts.ingestion.check import CheckedFile, run_check
@@ -29,9 +36,9 @@ from scripts.ingestion.copy_probe import (
 from scripts.ingestion.gate import GateRefused
 from scripts.ingestion.landing import LANDING_PREFIX
 from scripts.ingestion.manifest import ManifestError, ManifestRef, publish_manifest
-from scripts.ingestion.notice import Code, Notice
+from scripts.ingestion.notice import Code, Notice, render
 from scripts.ingestion.selection import SelectionError, pinned_release
-from scripts.sample.candidates import Candidate
+from scripts.sample.candidates import Candidate, VerifiedTracks
 from scripts.sample.split import is_development
 from tests.fast.ingestion_support import SOURCE, SOURCE_PREFIX, Landed, digest, landed_set, pin_the_synthetic_list, selection_for, tracked_pin
 
@@ -49,7 +56,7 @@ def synthetic_pins(landed: Landed) -> Pins:
         for number, data in ((1, SOURCE["vital_files/0001.vital"]), (2, SOURCE["vital_files/0002.vital"]))
     ]
     table = SOURCE["clinical_data.csv"]
-    return Pins(tuple(cases), {TABLE_KEY: (len(table), digest(table))})
+    return Pins(tuple(cases), {TABLE_KEY: (len(table), digest(table))}, ())
 
 
 def published(landed: Landed) -> ManifestRef:
@@ -71,6 +78,8 @@ class TrackedPinsTest(unittest.TestCase):
         self.assertTrue(set(PROBE_CASES) <= set(by_case))
         self.assertTrue(all(is_development(by_case[case].patient) for case in PROBE_CASES))
         self.assertNotIn(565, PROBE_CASES)
+        self.assertIn(3323, PROBE_CASES)
+        self.assertNotIn(1147, PROBE_CASES)
         self.assertEqual(len(PROBE_CASES), len(set(PROBE_CASES)))
 
     def test_the_probe_cases_meet_the_rules_of_the_platform_sample(self) -> None:
@@ -168,11 +177,11 @@ class LandedTest(unittest.TestCase):
         self.assertEqual(3, problems[0].position)
 
     def test_a_table_whose_pin_differs_is_refused_for_that_payload(self) -> None:
-        pins = Pins(self.pins.candidates, {TABLE_KEY: (self.pins.tables[TABLE_KEY][0], digest(b"another table"))})
+        pins = replace(self.pins, tables={TABLE_KEY: (self.pins.tables[TABLE_KEY][0], digest(b"another table"))})
         self.assertEqual([Code.PROBE_PIN_DIFFERS], codes(landed_problems(entries_of(self.landed), self.landed.selection, pins)))
 
     def test_a_payload_that_no_pin_names_is_refused_for_the_pin(self) -> None:
-        pins = Pins(self.pins.candidates[:1], self.pins.tables)
+        pins = replace(self.pins, candidates=self.pins.candidates[:1])
         self.assertEqual([Code.PROBE_PIN_DIFFERS], codes(landed_problems(entries_of(self.landed), self.landed.selection, pins)))
 
 
@@ -373,9 +382,14 @@ def landed_entry(item: Candidate) -> CheckedFile:
     return CheckedFile("bucket", f"landing/{item.key}", f"v{item.case}", item.sha256, item.key, item.size_bytes, "1.0.0", "2026-01-01T00:00:00Z")
 
 
+def agreeing_pins(candidates: Sequence[Candidate], tables: Mapping[str, tuple[int, str]] | None = None) -> Pins:
+    """Pins whose verified entries agree with the rows, each at its row's checksum."""
+    return Pins(tuple(candidates), tables or {}, tuple(VerifiedTracks(item.case, item.sha256, item.arterial_waveform) for item in candidates))
+
+
 def sample_notices(candidates: Sequence[Candidate], landed: Sequence[Candidate] | None = None) -> list[Notice]:
     chosen = candidates if landed is None else landed
-    return sample_problems([landed_entry(item) for item in chosen], Pins(tuple(candidates), {}))
+    return sample_problems([landed_entry(item) for item in chosen], agreeing_pins(candidates))
 
 
 def development_patients(count: int) -> list[int]:
@@ -424,12 +438,55 @@ class SampleTest(unittest.TestCase):
     def test_a_landed_checksum_that_differs_from_the_candidate_is_refused_for_that_cause(self) -> None:
         entries = [landed_entry(item) for item in self.full]
         entries[0] = replace(entries[0], sha256=digest(b"x"))
-        self.assertEqual([Code.PROBE_PIN_DIFFERS], codes(sample_problems(entries, Pins(tuple(self.full), {}))))
+        self.assertEqual([Code.PROBE_PIN_DIFFERS], codes(sample_problems(entries, agreeing_pins(self.full))))
+
+    def test_a_row_with_no_single_verified_entry_at_its_checksum_is_refused_before_coverage_is_judged(self) -> None:
+        pins = agreeing_pins(self.full)
+        own, others = pins.verified[0], pins.verified[1:]
+        entries = [landed_entry(item) for item in [self.repeat_a, self.plain]]
+        for name, verified in {"no entry": others, "another checksum": (replace(own, sha256="0" * 64), *others), "two entries": (own, own, *others)}.items():
+            with self.subTest(name):
+                self.assertEqual([Code.SAMPLE_UNVERIFIED], codes(sample_problems(entries, replace(pins, verified=verified))))
 
     def test_tables_among_the_landed_files_are_not_cases(self) -> None:
         table = CheckedFile("bucket", "landing/t", "v1", digest(b"t"), TABLE_KEY, 1, "1.0.0", "2026-01-01T00:00:00Z")
         entries = [*(landed_entry(item) for item in self.full), table]
-        self.assertEqual([], sample_problems(entries, Pins(tuple(self.full), {TABLE_KEY: (1, digest(b"t"))})))
+        self.assertEqual([], sample_problems(entries, agreeing_pins(self.full, {TABLE_KEY: (1, digest(b"t"))})))
+
+
+class StaleFlagTest(unittest.TestCase):
+    """A row whose arterial flag disagrees with its hash-verified case file is refused before the sample's coverage is judged, and no sample is written."""
+
+    STALE = 5754
+
+    def stale_rows(self) -> tuple[Candidate, ...]:
+        """The tracked rows with an arterial flag, as a web track list can claim one, for a probe case whose file holds no arterial waveform."""
+        return tuple(replace(item, arterial_waveform=True) if item.case == self.STALE else item for item in tracked_pins().candidates)
+
+    def landed(self, rows: Sequence[Candidate]) -> list[CheckedFile]:
+        by_case = {item.case: item for item in rows}
+        return [landed_entry(by_case[case]) for case in PROBE_CASES]
+
+    def test_a_restored_stale_flag_is_refused_by_the_place_of_its_landed_case(self) -> None:
+        pins = replace(tracked_pins(), candidates=self.stale_rows())
+        problems = [render(notice) for notice in sample_problems(self.landed(pins.candidates), pins)]
+        self.assertEqual(["landed case 5: its arterial waveform flag disagrees with its hash-verified case file"], problems)
+
+    def test_the_sample_command_writes_nothing_from_a_stale_row(self) -> None:
+        rows = self.stale_rows()
+        with tempfile.TemporaryDirectory(prefix="stale_sample_") as folder:
+            output = Path(folder) / "platform_sample.json"
+            with (
+                mock.patch.object(copy_probe, "read_candidates", return_value=list(rows)),
+                mock.patch.object(copy_probe, "read_input", return_value=""),
+                mock.patch.object(ManifestRef, "from_json", return_value=None),
+                mock.patch.object(copy_probe, "store_of", return_value=None),
+                mock.patch.object(copy_probe, "verify_landed", return_value=self.landed(rows)),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = copy_probe.main(["sample", "--reference", str(Path(folder) / "reference.json"), "--output", str(output)])
+            self.assertEqual((1, False), (code, output.exists()))
 
 
 class FormatTest(unittest.TestCase):

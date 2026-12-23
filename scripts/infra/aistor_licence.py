@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import getpass
 import http.client
-import json
 import re
 from urllib.parse import urlsplit
 
+from scripts.exact_framing import WholeResponse, whole_reply
+from scripts.infra.strict_reply import decode_json
+from scripts.ingestion.notice import FixedTextError
 from scripts.process import TimeoutExpired, run_command
 
 LOCAL_ADDRESS = "http://127.0.0.1:8200"
@@ -24,6 +26,8 @@ KEYCHAIN_ITEM = "openbao-aistor-licence-token"
 ITEM_NOT_FOUND_STATUS = 44
 KEYCHAIN_SECONDS = 30
 HTTP_SECONDS = 10
+# The statuses with which OpenBao refuses a token that expired, was revoked or lacks the policy: the only ones that renewing the token mends.
+TOKEN_REFUSED_STATUSES = frozenset({401, 403})
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 TOKEN_FORM = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 MAX_CHARACTERS = 16384
@@ -33,11 +37,18 @@ SETUP_MESSAGE = (
 )
 
 
+NOT_A_LICENCE = "this computer's OpenBao holds a value at secret/aistor_licence that is not a licence: it is not text of the form of a licence key"
+
+
 class LicenceError(RuntimeError):
-    """The licence cannot be read. The message is fixed and holds no answer, token or licence."""
+    """The licence cannot be read. The class that callers catch; every raise is of the fixed subclass."""
 
 
-class NoLicenceSource(LicenceError):
+class FixedLicenceError(LicenceError, FixedTextError):
+    """A licence refusal whose whole text is fixed advice: it holds no status, answer, token or licence. A command shows it."""
+
+
+class NoLicenceSource(FixedLicenceError):
     """This computer has no Keychain item for the licence token, or no ``security`` command. The deploy skips AIStor; the message names the owner's step."""
 
 
@@ -51,12 +62,12 @@ def keychain_token() -> str:
     except FileNotFoundError:
         raise NoLicenceSource(SETUP_MESSAGE) from None
     except TimeoutExpired:
-        raise LicenceError("the Keychain did not answer within the deadline when asked for the AIStor licence token") from None
+        raise FixedLicenceError("the Keychain did not answer within the deadline when asked for the AIStor licence token") from None
     if result.returncode == ITEM_NOT_FOUND_STATUS:
         raise NoLicenceSource(SETUP_MESSAGE)
     token = result.stdout.strip() if result.returncode == 0 else ""
     if not token or TOKEN_FORM.fullmatch(token) is None:
-        raise LicenceError(
+        raise FixedLicenceError(
             "the Keychain item for the AIStor licence token cannot be read or is not a token, so the licence cannot be read from this computer's OpenBao"
         )
     return token
@@ -78,31 +89,42 @@ def read_licence(address: str = LOCAL_ADDRESS) -> str | None:
     parts = urlsplit(address)
     host = parts.hostname or ""
     if parts.scheme != "http" or host not in LOOPBACK:
-        raise LicenceError("the address of this computer's OpenBao must be plain HTTP on the loopback interface, so the login never leaves the computer")
+        raise FixedLicenceError("the address of this computer's OpenBao must be plain HTTP on the loopback interface, so the login never leaves the computer")
     token = keychain_token()
     connection = http.client.HTTPConnection(host, parts.port or 80, timeout=HTTP_SECONDS)
+    connection.response_class = WholeResponse
     answer = None
     try:
         connection.request("GET", f"/v1/{LOCAL_PATH}", headers={"X-Vault-Token": token})
-        response = connection.getresponse()
-        answer = (response.status, response.read().decode(errors="replace"))
+        with connection.getresponse() as response:
+            code, body = whole_reply(response)
+        answer = (code, body)
     except OSError, http.client.HTTPException:
         answer = None
     finally:
         connection.close()
     if answer is None:
         # Raised outside the handler, so the library's text (which can repeat the request) is not chained to the message.
-        raise LicenceError("this computer's OpenBao did not answer when asked for the AIStor licence: start it or store the licence at secret/aistor_licence")
+        raise FixedLicenceError(
+            "this computer's OpenBao did not answer when asked for the AIStor licence: start it or store the licence at secret/aistor_licence"
+        )
     status, raw = answer
     if status == 404:
         return None
+    if status in TOKEN_REFUSED_STATUSES:
+        raise FixedLicenceError(
+            "this computer's OpenBao refused the read of the AIStor licence: renew the licence token with the setup step in README.md (AIStor's licence)"
+        )
     if status != 200:
-        raise LicenceError(f"this computer's OpenBao refused the read of the AIStor licence (HTTP {status})")
+        raise FixedLicenceError(
+            "this computer's OpenBao could not serve the read of the AIStor licence: check that it runs and is unsealed (bao status), then run the steps again"
+        )
+    document = decode_json(raw, lambda: FixedLicenceError(NOT_A_LICENCE))
     try:
-        value = json.loads(raw)["data"]["data"]["value"]
-    except ValueError, KeyError, TypeError:
+        value = document["data"]["data"]["value"]
+    except KeyError, TypeError:
         value = None
     licence = usable(value)
     if licence is None:
-        raise LicenceError("this computer's OpenBao holds a value at secret/aistor_licence that is not a licence: it is not text of the form of a licence key")
+        raise FixedLicenceError(NOT_A_LICENCE)
     return licence

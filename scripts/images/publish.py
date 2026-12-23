@@ -18,14 +18,19 @@ written it. The command takes no lock. Trigger to revisit: more than one person 
 
 Scan gate: every image that the run builds is scanned with Docker Scout (``scripts.images.scan``) and with the pinned Trivy and its pinned databases
 (``scripts.images.trivy_scan``) before any image is pushed. One finding of either scanner that the committed list ``image_scan/accepted_findings.yml`` does
-not name, in any of the images, refuses the whole push, and so does a scan that fails or writes no complete report. The refusal names each such finding of
-each image and the scanner that reported it. An image to build needs the pinned databases (``make trivy-db``) before its build, and their files are checked
-again before its Trivy scan. An image whose tag the pin file already holds is not pushed and is not scanned again, so a finding published after its push shows
-only at a scan run by hand or when its sources change.
+not name, in any of the images, refuses the whole push, and so does a scan that fails or writes no complete report. The refusal shows one fixed line and
+keeps only its code, ``publish_stopped``, in ``runs/local/publish_failure.txt``: no finding, image or scanner is shown or kept. An image to build needs the
+pinned databases (``make trivy-db``) before its build, and their files are checked again before its Trivy scan. An image whose tag the pin file already holds
+is not pushed and is not scanned again, so a finding published after its push shows only at a scan run by hand or when its sources change.
 
-The command relies on the ``docker login`` that this computer already has, which Docker Scout uses too. It reads, prints and writes no token, and every
-message is fixed text: no output of Docker, Trivy or Git is ever shown. The one exception is a refused finding's vulnerability ID, package URL and artifact
-paths, each shown only when it matches its form.
+Superseded tags (owner, Nov 27 2026): the command holds no token that can delete a tag. After the pin file is written, it prints each tag that a new pin
+replaced, as ``SUPERSEDED_TEXT`` and the tag from the old pin, so the owner deletes it by hand in Docker Hub. The old pin is the source of the tag, because the
+registry is never read.
+
+The command relies on the ``docker login`` that this computer already has, which Docker Scout uses too. It reads, prints and writes no token. A failure
+shows one fixed line, and only its code, ``publish_stopped``, is kept in ``runs/local/publish_failure.txt``. No output of Docker, Trivy or Git, no image name,
+no exit status and no finding is shown or kept. The command exits with the status of the Docker command that failed (owner, Dec 8 2026): with status 1 the line
+is ``publish_stopped``, with any other the row of that status. The one exception is a superseded tag, which the pin file holds and its validation checked.
 """
 
 from __future__ import annotations
@@ -42,8 +47,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import advise
 from scripts.images import pins, scan, trivy_scan
-from scripts.ingestion.notice import FixedTextError, describe_error
+from scripts.operator_output import keep_codes, operator_command, show
 from scripts.process import TimeoutExpired, run_command, timeout_text
 from scripts.project_config import ENV_FILE, ConfigurationError, load_configuration
 from scripts.quality import install_tools
@@ -52,14 +58,19 @@ PLATFORM = "linux/amd64"
 GIT_SECONDS = 120
 BUILD_SECONDS = 1800
 PUSH_SECONDS = 1800
-SCAN_SECONDS = 900
+# Each scan's limit. A first Docker Scout scan of the Spark image (3.27 GB) took 26 minutes on the VM on Dec 3 2026, and every publish builds
+# new image IDs, so Scout's cache never helps; 900 seconds stopped every publish.
+SCAN_SECONDS = 2700
+SUPERSEDED_TEXT = "superseded tag, delete it by hand in Docker Hub"
 STARTED_TEXT = "could not be started: it is not installed, not on the path or not executable"
 NOT_PLAIN = "a source holds a symbolic link or another file that is not a plain file"
+FAILURE_FILE = "publish_failure.txt"
 
 
-class PublishError(FixedTextError):
-    """A fixed-text failure. The text holds no output of Docker or Git. ``exit_status`` is the exit status of the Docker command that failed, if any.
-    ``findings`` holds one line for each finding that refused a push."""
+class PublishError(RuntimeError):
+    """A failure of the publish. The text holds no output of Docker or Git, but it can name an image, an exit status and a finding, so the command shows and
+    keeps only the code ``publish_stopped``, in ``runs/local`` as ``FAILURE_FILE``. ``exit_status`` is the exit status of the Docker command that failed, if
+    any. ``findings`` holds one line for each finding that refused a push."""
 
     def __init__(self, message: str, exit_status: int | None = None, findings: tuple[str, ...] = ()) -> None:
         super().__init__(message)
@@ -225,7 +236,7 @@ def trivy_findings(settings: Settings, name: str, tag: str, databases: Path, scr
     work = trivy_scan.workspace(scratch / f"{name}.trivy")
     report = scratch / f"{name}.trivy.json"
     try:
-        code = trivy_scan.run_trivy(settings.trivy, trivy_scan.scan_arguments(tag, report, databases, work), work, SCAN_SECONDS, "trivy image")
+        code = trivy_scan.run_trivy(settings.trivy, trivy_scan.scan_arguments(tag, report, databases, work, SCAN_SECONDS), work, SCAN_SECONDS, "trivy image")
     except scan.ScanError as error:
         raise PublishError(str(error)) from error
     if code != 0:
@@ -270,7 +281,8 @@ def build_and_scan(
 
 def publish(settings: Settings) -> list[str]:
     """Publish every image of the list in order and write the pin file once, after the last image. Every image is built and scanned before the first push.
-    A failure before the pin file is written changes no pin: the next run pushes again every tag that the pin file still lacks."""
+    A failure before the pin file is written changes no pin: the next run pushes again every tag that the pin file still lacks. After the pin file is
+    written, one line for each new pin that replaced a pin names the superseded tag, which the owner deletes by hand in Docker Hub."""
     require_clean(settings)
     try:
         found = pins.load(settings.pin_file)
@@ -282,6 +294,7 @@ def publish(settings: Settings) -> list[str]:
         raise PublishError("the pin file holds another repository than IMAGE_REPOSITORY")
     resolved = dict(found)
     messages: list[str] = []
+    superseded: list[str] = []
     with tempfile.TemporaryDirectory(prefix="images_") as scratch:
         built = build_and_scan(settings, found, accepted, databases, Path(scratch))
         for image in settings.images:
@@ -292,25 +305,27 @@ def publish(settings: Settings) -> list[str]:
             digest = push_image(settings, name, built[name])
             resolved[name] = {"tag": built[name], "digest": f"{settings.repository}@{digest}"}
             messages.append(f"{name}: pushed and pinned")
+            if name in found:
+                superseded.append(f"{name}: {SUPERSEDED_TEXT}: {found[name]['tag']}")
     if resolved != found:
         try:
             pins.write(settings.pin_file, resolved)
         except pins.PinError as error:
             raise PublishError(str(error)) from error
-    return messages
+    return messages + superseded
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None, settings: Settings | None = None) -> int:
     if list(sys.argv[1:] if argv is None else argv):
-        sys.stderr.write("usage: python -m scripts.images.publish\n")
+        advise("usage: python -m scripts.images.publish\n")
         return 2
     try:
         for message in publish(settings or default_settings()):
             sys.stdout.write(message + "\n")
     except PublishError as error:
-        sys.stderr.write(f"publish: {describe_error(error)}\n")
-        for line in error.findings:
-            sys.stderr.write(f"publish: {line}\n")
+        keep_codes(FAILURE_FILE, ["publish_stopped"])
+        show("publish_stopped")
         status = error.exit_status
         return status if status is not None and 0 < status < 256 else 1
     return 0

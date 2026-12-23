@@ -1,5 +1,7 @@
-# A workload mounts /run/workload_access/<name> read-only at /run/workload_access and /etc/workload_access/client_config
-# read-only as its AWS configuration file (AWS_CONFIG_FILE). The AWS SDK then reads the renewed credentials by itself.
+# A workload mounts /run/workload_access/<name> read-only at /run/workload_access and /etc/workload_access/client_config read-only as its S3 client configuration
+# file (AWS_CONFIG_FILE, the name that the S3 client libraries require). The client library then reads the renewed AIStor session by itself. This file puts the helper,
+# its configuration and the empty folder of each workload on the host. The first sessions are made after the AIStor step has made the workload users
+# (renew.yml), because a session needs the user's key, which only that step creates.
 - name: Create one group for each workload
   ansible.builtin.group:
     name: "workload_{{ item.name }}"
@@ -17,15 +19,27 @@
     group: root
     mode: "0755"
 
-- name: List the workloads and their roles for the credential helper
+# The folder of a workload is a bind source of its container, so it exists before the stack starts. The helper writes the credential file into it.
+- name: Create the folder of each workload's credentials for its group
+  ansible.builtin.file:
+    path: "/run/workload_access/{{ item.name }}"
+    state: directory
+    owner: root
+    group: "workload_{{ item.name }}"
+    mode: "0750"
+  loop: "{{ workload_access_workloads }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: List the workloads, the AIStor address and the OpenBao sign-in for the credential helper
   ansible.builtin.copy:
     dest: /etc/workload_access/workloads.json
-    content: "{{ {'region': workload_access_region, 'workloads': workload_access_workloads} | to_nice_json }}\n"
+    content: "{{ workload_access_configuration | to_nice_json }}\n"
     owner: root
     group: root
     mode: "0600"
 
-- name: Write the AWS configuration that a workload mounts beside its credentials
+- name: Write the client configuration that a workload mounts beside its credentials
   ansible.builtin.copy:
     dest: /etc/workload_access/client_config
     content: |
@@ -35,6 +49,15 @@
     owner: root
     group: root
     mode: "0644"
+
+# The helper and the deploy's sign-in check take a session through one check, so the role installs that file beside the helper, which loads it by its path.
+- name: Install the session check that the credential helper shares with the deploy's sign-in check
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../secret_files/module_utils/sts_session.py"
+    dest: /usr/local/sbin/sts_session.py
+    owner: root
+    group: root
+    mode: "0600"
 
 - name: Install the credential helper
   ansible.builtin.copy:
@@ -49,8 +72,8 @@
     dest: /etc/systemd/system/workload-credentials.service
     content: |
       [Unit]
-      Description=Renew each workload's short-lived AWS credentials
-      After=network-online.target
+      Description=Renew each workload's short-lived AIStor credentials
+      After=network-online.target docker.service
       Wants=network-online.target
 
       [Service]
@@ -87,30 +110,3 @@
     state: started
     enabled: true
     daemon_reload: "{{ workload_access_service is changed or workload_access_timer is changed }}"
-
-- name: Renew any credentials that are due
-  ansible.builtin.command:
-    cmd: systemctl start workload-credentials.service
-  changed_when: false
-
-# No checksum or content type of a credential file is made: a checksum is a value of the secret, and a verbose run prints the result of a stat.
-- name: Read each workload's credential file
-  ansible.builtin.stat:
-    path: "/run/workload_access/{{ item.name }}/credentials.json"
-    get_checksum: false
-    get_mime: false
-  register: workload_access_files
-  loop: "{{ workload_access_workloads }}"
-  loop_control:
-    label: "{{ item.name }}"
-
-- name: Confirm each workload has credentials that only its group can read
-  ansible.builtin.assert:
-    that:
-      - item.stat.exists
-      - item.stat.mode == '0640'
-      - item.stat.gid == item.item.gid
-    fail_msg: "The credential file of {{ item.item.name }} is missing or has the wrong group or mode."
-  loop: "{{ workload_access_files.results }}"
-  loop_control:
-    label: "{{ item.item.name }}"

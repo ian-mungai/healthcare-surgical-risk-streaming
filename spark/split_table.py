@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts.sample.candidates import FIXED_SAMPLE_SHA256, INPUT_FILE_LIMIT_BYTES, read_own_file
 from scripts.sample.split import BUCKETS, HEX_DIGITS, SEED, TRAIN_BUCKETS, VALIDATION_BUCKETS, Part, patient_part
 from spark.result_file import SealedError
 from spark.settings import CATALOG, catalog_options
@@ -40,10 +41,9 @@ PATIENT_NUMBER = re.compile(r"[1-9][0-9]*")
 CASE_NUMBER = re.compile(r"[0-9]+")
 SAFE_VERSION = re.compile(r"[A-Za-z0-9_:=<>.-]+")
 CANDIDATE_HEADER = ("case", "patient", "key", "size_bytes", "sha256", "arterial_waveform", "slot")
-# The assignment roster: the 13 case-to-patient assignments of tests/fixtures/vitaldb/candidates.tsv (the 9 development candidates of the fixed sample
-# and the 4 test-patient refusal cases). A fast test holds both values to the tracked file.
-FIXED_SAMPLE_ROWS = 13
-FIXED_SAMPLE_SHA256 = "2e512b4530fe1ca8a0bfc6a3fde62eb5c102e7ea9d4b182ed1197ca6f0b4212e"
+# The assignment roster: the 14 case-to-patient assignments of tests/fixtures/vitaldb/candidates.tsv (the 10 development candidates of the fixed sample
+# and the 4 test-patient refusal cases). A fast test holds this count and FIXED_SAMPLE_SHA256, which scripts/sample/candidates.py defines, to the tracked file.
+FIXED_SAMPLE_ROWS = 14
 SLOT_KINDS = {"development": ("training", "validation"), "test": ("test",)}
 CODES = frozenset(
     {
@@ -341,9 +341,10 @@ def fixed_sample_problems(assignments: Mapping[str, str], cases: Mapping[int, st
 
 
 def read_fixed_sample(path: Path) -> list[SampleCase]:
-    """The case, patient and slot of each line of the complete tracked candidate file, or ``PatientSplitError``. Any other file is refused."""
+    """The case, patient and slot of each line of the complete tracked candidate file, or ``PatientSplitError``. Any other file is refused, and a link, a second
+    name, a pipe, a file over the limit and a recording before it is read (``read_own_file``), so no recording is hashed."""
     try:
-        data = path.read_bytes()
+        data = read_own_file(path, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True)
     except OSError:
         raise PatientSplitError(flag("sample_file")) from None
     if hashlib.sha256(data).hexdigest() != FIXED_SAMPLE_SHA256:

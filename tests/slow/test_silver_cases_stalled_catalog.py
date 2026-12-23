@@ -76,9 +76,10 @@ EXCEPTION_GROUP = (
 
 def planted_tree(folder: Path) -> Path:
     """A folder with a ``spark.jobs.silver_cases`` module that writes what the environment says (``PLANT_STDERR``) and exits with ``PLANT_EXIT``, and with the
-    launcher that the image holds at the same path (``scripts/process.py``), as the program imports it."""
+    launcher that the image holds at the same path (``scripts/process.py``) and the cleanup engine that it imports (``scripts/cleanup_engine.py``), as the
+    program imports them."""
     (folder / "scripts").mkdir(parents=True, exist_ok=True)
-    for name in ("__init__.py", "process.py"):
+    for name in ("__init__.py", "cleanup_engine.py", "process.py"):
         shutil.copy(ROOT / "scripts" / name, folder / "scripts" / name)
     for package in ("spark", "spark/jobs"):
         (folder / package).mkdir(parents=True, exist_ok=True)

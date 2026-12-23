@@ -25,7 +25,6 @@ import unittest
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -254,9 +253,9 @@ class BronzeResult(unittest.TestCase):
             if plant == "difference":
                 harness.spark.difference_counts = (3, 4)
             elif plant == "duplicates":
-                harness.spark.duplicates = 7
+                harness.spark.unique_held = False
             elif plant == "nulls":
-                harness.spark.null_counts = (5, 6)
+                harness.spark.keys_held = False
             elif plant == "gaps":
                 harness.spark.gaps = 8
             else:
@@ -379,13 +378,13 @@ class MaintainResult(unittest.TestCase):
 class SplitJobRefusals(unittest.TestCase):
     """The refusals of the patient split job's own reads (not its rules) are flags too."""
 
-    def lake(self, session: Any) -> SplitLake:
+    def lake(self, session: Any, snapshot: int) -> SplitLake:
         settings = {"nessie_uri": "http://127.0.0.1:1/api/v2", "warehouse": "file:///w/", "region": ""}
-        return SplitLake(session, split.AnsweringNessie(split.BASE), "b", settings)
+        return SplitLake(session, split.AnsweringNessie(split.BASE, snapshot=snapshot), "b", settings)
 
-    def refusal(self, session: Any) -> list[str]:
+    def refusal(self, session: Any, snapshot: int = split.COMMIT_SNAPSHOT) -> list[str]:
         with self.assertRaises(split_table.PatientSplitError) as caught:
-            self.lake(session).read_source(split.BASE)
+            self.lake(session, snapshot).read_source(split.BASE)
         return caught.exception.problems
 
     def test_a_source_with_no_patient_is_a_flag(self) -> None:
@@ -395,9 +394,8 @@ class SplitJobRefusals(unittest.TestCase):
 
     def test_a_source_with_no_snapshot_is_a_flag(self) -> None:
         session = split.FakeSession()
-        session.load = lambda _session, name: SimpleNamespace(currentSnapshot=lambda: None)  # type: ignore[method-assign]
-        session._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable = session.load
-        self.assertEqual(["source_no_snapshot: failed"], self.refusal(session))
+        session.sql = lambda text: session.table("lake.bronze.clinical_cases")  # type: ignore[method-assign]
+        self.assertEqual(["source_no_snapshot: failed"], self.refusal(session, snapshot=-1))
 
     def test_a_source_with_other_columns_is_the_schema_flag_and_a_missing_source_is_a_flag(self) -> None:
         session = split.FakeSession()

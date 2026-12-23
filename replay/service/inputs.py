@@ -22,6 +22,7 @@ from scripts.ingestion.check import CheckedFile
 from scripts.ingestion.gate import verify_before_read
 from scripts.ingestion.manifest import ManifestRef, read_manifest
 from scripts.ingestion.store import ObjectStore, ObjectVersion, StoreError
+from scripts.sample.candidates import INPUT_FILE_LIMIT_BYTES, read_own_file
 
 CASE_KEY = re.compile(r".*/vital_files/(\d{4,})\.vital")
 CLINICAL_SUFFIX = "/clinical_data.csv"
@@ -94,8 +95,8 @@ class VerifiedInputs:
 def verify_inputs(record: RunRecord) -> VerifiedInputs:
     """Run the gate for the clinical table and the case files of the run and return the verified entries. A refusal is a ``GateRefused``."""
     try:
-        reference = ManifestRef.from_json(Path(record.manifest_reference).read_text())
-    except OSError:
+        reference = ManifestRef.from_json(read_own_file(record.manifest_reference, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True).decode("utf-8"))
+    except OSError, UnicodeDecodeError:
         raise InputError("the manifest reference cannot be read") from None
     store = open_store(record, reference)
     manifest = read_manifest(store, reference)

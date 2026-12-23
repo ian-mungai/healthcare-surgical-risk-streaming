@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.stack.yaml_text import load_yaml
-from tests.slow.ansible_support import ROLES, run_task_file
+from tests.slow.ansible_support import ROLES, run_role_tasks, run_task_file
 
 GOOD_ARGUMENTS = ["server", "--disable", "traefik", "--disable", "servicelb", "--write-kubeconfig-mode", "0600"]
 GOOD_OBJECTS = "pod/coredns-1\nservice/kubernetes\nservice/kube-dns\n"
@@ -71,10 +71,12 @@ STARTED_ENABLED = (
     "Active  Key Type  Name\n------  --------  ----\n *      AES-CBC   aescbckey\n"
 )
 ENCRYPTION_MESSAGE = "k3s secret encryption at rest is not on"
+TABLE = "\nActive  Key Type  Name\n------  --------  ----\n"
 
 
-def encryption_verdict(status: str) -> tuple[int, str]:
-    result = run_task_file("k3s", "verify_secrets_encryption.yml", {"k3s_secrets_status": {"stdout": status}})
+def encryption_verdict(status: str, code: int = 0) -> tuple[int, str]:
+    # As the role's own tasks, so the role's module and its dependency on the shared module_utils load.
+    result = run_role_tasks("k3s", ["verify_secrets_encryption.yml"], {"k3s_secrets_status": {"stdout": status, "rc": code}})
     return result.returncode, result.stdout + result.stderr
 
 
@@ -162,7 +164,9 @@ class SecretsEncryptionTest(unittest.TestCase):
         tasks = load_yaml((ROLES / "k3s" / "tasks" / "secrets_encryption.yml").read_text())
         if not isinstance(tasks, list):
             raise TypeError("the task file must be a list")
-        branch = next(task for task in tasks if "no configuration file found" in str(task.get("when", "")))
+        parse = next(task for task in tasks if task.get("register") == "k3s_secrets_parsed")
+        self.assertIn("k3s_encryption_reading", parse, "the restart is decided by the module's whole reading, never by a text search")
+        branch = next(task for task in tasks if task.get("when") == "k3s_secrets_parsed.unconfigured")
         steps = [next(key for key in step if key.startswith("ansible.builtin.")) for step in branch["block"]]
         self.assertEqual("ansible.builtin.systemd_service", steps[0])
         self.assertEqual("restarted", branch["block"][0]["ansible.builtin.systemd_service"]["state"])
@@ -194,10 +198,44 @@ class SecretsEncryptionTest(unittest.TestCase):
             ),
             "empty": "",
             "unrelated text": "Enabled\n",
+            # Lead rule C10 (a): the whole reading is parsed, so a contradiction, a line of another form or a cut key table fails.
+            "two status lines that disagree": "Encryption Status: Disabled\n" + ENABLED,
+            "a status line twice": ENABLED + "Encryption Status: Enabled\n",
+            "a line of another form": ENABLED + "synthetic line\n",
+            "a value with another separator": ENABLED.replace("Enabled", "Enabled: Disabled"),
+            "a key table with no rule line": ENABLED + "\nActive  Key Type  Name\n",
+            "text after the empty line that is no key table": ENABLED + "\nsynthetic text\nmore\n",
+            # Round 16: every row of the key table is complete, as k3s v1.37.2+k3s1 prints it (pkg/cli/secretsencrypt/secrets_encrypt.go): the active
+            # marker, then the key type and the name; an inactive row has the type and the name. k3s prints the table only when it holds a key.
+            "a key table row cut to one word": ENABLED + TABLE + "synthetic-cut\n",
+            "a key table row with a column more": ENABLED + TABLE + " *      AES-CBC   synthetic-key   synthetic-extra\n",
+            "a key table row with the marker alone": ENABLED + TABLE + " *\n",
+            "a key table row with the marker in another column": ENABLED + TABLE + "AES-CBC   *   synthetic-key\n",
+            "a complete row and then a cut row": ENABLED + TABLE + " *      AES-CBC   synthetic-key\nsynthetic-cut\n",
+            "a key table with no key row": ENABLED + TABLE,
+            # Round 17: the active marker and the key type with the name missing read as a type and a name.
+            "an active key row without its name": ENABLED + TABLE + " *      AES-CBC\n",
         }
         for label, status in cases.items():
             with self.subTest(label):
                 code, output = encryption_verdict(status)
+                self.assertNotEqual(0, code)
+                self.assertIn(ENCRYPTION_MESSAGE, output)
+
+    def test_control_complete_key_table_rows_pass(self) -> None:
+        for label, status in (
+            ("the active key", STARTED_ENABLED),
+            ("an active and an inactive key", STARTED_ENABLED + "        XSalsa20-POLY1305  synthetic-older-key\n"),
+            ("an inactive key alone", ENABLED + TABLE + "        AES-CBC   synthetic-key\n"),
+        ):
+            with self.subTest(label):
+                code, output = encryption_verdict(status)
+                self.assertEqual(0, code, output)
+
+    def test_a_reading_of_a_failed_command_is_refused_however_it_reads(self) -> None:
+        for reading in (ENABLED, STARTED_ENABLED):
+            with self.subTest(reading=reading[:40]):
+                code, output = encryption_verdict(reading, code=1)
                 self.assertNotEqual(0, code)
                 self.assertIn(ENCRYPTION_MESSAGE, output)
 

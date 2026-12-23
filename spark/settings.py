@@ -12,6 +12,9 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from scripts.ingestion.closed import APPROVED_STORAGE_ENDPOINT, is_approved_storage_endpoint
+from scripts.ingestion.notice import FixedTextError
+
 CATALOG = "lake"
 CGROUP_V2_LIMIT = Path("/sys/fs/cgroup/memory.max")
 CGROUP_V1_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
@@ -24,10 +27,16 @@ DEFAULT_NESSIE_TIMEOUT_SECONDS = 30.0
 MAX_NESSIE_TIMEOUT_SECONDS = 600.0
 MAX_DEADLINE_SECONDS = 86_400.0
 FILE_IO = {"s3": "org.apache.iceberg.aws.s3.S3FileIO", "file": "org.apache.iceberg.hadoop.HadoopFileIO"}
+# The S3 address of the storage service, in the variable that the S3 client libraries read for S3. The Compose service sets it to the AIStor service.
+S3_ENDPOINT_VARIABLE = "AWS_ENDPOINT_URL_S3"
 
 
-class SettingsError(ValueError):
+class SettingsError(FixedTextError, ValueError):
     """A setting is missing or cannot be used, and the message names it and never holds a secret."""
+
+
+class MemoryLimitError(SettingsError):
+    """The container's memory limit leaves a JVM heap under the smallest that a job can use."""
 
 
 def number_setting(name: str, default: float, maximum: float) -> float:
@@ -52,7 +61,7 @@ def driver_memory_mib(limit_mib: int) -> int:
     """
     heap = min(limit_mib - OVERHEAD_FLOOR_MIB, limit_mib * 10 // 14)
     if heap < MINIMUM_HEAP_MIB:
-        raise SettingsError(
+        raise MemoryLimitError(
             f"the container's memory limit of {limit_mib} MiB leaves a heap under {MINIMUM_HEAP_MIB} MiB: raise its limit in compose/limits.yml"
         )
     return heap
@@ -67,15 +76,28 @@ def read_memory_limit_mib(path: Path | None = None) -> int:
         except OSError:
             continue
         if not text.isascii() or not text.isdigit() or int(text) >= UNLIMITED_BYTES:
-            raise SettingsError(f"the container has no memory limit ({candidate.name} holds {text[:24]!r}): a job refuses to run without one")
+            raise SettingsError(
+                f"the container has no memory limit ({candidate.name} holds no whole number of bytes under the unlimited value): "
+                "a job refuses to run without one"
+            )
         return int(text) // BYTES_PER_MIB
     raise SettingsError(f"cannot read the container's memory limit from {paths[0].name}: the job refuses to run without one")
 
 
-def catalog_options(*, nessie_uri: str, warehouse: str, ref: str, region: str, catalog: str = CATALOG, ref_hash: str | None = None) -> dict[str, str]:
+def s3_endpoint(value: str) -> str:
+    """``value`` when it is exactly the approved address of the AIStor service, else a ``SettingsError`` that names the variable and never shows the value."""
+    if not is_approved_storage_endpoint(value):
+        raise SettingsError(f"{S3_ENDPOINT_VARIABLE} must be exactly the address of the AIStor service, {APPROVED_STORAGE_ENDPOINT}")
+    return value
+
+
+def catalog_options(
+    *, nessie_uri: str, warehouse: str, ref: str, region: str, catalog: str = CATALOG, ref_hash: str | None = None, endpoint: str | None = None
+) -> dict[str, str]:
     """The Spark options that open the catalog ``catalog`` (``lake`` unless named) on the Nessie reference ``ref``, or ``SettingsError`` naming one.
 
-    With ``ref_hash`` the catalog reads ``ref`` as it was at that commit, whatever its head is now.
+    With ``ref_hash`` the catalog reads ``ref`` as it was at that commit, whatever its head is now. An s3 warehouse is on the storage service whose address
+    is ``endpoint``, or the variable ``AWS_ENDPOINT_URL_S3`` when none is given, and on no other.
     """
     try:
         parts = urlsplit(nessie_uri)
@@ -105,6 +127,8 @@ def catalog_options(*, nessie_uri: str, warehouse: str, ref: str, region: str, c
     }
     if scheme == "s3":
         options[f"{prefix}.client.region"] = region
+        options[f"{prefix}.s3.endpoint"] = s3_endpoint(os.environ.get(S3_ENDPOINT_VARIABLE, "") if endpoint is None else endpoint)
+        options[f"{prefix}.s3.path-style-access"] = "true"
     if ref_hash is not None:
         options[f"{prefix}.ref.hash"] = ref_hash
     return options

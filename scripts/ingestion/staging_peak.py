@@ -27,10 +27,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import advise, show_error, show_notices
 from scripts.ingestion.cli import read_input, say, write_private
-from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import ClosedError, Code, Notice, Subject, describe_error, render
+from scripts.ingestion.closed import QuietParser, strict_json
+from scripts.ingestion.notice import ClosedError, Code, Notice, Subject
 from scripts.ingestion.output_file import check_new_output
+from scripts.operator_output import operator_command
 from scripts.process import run_command
 from scripts.stack.capacity_sampler import (
     DEFAULT_INTERVAL_SECONDS,
@@ -71,7 +73,8 @@ def summary_body(runner: Runner, kubectl: Sequence[str], node: str, namespace: s
     result = runner(kubectl[0], [*kubectl[1:], "get", "--raw", SUMMARY_PATH.format(node=node)], timeout=left)
     if result.returncode != 0:
         raise Failure("exit_status")
-    document = json.loads(result.stdout)
+    # A reply that names a field twice is no summary: which of the two the reading would keep is not known.
+    document = strict_json(result.stdout)
     node_fs = document["node"]["fs"]
     available, capacity = node_fs["availableBytes"], node_fs["capacityBytes"]
     pods: dict[str, int] = {}
@@ -130,8 +133,7 @@ def run_sampler(
         }
         out = Output(output)
     except SamplerError as error:
-        emit(f"staging sampler: {describe_error(error)}")
-        return 1
+        return show_error(error)
     seq, reason = 0, ""
     try:
         out.write_line(header)
@@ -149,8 +151,7 @@ def run_sampler(
             flag.sleep(max(0.0, min(interval_seconds - (clock() - began), max_seconds - (clock() - started))), pause=pause, clock=clock)
         out.write_line({"kind": "end", "reason": reason, "samples": seq})
     except SamplerError as error:
-        emit(f"staging sampler: {describe_error(error)}")
-        return 1
+        return show_error(error)
     finally:
         out.close()
     say(f"staging sampler: end line written after {seq} samples ({reason})")
@@ -158,11 +159,15 @@ def run_sampler(
 
 
 def parse_lines(text: str) -> list[dict[str, Any]]:
-    """The JSON object of each line. Raise ``StagingRefused`` naming the first line that is not one."""
+    """The JSON object of each whole line, read strictly (a key named twice is no object). Raise ``StagingRefused`` naming the first line that is not one,
+    and the last line when the file's final newline was cut."""
     rows = []
-    for number, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    if text and not text.endswith("\n"):
+        raise StagingRefused(Notice(Code.STAGING_FORM, position=len(lines)))
+    for number, line in enumerate(lines, 1):
         try:
-            row = json.loads(line)
+            row = strict_json(line)
         except ValueError:
             raise StagingRefused(Notice(Code.STAGING_FORM, position=number)) from None
         if type(row) is not dict or type(row.get("kind")) is not str:
@@ -185,7 +190,10 @@ def sample_reading(row: dict[str, Any], seq: int) -> dict[str, Any] | None:
         type(body) is not dict
         or not (whole(body.get("node_fs_available_bytes")) and whole(body.get("node_fs_capacity_bytes")))
         or type(body.get("pods")) is not dict
+        or not (whole(body.get("wall_ns_before")) and whole(body.get("wall_ns_after")))
+        or body["wall_ns_after"] < body["wall_ns_before"]
     ):
+        # A reading is an interval of wall time (``timed``) that ends no earlier than it starts.
         raise ValueError
     if any(type(name) is not str or not whole(used) for name, used in body["pods"].items()):
         raise ValueError
@@ -202,11 +210,18 @@ def peak_record(text: str) -> dict[str, Any]:
     if last["kind"] != "end" or type(last.get("samples")) is not int or last["samples"] != len(samples):
         raise StagingRefused(Notice(Code.STAGING_CUT_OFF))
     readings = []
+    last_after = None
     for position, row in enumerate(samples, 2):
         try:
             if row["kind"] != "sample":
                 raise ValueError
-            readings.append(sample_reading(row, position - 2))
+            reading = sample_reading(row, position - 2)
+            if reading is not None:
+                # Each reading begins after the last one ended: readings that go back in time are no series of samples.
+                if last_after is not None and reading["wall_ns_before"] < last_after:
+                    raise ValueError
+                last_after = reading["wall_ns_after"]
+            readings.append(reading)
         except ValueError:
             raise StagingRefused(Notice(Code.STAGING_FORM, position=position)) from None
     if not samples:
@@ -245,7 +260,7 @@ def command_peak(arguments: argparse.Namespace) -> int:
 def command_sample(arguments: argparse.Namespace) -> int:
     program = shutil.which(arguments.kubectl[0]) if arguments.kubectl else None
     if program is None:
-        emit("staging sampler: the kubectl program cannot be found")
+        advise("staging sampler: the kubectl program cannot be found\n")
         return 1
     kubectl = [program, *arguments.kubectl[1:]]
     return run_sampler(
@@ -265,6 +280,7 @@ def install_stop() -> StopFlag:
     return flag
 
 
+@operator_command
 def main(argv: list[str] | None = None) -> int:
     """Run ``sample`` or ``peak`` and return 0 when it holds, 1 for a refusal or an output that cannot be written."""
     parser = QuietParser(prog=PROGRAM, description=(__doc__ or "").splitlines()[0])
@@ -281,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     peaker.add_argument("--output", type=Path, required=True, help="where to write the peak record")
     arguments = parser.parse_args(argv)
     if arguments.command == "sample" and not (0 < arguments.interval_seconds <= MAX_INTERVAL_SECONDS and 0 < arguments.max_seconds <= MAX_RUN_SECONDS):
-        emit("staging sampler: the interval or the run time is out of range")
+        advise("staging sampler: the interval or the run time is out of range\n")
         return 1
     try:
         check_new_output(arguments.output)
@@ -289,9 +305,7 @@ def main(argv: list[str] | None = None) -> int:
             return command_sample(arguments)
         return command_peak(arguments)
     except ClosedError as error:
-        for notice in error.notices:
-            sys.stderr.write(f"{render(notice)}\n")
-        return 1
+        return show_notices(error.notices)
 
 
 if __name__ == "__main__":

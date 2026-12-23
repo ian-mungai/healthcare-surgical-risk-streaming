@@ -15,14 +15,25 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
+from scripts.held_output import show_error
 from scripts.infra.created import DEVICE_FILE, device_entries, run_inventory
+from scripts.infra.local_state import LocalStateError
 from scripts.infra.state_bootstrap import DEFAULT_BINDING
-from scripts.infra.terraform_wrapper import WrapperError, load_run, state_json
+from scripts.infra.strict_reply import read_json
+from scripts.infra.terraform_wrapper import FixedWrapperError, WrapperError, load_run, state_json
 from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import describe_error
 from scripts.ingestion.output_file import replace_owned_file
+from scripts.operator_output import operator_command
 from scripts.project_config import ROOT, ConfigurationError, load_configuration
+
+
+def read_record(path: Path, what: str, kind: type, absent: Any) -> Any:
+    """The strict UTF-8 JSON record at ``path``, or ``absent`` when there is no such file. A record of another form is refused with a fixed text."""
+    if not path.is_file():
+        return absent
+    return read_json(path, lambda: FixedWrapperError(f"the {what} of the run is not strict UTF-8 JSON of its expected form, so it was not used"), kind)
 
 
 def write_inventory(binding: Path) -> Path:
@@ -31,12 +42,12 @@ def write_inventory(binding: Path) -> Path:
     folder = ROOT / "runs" / run.run_id
     folder.mkdir(parents=True, exist_ok=True)
     retained_file = folder / "retained.json"
-    retained = json.loads(retained_file.read_text()) if retained_file.is_file() else []
+    retained = read_record(retained_file, "record of retained items", list, [])
     created_file = folder / "created.json"
-    recorded = json.loads(created_file.read_text()) if created_file.is_file() else []
+    recorded = read_record(created_file, "creation record", list, [])
     created, not_created = run_inventory(recorded, state_json(run, configuration), run)
     device_file = folder / DEVICE_FILE
-    created += device_entries(created, json.loads(device_file.read_text()) if device_file.is_file() else None)
+    created += device_entries(created, read_record(device_file, "record of the host's Tailscale device", dict, None))
     inventory = {
         "run_id": run.run_id,
         "commit": run.commit,
@@ -49,16 +60,19 @@ def write_inventory(binding: Path) -> Path:
     return target
 
 
+@operator_command
 def main() -> int:
     """Write the inventory, print its size and return a non-zero code on a failure."""
     parser = QuietParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--binding", type=Path, default=DEFAULT_BINDING, help="the run binding file; the default is runs/run_binding.json")
     try:
         target = write_inventory(parser.parse_args().binding)
-    except (ConfigurationError, WrapperError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
-    inventory = json.loads(target.read_text())
+    except (ConfigurationError, WrapperError, LocalStateError) as error:
+        return show_error(error)
+    try:
+        inventory = read_record(target, "inventory", dict, {})
+    except FixedWrapperError as error:
+        return show_error(error)
     counts = f"{len(inventory['created'])} created resources and {len(inventory['authorized_retained'])} retained items"
     sys.stdout.write(f"run {inventory['run_id']}: {counts} recorded in {target.relative_to(ROOT)}\n")
     return 0

@@ -425,22 +425,17 @@ run "project_workloads_reach_only_their_prefixes_in_the_bound_bucket" {
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project-test-11212200abcdef"
     workloads = {
-      airbyte = {
-        access         = { landing = ["write"] }
-        publisher_read = true
-      }
+      landing_writer  = { access = { landing = ["write"] } }
       ingestion_check = { access = { landing = ["read"], manifests = ["read", "write"] } }
       manifest_reader = { access = { manifests = ["read"] } }
     }
   }
 
   assert {
-    condition = jsondecode(aws_iam_role_policy.workload["airbyte"].policy).Statement == [
+    condition = jsondecode(aws_iam_role_policy.workload["landing_writer"].policy).Statement == [
       { Sid = "WriteObjects", Effect = "Allow", Action = ["s3:AbortMultipartUpload", "s3:PutObject"], Resource = ["arn:aws:s3:::example-project-test-11212200abcdef/landing/*"] },
-      { Sid = "ListPublisherDataset", Effect = "Allow", Action = "s3:ListBucket", Resource = "arn:aws:s3:::physionet-open", Condition = { StringLike = { "s3:prefix" = ["vitaldb/1.0.0/*"] } } },
-      { Sid = "ReadPublisherDataset", Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::physionet-open/vitaldb/1.0.0/*" },
     ]
-    error_message = "The Airbyte workload writes under landing and reads the publisher's dataset, in the run's bound bucket, and nothing more: it keeps no logs or state in the bucket."
+    error_message = "A workload that writes landing writes under landing in the run's bound bucket and nothing more: no logs, no state and no publisher's bucket."
   }
 
   assert {
@@ -459,11 +454,11 @@ run "project_workloads_reach_only_their_prefixes_in_the_bound_bucket" {
         for statement in jsondecode(policy.policy).Statement :
         alltrue([
           for resource in flatten([statement.Resource]) :
-          startswith(resource, "arn:aws:s3:::example-project-test-11212200abcdef") || startswith(resource, "arn:aws:s3:::physionet-open")
+          startswith(resource, "arn:aws:s3:::example-project-test-11212200abcdef")
         ])
       ])
     ])
-    error_message = "Every resource of every workload policy is in the run's bound bucket or the publisher's bucket."
+    error_message = "Every resource of every workload policy is in the run's bound bucket."
   }
 
   assert {
@@ -503,7 +498,7 @@ run "workload_naming_a_prefix_outside_the_allowed_list_is_refused" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { landing = ["read"], state = ["read"] } } }
+    workloads     = { landing_writer = { access = { landing = ["read"], state = ["read"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -522,7 +517,7 @@ run "workload_naming_another_bucket_is_refused" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { "../other-bucket/landing" = ["read"] } } }
+    workloads     = { landing_writer = { access = { "../other-bucket/landing" = ["read"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -542,6 +537,7 @@ run "layer_workloads_reach_exactly_their_own_prefixes" {
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
     workloads = {
+      records     = { access = { records_input = ["read", "write"], "warehouse/raw_records" = ["read", "write"] } }
       bronze      = { access = { landing = ["read"], manifests = ["read"], "warehouse/raw_records" = ["read"], "warehouse/bronze" = ["read", "write", "delete"] } }
       silver      = { access = { "warehouse/raw_records" = ["read"], "warehouse/bronze" = ["read"], "warehouse/silver" = ["read", "write", "delete"] } }
       gold        = { access = { "warehouse/bronze" = ["read"], "warehouse/silver" = ["read"], "warehouse/gold" = ["read", "write", "delete"] } }
@@ -552,13 +548,23 @@ run "layer_workloads_reach_exactly_their_own_prefixes" {
   }
 
   assert {
+    condition = jsondecode(aws_iam_role_policy.workload["records"].policy).Statement == [
+      { Sid = "ListPrefixes", Effect = "Allow", Action = ["s3:ListBucket", "s3:ListBucketVersions"], Resource = "arn:aws:s3:::example-project", Condition = { StringLike = { "s3:prefix" = ["records_input/*", "warehouse/raw_records/*"] } } },
+      { Sid = "ReadObjects", Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = ["arn:aws:s3:::example-project/records_input/*", "arn:aws:s3:::example-project/warehouse/raw_records/*"] },
+      { Sid = "WriteObjects", Effect = "Allow", Action = ["s3:AbortMultipartUpload", "s3:PutObject"], Resource = ["arn:aws:s3:::example-project/warehouse/raw_records/*"] },
+      { Sid = "WriteRecordCopies", Effect = "Allow", Action = ["s3:PutObject"], Resource = ["arn:aws:s3:::example-project/records_input/*"] },
+    ]
+    error_message = "The records workload reads and writes the loaded raw_records tables and the record load's read copies, deletes nothing and reaches nothing else."
+  }
+
+  assert {
     condition = jsondecode(aws_iam_role_policy.workload["bronze"].policy).Statement == [
       { Sid = "ListPrefixes", Effect = "Allow", Action = ["s3:ListBucket", "s3:ListBucketVersions"], Resource = "arn:aws:s3:::example-project", Condition = { StringLike = { "s3:prefix" = ["landing/*", "manifests/*", "warehouse/bronze/*", "warehouse/raw_records/*"] } } },
       { Sid = "ReadObjects", Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = ["arn:aws:s3:::example-project/landing/*", "arn:aws:s3:::example-project/manifests/*", "arn:aws:s3:::example-project/warehouse/bronze/*", "arn:aws:s3:::example-project/warehouse/raw_records/*"] },
       { Sid = "WriteObjects", Effect = "Allow", Action = ["s3:AbortMultipartUpload", "s3:PutObject"], Resource = ["arn:aws:s3:::example-project/warehouse/bronze/*"] },
       { Sid = "DeleteObjects", Effect = "Allow", Action = ["s3:DeleteObject"], Resource = ["arn:aws:s3:::example-project/warehouse/bronze/*"] },
     ]
-    error_message = "The Bronze workload reads landing, manifests and the loaded raw_records tables, and reads, writes and deletes under warehouse/bronze only."
+    error_message = "The Bronze workload reads landing, manifests and the loaded raw_records tables, which it cannot change, and writes and deletes under warehouse/bronze only."
   }
 
   assert {
@@ -610,7 +616,7 @@ run "layer_workloads_reach_exactly_their_own_prefixes" {
 
   assert {
     condition = alltrue([
-      for name in ["silver", "gold", "stream", "maintenance", "trino"] :
+      for name in ["records", "silver", "gold", "stream", "maintenance", "trino"] :
       !strcontains(aws_iam_role_policy.workload[name].policy, "landing") && !strcontains(aws_iam_role_policy.workload[name].policy, "manifests")
     ])
     error_message = "No workload but Bronze lists or reaches landing or manifests."
@@ -646,23 +652,35 @@ run "layer_workloads_reach_exactly_their_own_prefixes" {
   }
 
   # The probe is a key, not a policy string: a write or delete pattern covers the key when the key starts with the pattern without its final star, so
-  # warehouse/* covers warehouse/raw_records/... as the exact raw_records pattern does.
+  # warehouse/* covers warehouse/raw_records/... as the exact raw_records pattern does. Only the record job runs as the records workload.
+  assert {
+    condition = alltrue([
+      for name, policy in aws_iam_role_policy.workload :
+      anytrue(flatten([
+        for statement in jsondecode(policy.policy).Statement :
+        [for pattern in flatten([statement.Resource]) : startswith("arn:aws:s3:::example-project/warehouse/raw_records/lab_data_1234/data/00000-0-file.parquet", trimsuffix(pattern, "*"))]
+        if statement.Sid == "WriteObjects"
+      ])) == (name == "records")
+    ])
+    error_message = "Only the records workload, which runs the record job, writes a raw_records key, by an exact pattern or by a wider one."
+  }
+
   assert {
     condition = alltrue([
       for name, policy in aws_iam_role_policy.workload :
       alltrue([
         for statement in jsondecode(policy.policy).Statement :
-        alltrue([for pattern in flatten([statement.Resource]) : !startswith("arn:aws:s3:::example-project/warehouse/raw_records/airbyte_load/data/00000-0-file.parquet", trimsuffix(pattern, "*"))])
-        if contains(["WriteObjects", "DeleteObjects"], statement.Sid)
+        alltrue([for pattern in flatten([statement.Resource]) : !startswith("arn:aws:s3:::example-project/warehouse/raw_records/lab_data_1234/data/00000-0-file.parquet", trimsuffix(pattern, "*"))])
+        if statement.Sid == "DeleteObjects"
       ])
     ])
-    error_message = "No workload writes or deletes a raw_records key, by an exact pattern or by a wider one: the Airbyte load owns it."
+    error_message = "No workload deletes a raw_records key, by an exact pattern or by a wider one."
   }
 
   assert {
     condition = alltrue([
       for statement in jsondecode(aws_iam_role_policy.workload["maintenance"].policy).Statement :
-      alltrue([for pattern in flatten([statement.Resource]) : startswith("arn:aws:s3:::example-project/warehouse/raw_records/airbyte_load/data/00000-0-file.parquet", trimsuffix(pattern, "*"))])
+      alltrue([for pattern in flatten([statement.Resource]) : startswith("arn:aws:s3:::example-project/warehouse/raw_records/lab_data_1234/data/00000-0-file.parquet", trimsuffix(pattern, "*"))])
       if statement.Sid == "ReadObjects"
     ])
     error_message = "The maintenance workload still reads a raw_records key, for its tag checks."
@@ -772,7 +790,7 @@ run "workload_naming_the_airbyte_prefix_is_refused" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { airbyte = ["read", "write"] } } }
+    workloads     = { landing_writer = { access = { airbyte = ["read", "write"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -791,7 +809,7 @@ run "workload_naming_a_wildcard_prefix_is_refused" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { "*" = ["read"] } } }
+    workloads     = { landing_writer = { access = { "*" = ["read"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -811,7 +829,7 @@ run "workload_cannot_supply_its_own_resource_patterns" {
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
     workloads = {
-      airbyte = {
+      landing_writer = {
         access     = { landing = ["read"] }
         statements = [{ sid = "ReadOther", actions = ["s3:GetObject"], resources = ["arn:aws:s3:::other-bucket/*"] }]
       }
@@ -819,12 +837,12 @@ run "workload_cannot_supply_its_own_resource_patterns" {
   }
 
   assert {
-    condition     = !strcontains(aws_iam_role_policy.workload["airbyte"].policy, "other-bucket") && !strcontains(aws_iam_role_policy.workload["airbyte"].policy, "ReadOther")
+    condition     = !strcontains(aws_iam_role_policy.workload["landing_writer"].policy, "other-bucket") && !strcontains(aws_iam_role_policy.workload["landing_writer"].policy, "ReadOther")
     error_message = "A workload's own statements and resource patterns never reach its policy: only its prefixes and modes do."
   }
 
   assert {
-    condition     = strcontains(aws_iam_role_policy.workload["airbyte"].policy, "arn:aws:s3:::example-project/landing/*")
+    condition     = strcontains(aws_iam_role_policy.workload["landing_writer"].policy, "arn:aws:s3:::example-project/landing/*")
     error_message = "The policy is built from the prefix and the bound bucket, so the check above cannot pass over an empty policy."
   }
 }
@@ -842,7 +860,7 @@ run "workload_with_an_unknown_mode_is_refused" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { landing = ["execute"] } } }
+    workloads     = { landing_writer = { access = { landing = ["execute"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -861,7 +879,7 @@ run "workload_with_no_mode_is_refused" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { landing = [] } } }
+    workloads     = { landing_writer = { access = { landing = [] } } }
   }
 
   expect_failures = [var.workloads]
@@ -880,7 +898,7 @@ run "only_the_checksum_workload_may_write_manifests" {
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { airbyte = { access = { manifests = ["read", "write"] } } }
+    workloads     = { landing_writer = { access = { manifests = ["read", "write"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -911,20 +929,20 @@ run "environment_builds_workload_patterns_from_the_run_bucket" {
   variables {
     data_bucket_name = "example-project-test-11212200abcdef"
     workloads = {
-      airbyte         = { access = { landing = ["write"] }, publisher_read = true }
+      landing_writer  = { access = { landing = ["write"] } }
       ingestion_check = { access = { landing = ["read"], manifests = ["read", "write"] } }
     }
   }
 
   assert {
-    condition     = join(",", sort(keys(output.workload_policies))) == "airbyte,ingestion_check"
-    error_message = "The Airbyte workload and the checksum workload each get a role."
+    condition     = join(",", sort(keys(output.workload_policies))) == "ingestion_check,landing_writer"
+    error_message = "The landing writer and the checksum workload each get a role."
   }
 
   assert {
     condition = alltrue([
       for policy in values(output.workload_policies) :
-      alltrue([for statement in jsondecode(policy).Statement : strcontains(jsonencode(statement.Resource), "example-project-test-11212200abcdef") || strcontains(jsonencode(statement.Resource), "physionet-open")])
+      alltrue([for statement in jsondecode(policy).Statement : strcontains(jsonencode(statement.Resource), "example-project-test-11212200abcdef")])
     ])
     error_message = "The environment builds each workload's resource patterns from the run's bound bucket, which the run supplies and no variable file names."
   }
@@ -1266,7 +1284,28 @@ run "records_input_may_not_be_deleted_by_a_workload_that_is_not_the_records_writ
     boundary_name = "example_project_role_boundary"
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
-    workloads     = { replay = { access = { records_input = ["delete"] } } }
+    workloads     = { records = { access = { records_input = ["delete"] } } }
+  }
+
+  expect_failures = [var.workloads]
+}
+
+run "raw_records_may_not_be_deleted_even_by_its_writer" {
+  command = plan
+
+  module {
+    source = "./modules/workload_roles"
+  }
+
+  variables {
+    name_prefix   = "example_project_workload"
+    environment   = "dev"
+    boundary_name = "example_project_role_boundary"
+    host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
+    bucket_name   = "example-project"
+    workloads = {
+      records = { access = { "warehouse/raw_records" = ["read", "write", "delete"] } }
+    }
   }
 
   expect_failures = [var.workloads]
@@ -1519,7 +1558,7 @@ run "only_maintenance_may_write_a_layer_it_does_not_own" {
   expect_failures = [var.workloads]
 }
 
-run "no_workload_may_write_the_raw_records_layer" {
+run "bronze_which_checks_the_loaded_tables_may_not_write_them" {
   command = plan
 
   module {
@@ -1533,6 +1572,25 @@ run "no_workload_may_write_the_raw_records_layer" {
     host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
     bucket_name   = "example-project"
     workloads     = { bronze = { access = { "warehouse/raw_records" = ["read", "write"] } } }
+  }
+
+  expect_failures = [var.workloads]
+}
+
+run "no_workload_but_the_raw_records_writer_may_write_the_raw_records_layer" {
+  command = plan
+
+  module {
+    source = "./modules/workload_roles"
+  }
+
+  variables {
+    name_prefix   = "example_project_workload"
+    environment   = "dev"
+    boundary_name = "example_project_role_boundary"
+    host_role_arn = "arn:aws:iam::<ACCOUNT>:role/example_project_host_dev"
+    bucket_name   = "example-project"
+    workloads     = { silver = { access = { "warehouse/raw_records" = ["read", "write"] } } }
   }
 
   expect_failures = [var.workloads]
@@ -1593,4 +1651,120 @@ run "a_layer_prefix_may_not_be_taken_by_a_second_workload_with_write" {
   }
 
   expect_failures = [var.workloads]
+}
+
+# The move of ten workloads to AIStor users removes their AWS roles and nothing else. The first run applies the workload set of the variable file before the move
+# (mock providers keep its state); the second plans the variable file after it. Every role that stays, and every other output, is the one that the first run
+# made: a replaced resource would be unknown at plan time and fail its comparison.
+run "the_workloads_before_the_move" {
+  command = apply
+
+  variables {
+    workloads = {
+      airbyte = {
+        access         = { landing = ["write"] }
+        publisher_read = true
+      }
+      ingestion_check = {
+        access = { landing = ["read"], manifests = ["read", "write"] }
+      }
+      records = {
+        access = {
+          records_input           = ["read", "write"]
+          "warehouse/raw_records" = ["read", "write"]
+        }
+      }
+      bronze = {
+        access = {
+          landing                 = ["read"]
+          manifests               = ["read"]
+          "warehouse/raw_records" = ["read"]
+          "warehouse/bronze"      = ["read", "write", "delete"]
+        }
+      }
+      silver = {
+        access = {
+          "warehouse/raw_records" = ["read"]
+          "warehouse/bronze"      = ["read"]
+          "warehouse/silver"      = ["read", "write", "delete"]
+        }
+      }
+      gold = {
+        access = {
+          "warehouse/bronze" = ["read"]
+          "warehouse/silver" = ["read"]
+          "warehouse/gold"   = ["read", "write", "delete"]
+        }
+      }
+      stream = {
+        access = {
+          "warehouse/feature" = ["read", "write", "delete"]
+          "warehouse/stream"  = ["read", "write", "delete"]
+        }
+      }
+      maintenance = {
+        access = {
+          warehouse                 = ["read"]
+          "warehouse/bronze"        = ["write"]
+          "warehouse/silver"        = ["write"]
+          "warehouse/gold"          = ["write"]
+          "warehouse/feature"       = ["write"]
+          "warehouse/stream"        = ["write"]
+          "warehouse/catalog_proof" = ["write"]
+        }
+      }
+      trino = {
+        access = { warehouse = ["read"] }
+      }
+      replay = {
+        access = { landing = ["read"], manifests = ["read"] }
+      }
+      orchestrator = {
+        access = { landing = ["read"], manifests = ["read"], records_input = ["read", "write", "delete"] }
+      }
+    }
+  }
+}
+
+run "the_move_removes_only_the_roles_of_the_ten_moved_workloads" {
+  command = plan
+
+  variables {
+    workloads = {
+      airbyte = {
+        access         = { landing = ["write"] }
+        publisher_read = true
+      }
+    }
+  }
+
+  assert {
+    condition     = keys(output.workload_role_arns) == ["airbyte"]
+    error_message = "After the move only Airbyte keeps a workload role."
+  }
+
+  assert {
+    condition     = setsubtract(keys(run.the_workloads_before_the_move.workload_role_arns), keys(output.workload_role_arns)) == toset(["bronze", "gold", "ingestion_check", "maintenance", "orchestrator", "records", "replay", "silver", "stream", "trino"])
+    error_message = "The roles that the plan removes are exactly the roles of the ten moved workloads."
+  }
+
+  assert {
+    condition     = output.workload_role_arns["airbyte"] == run.the_workloads_before_the_move.workload_role_arns["airbyte"]
+    error_message = "Airbyte's role is not replaced."
+  }
+
+  assert {
+    condition = (
+      output.host_role_arn == run.the_workloads_before_the_move.host_role_arn &&
+      output.host_instance_id == run.the_workloads_before_the_move.host_instance_id &&
+      output.host_security_group_id == run.the_workloads_before_the_move.host_security_group_id &&
+      output.deploy_role_arn == run.the_workloads_before_the_move.deploy_role_arn
+    )
+    error_message = "The host, its role, its security group and the deploy role are not changed or replaced by the move."
+  }
+
+  assert {
+    condition     = alltrue([for name in keys(output.workload_policies) : name == "airbyte"])
+    error_message = "Only Airbyte's policy is left."
+  }
 }

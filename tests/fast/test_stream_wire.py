@@ -7,6 +7,7 @@ Failure modes covered here:
 - A marker is read as a source event, or an unknown marker or record is taken for an input event.
 - A message that does not follow the wire format (no magic byte, no content ID) is decoded.
 - The feature-ready payload has a field the registered format does not have, lacks one it has, or holds a value of the wrong type, so the registry refuses it.
+- The text of a refusal holds the record name, marker, event ID or sample format of the message, and so reaches the logs of the executor.
 """
 
 from __future__ import annotations
@@ -89,6 +90,22 @@ class Events(unittest.TestCase):
         markers = [event_from_record(name, payload, 0, 0) for kind, name, payload in sent_payloads() if kind in ("op_start", "final_score", "case_end")]
         self.assertEqual(["op_start", "final_score", "case_end"], [event.kind for event in markers])
         self.assertTrue(all("|!" in event.event_id for event in markers))
+
+    def test_a_refusal_of_a_message_shows_no_value_of_the_message(self) -> None:
+        """The text of the refusal goes to the logs of the executor that decoded the message: it names no record, marker, event ID or sample format."""
+        sentinel = "sentinel_q7z4"
+        name, waveform = next((name, payload) for kind, name, payload in sent_payloads() if kind == "waveform")
+        marker = next(payload for kind, _, payload in sent_payloads() if kind == "final_score")
+        for label, record, payload in (
+            ("record name", f"Record_{sentinel}", waveform),
+            ("marker", "CaseLifecycle", {**marker, "marker": sentinel}),
+            ("sample format", name, {**waveform, "sample_format": sentinel, "event_id": sentinel}),
+            ("sample format number", name, {**waveform, "sample_format": 7_654_321, "event_id": sentinel}),
+        ):
+            with self.subTest(label=label), self.assertRaises(StreamEventError) as caught:
+                event_from_record(record, payload, 0, 0)
+            self.assertNotIn(sentinel, str(caught.exception))
+            self.assertNotIn("7654321", str(caught.exception))
 
     def test_an_unknown_record_or_marker_is_refused(self) -> None:
         _, _, payload = sent_payloads()[0]

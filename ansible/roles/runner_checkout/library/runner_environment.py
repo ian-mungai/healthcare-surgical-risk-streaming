@@ -6,9 +6,11 @@ apply to this interpreter, with their versions. A pin with an environment marker
 true for the folder's own interpreter, as pip decides it: the markers are evaluated by that interpreter (one program, with the listing of its packages, through
 the ``packaging`` that the environment holds or, at the build, the one that its own pip brings), so that ``cffi`` is required on CPython and a pin of another
 platform is not. It never fails on a bad environment: it reports ``intact: false`` and fixed problem lines (at most twenty and a count of the rest) with a
-distribution's name and never a file's content, so that the role can build the folder again. Each program that it starts runs in a session of its own and is
-killed, with every process of the session, when its deadline ends; the check then fails, and the program is gone when it does. It uses only the standard library
-and runs on the host's Python.
+distribution's name and never a file's content, so that the role can build the folder again. Each program that it starts is started by the project's one
+cleanup engine (``start``, in a session of its own, with its start time recorded); when its deadline ends, and also when it ends by itself, the engine kills
+that program by its own process ID (only when it still runs) and checks that no process of its run is left, the steps that the project's launcher takes too:
+the role's ``module_utils/cleanup_engine.py`` is a byte-equal copy of ``scripts/cleanup_engine.py``, because a module cannot import the project's code. It
+uses only the standard library and runs on the host's Python.
 """
 
 from __future__ import annotations
@@ -16,16 +18,20 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.cleanup_engine import ProcessGroupSurvived, start
 
 ENVIRONMENT = ".venv"
 IGNORED = frozenset({"pip"})
 SHOWN_PROBLEMS = 20
+STOP_SECONDS = 10
+# The fixed notice on standard error when an interrupt ended a wait and the stop of the program's processes was not confirmed.
+INTERRUPTED_TEXT = "runner_environment: the check was interrupted and a process of its program may be left: check the host's processes"
 LOCK_ENTRY = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)[ \t]*(;[^\\\n]*)?", re.MULTILINE)
 # Where the requirement of a line ends and the marker with it: at a comment (``#`` after white space) or at pip's first option (a token after a space that
 # starts with ``-``, such as ``--hash=``), as pip splits a requirements line.
@@ -54,14 +60,28 @@ def normalized(name: str) -> str:
 
 
 def run_bounded(argv: list[str], seconds: int) -> tuple[int, str]:
-    """Run a program in a session of its own with a deadline: after the deadline the whole session is killed and waited for, and the check fails."""
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, text=True)  # noqa: S603
+    """Run a program in a session of its own with a deadline: ``start`` is a context manager, so the program is stopped by the cleanup engine
+    (``Teardown.stop``, a teardown of its own, ``STOP_SECONDS`` long) when the call ends, in any way, also when an interrupt comes right after the start, and
+    the check fails when the deadline passed.
+
+    A process of its session that is left when the program is killed is not signalled, and the check waits at most ``STOP_SECONDS`` for it to end:
+    when a process may be left, the error says so. An interrupt (Ctrl-C) during the wait goes through the same stop, with the stop signals held, and is
+    raised after it; when that stop is not confirmed, ``INTERRUPTED_TEXT`` goes to standard error first. A program that ends by itself goes through the same
+    stop, which signals nothing then and fails the check while a process of its session (a helper that it started) still runs, so a pass never leaves one.
+    """
     try:
-        output, _ = process.communicate(timeout=seconds)
+        with start(argv, stop_seconds=STOP_SECONDS, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+            output, _ = process.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
         raise EnvironmentCheckError(f"a program of the check did not finish within {seconds} seconds and was stopped") from None
+    except ProcessGroupSurvived as survived:
+        cause = survived.__cause__
+        if isinstance(cause, subprocess.TimeoutExpired):
+            raise EnvironmentCheckError(f"a program of the check did not finish within {seconds} seconds and a process of it may be left") from None
+        if cause is not None:
+            sys.stderr.write(f"{INTERRUPTED_TEXT}\n")
+            raise cause from None
+        raise EnvironmentCheckError("a program of the check ended and a process of its run may be left") from None
     return process.returncode, output
 
 

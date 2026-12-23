@@ -29,7 +29,7 @@ from unittest import mock
 from scripts.infra import terraform_wrapper
 from scripts.infra.terraform_wrapper import WrapperError, pinned_terraform
 from scripts.process import CompletedProcess, run_command
-from scripts.quality import install_tools
+from scripts.quality import install_tools, worktree
 from tests.fast.git_fixture import ROOT, TIMEOUT_SECONDS
 
 PINNED_PATH = ".tools/bin/terraform"
@@ -157,6 +157,7 @@ class OneNamedExecutableTest(unittest.TestCase):
         makefile = (ROOT / "Makefile").read_text()
         self.assertEqual([PINNED_PATH], re.findall(r"^override TERRAFORM := (\S+)$", makefile, re.MULTILINE))
         self.assertEqual(PINNED_PATH, f".tools/{install_tools.TERRAFORM.target}")
+        self.assertEqual(PINNED_PATH, worktree.TERRAFORM)
         with mock.patch.object(Path, "is_file", return_value=True), mock.patch("os.access", return_value=True):
             self.assertEqual(ROOT / PINNED_PATH, pinned_terraform())
 
@@ -268,7 +269,7 @@ class MissingPinnedCopyTest(unittest.TestCase):
         run = mock.MagicMock()
         with (
             mock.patch.object(terraform_wrapper, "ROOT", ROOT / "tests" / "no_such_folder"),
-            mock.patch.object(terraform_wrapper, "run_command") as started,
+            mock.patch.object(terraform_wrapper, "run_bytes") as started,
             self.assertRaises(WrapperError) as refused,
         ):
             terraform_wrapper.terraform(run, ["plan"], 5)
@@ -281,7 +282,7 @@ class MissingPinnedCopyTest(unittest.TestCase):
         with (
             mock.patch.object(terraform_wrapper, "pinned_terraform", return_value=Path("/pinned/terraform")),
             mock.patch.object(terraform_wrapper, "configuration_folder", return_value=Path("configuration")),
-            mock.patch.object(terraform_wrapper, "run_command", return_value=mock.Mock(returncode=0, stdout="out", stderr="")) as started,
+            mock.patch.object(terraform_wrapper, "run_bytes", return_value=mock.Mock(returncode=0, stdout=b"out", stderr=b"")) as started,
         ):
             self.assertEqual("out", terraform_wrapper.terraform(run, ["version"], 5))
         self.assertEqual("/pinned/terraform", started.call_args.args[0])

@@ -18,7 +18,9 @@ from typing import Any
 
 import yaml
 
-from scripts.ingestion.notice import FixedTextError, describe_error
+from scripts.held_output import advise, show_error
+from scripts.ingestion.notice import FixedTextError
+from scripts.operator_output import operator_command
 from scripts.project_config import IMAGE_REPOSITORY_PATTERN
 from scripts.stack.yaml_text import YamlError, load_yaml
 
@@ -47,15 +49,15 @@ def validate(found: dict[str, Any]) -> None:
     repositories: set[str] = set()
     for name, value in found.items():
         if not isinstance(value, dict) or set(value) != FIELDS:
-            raise PinError(f"the pin of {name} must hold exactly the fields tag and digest")
+            raise PinError("the pin of an image must hold exactly the fields tag and digest")
         tag = re.fullmatch(rf"({IMAGE_REPOSITORY_PATTERN}):{re.escape(str(name))}-[0-9][A-Za-z0-9._]*-[0-9a-f]{{12}}", str(value["tag"]))
         if tag is None:
-            raise PinError(f"the tag of {name} must be <repository>:{name}-<version>-<12 hex digits>")
+            raise PinError("the tag of an image must be <repository>:<image>-<version>-<12 hex digits>")
         digest = re.fullmatch(rf"({IMAGE_REPOSITORY_PATTERN})@sha256:[0-9a-f]{{64}}", str(value["digest"]))
         if digest is None:
-            raise PinError(f"the digest of {name} must be <repository>@sha256:<64 hex digits>")
+            raise PinError("the digest of an image must be <repository>@sha256:<64 hex digits>")
         if tag.group(1) != digest.group(1):
-            raise PinError(f"the tag and the digest of {name} name different repositories")
+            raise PinError("the tag and the digest of an image name different repositories")
         repositories.add(tag.group(1))
     if len(repositories) > 1:
         raise PinError("the pin file names more than one repository")
@@ -104,13 +106,14 @@ def render_environment(found: dict[str, dict[str, str]], names: list[str]) -> st
     validate(found)
     for name in names:
         if name not in found:
-            raise PinError(f"the image {name} has no pin: run make images-push")
+            raise PinError("an image of compose_stack_built_images has no pin: run make images-push")
     extra = sorted(set(found) - set(names))
     if extra:
-        raise PinError(f"the pin file holds {extra[0]}, which compose_stack_built_images does not name")
+        raise PinError("the pin file holds an image that compose_stack_built_images does not name")
     return "".join(f"{variable_name(name)}={found[name]['digest']}\n" for name in sorted(names))
 
 
+@operator_command
 def main(arguments: list[str] | None = None) -> int:
     given = sys.argv[1:] if arguments is None else arguments
     if given == ["render"]:
@@ -118,13 +121,12 @@ def main(arguments: list[str] | None = None) -> int:
     elif len(given) == 3 and given[:2] == ["render", "--pins"]:
         path = Path(given[2])
     else:
-        sys.stderr.write("usage: python -m scripts.images.pins render [--pins <file>]\n")
+        advise("usage: python -m scripts.images.pins render [--pins <file>]\n")
         return 2
     try:
         sys.stdout.write(render_environment(load(path), [image["name"] for image in load_images()]))
     except PinError as error:
-        sys.stderr.write(f"image pins: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     return 0
 
 

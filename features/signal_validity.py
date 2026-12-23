@@ -15,8 +15,10 @@ is judged on its structure only. No rule here is estimated from data.
 
 - ``missing``: no sample, or a sample that is null, not finite or above ``MISSING_SENTINEL`` (the publisher's library turns both into a missing sample,
   ``vitaldb`` 1.7.2 ``VitalFile.to_numpy``). A numeric reading is missing when it is null or not finite.
-- ``incomplete``: a second that does not hold exactly one sample for each hertz of a whole-number rate, or whose first sample is not on the second boundary.
-  The feature code reads a valid second as a whole-second block of exactly ``rate`` samples, so a second of any other form is never valid.
+- ``incomplete``: a second that does not hold exactly one sample for each hertz of a whole-number rate, or whose first sample lies before the second boundary
+  or one sample period or more after it (``starts_in_first_period``). A recording's packet clock does not start on a whole second, so the first sample of a
+  complete second lies somewhere in the first period. The feature code reads a valid second as a whole-second block of exactly ``rate`` samples, so a second
+  of any other form is never valid.
 - ``out_of_range``: a pressure sample outside 20 to 200 mmHg, or a reading of a limited numeric track outside its limits.
 - ``flat``: the range of the valid samples of the 20 seconds that end with the second is under 20 mmHg. A valid sample is inside 20 to 200 mmHg. The
   segment counts only when each of its 20 seconds is present and complete (neither ``missing`` nor ``incomplete``): a segment with a second that is
@@ -62,6 +64,7 @@ NUMERIC_LIMITS_MMHG: dict[str, tuple[float, float]] = {"Solar8000/ART_MBP": (PRE
 MISSING_SENTINEL = 4e9
 FLOAT_FORMATS = (1, 2)
 FLAT_WINDOW_SECONDS = 20
+MICROSECONDS_PER_SECOND = 1_000_000
 # The raw sample that the publisher's library writes into a gap of each integer format (``vitaldb`` 1.7.2 ``FMT_NAN``, used by
 # ``_pack_wav_recs``). A float format uses NaN.
 GAP_MARKERS: dict[int, float] = {3: -128.0, 4: 255.0, 5: -32768.0, 6: 65535.0, 7: -2147483648.0, 8: 4294967295.0}
@@ -165,10 +168,16 @@ def is_missing(samples: Sequence[float | None]) -> bool:
     return not samples or not all(present(sample) for sample in samples)
 
 
+def starts_in_first_period(start_offset_us: int, rate: int) -> bool:
+    """Whether a first sample lies at or after the second boundary and less than one sample period of ``rate`` hertz after it, in whole numbers, so that a
+    period of a fraction of a microsecond is never rounded."""
+    return start_offset_us >= 0 and start_offset_us * rate < MICROSECONDS_PER_SECOND
+
+
 def is_incomplete(samples: Sequence[float | None], sample_rate: float, start_offset_us: int) -> bool:
-    """Whether a second does not hold exactly one sample for each hertz of a whole-number rate, starting on the second boundary."""
+    """Whether a second does not hold exactly one sample for each hertz of a whole-number rate, its first sample in the first sample period."""
     rate = whole_rate(sample_rate)
-    return rate is None or len(samples) != rate or start_offset_us != 0
+    return rate is None or len(samples) != rate or not starts_in_first_period(start_offset_us, rate)
 
 
 def waveform_verdict(

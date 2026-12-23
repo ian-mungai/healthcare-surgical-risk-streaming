@@ -5,7 +5,8 @@ the configuration, the inputs and seeds, each step and check as an assertion wit
 and the safe rerun. A passing, a failing and a canceled run each get a folder.
 
 The record is built from plain facts (``RunFacts``) so that it has no Dagster import: ``run_records.py`` reads the facts from Dagster. A secret never reaches
-the record: a value under a secret-looking key is replaced, and each such value is also removed from every text of the record.
+the record: a value under a secret-looking key is replaced, and each such value is also removed from every text of the record. Of a run's error the record keeps
+only the code of its row in the result table (``error_code``), never its text.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scripts import results
 from scripts.ingestion.folder import list_folder
 from scripts.ingestion.output_file import write_new_file
 
@@ -29,7 +31,6 @@ LEFT_RUNNING_TAG = "surgical_risk/left_running"
 NO_SERVICE_LEFT = "-"
 SECRET_KEY = re.compile(r"pass|secret|token|key|credential|auth|private", re.IGNORECASE)
 MIN_MASKED_LENGTH = 4
-MAX_ERROR_LENGTH = 1000
 SYSTEM_TAG_PREFIX = "dagster/"
 OUTCOMES = {"SUCCESS": "pass", "FAILURE": "fail", "CANCELED": "canceled"}
 LIMITS = (
@@ -158,6 +159,15 @@ def launched_by(tags: Mapping[str, str]) -> str:
     return "by hand or through the API"
 
 
+def error_code(text: str) -> str:
+    """The code of the closed result of a run's error, given as Dagster names it, ``<type>: <message>``: the row whose advice is the whole message, or else the
+    row of the type's name, or of an unexpected error. Empty text, a run with no error, stays empty."""
+    kind, _, message = text.strip().partition(": ")
+    if not kind:
+        return ""
+    return results.code_of(message) or results.RAISED.get(kind.rsplit(".", 1)[-1], results.UNEXPECTED)
+
+
 def build_record(facts: RunFacts, *, commit: str, environment: Mapping[str, str], recorded: datetime) -> dict[str, Any]:
     """The record of one finished run. Secrets are removed before it is returned."""
     secrets: set[str] = set()
@@ -212,7 +222,7 @@ def build_record(facts: RunFacts, *, commit: str, environment: Mapping[str, str]
         "seeds": SEEDS_TEXT,
         "assertions": assertions,
         "outputs": {
-            "error": str(mask(facts.error, secrets))[:MAX_ERROR_LENGTH],
+            "error": error_code(facts.error),
             "steps_succeeded": sum(step.status == "SUCCESS" for step in facts.steps),
             "steps_failed": sum(step.status == "FAILURE" for step in facts.steps),
         },

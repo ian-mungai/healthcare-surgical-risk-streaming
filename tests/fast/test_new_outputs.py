@@ -29,6 +29,7 @@ from typing import Any
 from unittest import mock
 
 from features import batch as features_batch
+from scripts import results
 from scripts.ingestion import cli, copy_cost, copy_probe, staging_peak
 from scripts.ingestion.closed import ClosedInputError
 from scripts.ingestion.notice import Code, Notice, Subject, render
@@ -53,9 +54,11 @@ class Fixture(unittest.TestCase):
         return path
 
     def run_main(self, main: object, argv: list[str]) -> tuple[int, str]:
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
             code = main(argv)  # type: ignore[operator]
+        if code != 0:
+            self.assertEqual("", out.getvalue(), "a refusal wrote to standard output")
         return code, err.getvalue()
 
     def existing(self, form: str) -> tuple[Path, Callable[[], None]]:
@@ -498,8 +501,7 @@ class CommandTests(ReplayHarness):
                     path, unchanged = self.existing(form)
                     self.replay_files(command)
                     code, err = self.run_replay([command, "--run-record", str(self.root / "run.json"), "--out", str(path)])
-                    self.assertEqual(2, code)
-                    self.assertIn(EXISTS, err)
+                    self.assertEqual((2, results.line("replay_stopped_notice_output_exists")), (code, err))
                     unchanged()
                     shutil_rmtree(self.root / "forms")
 
@@ -515,8 +517,7 @@ class CommandTests(ReplayHarness):
             for label, out in cases.items():
                 with self.subTest(command=command, out=label):
                     code, err = self.run_replay([command, "--run-record", str(self.root / "run.json"), "--out", str(out)])
-                    self.assertEqual(2, code)
-                    self.assertIn(EXISTS, err)
+                    self.assertEqual((2, results.line("replay_stopped_notice_output_exists")), (code, err))
                     self.assertEqual(ORIGINAL, stored.read_text())
         self.assertEqual(["link_to_v0001", "v0001"], sorted(path.name for path in store.iterdir()))
 
@@ -533,9 +534,7 @@ class CommandTests(ReplayHarness):
         code, err = self.run_replay(
             ["compare", "--run-record", str(self.root / "run.json"), "--manifest", str(missing), "--observed", str(self.root / "o.json")]
         )
-        self.assertNotEqual(0, code)
-        self.assertNotIn("secret_manifest_marker", err)
-        self.assertIn("FileNotFoundError", err)
+        self.assertEqual((2, results.line("replay_stopped_os_error")), (code, err))
 
     def test_features_batch_names_no_path_when_it_cannot_read_a_file(self) -> None:
         code, err = self.run_main(features_batch.main, [str(self.root / "secret_name_marker.json"), str(self.root / "rows.json")])

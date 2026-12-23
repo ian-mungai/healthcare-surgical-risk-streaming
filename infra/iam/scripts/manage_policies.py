@@ -301,7 +301,7 @@ def create_key(admin: Aws, configuration: dict[str, str], names: Names) -> int:
     if found is None:
         raise KeyAdviceError(f"the user {user} does not exist: run apply first")
     user_arn = found["User"]["Arn"]
-    project = Aws(user, configuration["AWS_REGION"])
+    project = Aws(user, configuration["AWS_REGION"], keeps_errors=True)
     backup = KEY_FOLDER / f"{user}_accessKeys.csv"
     if admin.call("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]:
         if profile_is_the_user(project, user_arn):
@@ -333,7 +333,7 @@ def run(arguments: argparse.Namespace) -> int:
     problems = [f"{name}: {problem}" for name, document in documents.items() for problem in scope_problems(document)]
     if problems:
         raise PolicyRenderError("; ".join(problems))
-    aws = Aws(arguments.admin_profile, configuration["AWS_REGION"])
+    aws = Aws(arguments.admin_profile, configuration["AWS_REGION"], keeps_errors=True)
     if aws.call("sts", "get-caller-identity")["Account"] != account:
         raise ConfigurationError("the administrator profile is in a different account from AWS_ACCOUNT_ID")
     if arguments.command == "key":

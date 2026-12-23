@@ -27,14 +27,16 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
+from scripts import results
 from spark import split_table
-from spark.internal_diagnostic import internal_error_line
+from spark.profile.run import SOURCE_NAMES, Outcome
+from spark.profile.tables import GRID_RULE, PROFILE_TABLES, UNSCORED
 from tests.e2e.run_record import Record
-from tests.fast.internal_line_support import ENTRY_FRAME
-from tests.fast.test_runner_gold_sealed import healthy_result, runner, texts
+from tests.fast import run_minimal
+from tests.fast.test_runner_gold_sealed import gold_record, healthy_result, run_registry_stand_in, runner, texts
 from tests.fast.test_runner_setup_builds import stand_in_stack
 
 HUGE = "9" * 4301
@@ -54,10 +56,11 @@ class GoldBuildObservation(unittest.TestCase):
         self.names = [item.name for item in self.module.DIMENSIONS if not item.sealed]
 
     def run_of(self, answer: dict[str, Any], *, head: str = "b" * 64, code: int = 0, left: list[str] | None = None) -> tuple[Any, Record]:
-        record = Record(feature="test", slug="test", rerun="none")
+        record = gold_record()
         run = self.module.GoldRun.__new__(self.module.GoldRun)
-        run.record, run.trunk, run.facts = record, "p7_trunk_x1", {}
-        run.gold = SimpleNamespace(gold=lambda *_, **__: (code, answer, "", 0.1))
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.trunk = record, "p7_trunk_x1"
+        run.gold = SimpleNamespace(gold=lambda mode, branch, **__: (code, answer, branch, 0.1), unknown_lines=0, last_codes="")
         run.stack = SimpleNamespace(spark_containers=lambda: left or [])
         run.nessie = SimpleNamespace(entries=lambda branch: {item.table: 1 for item in self.module.DIMENSIONS})
         run.head = lambda branch: head if branch != "p7_trunk_x1" else "a" * 64
@@ -84,7 +87,6 @@ class GoldBuildObservation(unittest.TestCase):
         self.assertFalse(self.control(run))
         self.assertNotIn(str(MEMBERS), texts(record))
         self.assertNotIn(str(MEMBERS), saved(record))
-        self.assertEqual({}, run.facts)
 
     def test_a_build_whose_first_observation_fails_saves_no_id_and_returns_nothing(self) -> None:
         wrong: dict[str, dict[str, Any]] = {
@@ -96,13 +98,11 @@ class GoldBuildObservation(unittest.TestCase):
             with self.subTest(label):
                 run, record = self.run_of(self.counted(**edits))
                 self.assertFalse(self.control(run))
-                self.assertEqual({}, run.facts)
                 self.assertFalse(record.observations[0].passed)
                 self.assertEqual(1, len(record.observations), "nothing was observed after the first failed observation")
         with self.subTest("a container left"):
             run, record = self.run_of(self.counted(), left=["spark"])
             self.assertFalse(self.control(run))
-            self.assertEqual({}, run.facts)
             self.assertEqual(1, len(record.observations))
 
     def test_the_first_build_is_never_merged_after_its_observation_failed(self) -> None:
@@ -124,7 +124,6 @@ class GoldBuildObservation(unittest.TestCase):
                 run.name = lambda base, name=name: name
                 run.head = lambda branch, trunk=trunk: "a" * 64 if branch == trunk else "b" * 64
                 self.assertFalse(self.control(run))
-                self.assertEqual({}, run.facts)
                 self.assertEqual("b" * 64 in saved(record), False)
 
 
@@ -134,29 +133,63 @@ class GoldFailedReplies(unittest.TestCase):
     def setUp(self) -> None:
         self.module = runner("gold_dimensions")
 
-    def job(self, code: int) -> tuple[int, dict[str, Any], str, float]:
-        record, log = Record(feature="test", slug="test", rerun="none"), list[str]()
+    def job(self, code: int, reply: dict[str, Any] | None = None, *, product_beside_failure: bool = False) -> tuple[int, dict[str, Any], str, float]:
+        record = gold_record()
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gold_failed_")))
-        stack = self.module.GoldStack(Path("compose"), "proj_x1", directory, record, log)
+        stack = self.module.GoldStack(Path("compose"), "proj_x1", directory, record)
 
         def answer(program: str, arguments: list[str], **_: Any) -> Any:
             if "--entrypoint" not in arguments:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
-            return SimpleNamespace(
-                returncode=code, stdout=f'RESULT {{"mode": "verify", "branch": "b", "members": {MEMBERS}}}\n', stderr="gold_dimensions: branch_missing\n"
-            )
+            line = json.dumps(reply if reply is not None else {"mode": "verify", "branch": "b", "members": MEMBERS})
+            product = f"RESULT {line}\n" if code == 0 or product_beside_failure else ""
+            return SimpleNamespace(returncode=code, stdout=product, stderr=results.line("gold_dimensions_branch_missing" if code else "exited_0"))
 
         with mock.patch.object(self.module.base, "run_command", side_effect=answer):
-            return stack.gold("verify", "b")  # type: ignore[no-any-return]
+            exit_code, result, _, seconds = stack.gold("verify", "b")
+        return exit_code, result, stack.last_codes, seconds
 
-    def test_the_result_line_of_a_failed_job_is_discarded_and_its_codes_are_kept(self) -> None:
+    def test_a_failed_job_gives_no_reply_and_its_codes_are_kept(self) -> None:
         code, result, err, _ = self.job(1)
         self.assertEqual((1, {}), (code, result))
-        self.assertEqual("gold_dimensions: branch_missing\n", err)
+        self.assertEqual(results.line("gold_dimensions_branch_missing"), err)
+
+    def test_a_result_line_beside_a_failure_is_no_whole_reply_and_none_of_it_is_kept(self) -> None:
+        code, result, err, _ = self.job(1, product_beside_failure=True)
+        self.assertEqual((1, {}, ""), (code, result, err))
 
     def test_the_result_line_of_a_job_that_exited_0_is_returned(self) -> None:
+        reply = verify_reply(self.module)
+        code, result, _, _ = self.job(0, reply)
+        self.assertEqual((0, reply), (code, result))
+
+    def test_a_result_line_outside_the_closed_form_fails_a_job_that_exited_0(self) -> None:
         code, result, _, _ = self.job(0)
-        self.assertEqual((0, {"mode": "verify", "branch": "b", "members": MEMBERS}), (code, result))
+        self.assertEqual((1, {}), (code, result))
+
+
+def profile_document(mode: str, branch: str, *, pinned: bool) -> dict[str, Any]:
+    """The reply of the profile job as ``spark.jobs.signal_profile`` builds it: the fields of its command and the facts of a real ``Outcome``."""
+    held = "a" * 64
+    table = SimpleNamespace(snapshot_id=1, fingerprint=SimpleNamespace(rows=1, digest="d"), unscored=None)
+    unscored = SimpleNamespace(snapshot_id=1, fingerprint=table.fingerprint, unscored=SimpleNamespace(cutoffs=1, waveform=1, numeric=1, either=1, no_grid=0))
+    outcome = Outcome(
+        outcome="written" if mode == "build" else "verified",
+        checked_hash=held,
+        write_hash=held if mode == "build" else None,
+        branch_hash=held,
+        source=cast(
+            Any, SimpleNamespace(snapshots=(1,) * len(SOURCE_NAMES), facts=SimpleNamespace(numeric_rows=1, waveform_rows=1, tracks=1, arterial_cases=1))
+        ),
+        tables=cast(Any, {name: unscored if name == UNSCORED.name else table for name in PROFILE_TABLES}),
+        fingerprints=cast(Any, {name: table.fingerprint for name in PROFILE_TABLES}),
+        pinned=pinned,
+        rule=cast(Any, SimpleNamespace(rule=SimpleNamespace(rule_version="v1", split_snapshot_id=1), snapshot_id=1)),
+        rule_written=mode == "build",
+    )
+    command = {"mode": mode, "branch": branch, "base_hash": held if mode == "build" else None, "pinned_release": pinned, "job": "signal_profile"}
+    names = [f"silver.{name}" for name in (GRID_RULE.name, *PROFILE_TABLES)]
+    return dict(json.loads(json.dumps({**command, "tables": names, **outcome.facts()})))
 
 
 def verify_reply(module: Any, **edits: Any) -> dict[str, Any]:
@@ -174,26 +207,27 @@ def verify_reply(module: Any, **edits: Any) -> dict[str, Any]:
 
 
 class GoldContradictoryReplies(unittest.TestCase):
-    """A reply that names another mode or another branch than the one that was asked is discarded at the launcher (the code is kept), so no verify gate
+    """A reply that names another mode or another branch than the one that was asked is refused at the launcher, which fails the call, so no verify gate
     accepts it and nothing is merged."""
 
     def setUp(self) -> None:
         self.module = runner("gold_dimensions")
 
     def stack(self, reply: dict[str, Any], code: int = 0) -> Any:
-        record, log = Record(feature="test", slug="test", rerun="none"), list[str]()
+        record = gold_record()
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gold_contra_")))
-        stack = self.module.GoldStack(Path("compose"), "proj_x1", directory, record, log)
+        stack = self.module.GoldStack(Path("compose"), "proj_x1", directory, record)
 
         def answer(program: str, arguments: list[str], **_: Any) -> Any:
             if "--entrypoint" not in arguments:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
-            return SimpleNamespace(returncode=code, stdout="RESULT " + json.dumps(reply) + "\n", stderr="")
+            # A job of the project ends with one row of the result table, and the runner credits its product only with that whole reply (rule E9.7).
+            return SimpleNamespace(returncode=code, stdout="RESULT " + json.dumps(reply) + "\n", stderr=results.line(results.BY_STATUS[code]))
 
         self.enterContext(mock.patch.object(self.module.base, "run_command", side_effect=answer))
         return stack
 
-    def test_a_reply_of_another_mode_or_another_branch_is_discarded_and_the_code_is_kept(self) -> None:
+    def test_a_reply_of_another_mode_or_another_branch_is_discarded_and_fails_the_call(self) -> None:
         healthy = verify_reply(self.module)
         for label, reply, wanted in (
             ("healthy", healthy, True),
@@ -204,8 +238,7 @@ class GoldContradictoryReplies(unittest.TestCase):
         ):
             with self.subTest(label):
                 code, result, _, _ = self.stack(reply).gold("verify", "b")
-                self.assertEqual(0, code)
-                self.assertEqual(reply if wanted else {}, result)
+                self.assertEqual((0, reply) if wanted else (1, {}), (code, result))
 
     def test_the_branch_that_was_passed_to_the_job_is_the_one_that_the_reply_must_name(self) -> None:
         stack = self.stack(verify_reply(self.module, branch="argument"))
@@ -224,6 +257,7 @@ class GoldContradictoryReplies(unittest.TestCase):
         stack = self.stack(reply)
         record = stack.record
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         merges: list[Any] = []
         run.record, run.gold, run.trunk = record, stack, "p7_trunk_x1"
         run.head = lambda branch: "b" * 64
@@ -250,33 +284,20 @@ class GoldContradictoryReplies(unittest.TestCase):
 
 
 class GoldLines(unittest.TestCase):
-    """The adapter keeps the lines that the producer can print and raises nothing on a count of any length."""
+    """The adapter reads only the job's rows of the result table: a line with a detail or a count is dropped, whatever its length."""
 
     def setUp(self) -> None:
         self.module = runner("gold_dimensions")
 
-    def test_a_count_of_4301_digits_is_dropped_and_raises_nothing(self) -> None:
-        for line in (
-            f"key_rule: dim_case, {HUGE} members",
-            f"unknown_member: dim_track, {HUGE} rows",
-            f"source_missing: {HUGE} tables",
-            f"empty_source: {HUGE} members",
-        ):
+    def test_a_detail_line_of_any_length_is_dropped_and_raises_nothing(self) -> None:
+        for line in (f"key_rule: dim_case, {HUGE} members", f"unknown_member: dim_track, {HUGE} rows", f"source_missing: {HUGE} tables"):
             with self.subTest(line=line[:30]):
-                self.assertFalse(self.module.known_line(line))
-                self.assertEqual([], self.module.codes(f"gold_dimensions: {line}\n"))
-
-    def test_a_count_is_bounded_by_its_digits_before_it_is_converted(self) -> None:
-        digits = self.module.MAX_COUNT_DIGITS
-        self.assertTrue(self.module.known_line(f"key_rule: dim_case, {'9' * digits} members"))
-        self.assertFalse(self.module.known_line(f"key_rule: dim_case, {'9' * (digits + 1)} members"))
-        self.assertFalse(self.module.known_line(f"key_rule: dim_case, 0{'9' * digits} members"))
+                self.assertEqual([], self.module.codes(f"gold_dimensions: {line}\n", 1))
 
     def test_the_split_only_codes_are_dropped(self) -> None:
         for line in ("sample_file: failed", "sample_empty: failed", "bad_subjectid: failed"):
             with self.subTest(line=line):
-                self.assertFalse(self.module.known_line(line))
-                self.assertEqual([], self.module.codes(f"gold_dimensions: {line}\n"))
+                self.assertEqual([], self.module.codes(f"gold_dimensions: {line}\n", 1))
 
     def test_the_runner_has_no_loader_predicate_of_its_own(self) -> None:
         source = (ROOT / "tests" / "e2e" / "gold_dimensions.py").read_text()
@@ -289,6 +310,7 @@ class ProfileFailedReplies(unittest.TestCase):
     """A profile job or stand-in that did not exit 0 returns an empty reply, and the codes of its stream are kept."""
 
     OUT = 'RESULT {"outcome": "written", "rows": {"signal_profile": 31337}, "development": {"numeric_rows": 31337}}\n'
+    LOADED = {"rows": {"numeric": 31337, "waveform": 1, "tracks": 1}, "arterial_track_of_the_plant_case": 1}
 
     def setUp(self) -> None:
         self.module = runner("signal_profile")
@@ -306,12 +328,12 @@ class ProfileFailedReplies(unittest.TestCase):
                     self.assertEqual(err, kept)
 
     def test_the_result_line_of_a_job_that_exited_0_is_returned(self) -> None:
-        stack, _, _ = stand_in_stack(self, self.module, None, 0, out=self.OUT, err="")
-        _, result, _, _ = stack.job(["/data/stand_in.py", "load", "b"])
-        self.assertEqual(31337, result["rows"]["signal_profile"])
+        stack, _, _ = stand_in_stack(self, self.module, None, 0, out="RESULT " + json.dumps(self.LOADED) + "\n", err="")
+        _, result, _, _ = stack.stand_in("load", "b")
+        self.assertEqual(31337, result["rows"]["numeric"])
 
-    def test_a_reply_of_another_mode_or_another_branch_is_discarded_by_the_profile_launcher_and_the_code_is_kept(self) -> None:
-        healthy = {"mode": "verify", "branch": "b", "outcome": "verified"}
+    def test_a_reply_of_another_mode_or_another_branch_is_discarded_by_the_profile_launcher_and_fails_the_call(self) -> None:
+        healthy = profile_document("verify", "b", pinned=True)
         for label, reply, wanted in (
             ("healthy", healthy, True),
             ("another mode", {**healthy, "mode": "build"}, False),
@@ -322,16 +344,44 @@ class ProfileFailedReplies(unittest.TestCase):
             with self.subTest(label):
                 stack, _, _ = stand_in_stack(self, self.module, None, 0, out="RESULT " + json.dumps(reply) + "\n", err="")
                 code, result, _, _ = stack.profile("verify", "b", pinned=True)
-                self.assertEqual(0, code)
-                self.assertEqual(reply if wanted else {}, result)
-        stack, _, _ = stand_in_stack(self, self.module, None, 0, out='RESULT {"mode": "build", "branch": "b"}\n', err="")
-        self.assertEqual({"mode": "build", "branch": "b"}, stack.profile("build", "b", base="trunk")[1])
+                self.assertEqual((0, reply) if wanted else (1, {}), (code, result))
+        built = profile_document("build", "b", pinned=False)
+        stack, _, _ = stand_in_stack(self, self.module, None, 0, out="RESULT " + json.dumps(built) + "\n", err="")
+        self.assertEqual(built, stack.profile("build", "b", base="trunk")[1])
+
+    def test_the_independent_read_takes_a_reply_with_the_columns_of_the_grid_rule_table(self) -> None:
+        kinds: dict[str, Any] = {"bigint": 1, "int": 1, "double": 1.0, "string": "a", "boolean": True, "timestamp": "2026-01-01 00:00:00"}
+        reply = {
+            "profile": dict.fromkeys(("expected_rows", "stored_rows", "absent", "extra", "value_mismatch", "share_mismatch"), 1),
+            "development": dict.fromkeys(("numeric_rows", "waveform_rows", "tracks"), 1),
+            "arterial": {},
+            "grid": {},
+            "unscored": [],
+            "count_names_equal": True,
+            "development_values_equal": True,
+            "expected_equal": True,
+            "sealed_values_empty": True,
+            "count_flags": ["True"],
+            "rule": [{name: kinds[kind] for name, kind in GRID_RULE.columns}],
+            "schema": {name: [["a", "b"]] for name in ("signal_profile", "unscored_share", "source_counts", "warning_grid_rule")},
+        }
+        stack, _, _ = stand_in_stack(self, self.module, None, 0, out="RESULT " + json.dumps(reply) + "\n", err="")
+        stack.write_spec({"dev_cases": []})
+        self.assertEqual((0, reply), stack.stand_in("dump", "b")[:2])
+
+    def test_a_reply_with_a_number_too_large_is_the_one_fixed_refusal(self) -> None:
+        document = {**profile_document("verify", "b", pinned=False), "unscored": {"extra": 0}}
+        out = "RESULT " + json.dumps(document).replace('"extra": 0', '"extra": 1e999') + "\n"
+        stack, _, _ = stand_in_stack(self, self.module, None, 0, out=out, err="")
+        self.assertEqual((1, {}), stack.profile("verify", "b")[:2])
+        self.assertIn("the reply of a job", [item.case for item in stack.record.observations])
 
     def test_an_observation_of_a_failed_build_holds_no_field_of_its_reply(self) -> None:
-        record = Record(feature="test", slug="test", rerun="none")
+        record = run_minimal.MinimalRecord(feature="test", slug="signal_profile", rerun="none", sources=(Path(str(self.module.__file__)),))
         stack, _, _ = stand_in_stack(self, self.module, None, 1, out=self.OUT, err="")
         run = self.module.Run.__new__(self.module.Run)
-        run.record, run.stack, run.trunk, run.facts = record, stack, "trunk", {}
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.stack, run.trunk = record, stack, "trunk"
         run.name = lambda base: base
         run.head = lambda branch: "a" * 64
         stack.spark_containers = lambda: []
@@ -339,7 +389,6 @@ class ProfileFailedReplies(unittest.TestCase):
             self.assertFalse(run.control())
         for text in (texts(record), saved(record)):
             self.assertNotIn("31337", text)
-        self.assertEqual({}, run.facts)
 
 
 class ProfileDroppedSteps(unittest.TestCase):
@@ -367,43 +416,13 @@ class ProfileDroppedSteps(unittest.TestCase):
                 for line in kept:
                     self.assertTrue(self.module.STAND_IN_LINE.fullmatch(line))
 
-    def test_the_diagnostic_line_of_an_internal_error_is_not_a_dropped_line_and_a_line_with_text_is(self) -> None:
+    def test_a_line_of_the_old_diagnostic_shape_is_dropped_and_counted_on_every_exit_code(self) -> None:
+        # The job prints no diagnostic line any more (the output boundary shows one row of the result table), so the runner accepts none.
         job = ["-m", "spark.jobs.signal_profile"]
-        code, diagnostic = (
-            "signal_profile: internal_error\n",
-            f"signal_profile: internal_error class=builtins.KeyError <- builtins.OSError frames=other | {ENTRY_FRAME} | {ENTRY_FRAME}\n",
-        )
-        self.assertEqual((["signal_profile: internal_error"], 0), self.module.Stack.known_lines(job, code + diagnostic, 70))
-        for text in (
-            f"signal_profile: internal_error class=builtins.KeyError frames={ENTRY_FRAME} text\n",
-            "signal_profile: internal_error class=a: b frames=\n",
-            "signal_profile: internal_error class=" + "C" * 121 + " frames=\n",
-            "signal_profile: internal_error class=builtins.NotAClass frames=\n",
-            "signal_profile: internal_error class=builtins.KeyError frames=a-b.py:1:f\n",
-            "signal_profile: internal_error class=builtins.KeyError frames=other | other\n",
-        ):
-            with self.subTest(text=text[:70]):
-                self.assertEqual((["signal_profile: internal_error"], 1), self.module.Stack.known_lines(job, code + text, 70))
-
-    def test_a_diagnostic_line_is_dropped_and_counted_on_any_exit_code_but_70_and_anywhere_but_after_the_code(self) -> None:
-        job = ["-m", "spark.jobs.signal_profile"]
-        code = "signal_profile: internal_error\n"
-        line = f"signal_profile: internal_error class=builtins.KeyError frames={ENTRY_FRAME}\n"
-        for status in (0, 1, 2, 137):
+        stream = "signal_profile: internal_error\nsignal_profile: internal_error class=builtins.KeyError frames=spark/result_file.py:ending\n"
+        for status in (0, 1, 2, 70):
             with self.subTest(status=status):
-                self.assertEqual((["signal_profile: internal_error"], 1), self.module.Stack.known_lines(job, code + line, status))
-        for text in (line, "signal_profile: branch_missing\n" + line, code + line + line, code + "signal_profile: settings\n" + line):
-            with self.subTest(text=text[:60]):
-                kept, dropped = self.module.Stack.known_lines(job, text, 70)
-                self.assertGreaterEqual(dropped, 1)
-
-    def test_every_line_that_the_producer_prints_for_an_error_is_known_even_with_a_hyphen_in_a_name(self) -> None:
-        job = ["-m", "spark.jobs.signal_profile"]
-        for name, module in (("A-b", "m-n"), ("C" * 500, "m"), ("has space", "")):
-            with self.subTest(name=name[:10]):
-                error = type(name, (Exception,), {"__module__": module})("MARKER_4417")
-                stream = f"signal_profile: internal_error\nsignal_profile: {internal_error_line(error)}\n"
-                self.assertEqual((["signal_profile: internal_error"], 0), self.module.Stack.known_lines(job, stream, 70))
+                self.assertEqual((["signal_profile: internal_error"], 1), self.module.Stack.known_lines(job, stream, status))
 
     def test_the_stack_keeps_the_count_for_the_case(self) -> None:
         stack, _, _ = stand_in_stack(self, self.module, None, 1, out="", err=self.DROPPED)
@@ -411,8 +430,9 @@ class ProfileDroppedSteps(unittest.TestCase):
         self.assertEqual(1, stack.unknown_lines)
 
     def wrong_pin(self, unknown: int) -> list[bool]:
-        record = Record(feature="test", slug="test", rerun="none")
+        record = run_minimal.MinimalRecord(feature="test", slug="signal_profile", rerun="none", sources=(Path(str(self.module.__file__)),))
         run = self.module.Run.__new__(self.module.Run)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record = record
         run.fork = lambda base, label: label
         run.head = lambda branch: "h"
@@ -430,8 +450,9 @@ class ProfileDroppedSteps(unittest.TestCase):
 
     def test_the_whole_chain_from_the_stream_to_the_case_refuses_a_dropped_step(self) -> None:
         stack, _, _ = stand_in_stack(self, self.module, None, 1, out="", err=self.DROPPED)
-        record = Record(feature="test", slug="test", rerun="none")
+        record = run_minimal.MinimalRecord(feature="test", slug="signal_profile", rerun="none", sources=(Path(str(self.module.__file__)),))
         run = self.module.Run.__new__(self.module.Run)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record, run.stack = record, stack
         run.fork = lambda base, label: label
         run.head = lambda branch: "h"

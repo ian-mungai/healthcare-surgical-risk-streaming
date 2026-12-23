@@ -34,7 +34,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from tests.fast.git_fixture import ROOT, git_in
+from tests.fast.git_fixture import ROOT, git_in, listed_files
 
 PIN = "infra/ubuntu_build.json"
 SERIAL = re.compile(r"\d{8}")
@@ -101,8 +101,8 @@ def scanned_files(root: Path, skip: tuple[str, ...] = ()) -> dict[str, str]:
     """Every file of the repository at ``root`` that Git tracks or that is new and not ignored, as text by name. The pin itself and the files of ``skip`` are
     left out. A file is read as bytes and decoded as Latin-1, which finds every token written as contiguous ASCII bytes (UTF-8, Latin-1 and other
     ASCII-compatible encodings; not UTF-16) and refuses no file, binary or not."""
-    listed = git_in(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", keep_newlines=True).stdout
-    names = sorted({name for name in listed.split("\0") if name and name != PIN and name not in skip and (root / name).is_file()})
+    listed = listed_files(root, "--cached", "--others", "--exclude-standard")
+    names = sorted({name for name in listed if name != PIN and name not in skip and (root / name).is_file()})
     return {name: text for name in names if (text := read_latin_1(root, name)) is not None}
 
 

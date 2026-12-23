@@ -13,6 +13,7 @@
         - servicelb
       write-kubeconfig-mode: "0600"
       secrets-encryption: true
+      cluster-cidr: "{{ k3s_cluster_cidr }}"
     mode: "0600"
   register: k3s_configuration
 
@@ -55,6 +56,18 @@
 
 - name: Wait for the k3s node to be ready
   ansible.builtin.include_tasks: wait_ready.yml
+
+# The first of the deployment's two deletions of Airbyte's ended job pods: as soon as the node is ready, before the role's later checks of k3s, so that a
+# check that fails cannot skip it, and before every later step (the Airbyte role's job_pods.yml).
+- name: Delete the job pods that an earlier run left, as soon as the node is ready
+  ansible.builtin.include_role:
+    name: airbyte
+    tasks_from: job_pods.yml
+
+- name: Keep the pod network from the k3s bridge address, which is known once k3s has started
+  ansible.builtin.include_role:
+    name: pod_guard
+    tasks_from: bridge.yml
 
 - name: Turn on secret encryption at rest where the cluster started without it, then confirm it is on
   ansible.builtin.include_tasks: secrets_encryption.yml

@@ -33,7 +33,7 @@ RECORDS: list[Record] = [
     FeatureRecord("a|0|1.0|120|v", RUN, 0, "1.0", 1, "v", 120, 130, False, "{}", True, ()),
     DecisionRecord("e#0:5", "e", RUN, 1, "1.0", "numeric", "t", 5, 6, 7, 1, "late_accepted", 0, 5),
     LedgerRecord("a|0|1.0|ledger", RUN, 0, "1.0", 1, '{"final_seen":true}'),
-    ErrorRecord("a|0|1.0|60|v|error", RUN, 0, "1.0", 60, "the sample rate is not a positive whole number"),
+    ErrorRecord("a|0|1.0|60|v|error", RUN, 0, "1.0", 60, "feature_input_refused"),
 ]
 
 

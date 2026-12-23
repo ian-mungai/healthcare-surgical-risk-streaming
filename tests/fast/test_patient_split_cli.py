@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from scripts.ingestion.notice import Code, Notice, render
+from scripts import results
 from scripts.stack.nessie import NessieConflict, NessieError
 from spark.jobs.patient_split import result_document
 from spark.result_file import release_reserved, reserve
 from spark.settings import SettingsError, number_setting
 from spark.split_cli import open_client, run, start_deadline
 from spark.split_table import PatientSplitError
-from tests.fast.internal_line_support import assert_internal
+from tests.fast.internal_line_support import assert_row_only
 
 MARKER = "MARKER_8731"
 
@@ -55,13 +55,9 @@ def raising(error: Exception) -> Any:
     return execute
 
 
-USAGE_TEXT = render(Notice(Code.USAGE))
-PROGRAM = "python -m spark.jobs.patient_split"
-
-
 def is_usage_line(err: str) -> bool:
-    """The one fixed line: the program, at most one of its own subcommand names, then the usage text and nothing of the command line."""
-    return err in {f"{PROGRAM}{mode}: {USAGE_TEXT}\n" for mode in ("", " build", " verify")}
+    """The one fixed line: the usage row of the result table, and nothing of the command line."""
+    return err == results.line("notice_usage")
 
 
 class CommandLineTest(unittest.TestCase):
@@ -97,7 +93,7 @@ class CommandLineTest(unittest.TestCase):
                 result = invoke(["verify", "--branch", "b"], raising(error))
                 if code == "internal_error":
                     self.assertEqual((status, ""), result[:2])
-                    assert_internal(self, result[2], "patient_split", "patient_split: internal_error: failed", ("builtins.RuntimeError",), MARKER)
+                    assert_row_only(self, result[2], "patient_split: internal_error: failed", MARKER)
                 else:
                     self.assertEqual((status, "", f"patient_split: {code}: failed\n"), result)
 
@@ -147,11 +143,12 @@ class CommandLineTest(unittest.TestCase):
             with self.subTest(error=type(error).__name__):
                 code, out, err = invoke(["build", "--branch", "b"], raising(error))
                 self.assertEqual((70, ""), (code, out))
-                assert_internal(self, err, "patient_split", "patient_split: internal_error: failed", (f"builtins.{type(error).__name__}",), MARKER)
+                assert_row_only(self, err, "patient_split: internal_error: failed", MARKER)
 
-    def test_a_failed_check_prints_its_codes_one_to_a_line(self) -> None:
+    def test_a_failed_check_prints_the_row_of_its_first_code(self) -> None:
         code, out, err = invoke(["build", "--branch", "b"], raising(PatientSplitError("two_sets: failed", "rule_mismatch: failed")))
-        self.assertEqual((1, "", "patient_split: two_sets: failed\npatient_split: rule_mismatch: failed\n"), (code, out, err))
+        # Every code is in the result file; standard error is the job's row of the first code.
+        self.assertEqual((1, "", "patient_split: two_sets: failed\n"), (code, out, err))
 
 
 class ResultFileTest(unittest.TestCase):

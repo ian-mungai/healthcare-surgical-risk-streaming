@@ -45,7 +45,11 @@ services:
     runtime: compose
     group: supporting
     memory_limit_mib: 768
-  # One service for each Spark workload, each in its own group: one job runs at a time, so a group holds one job. The heavy figure takes the largest.
+  # One service for each batch Spark workload, each in its own group: one batch job runs at a time, so a group holds one job. The heavy figure takes the largest.
+  spark_records:
+    runtime: compose
+    group: batch_records
+    memory_limit_mib: 4096
   spark_bronze:
     runtime: compose
     group: batch_bronze
@@ -148,3 +152,9 @@ services:
     runtime: compose
     group: supporting
     memory_limit_mib: 1024
+  # The streaming job's always-on service. An estimate, not a measurement: the phase 8 streaming runners ran the job at the 4096 MiB of a batch Spark job, and
+  # no peak of the job was recorded.
+  spark_stream:
+    runtime: compose
+    group: supporting
+    memory_limit_mib: 4096

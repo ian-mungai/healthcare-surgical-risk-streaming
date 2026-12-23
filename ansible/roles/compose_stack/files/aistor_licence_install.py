@@ -11,8 +11,10 @@ never empty. The text is kept as it was sent with its edge white space trimmed. 
 with other text is replaced, a file with another mode or owner is given the right ones, and a second run with the same licence changes nothing. A file
 that cannot be written is ``cannot_write``. A hangup or termination in the middle of a write is an exit with status 3 and no code, and the helper's
 cleanup removes the temporary file; a kill that cannot be caught leaves it, and the deploy's licence check (``aistor_licence.yml``) removes it. The
-script prints one code (``placed``, ``unchanged`` or a refusal) and nothing else, and exits 0 for the first two and 3 otherwise: the licence is in no
-output, no error and no log. It uses only the standard library and the helper that the role installs beside it, and runs on the host's Python.
+script first prints its ready line (``ready_for_licence``) once its command line is valid and before it reads standard input, so the launcher writes the
+licence only after that line (a refusal of the owner option comes before it). It then prints one code (``placed``, ``unchanged`` or a refusal) and nothing else,
+and exits 0 for the first two and 3 otherwise: the licence is in no output, no error and no log. It uses only the standard library and the helper that the role
+installs beside it, and runs on the host's Python.
 
 The launcher starts it as ``sudo /usr/bin/python3 -I <this file>``: the host's interpreter in isolated mode (no environment variable, no user site
 folder and no script folder on the import path), so that the command that sudo matches, and the sudoers entry that turns off its input recording, name
@@ -51,6 +53,7 @@ write_private_file = helper.write_private_file  # type: ignore[attr-defined]
 
 DEFAULT_DIRECTORY = "/opt/platform/secrets"
 DEFAULT_OWNER = "0:0"
+READY = "ready_for_licence"
 MAX_INPUT_BYTES = 16384
 FOLDER = "aistor"
 FILE = "licence"
@@ -144,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     try:
         owner = check_owner(arguments.owner)
+        sys.stdout.write(f"{READY}\n")
+        sys.stdout.flush()
         licence = parse_licence(sys.stdin.buffer.read(MAX_INPUT_BYTES + 1))
         code = place(Path(arguments.directory), owner, licence)
     except Refusal as error:

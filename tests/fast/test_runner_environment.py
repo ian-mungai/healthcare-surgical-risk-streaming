@@ -22,22 +22,30 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import venv
 import zipfile
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest import mock
 
 from scripts.process import run_command
+from tests.fast import own_process
 from tests.fast.ansible_paths import ROLES
 
 LIBRARY = ROLES / "runner_checkout" / "library"
+MODULE_UTILS = ROLES / "runner_checkout" / "module_utils"
 VERSION = ".".join(str(part) for part in sys.version_info[:3])
 LOCK = "requirements.txt"
 
 
 def load_module() -> ModuleType:
+    """The checker, with the role's own module utilities under ``ansible.module_utils``, as Ansible finds them when it runs a module of the role."""
+    package = importlib.import_module("ansible.module_utils")
+    if str(MODULE_UTILS) not in package.__path__:
+        package.__path__.append(str(MODULE_UTILS))
     spec = importlib.util.spec_from_file_location("runner_environment", LIBRARY / "runner_environment.py")
     if spec is None or spec.loader is None:
         raise ImportError("runner_environment")
@@ -193,6 +201,16 @@ class InlineOptionTest(Checkout):
         self.assertEqual([], self.check())
 
 
+class Overrun:
+    """The waits of one check whose program never ends: the limits it gave its waits, the time its deadline's wait began, the time of the kill and the time the
+    check failed."""
+
+    began = killed = failed = 0.0
+
+    def __init__(self) -> None:
+        self.limits: list[tuple[str, float | None]] = []
+
+
 class InterpreterTest(Checkout):
     def test_a_missing_interpreter_another_version_and_an_interpreter_that_fails_are_problems_and_not_errors(self) -> None:
         self.lock("alpha==1.0 \\\n    --hash=sha256:00\n")
@@ -205,15 +223,60 @@ class InterpreterTest(Checkout):
         python.unlink()
         self.assertEqual(["the environment's interpreter is not there"], self.check())
 
-    def test_an_interpreter_that_never_ends_fails_the_check_at_its_deadline_and_no_process_of_it_is_left(self) -> None:
+    def leftovers(self) -> own_process.Leftovers:
+        """The release file of the leftovers that a stand-in interpreter starts, in a folder outside the checked folder. The leftovers end by themselves when
+        the case releases them at its end, and the case then waits until the sessions that they run in are empty: no process is signalled."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        found = own_process.Leftovers(folder)
+        self.addCleanup(self.release, found, folder / "own_ids.txt")
+        return found
+
+    def release(self, found: own_process.Leftovers, ids: Path) -> None:
+        """The first line of the file is the stand-in program's own ID, which is its session, and the second line the ID of its leftover."""
+        if ids.exists():
+            found.expect(int(ids.read_text().split()[0]))
+        self.assertTrue(found.end(), "a leftover of the case did not end after its release")
+
+    def test_an_interpreter_that_never_ends_fails_the_check_at_its_deadline_and_a_child_of_it_is_named_as_possibly_left(self) -> None:
+        found = self.leftovers()
+        own = found.release.parent / "own_ids.txt"
         python = self.folder / ".venv" / "bin" / "python"
         python.unlink()
-        python.write_text("#!/bin/sh\nsleep 7001 &\nwait\n")
+        python.write_text(f"#!/bin/sh\n({own_process.wait_for_release_shell('RELEASE')}) </dev/null >/dev/null 2>&1 &\necho $$ $! > '{own}'\nwait\n")
+        python.chmod(0o755)
+        self.lock("alpha==1.0 \\\n    --hash=sha256:00\n")
+        with (
+            mock.patch.dict(os.environ, {"RELEASE": str(found.release)}),
+            self.assertRaisesRegex(environment_module.EnvironmentCheckError, "did not finish within 1 seconds and a process of it may be left"),
+        ):
+            self.check(deadline=1)
+        self.assertTrue(own_process.alive(int(own.read_text().split()[1])), "the engine signals the program it started and never the program's child")
+
+    def test_a_child_that_leaves_the_session_is_outside_the_check_and_does_not_hold_it_past_its_deadline(self) -> None:
+        """The known limit of the session criterion: a child that started a session of its own is not seen, so it is not waited for or signalled."""
+        found = self.leftovers()
+        own = found.release.parent / "own_ids.txt"
+        child = f"import os, sys; os.setsid(); open(sys.argv[1], 'a').write(str(os.getsid(0)) + chr(10))\n{own_process.wait_for_release_python(found.release)}"
+        python = self.folder / ".venv" / "bin" / "python"
+        python.unlink()
+        python.write_text(f"#!/bin/sh\n'{sys.executable}' -c \"{child}\" '{own}' &\nwait\n")
+        python.chmod(0o755)
+        self.lock("alpha==1.0 \\\n    --hash=sha256:00\n")
+        started = time.monotonic()
+        with self.assertRaisesRegex(environment_module.EnvironmentCheckError, "did not finish within 1 seconds and was stopped"):
+            self.check(deadline=1)
+        self.assertLess(time.monotonic() - started, 15, "the check waited for a process outside its session")
+        self.assertTrue(own_process.alive(int(own.read_text().split()[0])), "the check does not signal the child that left the session")
+
+    def test_an_interpreter_with_no_child_that_never_ends_fails_the_check_at_its_deadline_and_is_stopped(self) -> None:
+        python = self.folder / ".venv" / "bin" / "python"
+        python.unlink()
+        python.write_text("#!/bin/sh\nexec sleep 7002\n")
         python.chmod(0o755)
         self.lock("alpha==1.0 \\\n    --hash=sha256:00\n")
         with self.assertRaisesRegex(environment_module.EnvironmentCheckError, "did not finish within 1 seconds and was stopped"):
             self.check(deadline=1)
-        self.assertEqual(1, run_command("pgrep", ["-f", "sleep 7001"], timeout=10).returncode, "the session was killed with the program")
 
     def test_a_lock_file_that_leaves_the_folder_or_pins_nothing_is_an_error(self) -> None:
         for names in (["../requirements.txt"], ["/etc/passwd"], ["a b"]):
@@ -224,12 +287,39 @@ class InterpreterTest(Checkout):
             self.check()
 
 
+class NormalExitTest(unittest.TestCase):
+    """A program of the check that ends by itself while a helper of its run still runs is not a pass (finding 4 of the review of Dec 8 2026)."""
+
+    def test_a_program_that_exits_while_its_helper_runs_fails_the_check_and_the_helper_is_not_signalled(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="environment_helper_")))
+        found = own_process.Leftovers(folder)
+        own = folder / "own_ids.txt"
+        self.addCleanup(self.release, found, own)
+        shell = f'({own_process.wait_for_release_shell("RELEASE")}) </dev/null >/dev/null 2>&1 & echo "$$ $!" > "$1"; echo "Python 1"; exit 0'
+        with (
+            mock.patch.dict(os.environ, {"RELEASE": str(found.release)}),
+            mock.patch.object(environment_module, "STOP_SECONDS", 0.25),
+            self.assertRaisesRegex(environment_module.EnvironmentCheckError, "a process of its run may be left"),
+        ):
+            environment_module.run_bounded(["/bin/sh", "-c", shell, "sh", str(own)], 5)
+        self.assertTrue(own_process.alive(int(own.read_text().split()[1])), "the check does not signal the helper")
+
+    def release(self, found: own_process.Leftovers, ids: Path) -> None:
+        """The first number of the file is the program's own ID, which is its session."""
+        if ids.exists():
+            found.expect(int(ids.read_text().split()[0]))
+        self.assertTrue(found.end(), "a leftover of the case did not end after its release")
+
+    def test_a_program_that_exits_with_no_helper_still_passes_with_its_output(self) -> None:
+        self.assertEqual((0, "Python 1\n"), environment_module.run_bounded(["/bin/sh", "-c", "echo 'Python 1'"], 5))
+
+
 class FormTest(unittest.TestCase):
     def test_the_module_is_plain_standard_library_for_the_hosts_python_and_has_the_one_state_check(self) -> None:
         text = (LIBRARY / "runner_environment.py").read_text()
         self.assertIn('"check"', text)
         imports = {name.split(".")[0] for name in re.findall(r"(?m)^(?:from|import) ([a-z_.]+)", text)}
-        self.assertLessEqual(imports, {"__future__", "json", "os", "re", "signal", "subprocess", "pathlib", "typing", "ansible"})
+        self.assertLessEqual(imports, {"__future__", "json", "os", "re", "subprocess", "sys", "pathlib", "typing", "ansible"})
         self.assertNotIn("packaging", imports, "the markers are evaluated by the folder's own interpreter: the host's Python needs no package")
         self.assertTrue(os.path.isfile(LIBRARY / "runner_environment.py"))
 

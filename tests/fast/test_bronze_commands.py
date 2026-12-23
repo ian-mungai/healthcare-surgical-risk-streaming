@@ -11,8 +11,8 @@ import unittest
 
 from spark.bronze.checks import CheckResult, plan, verdict
 from spark.bronze.commands import branch_report, command_problem, exit_code, failed_text
-from spark.bronze.publication import PublicationError
-from tests.fast.test_bronze_publish import BASE, BASE_HEAD, BRANCH, EXPECTED, HEAD, KEYS, Checker, FakeNessie, failing
+from spark.publication import PublicationError
+from tests.fast.test_bronze_publish import BASE, BASE_HEAD, BRANCH, EXPECTED, HEAD, KEYS, TABLE_KEYS, Checker, FakeNessie, failing
 
 
 class ReportTest(unittest.TestCase):
@@ -66,7 +66,7 @@ class ReportTest(unittest.TestCase):
 class BoundOutputTest(unittest.TestCase):
     def test_a_branch_with_one_new_table_and_one_inherited_table_is_refused_and_the_base_is_unchanged(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {KEYS[1]: nessie.entries_at[f"{BRANCH}@{HEAD}"][KEYS[1]]}
+        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {TABLE_KEYS[1]: nessie.entries_at[f"{BRANCH}@{HEAD}"][TABLE_KEYS[1]]}
         with self.assertRaises(PublicationError):
             branch_report(nessie, Checker(), BRANCH, BASE, EXPECTED, publishing=True)
         self.assertEqual(([], BASE_HEAD), (nessie.assign_calls, nessie.heads[BASE]))
@@ -74,7 +74,7 @@ class BoundOutputTest(unittest.TestCase):
     def test_the_snapshots_the_job_wrote_are_bound_into_the_merge(self) -> None:
         nessie = FakeNessie()
         with self.assertRaises(PublicationError):
-            branch_report(nessie, Checker(), BRANCH, BASE, {KEYS[0]: 99, KEYS[1]: 11}, publishing=True)
+            branch_report(nessie, Checker(), BRANCH, BASE, {TABLE_KEYS[0]: 99, TABLE_KEYS[1]: 11}, publishing=True)
         self.assertEqual([], nessie.assign_calls)
 
 

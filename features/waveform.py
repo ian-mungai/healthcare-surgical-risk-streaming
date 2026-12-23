@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from features.model import FeatureInputError, FeatureValue, GroupResult, WaveformSecond, WaveformValid, WaveformWindow
 from features.registry import WAVEFORM_TRACKS, WAVEFORM_WINDOW_SECONDS, complete_seconds, last_sample_us, slug
+from features.signal_validity import starts_in_first_period
 from features.validate import boolean, number, whole_microseconds, whole_number
 
 
@@ -26,7 +27,8 @@ def whole_rate(track: str, rate: object) -> int:
 def window_seconds(track: str, window: WaveformWindow, cutoff_us: int) -> WaveformValid:
     """The valid seconds among the newest 20 complete seconds at the cutoff (``complete_seconds``), oldest first, with their samples as floats.
 
-    A valid second is a whole-second block: it starts on its second boundary and holds exactly ``rate`` finite samples. Anything else is refused.
+    A valid second is a whole-second block: its first sample lies in the first sample period after its boundary (``starts_in_first_period``) and it holds
+    exactly ``rate`` finite samples. Anything else is refused. The blocks that come back place sample ``i`` at ``i / rate`` and carry no offset.
     """
     whole_microseconds(cutoff_us, "the cutoff")
     rate = whole_rate(track, window.sample_rate)
@@ -42,8 +44,8 @@ def window_seconds(track: str, window: WaveformWindow, cutoff_us: int) -> Wavefo
     for second in inside:
         if not second.valid:
             continue
-        if second.start_offset_us != 0:
-            raise FeatureInputError(f"{track}: a valid second does not start on a whole second")
+        if not starts_in_first_period(second.start_offset_us, rate):
+            raise FeatureInputError(f"{track}: a valid second does not start within one sample period of its whole second")
         if isinstance(second.samples, str | bytes) or not isinstance(second.samples, Sequence):
             raise FeatureInputError(f"{track}: the samples of a valid second are not an array")
         if len(second.samples) != rate:

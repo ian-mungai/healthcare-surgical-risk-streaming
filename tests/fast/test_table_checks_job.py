@@ -165,7 +165,7 @@ class MainTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue(), session
 
     @staticmethod
-    def passing(session: Any, staging: Path, plan: rules.Plan, entry: rules.PlanTable) -> rules.TableResult:
+    def passing(session: Any, staging: Path, plan: rules.Plan, entry: rules.PlanTable, verified_files: list[Any]) -> rules.TableResult:
         sealed = rules.SPEC_BY_NAME[entry.name].sealed
         rows = None if sealed else entry.rows
         result = rules.TableResult(entry.name, entry.snapshot_id, rows_table=rows, rows_source=rows, columns_source=3, columns_table=3)
@@ -193,9 +193,9 @@ class MainTest(unittest.TestCase):
         self.assertTrue(rules.parse_result(out.removeprefix(job.RESULT_PREFIX), plan).passed)
 
     def test_a_failed_check_ends_with_exit_code_1_and_a_result_that_names_the_check(self) -> None:
-        def failing(session: Any, staging: Path, plan: rules.Plan, entry: rules.PlanTable) -> rules.TableResult:
+        def failing(session: Any, staging: Path, plan: rules.Plan, entry: rules.PlanTable, verified_files: list[Any]) -> rules.TableResult:
             if entry.name != "lab_data":
-                return self.passing(session, staging, plan, entry)
+                return self.passing(session, staging, plan, entry, verified_files)
             result = rules.TableResult(entry.name, entry.snapshot_id)
             result.add(rules.REQUIRED_CHECKS[entry.name][0], "bytes_differ")
             return result
@@ -279,7 +279,7 @@ class TrackListDigestTest(unittest.TestCase):
             mock.patch.object(job, "snapshot_of", return_value=13),
             mock.patch.object(job, "table_frame", return_value=self.Rows(table_lines)),
         ):
-            result = job.check_table(session, Path("."), plan, plan.tables[2])
+            result = job.check_table(session, Path("."), plan, plan.tables[2], [])
         self.assertEqual(["snapshot", "columns", "row count", "rows digest"], [check.name for check in result.checks])
         detail: str = result.checks[-1].detail
         return detail

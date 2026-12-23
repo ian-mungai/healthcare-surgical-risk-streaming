@@ -20,6 +20,7 @@ services:
       AWS_REGION: ${AWS_REGION:-}
       AWS_CONFIG_FILE: /etc/workload_access/client_config
       AWS_EC2_METADATA_DISABLED: "true"
+      AWS_ENDPOINT_URL_S3: http://aistor:9000
     configs:
       - source: silver_aws_client_config
         target: /etc/workload_access/client_config

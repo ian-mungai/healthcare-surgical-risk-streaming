@@ -6,36 +6,48 @@ account, a stop between two calls or a tool error with private names in its text
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import stat
 import tempfile
 import unittest
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from scripts import aws_cli
 from scripts.aws_cli import Aws, AwsError
-from scripts.infra import teardown, terraform_wrapper
-from scripts.infra.state_bootstrap import RunBinding, adoption_problem, bucket_problem, state_keys
+from scripts.infra import local_state, teardown, terraform_wrapper
+from scripts.infra.state_bootstrap import RunBinding, adoption_problem, bucket_problem, state_file
 from scripts.infra.teardown import (
     TeardownRefused,
     approved_problems,
-    lock_takeover_problem,
     other_entry_problems,
     owner_problem,
     read_progress,
     resume_problem,
-    snapshot_problem,
     write_progress,
 )
 from scripts.infra.terraform_wrapper import WrapperError
+from scripts.ingestion.notice import Problem, Refusal
 from scripts.process import CompletedProcess
-from scripts.project_config import ENVIRONMENTS
 
-STATE_KEYS = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
-RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "s3", "us-west-2", "example-project", "default", STATE_KEYS, "verified", bucket_creation="created")
+RUN = RunBinding(
+    "20260101t0000-abcdef",
+    "c0ffee",
+    "local",
+    "us-west-2",
+    "example-project",
+    "default",
+    ["/srv/run/terraform.tfstate"],
+    "verified",
+    bucket_creation="created",
+    # The identity of the bucket from its create call's own reply: the teardown removes a created bucket only with it.
+    bucket_location="/example-project",
+)
 SETTINGS = {"S3_BUCKET": "example-project", "ENVIRONMENT": "dev", "AWS_ACCOUNT_ID": "example-account", "AWS_REGION": "us-west-2"}
 ACCOUNT = "example-account"
 
@@ -51,7 +63,7 @@ class RecordingAws(Aws):
         object.__setattr__(self, "answers", answers)
         object.__setattr__(self, "calls", [])
 
-    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 0) -> Any:
+    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 0, pass_fds: tuple[int, ...] = ()) -> Any:
         self.calls.append(arguments)
         for prefix, answer in self.answers:
             if arguments[: len(prefix)] == prefix:
@@ -63,40 +75,174 @@ class RecordingAws(Aws):
 
 
 class ApprovedListTest(unittest.TestCase):
-    def test_approved_data_under_the_data_prefixes_and_state_at_this_runs_keys_pass(self) -> None:
-        approved = {"application": [["example-project", "landing/a.csv", "v1"], ["example-project", "warehouse/t/x", "v2"]], "state": [[STATE_KEYS[0], "v3"]]}
+    def test_approved_data_under_the_data_prefixes_passes(self) -> None:
+        approved = {"application": [["example-project", "landing/a.csv", "v1"], ["example-project", "warehouse/t/x", "v2"]]}
         self.assertEqual([], approved_problems(approved, RUN))
 
-    def test_an_approved_entry_at_another_environments_state_is_refused(self) -> None:
-        approved = {"application": [["example-project", "state/prod/terraform.tfstate", "v1"]], "state": []}
+    def test_an_approved_entry_of_the_old_terraform_state_is_refused(self) -> None:
+        approved = {"application": [["example-project", "state/prod/terraform.tfstate", "v1"]]}
         self.assertEqual(["the approved inventory lists an entry outside the data prefixes: state/prod/terraform.tfstate"], approved_problems(approved, RUN))
 
     def test_an_approved_entry_in_another_bucket_is_refused(self) -> None:
-        approved = {"application": [["another-bucket", "landing/a.csv", "v1"]], "state": []}
+        approved = {"application": [["another-bucket", "landing/a.csv", "v1"]]}
         self.assertEqual(["the approved inventory lists an entry in another bucket: landing/a.csv"], approved_problems(approved, RUN))
 
-    def test_an_approved_state_entry_at_another_key_is_refused(self) -> None:
-        approved = {"application": [], "state": [["state/prod/terraform.tfstate", "v1"]]}
-        self.assertEqual(
-            ["the approved inventory lists a state entry outside this run's state keys: state/prod/terraform.tfstate"], approved_problems(approved, RUN)
-        )
 
+class StateFileTest(unittest.TestCase):
+    """The destroy plan is saved for one local state file. A state file with other bytes, or none, is refused before the host is released."""
 
-class SnapshotTest(unittest.TestCase):
-    def test_the_state_the_plan_was_saved_for_passes(self) -> None:
-        self.assertIsNone(snapshot_problem(("lineage-1", 7), {"state_lineage": "lineage-1", "state_serial": 7}))
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / local_state.STATE_NAME
+        self.path.write_text(json.dumps({"serial": 7, "lineage": "lineage-1", "resources": []}))
+        self.approved = local_state.identity(self.path).sha256
 
-    def test_a_state_with_another_serial_or_lineage_is_refused_before_the_host_is_released(self) -> None:
-        expected = "the state changed after the destroy plan was saved"
-        self.assertIn(expected, snapshot_problem(("lineage-1", 6), {"state_lineage": "lineage-1", "state_serial": 7}) or "")
-        self.assertIn(expected, snapshot_problem(("lineage-2", 7), {"state_lineage": "lineage-1", "state_serial": 7}) or "")
+    def test_the_state_file_the_plan_was_saved_for_passes(self) -> None:
+        self.assertIsNone(teardown.local_state_problem(self.path, self.approved))
 
-
-class SnapshotAdviceTest(unittest.TestCase):
-    def test_a_moved_state_names_each_step_the_owner_repeats(self) -> None:
-        problem = snapshot_problem(("lineage-1", 8), {"state_lineage": "lineage-1", "state_serial": 7}) or ""
-        for step in ("make teardown-plan", "export and verify the evidence", "make host-destroy with the new code"):
+    def test_a_state_file_with_other_bytes_is_refused_and_the_advice_names_each_step_the_owner_repeats(self) -> None:
+        self.path.write_text(json.dumps({"serial": 8, "lineage": "lineage-1", "resources": []}))
+        problem = teardown.local_state_problem(self.path, self.approved) or ""
+        for step in ("the local state changed after the destroy plan was saved", "make teardown-plan", "export and verify the evidence", "make host-destroy"):
             self.assertIn(step, problem)
+
+    def test_a_missing_state_file_is_refused(self) -> None:
+        self.path.unlink()
+        self.assertEqual("the bound local state file does not exist", teardown.local_state_problem(self.path, self.approved))
+
+    def test_the_identity_of_a_missing_or_foreign_file_is_a_refusal_that_shows_no_state_value(self) -> None:
+        self.path.write_text("SECRET-VALUE {")
+        with self.assertRaises(TeardownRefused) as refused:
+            teardown.state_identity(self.path)
+        self.assertNotIn("SECRET-VALUE", str(refused.exception))
+        self.path.unlink()
+        with self.assertRaisesRegex(TeardownRefused, "the run's local state file cannot be used"):
+            teardown.state_identity(self.path)
+
+
+class EnvironmentDestroyTest(unittest.TestCase):
+    """The apply of a destroy plan on an environment's state file runs under the project lock and leaves a sealed state and one backup."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": self.directory.name}))
+        self.folder = local_state.state_folder("dev")
+        self.state = self.folder / local_state.STATE_NAME
+        self.binding = replace(RUN, backend="environment", state_keys=[str(state_file("dev"))])
+        local_state.ensure_folder(self.folder)
+        self.write(serial=4)
+        local_state.seal(self.folder)
+
+    def write(self, serial: int) -> None:
+        self.state.write_text(json.dumps({"version": 4, "serial": serial, "lineage": "lineage-1", "resources": []}))
+
+    def lock_is_held(self) -> bool:
+        descriptor = os.open(self.folder / local_state.LOCK_NAME, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(descriptor)
+        return False
+
+    def test_the_apply_of_the_destroy_plan_seals_the_state_it_left_and_keeps_one_backup(self) -> None:
+        held: list[bool] = []
+
+        def apply(run: RunBinding, arguments: list[str], timeout: float) -> str:
+            held.append(self.lock_is_held())
+            self.write(serial=5)
+            return "Apply complete! Resources: 0 added, 0 changed, 2 destroyed."
+
+        finished: list[str] = []
+        with (
+            mock.patch.object(teardown, "terraform", side_effect=apply),
+            mock.patch.object(teardown, "kept_note", return_value="kept"),
+            mock.patch("sys.stdout"),
+            terraform_wrapper.state_session(self.binding, "destroy"),
+        ):
+            teardown.apply_destroy(self.binding, Path("approved.tfplan"), finished.append)
+        self.assertEqual(["apply"], finished)
+        self.assertEqual([True], held)
+        self.assertIsNone(local_state.state_problem(self.folder))
+        self.assertEqual(5, local_state.identity(self.state).serial)
+        self.assertEqual(1, len(list((self.folder / local_state.BACKUP_FOLDER).iterdir())))
+
+    def test_a_failed_apply_seals_the_state_it_left_and_records_no_stage(self) -> None:
+        def apply(run: RunBinding, arguments: list[str], timeout: float) -> str:
+            self.write(serial=5)
+            raise WrapperError("terraform apply failed")
+
+        finished: list[str] = []
+        with (
+            mock.patch.object(teardown, "terraform", side_effect=apply),
+            terraform_wrapper.state_session(self.binding, "destroy"),
+            self.assertRaises(WrapperError),
+        ):
+            teardown.apply_destroy(self.binding, Path("approved.tfplan"), finished.append)
+        self.assertEqual([], finished)
+        self.assertIsNone(local_state.state_problem(self.folder))
+        self.assertEqual(5, local_state.identity(self.state).serial)
+
+    def destroy_folder(self) -> tuple[Path, Path]:
+        scratch = Path(self.directory.name) / "repository"
+        folder = scratch / "runs" / self.binding.run_id
+        (folder / "plans").mkdir(parents=True)
+        (folder / "teardown").mkdir()
+        (folder / "inventory.json").write_text(json.dumps({"created": []}))
+        (folder / "plans" / "destroy_binding.json").write_text(json.dumps({"plan_sha256": "0" * 64}))
+        (folder / "plans" / "destroy.tfplan").write_bytes(b"plan")
+        (folder / "teardown" / "approved_inventory.json").write_text(json.dumps({"application": [], "state_sha256": "0" * 64}))
+        return scratch, folder
+
+    def test_the_guards_and_the_apply_of_the_whole_destroy_command_run_under_the_lock_and_never_on_a_refused_state(self) -> None:
+        scratch, _ = self.destroy_folder()
+        held: list[bool] = []
+
+        def guards(*arguments: Any) -> list[str]:
+            held.append(self.lock_is_held())
+            return [Problem(Refusal.RECEIPT_ABSENT, "a guard refused")]
+
+        aws = RecordingAws([(("s3api", "head-bucket"), {})])
+        with (
+            mock.patch.object(teardown, "ROOT", scratch),
+            mock.patch.object(terraform_wrapper, "ROOT", scratch),
+            mock.patch.object(teardown, "approved_plan_copy", return_value=scratch / "approved.tfplan"),
+            mock.patch.object(teardown, "guard_problems", side_effect=guards),
+            mock.patch.object(teardown, "apply_destroy") as applied,
+            self.assertRaises(TeardownRefused),
+        ):
+            teardown.destroy(aws, SETTINGS, self.binding, "code")
+        self.assertEqual([True], held)
+        applied.assert_not_called()
+        self.assertFalse(self.lock_is_held(), "the lock is free again after the refusal")
+
+    def test_a_whole_destroy_command_on_a_state_file_that_the_seal_refuses_reaches_no_guard_and_no_apply(self) -> None:
+        scratch, _ = self.destroy_folder()
+        self.write(serial=3)
+        aws = RecordingAws([(("s3api", "head-bucket"), {})])
+        with (
+            mock.patch.object(teardown, "ROOT", scratch),
+            mock.patch.object(teardown, "approved_plan_copy", return_value=scratch / "approved.tfplan"),
+            mock.patch.object(teardown, "guard_problems") as guards,
+            mock.patch.object(teardown, "apply_destroy") as applied,
+            self.assertRaisesRegex(local_state.LocalStateError, "older than the sealed state"),
+        ):
+            teardown.destroy(aws, SETTINGS, self.binding, "code")
+        guards.assert_not_called()
+        applied.assert_not_called()
+
+    def test_a_destroy_of_a_state_file_that_the_seal_refuses_starts_no_terraform_call(self) -> None:
+        self.write(serial=3)
+        with (
+            mock.patch.object(teardown, "terraform") as called,
+            self.assertRaisesRegex(local_state.LocalStateError, "older than the sealed state"),
+            terraform_wrapper.state_session(self.binding, "destroy"),
+        ):
+            teardown.apply_destroy(self.binding, Path("approved.tfplan"), lambda stage: None)
+        called.assert_not_called()
 
 
 class ApplyStageTest(unittest.TestCase):
@@ -152,11 +298,10 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(ACCOUNT, deletes[0][deletes[0].index("--expected-bucket-owner") + 1])
 
     def test_the_bucket_removal_names_the_expected_owner(self) -> None:
-        local = RunBinding(**{**RUN.__dict__, "backend": "local", "state_keys": ["/srv/run/terraform.tfstate"]})
+        local = RUN
         heads: Iterator[dict[str, str] | None] = iter([{}, {}, None])
         aws = RecordingAws([(("s3api", "head-bucket"), lambda _: next(heads)), (("s3api", "list-object-versions"), {})])
-        with tempfile.TemporaryDirectory() as scratch:
-            teardown.clean_bucket(aws, local, {"state": [], "state_lineage": "", "state_serial": 0}, Path(scratch), ACCOUNT)
+        teardown.clean_bucket(aws, local, ACCOUNT)
         removal = aws.named("s3api", "delete-bucket")
         self.assertEqual(1, len(removal))
         self.assertEqual(ACCOUNT, removal[0][removal[0].index("--expected-bucket-owner") + 1])
@@ -165,104 +310,6 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(
             "this run's bucket is not owned by this account any more", adoption_problem("created", exists=True, owned=False, empty=False, short_lived=False)
         )
-
-
-class LockTakeoverTest(unittest.TestCase):
-    def record(self, **changes: Any) -> bytes:
-        return json.dumps(
-            {
-                "ID": "teardown-20260101t0000-abcdef",
-                "Who": "this-computer:4242",
-                "Started": "Thu Jan  1 00:00:00 2026",
-                "Path": f"example-project/{STATE_KEYS[0]}",
-            }
-            | changes
-        ).encode()
-
-    def test_the_lock_of_this_runs_own_stopped_cleanup_is_taken_over(self) -> None:
-        self.assertIsNone(lock_takeover_problem(self.record(), RUN, "this-computer", lambda pid, started: False))
-
-    def test_a_lock_whose_cleanup_still_runs_is_kept(self) -> None:
-        self.assertEqual(
-            "this run's cleanup still runs in another process", lock_takeover_problem(self.record(), RUN, "this-computer", lambda pid, started: True)
-        )
-
-    def test_a_lock_of_another_holder_is_kept(self) -> None:
-        other = "another process holds the state lock"
-        self.assertEqual(other, lock_takeover_problem(self.record(ID="1b2c"), RUN, "this-computer", lambda pid, started: False))
-        self.assertEqual(other, lock_takeover_problem(self.record(Who="another-computer:4242"), RUN, "this-computer", lambda pid, started: False))
-        self.assertEqual(other, lock_takeover_problem(self.record(Who="this-computer:x"), RUN, "this-computer", lambda pid, started: False))
-        self.assertEqual(other, lock_takeover_problem(b"not json", RUN, "this-computer", lambda pid, started: False))
-        self.assertEqual(
-            other, lock_takeover_problem(self.record(Path="example-project/state/prod/terraform.tfstate"), RUN, "this-computer", lambda pid, started: False)
-        )
-
-    def test_the_start_time_recorded_in_the_lock_is_what_the_process_check_receives(self) -> None:
-        seen: list[tuple[int, str]] = []
-
-        def runs(pid: int, started: str) -> bool:
-            seen.append((pid, started))
-            return False
-
-        lock_takeover_problem(self.record(), RUN, "this-computer", runs)
-        self.assertEqual([(4242, "Thu Jan  1 00:00:00 2026")], seen)
-
-    def test_a_process_with_the_recorded_id_and_another_start_time_is_not_the_stopped_cleanup(self) -> None:
-        with mock.patch.object(teardown, "process_start", return_value="Fri Jan  2 00:00:00 2026"):
-            self.assertFalse(teardown.process_runs(4242, "Thu Jan  1 00:00:00 2026"))
-        with mock.patch.object(teardown, "process_start", return_value="Thu Jan  1 00:00:00 2026"):
-            self.assertTrue(teardown.process_runs(4242, "Thu Jan  1 00:00:00 2026"))
-        with mock.patch.object(teardown, "process_start", return_value=""):
-            self.assertFalse(teardown.process_runs(4242, "Thu Jan  1 00:00:00 2026"))
-            self.assertFalse(teardown.process_runs(4242, ""))
-
-    def test_a_lock_with_no_recorded_start_time_is_kept(self) -> None:
-        self.assertEqual(
-            "another process holds the state lock", lock_takeover_problem(self.record(Started=""), RUN, "this-computer", lambda pid, started: False)
-        )
-
-    def test_a_refused_lock_write_takes_over_exactly_the_version_this_run_left(self) -> None:
-        listing = {"Versions": [{"Key": STATE_KEYS[1], "VersionId": "lock-v1", "IsLatest": True}]}
-        aws = RecordingAws([(("s3api", "put-object"), None), (("s3api", "list-object-versions"), listing)])
-        with (
-            tempfile.TemporaryDirectory() as scratch,
-            mock.patch.object(teardown, "entry_content", return_value=self.record(Who=f"{teardown.this_computer()}:999999999")),
-            mock.patch.object(teardown, "process_runs", return_value=False),
-        ):
-            self.assertEqual("lock-v1", teardown.hold_state_lock(aws, RUN, Path(scratch)))
-
-    def test_a_refused_lock_write_with_a_foreign_lock_stops_the_cleanup(self) -> None:
-        listing = {"Versions": [{"Key": STATE_KEYS[1], "VersionId": "lock-v1", "IsLatest": True}]}
-        aws = RecordingAws([(("s3api", "put-object"), None), (("s3api", "list-object-versions"), listing)])
-        with (
-            tempfile.TemporaryDirectory() as scratch,
-            mock.patch.object(teardown, "entry_content", return_value=self.record(ID="1b2c")),
-            self.assertRaises(TeardownRefused),
-        ):
-            teardown.hold_state_lock(aws, RUN, Path(scratch))
-
-    def test_a_refused_lock_names_the_step_the_owner_does_by_hand(self) -> None:
-        listing = {"Versions": [{"Key": STATE_KEYS[1], "VersionId": "lock-v1", "IsLatest": True}]}
-        aws = RecordingAws([(("s3api", "put-object"), None), (("s3api", "list-object-versions"), listing)])
-        with (
-            tempfile.TemporaryDirectory() as scratch,
-            mock.patch.object(teardown, "entry_content", return_value=self.record(Started="")),
-            self.assertRaises(TeardownRefused) as refused,
-        ):
-            teardown.hold_state_lock(aws, RUN, Path(scratch))
-        self.assertIn("if no teardown of this run is running, delete that lock version by hand", str(refused.exception))
-        self.assertEqual([], aws.named("s3api", "delete-object"))
-
-    def test_no_lock_is_written_when_this_process_has_no_readable_start_time(self) -> None:
-        aws = RecordingAws([])
-        with (
-            tempfile.TemporaryDirectory() as scratch,
-            mock.patch.object(teardown, "process_start", return_value=""),
-            self.assertRaises(TeardownRefused) as refused,
-        ):
-            teardown.hold_state_lock(aws, RUN, Path(scratch))
-        self.assertEqual([], aws.calls)
-        self.assertIn("nothing was changed", str(refused.exception))
 
 
 class OwnerBeforeAnyStageTest(unittest.TestCase):
@@ -286,36 +333,43 @@ def entry(key: str) -> dict[str, str]:
 class KeptBucketTest(unittest.TestCase):
     KEPT = RunBinding(**{**RUN.__dict__, "bucket_creation": "none"})
 
-    def test_another_environments_state_in_a_kept_bucket_is_left_alone(self) -> None:
-        other = [entry("state/prod/terraform.tfstate"), entry("state/prod/terraform.tfstate.tflock")]
+    def test_the_old_terraform_state_in_a_kept_bucket_is_left_alone(self) -> None:
+        other = [entry("state/prod/terraform.tfstate"), entry("state/dev/terraform.tfstate.tflock"), entry("state/dev/terraform.tfstate")]
         self.assertEqual([], other_entry_problems(other, self.KEPT))
 
     def test_an_entry_under_an_unknown_prefix_in_a_kept_bucket_is_refused(self) -> None:
-        expected = ["bucket: entry outside the data prefixes and this run's state keys: staging/control.txt"]
+        expected = ["bucket: entry outside the data prefixes, kept for the owner to delete: staging/control.txt"]
         self.assertEqual(expected, other_entry_problems([entry("staging/control.txt"), entry("state/prod/terraform.tfstate")], self.KEPT))
 
-    def test_a_file_that_only_looks_like_state_is_refused(self) -> None:
-        for key in (
-            "state/terraform.tfstate",
-            "state/prod/other.tfstate",
-            "state/prod/deeper/terraform.tfstate",
-            "xstate/prod/terraform.tfstate",
-            "state/prod/terraform.tfstate.backup",
-        ):
-            self.assertEqual([f"bucket: entry outside the data prefixes and this run's state keys: {key}"], other_entry_problems([entry(key)], self.KEPT))
+    def test_a_key_that_only_looks_like_the_state_prefix_is_refused(self) -> None:
+        for key in ("xstate/prod/terraform.tfstate", "terraform_state/dev/terraform.tfstate", "STATE/dev/terraform.tfstate"):
+            self.assertEqual([f"bucket: entry outside the data prefixes, kept for the owner to delete: {key}"], other_entry_problems([entry(key)], self.KEPT))
 
-    def test_a_state_key_of_an_environment_the_project_does_not_have_is_refused(self) -> None:
-        for key in ("state/deev/terraform.tfstate", "state/deev/terraform.tfstate.tflock", "state/staging/terraform.tfstate", "state/DEV/terraform.tfstate"):
-            self.assertEqual([f"bucket: entry outside the data prefixes and this run's state keys: {key}"], other_entry_problems([entry(key)], self.KEPT))
-
-    def test_every_supported_environments_state_and_lock_keys_are_left_alone(self) -> None:
-        kept = [entry(key) for environment in ENVIRONMENTS for key in state_keys(environment) if key not in STATE_KEYS]
-        self.assertEqual(2 * (len(ENVIRONMENTS) - 1), len(kept))
-        self.assertEqual([], other_entry_problems(kept, self.KEPT))
-
-    def test_a_created_bucket_refuses_every_other_entry(self) -> None:
-        expected = ["bucket: entry outside the data prefixes and this run's state keys: state/prod/terraform.tfstate"]
+    def test_a_created_bucket_refuses_every_other_entry_and_the_old_state_with_them(self) -> None:
+        expected = ["bucket: entry outside the data prefixes, kept for the owner to delete: state/prod/terraform.tfstate"]
         self.assertEqual(expected, other_entry_problems([entry("state/prod/terraform.tfstate")], RUN))
+
+    def test_a_created_bucket_that_still_holds_the_old_state_is_kept_and_nothing_is_deleted(self) -> None:
+        aws = RecordingAws(
+            [(("s3api", "head-bucket"), {}), (("s3api", "list-object-versions"), {"Versions": [{"Key": "state/dev/terraform.tfstate", "VersionId": "v1"}]})]
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            with (
+                mock.patch.object(terraform_wrapper, "ROOT", Path(scratch)),
+                self.assertRaisesRegex(TeardownRefused, "^the environment is gone, and the bucket is kept: .* as bucket_kept.txt$") as refused,
+            ):
+                teardown.clean_bucket(aws, RUN, ACCOUNT)
+            kept = (Path(scratch) / "runs" / RUN.run_id / "raw" / "bucket_kept.txt").read_text()
+        self.assertIn("the bucket is kept because:\nbucket: entry outside the data prefixes, kept for the owner to delete", kept)
+        self.assertEqual(("entry_outside_data",), refused.exception.refusal_codes)
+        self.assertEqual([], aws.named("s3api", "delete-object") + aws.named("s3api", "delete-bucket"))
+
+    def test_a_kept_bucket_with_the_old_state_is_left_untouched(self) -> None:
+        aws = RecordingAws(
+            [(("s3api", "head-bucket"), {}), (("s3api", "list-object-versions"), {"Versions": [{"Key": "state/dev/terraform.tfstate", "VersionId": "v1"}]})]
+        )
+        self.assertEqual("the bucket is kept: this run did not create it", teardown.clean_bucket(aws, self.KEPT, ACCOUNT))
+        self.assertEqual([], aws.named("s3api", "delete-object") + aws.named("s3api", "delete-bucket"))
 
 
 BINDING = {"code": "c", "approved_sha256": "a", "plan_sha256": "p", "inventory_sha256": "i", "receipt_sha256": "r"}
@@ -350,7 +404,7 @@ class ProgressFileTest(unittest.TestCase):
 class DestroyCommandTest(unittest.TestCase):
     """The whole destroy command on a scratch run folder, with every tool call replaced, for the two orders a pure function cannot show."""
 
-    APPROVED = {"application": [], "state": [], "state_lineage": "lineage-1", "state_serial": 7, "local_state_sha256": ""}
+    APPROVED = {"application": [], "state_lineage": "lineage-1", "state_serial": 7, "state_sha256": "0" * 64}
 
     def folder(self, scratch: str) -> Path:
         folder = Path(scratch) / "runs" / RUN.run_id
@@ -386,8 +440,11 @@ class DestroyCommandTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as scratch,
             mock.patch.object(teardown, "ROOT", Path(scratch)),
+            mock.patch.object(terraform_wrapper, "ROOT", Path(scratch)),
             mock.patch.object(teardown, "approved_plan_copy", return_value=Path(scratch) / "approved.tfplan"),
-            mock.patch.object(teardown, "guard_problems", return_value=["the state changed after the destroy plan was saved"]) as guards,
+            mock.patch.object(
+                teardown, "guard_problems", return_value=[Problem(Refusal.STATE_CHANGED, "the state changed after the destroy plan was saved")]
+            ) as guards,
             mock.patch.object(teardown, "apply_destroy") as applied,
             mock.patch.object(teardown, "purge") as purged,
             mock.patch.object(teardown, "clean_bucket") as cleaned,
@@ -455,14 +512,19 @@ class DestroyCommandTest(unittest.TestCase):
 
 
 class BindingTest(unittest.TestCase):
-    def test_a_binding_with_the_state_keys_of_before_the_prefix_change_is_refused(self) -> None:
-        old = RunBinding(**{**RUN.__dict__, "state_keys": ["terraform_state/dev/terraform.tfstate", "terraform_state/dev/terraform.tfstate.tflock"]})
-        self.assertEqual("the binding's state keys are not this environment's keys under the state prefix", bucket_problem(old, SETTINGS))
-        self.assertIsNone(bucket_problem(RUN, SETTINGS))
+    ENVIRONMENT = RunBinding(**{**RUN.__dict__, "backend": "environment", "state_keys": [str(state_file("dev"))]})
+
+    def test_a_binding_with_another_state_file_than_the_environments_is_refused(self) -> None:
+        moved = replace(self.ENVIRONMENT, state_keys=["/srv/other/terraform.tfstate"])
+        self.assertEqual("the binding's state file is not this environment's local state file", bucket_problem(moved, SETTINGS))
+        self.assertIsNone(bucket_problem(self.ENVIRONMENT, SETTINGS))
+
+    def test_a_binding_for_the_s3_backend_that_an_earlier_release_wrote_is_refused(self) -> None:
+        old = RunBinding(**{**RUN.__dict__, "backend": "s3", "state_keys": ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]})
+        self.assertEqual("the run is bound to the S3 backend, which this project no longer uses; bind the run again", bucket_problem(old, SETTINGS))
 
     def test_a_local_binding_keeps_its_own_state_path(self) -> None:
-        local = RunBinding(**{**RUN.__dict__, "backend": "local", "state_keys": ["/srv/run/terraform.tfstate"]})
-        self.assertIsNone(bucket_problem(local, SETTINGS))
+        self.assertIsNone(bucket_problem(RUN, SETTINGS))
 
     def test_apply_refuses_a_test_binding_that_names_the_permanent_bucket_before_it_reads_a_plan(self) -> None:
         disguised = RunBinding(**{**RUN.__dict__, "bucket_mode": "short_lived"})
@@ -482,7 +544,7 @@ class ErrorTextTest(unittest.TestCase):
                 mock.patch.object(aws_cli, "run_command", return_value=failed),
                 self.assertRaises(AwsError) as raised,
             ):
-                Aws("profile", "us-west-2").call("s3api", "put-object", "--bucket", "example-private-bucket")
+                Aws("profile", "us-west-2", keeps_errors=True).call("s3api", "put-object", "--bucket", "example-private-bucket")
             message = str(raised.exception)
             kept = list((Path(scratch) / "raw_errors").iterdir())
             self.assertEqual(1, len(kept))
@@ -494,9 +556,9 @@ class ErrorTextTest(unittest.TestCase):
         self.assertNotIn("private_role_name", message)
 
     def test_a_failed_terraform_call_names_the_file_that_keeps_its_output_and_none_of_the_output(self) -> None:
-        failed = CompletedProcess(["terraform"], 1, "", "Error: creating IAM Role (private_role_name): bucket example-private-bucket")
+        failed = CompletedProcess(["terraform"], 1, b"", b"Error: creating IAM Role (private_role_name): bucket example-private-bucket")
         with (
-            mock.patch.object(terraform_wrapper, "run_command", return_value=failed),
+            mock.patch.object(terraform_wrapper, "run_bytes", return_value=failed),
             mock.patch.object(terraform_wrapper, "save_raw") as saved,
             mock.patch.object(terraform_wrapper, "configuration_folder", return_value=Path("configuration")),
             mock.patch.object(terraform_wrapper, "pinned_terraform", return_value=Path("/pinned/terraform")),
@@ -504,9 +566,7 @@ class ErrorTextTest(unittest.TestCase):
         ):
             terraform_wrapper.terraform(RUN, ["apply", "-input=false"], 10)
         saved.assert_called_once()
-        self.assertEqual(
-            "terraform apply failed with exit status 1; its full output is in the run's raw folder as terraform_apply_failure.txt", str(raised.exception)
-        )
+        self.assertEqual("terraform apply failed; its full output is in the run's raw folder as terraform_apply_failure.txt", str(raised.exception))
 
 
 if __name__ == "__main__":

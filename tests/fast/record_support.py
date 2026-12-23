@@ -1,8 +1,8 @@
-"""Shared set-up for the fast tests of the record connections: a release with the two CSV tables landed and a manifest of its check, in a stand-in store that
-also copies an exact object version, and the stand-ins of the catalog and of Airbyte that the load talks to.
+"""Shared set-up for the fast tests of the record load: a release with the two CSV tables landed and a manifest of its check, in a stand-in store that also
+copies an exact object version, and the stand-ins of the catalog and of the Spark record job that the load talks to.
 
 Each stand-in keeps a log of its calls, so a test proves which calls were made and in which order, and each has switches that plant one fault. The real
-services are proven by the acceptance test and, for Airbyte, on the host: these stand-ins hold only what the code under test depends on.
+services are proven by the acceptance test in local Docker: these stand-ins hold only what the code under test depends on.
 """
 
 from __future__ import annotations
@@ -10,14 +10,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
 
-from scripts.ingestion.airbyte_api import AirbyteError
 from scripts.ingestion.manifest import ManifestRef, publish_manifest
 from scripts.ingestion.notice import Code, Notice
-from scripts.ingestion.record_load import BranchExists, BranchMoved, LoadError, RefState
+from scripts.ingestion.record_load import BranchExists, BranchMoved, JobReply, LoadError, RefState
 from scripts.ingestion.record_state import RunState
 from scripts.ingestion.store import ObjectVersion, StoreError
+from spark import record_load as job_rules
 from tests.fast.ingestion_support import SOURCE_PREFIX, Landed, list_text_for, selection_for
 from tests.fast.memory_store import MemoryStore
 
@@ -29,7 +28,9 @@ BASE_HASH = "a" * 64
 
 
 class CopyingMemoryStore(MemoryStore):
-    """The stand-in store with the copy of one exact version. ``corrupt`` names source keys whose copy gets other bytes."""
+    """The stand-in store with the copy of one exact version. ``corrupt`` names source keys whose copy gets other bytes. It stands for AIStor."""
+
+    store_name = "aistor"
 
     def __init__(self, bucket: str = "example-bucket", *, versioned: bool = True) -> None:
         super().__init__(bucket, versioned=versioned)
@@ -38,6 +39,8 @@ class CopyingMemoryStore(MemoryStore):
         self.deletes: list[tuple[str, str]] = []
         self.fail_deletes = False
         self.corrupt_same_length: set[str] = set()
+        # Versions whose delete the store acknowledges and does not apply, as a store that answers before it writes does.
+        self.unapplied_deletes: set[str] = set()
 
     def copy_version(self, version: ObjectVersion, key: str) -> ObjectVersion:
         self.copies.append((version.key, version.version_id, key))
@@ -53,8 +56,12 @@ class CopyingMemoryStore(MemoryStore):
         if self.fail_deletes:
             raise StoreError(Notice(Code.VERSION_MISSING))
         self.deletes.append((key, version_id))
-        if key in self.history:
+        if key in self.history and version_id not in self.unapplied_deletes:
             self.remove_version(key, version_id)
+
+    def version_exists(self, key: str, version_id: str) -> bool:
+        """Whether exactly this version is at the key, read by its version ID as the store's head of one version does, never from a listing."""
+        return any(stored.version.version_id == version_id for stored in self.history.get(key, []))
 
 
 @dataclass
@@ -119,6 +126,13 @@ class Interrupts:
             raise Stopped(name)
 
 
+def recorded_pair(state_dir: Path, branch: str) -> tuple[str, str] | None:
+    """What the state file records of the branch ``branch``: its name and the hash it was made at, or the load branch's pair when it names another."""
+    state = RunState(state_dir, RUN)
+    made = getattr(state, "scratch", {}).get(branch)
+    return state.branch if made is None else (branch, made)
+
+
 class FakeCatalog(Interrupts):
     """The catalog calls of the load: the branches with their chains of commits (oldest first) and the snapshot of each table on each branch.
 
@@ -140,6 +154,12 @@ class FakeCatalog(Interrupts):
         self.deleted: list[str] = []
         self.kinds: dict[str, str] = {}
         self.typed_misses: list[str] = []
+        self.writers: dict[str, str] = {}
+        self.on_snapshot_ids: Callable[[str], None] | None = None
+        self.assignments: list[tuple[str, str, str, str]] = []
+        self.snapshots_at: dict[str, dict[str, int]] = {}
+        # Branches whose delete the catalog acknowledges and does not apply.
+        self.unapplied_deletes: set[str] = set()
 
     @property
     def heads(self) -> _Heads:
@@ -201,24 +221,54 @@ class FakeCatalog(Interrupts):
             self.typed_misses.append(branch)
             return
         self.before("delete_branch")
-        recorded = RunState(self.state_dir, RUN).branch if self.state_dir is not None else None
+        recorded = recorded_pair(self.state_dir, branch) if self.state_dir is not None else None
         if recorded != (branch, self.created_at.get(branch)):
             self.violations.append(f"{branch} was deleted while the state file named {recorded} and the branch was made at {self.created_at.get(branch)}")
         if self.chains[branch][-1] != head:
             raise BranchMoved(branch)
+        if branch in self.unapplied_deletes:
+            return
         del self.chains[branch], self.tables[branch]
         self.deleted.append(branch)
         self.after("delete_branch")
 
+    def assign_branch(self, branch: str, expected_head: str, source: str, source_head: str) -> None:
+        """Nessie's assignment: the branch takes exactly ``source_head``, a commit of ``source``, only while it is still at ``expected_head``."""
+        self.calls.append(f"assign_branch {branch}")
+        self.before("assign_branch")
+        self.assignments.append((branch, expected_head, source, source_head))
+        if self.chains[branch][-1] != expected_head:
+            raise BranchMoved(branch)
+        chain = self.chains[source]
+        self.chains[branch] = chain[: chain.index(source_head) + 1]
+        self.tables[branch] = dict(self.snapshots_at.get(source_head, self.tables[source]))
+        self.after("assign_branch")
+
+    def written_only_by(self, branch: str, head: str, base: str, writer: str) -> bool:
+        self.calls.append(f"written_only_by {branch}")
+        chain = self.chains[branch]
+        if chain[-1] != head:
+            return False
+        for commit in reversed(chain):
+            if commit == base:
+                return True
+            if self.writers.get(commit) != writer:
+                return False
+        return False
+
     def snapshot_ids(self, branch: str) -> dict[str, int]:
         self.calls.append(f"snapshot_ids {branch}")
+        if self.on_snapshot_ids is not None:
+            self.on_snapshot_ids(branch)
         return {name.removeprefix("raw_records."): snapshot for name, snapshot in self.tables[branch].items() if name.startswith("raw_records.")}
 
-    def commit_table(self, branch: str, table: str) -> None:
-        """What a sync does to its branch: the table has a new snapshot and the branch a new head."""
+    def commit_table(self, branch: str, table: str, writer: str = "another-writer") -> None:
+        """What a write does to its branch: the table has a new snapshot and the branch a new head, whose commit names the application that wrote it."""
         self.counter += 1
         self.tables[branch][f"raw_records.{table}"] = 1000 + self.counter
         self.chains[branch].append(f"{self.counter:064x}")
+        self.writers[f"{self.counter:064x}"] = writer
+        self.snapshots_at[f"{self.counter:064x}"] = dict(self.tables[branch])
 
 
 class _Heads:
@@ -243,137 +293,62 @@ class _Heads:
         return self.catalog.chains[branch][-1] if branch in self.catalog.chains else None
 
 
-class CommitsTables(Protocol):
-    def commit_table(self, branch: str, table: str) -> None: ...
+class FakeRecordJob(Interrupts):
+    """The Spark record job as the load starts it. It reads the plan with the job's own parser and commits each table to the plan's branch under the
+    application ID of its run, as the real job's commits carry it.
 
-
-class FakeAirbyte(Interrupts):
-    """The Airbyte calls of the load. A sync commits its table to the branch that the destination named when the sync started.
-
-    ``outcomes`` maps a table to the final status of its job (``succeeded`` by default). ``stuck`` is a job that ends as ``cancelled`` once it is cancelled, and
-    ``unkillable`` is a job that acknowledges a cancellation and still reports ``running``. ``polls`` is how many status reads answer ``running`` before the job
-    ends and answer ``polls_as``. With a ``clock``, each status read takes ``latency`` seconds of it, so a job can end after its deadline although it is read
-    at once. ``unreadable`` is how many status reads fail as a call that did not finish, ``unreadable_after_cancel`` the same after a cancellation, and
-    ``status_text`` replaces the answer of every read with that text. ``timeouts`` lists each status read and cancellation with the time that it was given
-    and the clock's time when it was asked.
+    ``during`` runs a hook just before a table is written, ``fail_before`` ends the job there with ``exit_code`` (the internal error by default),
+    ``skip_tables`` and ``commits`` leave tables unwritten, ``reply`` replaces the standard output of a successful run, ``exit_code`` ends a run after its
+    writes, and ``busy`` is a live Spark container.
     """
 
-    def __init__(self, catalog: CommitsTables) -> None:
+    def __init__(self, catalog: FakeCatalog) -> None:
         super().__init__()
         self.catalog = catalog
-        self.polls_as = "running"
-        self.unreadable = 0
-        self.unreadable_after_cancel = False
-        self.status_text: str | None = None
-        self.timeouts: list[tuple[str, float | None, float]] = []
         self.calls: list[str] = []
-        self.destination_branch = ""
-        self.read_from: dict[str, str] = {}
-        self.outcomes: dict[str, str] = {}
-        self.running: list[int] = []
-        self.running_for: dict[str, list[int]] = {}
-        self.jobs: dict[int, dict[str, Any]] = {}
-        self.polls = 1
-        self.cancelled: list[int] = []
-        self.commits = True
+        self.plans: list[job_rules.LoadPlan] = []
+        self.busy = False
+        self.runs = 0
+        self.exit_code = 0
+        self.fail_before = ""
         self.skip_tables: set[str] = set()
-        self.after_start: dict[str, Callable[[], None]] = {}
-        self.on_ensure_connection: Callable[[str], None] | None = None
-        self.on_first_call: Callable[[], None] | None = None
-        self.report_branch: str | None = None
-        self.known: dict[str, str] = {}
-        self.clock: Any = None
-        self.latency = 0.0
-        self.cancel_fails = False
-        self.running_error = False
-        self.start_error = False
-        self.on_status: Callable[[], None] | None = None
-        self.refuse_definitions = False
-        self.on_check_definitions: Callable[[], None] | None = None
+        self.commits = True
+        self.during: dict[str, Callable[[str], None]] = {}
+        self.reply: Callable[[job_rules.LoadPlan, str], str] | None = None
+        self.on_require_idle: Callable[[], None] | None = None
+        self.on_run: Callable[[], None] | None = None
 
-    def check_definitions(self) -> None:
-        self.calls.append("check_definitions")
-        if self.on_check_definitions is not None:
-            self.on_check_definitions()
-        if self.refuse_definitions:
-            raise AirbyteError("the source definition of a pinned image is at another version than the pin; upgrade Airbyte or change the pin")
+    @property
+    def writer(self) -> str:
+        return f"local-{self.runs}"
 
-    def find_connection_ids(self) -> dict[str, str]:
-        self.calls.append("find_connection_ids")
-        return dict(self.known)
+    def require_idle(self) -> None:
+        self.calls.append("require_idle")
+        if self.busy:
+            raise LoadError("the one Spark slot is held by spark_bronze: one Spark job runs at a time")
+        if self.on_require_idle is not None:
+            self.on_require_idle()
 
-    def ensure_destination(self, configuration: Mapping[str, Any]) -> None:
-        if self.on_first_call is not None:
-            self.on_first_call()
-        self.calls.append("ensure_destination")
-        self.destination_branch = configuration["main_branch_name"]
-
-    def ensure_source(self, table: str, configuration: Mapping[str, Any]) -> None:
-        self.calls.append(f"ensure_source {table}")
-        streams = configuration.get("streams")
-        self.read_from[table] = streams[0]["globs"][0] if streams else configuration["url"]
-
-    def ensure_connection(self, table: str, connection: Mapping[str, Any]) -> str:
-        self.calls.append(f"ensure_connection {table}")
-        if self.on_ensure_connection is not None:
-            self.on_ensure_connection(table)
-        self.known[table] = f"connection_{table}"
-        return f"connection_{table}"
-
-    def destination_branch_now(self) -> str:
-        self.calls.append("destination_branch_now")
-        return self.destination_branch if self.report_branch is None else self.report_branch
-
-    def running_jobs(self, connection_id: str) -> list[int]:
-        self.calls.append(f"running_jobs {connection_id}")
-        if self.running_error:
-            raise AirbyteError("GET jobs gave a job entry that is not an object")
-        return list(self.running_for.get(connection_id, self.running))
-
-    def start_sync(self, connection_id: str) -> int:
-        table = connection_id.removeprefix("connection_")
-        self.calls.append(f"start_sync {table}")
-        if self.start_error:
-            raise AirbyteError("POST jobs has no whole number field jobId: a job may have started that cannot be named")
-        job = len(self.jobs) + 1
-        self.jobs[job] = {"table": table, "branch": self.destination_branch, "polls": 0}
-        if table in self.after_start:
-            self.after_start[table]()
-        self.after(f"start_sync {table}")
-        return job
-
-    def job_status(self, job: int, *, timeout: float | None = None) -> str:
-        state = self.jobs[job]
-        if self.on_status is not None:
-            self.on_status()
-        state["polls"] += 1
-        if state["polls"] > 500:
-            raise AssertionError("the status of a job was read 500 times: the wait has no deadline")
-        outcome = self.outcomes.get(state["table"], "succeeded")
-        self.calls.append(f"job_status {state['table']}")
-        self.timeouts.append(("job_status", timeout, self.clock.now if self.clock is not None else 0.0))
-        if self.clock is not None:
-            self.clock.now += self.latency
-        if self.unreadable > 0 or (self.unreadable_after_cancel and state.get("cancelled")):
-            self.unreadable = max(0, self.unreadable - 1)
-            raise AirbyteError("GET jobs did not finish within its deadline")
-        if self.status_text is not None:
-            return self.status_text
-        if outcome == "stuck" and state.get("cancelled"):
-            return "cancelled"
-        if outcome in ("stuck", "unkillable") or state["polls"] <= self.polls:
-            return self.polls_as
-        if outcome == "succeeded" and self.commits and state["table"] not in self.skip_tables:
-            self.catalog.commit_table(state["branch"], state["table"])
-        return outcome
-
-    def cancel_job(self, job: int, *, timeout: float | None = None) -> None:
-        self.calls.append(f"cancel_job {self.jobs[job]['table']}")
-        self.timeouts.append(("cancel_job", timeout, self.clock.now if self.clock is not None else 0.0))
-        if self.cancel_fails:
-            raise AirbyteError("DELETE jobs could not reach Airbyte")
-        self.jobs[job]["cancelled"] = True
-        self.cancelled.append(job)
+    def run(self, plan: str) -> JobReply:
+        self.calls.append("run")
+        self.before("run")
+        self.runs += 1
+        parsed = job_rules.parse_plan(plan)
+        self.plans.append(parsed)
+        if self.on_run is not None:
+            self.on_run()
+        for table in job_rules.TABLE_NAMES:
+            if table in self.during:
+                self.during[table](parsed.branch)
+            if self.fail_before == table:
+                return JobReply(self.exit_code or job_rules.EXIT_INTERNAL, "")
+            if self.commits and table not in self.skip_tables:
+                self.catalog.commit_table(parsed.branch, table, self.writer)
+        self.after("run")
+        if self.exit_code:
+            return JobReply(self.exit_code, "")
+        text = job_rules.result_line(parsed, self.writer) + "\n" if self.reply is None else self.reply(parsed, self.writer)
+        return JobReply(0, text)
 
 
 class FakeClock:

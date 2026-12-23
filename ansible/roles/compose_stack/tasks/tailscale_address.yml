@@ -1,0 +1,86 @@
+# The host's Tailscale name and address, read from the host at deploy time and checked; they are never in Git. A deploy reads them once: the pod_guard role
+# includes these tasks in the host playbook, and the pod guard's rule and then the gateway's settings (caddy_host.yml) take the facts that this read sets, so
+# the two cannot differ. The stack playbook, a run of its own, takes the address from the rule that the pod guard saved (airbyte's network_policy.yml).
+- name: Read the host's Tailscale status
+  ansible.builtin.command:
+    argv: [tailscale, status, --json]
+  register: compose_stack_tailscale_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Refuse a host where the tailscale command failed
+  ansible.builtin.assert:
+    that:
+      - compose_stack_tailscale_status.rc | default(-1) == 0
+    fail_msg: tailscale status failed with exit status {{ compose_stack_tailscale_status.rc | default('unknown') }}. Start Tailscale on the host, then run the deploy again.
+
+# from_json keeps the last of two fields with the same name and reads NaN and Infinity as numbers, so a status that two readers could read in two ways would
+# pass. The host's Python reads it first with a reader that refuses both, from its bytes as strict UTF-8 whatever the host's locale; the name and the address
+# are taken only when that check passed.
+- name: Check that the status has no field given twice and no number that is not finite
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, math, sys
+        def fields(pairs):
+            if len({name for name, _ in pairs}) != len(pairs):
+                sys.exit(3)
+            return dict(pairs)
+        def constant(name):
+            sys.exit(3)
+        def number(text):
+            value = float(text)
+            if not math.isfinite(value):
+                sys.exit(3)
+            return value
+        try:
+            json.loads(sys.stdin.buffer.read().decode("utf-8"), object_pairs_hook=fields, parse_constant=constant, parse_float=number)
+        except ValueError:
+            sys.exit(3)
+    stdin: "{{ compose_stack_tailscale_status.stdout }}"
+  register: compose_stack_tailscale_strict
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  # A check of a few kilobytes in memory; 10 seconds keeps the host setup inside its budget (HOST_SETUP_TIMEOUT_SECONDS).
+  timeout: 10
+
+- name: Refuse a status with a field given twice or a number that is not finite
+  ansible.builtin.assert:
+    that:
+      - compose_stack_tailscale_strict.rc | default(-1) == 0
+    fail_msg: >-
+      The host's Tailscale status gives a field twice, holds a number that is not finite, or is not JSON, so its name and address are not taken from it.
+      Read the status on the host by hand.
+
+- name: Read the host's Tailscale name, address and certificate names
+  block:
+    - name: Set the name, the address and the certificate names
+      ansible.builtin.set_fact:
+        compose_stack_tailscale_name: "{{ (compose_stack_tailscale_status.stdout | from_json).Self.DNSName | regex_replace('[.]$', '') }}"
+        compose_stack_tailscale_address: "{{ (compose_stack_tailscale_status.stdout | from_json).Self.TailscaleIPs | select('match', '^[0-9.]+$') | list | first | default('') }}"
+        compose_stack_tailscale_certificate_names: "{{ (compose_stack_tailscale_status.stdout | from_json).CertDomains | default([]) }}"
+      no_log: true
+  rescue:
+    - name: Stop without the status
+      ansible.builtin.fail:
+        msg: The Tailscale status holds no name for this host. Join the host to the network, then run the deploy again.
+
+- name: Refuse a host that cannot serve Tailscale certificates on a Tailscale address
+  ansible.builtin.assert:
+    that:
+      - compose_stack_tailscale_name is match('^[a-z0-9-]+([.][a-z0-9-]+)*[.]ts[.]net$')
+      - >-
+        compose_stack_tailscale_address is
+        regex('100[.](6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])([.](25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}', match_type='fullmatch')
+      - compose_stack_tailscale_name in compose_stack_tailscale_certificate_names
+    fail_msg: >-
+      The host has no Tailscale name that ends in ts.net with HTTPS certificates enabled, or no address in the Tailscale range. Enable HTTPS certificates
+      for the network in the Tailscale admin console, then run the deploy again.

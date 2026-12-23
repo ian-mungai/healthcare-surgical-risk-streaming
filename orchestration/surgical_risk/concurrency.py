@@ -9,8 +9,8 @@ A heavy job carries the tag ``HEAVY_TAG_KEY``. The instance setting ``concurrenc
 be in progress, so a second heavy job stays queued until the first ends. A job below the figure has no tag and is never held.
 
 Each job that runs a service group is declared in ``JOB_GROUPS`` with its group, and takes its tags from ``job_tags``. A fast test holds every group named
-there to the limits file. The record load is the first. The table checks job runs one Spark container, so it is declared with ``batch_bronze`` and takes the
-Spark tag.
+there to the limits file. The record load and the table checks job each run one Spark container, of the records service and of the Bronze service, so they are
+declared with ``batch_records`` and ``batch_bronze`` and take the Spark tag.
 
 The limits file and the figure are read when the code location starts. After either changes, restart the code location so that the tags follow it.
 """
@@ -36,7 +36,7 @@ SPARK_TAG_KEY = "surgical_risk/spark"
 SPARK_TAG_VALUE = "true"
 LIMITS_FILE = Path(os.environ.get("LIMITS_FILE", "/opt/dagster/limits.yml"))
 # Each job that runs a service group, by job name, with the group of the limits file that it runs.
-JOB_GROUPS: Mapping[str, str] = MappingProxyType({"record_load_job": "ingestion", "table_checks_job": "batch_bronze"})
+JOB_GROUPS: Mapping[str, str] = MappingProxyType({"record_load_job": "batch_records", "table_checks_job": "batch_bronze"})
 
 
 class ConcurrencyError(ValueError):
@@ -62,20 +62,20 @@ def group_memory_mib(group: str, limits_file: Path = LIMITS_FILE) -> int:
     try:
         document = yaml.safe_load(limits_file.read_text())
     except (OSError, yaml.YAMLError) as error:
-        raise ConcurrencyError(f"cannot read the limits file {limits_file.name}: {type(error).__name__}") from error
+        raise ConcurrencyError(f"the limits file cannot be read ({type(error).__name__})") from None
     services = document.get("services") if isinstance(document, dict) else None
     if not isinstance(services, dict):
-        raise ConcurrencyError(f"the limits file {limits_file.name} holds no services mapping")
+        raise ConcurrencyError("the limits file holds no services mapping")
     total = 0
     found = False
-    for name, entry in services.items():
+    for entry in services.values():
         if not isinstance(entry, dict) or not isinstance(entry.get("memory_limit_mib"), int) or isinstance(entry.get("memory_limit_mib"), bool):
-            raise ConcurrencyError(f"service {name} in {limits_file.name} has no whole-number memory_limit_mib")
+            raise ConcurrencyError("a service of the limits file has no whole-number memory_limit_mib")
         if entry.get("group") == group:
             found = True
             total += entry["memory_limit_mib"]
     if not found:
-        raise ConcurrencyError(f"the limits file {limits_file.name} holds no service of the group {group}")
+        raise ConcurrencyError("the limits file holds no service of the group of a job")
     return total
 
 

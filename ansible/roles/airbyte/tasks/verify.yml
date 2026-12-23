@@ -54,13 +54,16 @@
           Airbyte was not ready within {{ airbyte_ready_deadline_seconds }} seconds. Pods in namespace {{ airbyte_namespace }}:
           {{ airbyte_ready_diagnosis.stdout | default('unreadable') }}
 
+# The read goes through the role's own module, whose client takes an answer only when it is whole (scripts/exact_framing.py, copied to the host as module_utils).
 - name: Wait for the health path to answer on the local address
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ airbyte_web_port }}/api/v1/health"
-    status_code: 200
-    timeout: 10
+  airbyte_connection:
+    operation: health
+    base_url: "http://127.0.0.1:{{ airbyte_web_port }}/api/v1"
+    timeout_seconds: 8
+    run_seconds: 8
   register: airbyte_health
   retries: "{{ (airbyte_health_deadline_seconds | int / 5) | int }}"
   delay: 5
-  until: airbyte_health.status == 200
+  until: airbyte_health is succeeded
+  timeout: 10
   check_mode: false

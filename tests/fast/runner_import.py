@@ -14,7 +14,11 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
+from tests.e2e import run_record
+
+ROOT = Path(__file__).resolve().parents[2]
 E2E = Path(__file__).resolve().parents[1] / "e2e"
 ABSENT = "the untracked runners are not on this machine"
 
@@ -37,9 +41,11 @@ def safe_failure(error: Exception, label: str) -> RunnerImportFailed:
 
 def safe_import(module_name: str, label: str) -> ModuleType:
     """The module, or a ``RunnerImportFailed`` that names the label and the line or the class of the error and nothing else (``from None``: no cause and no
-    context, so no traceback of the source or the message)."""
+    context, so no traceback of the source or the message). A runner copies ``ROOT`` of ``run_record`` when it is first imported and stays in ``sys.modules``
+    for every later test of the process, so it is imported with the real one, also inside a test that moves ``ROOT``."""
     try:
-        return importlib.import_module(module_name)
+        with mock.patch.object(run_record, "ROOT", ROOT):
+            return importlib.import_module(module_name)
     except unittest.SkipTest:
         raise
     except Exception as error:

@@ -24,7 +24,6 @@ from scripts.infra.teardown import (
     classify_entries,
     consumed_problems,
     delete_targets,
-    destroy_write_problem,
     device_check,
     local_state_problem,
     other_entry_problems,
@@ -32,12 +31,20 @@ from scripts.infra.teardown import (
     progress_problem,
     remaining_stages,
     settled_checks,
-    state_entry_problems,
     target_problems,
 )
 
-STATE_KEYS = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
-RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "s3", "us-west-2", "example-project", "default", STATE_KEYS, "verified", bucket_creation="created")
+RUN = RunBinding(
+    "20260101t0000-abcdef",
+    "c0ffee",
+    "environment",
+    "us-west-2",
+    "example-project",
+    "default",
+    ["/srv/state/dev/terraform.tfstate"],
+    "verified",
+    bucket_creation="created",
+)
 LOCAL = RunBinding(
     "20260101t0000-abcdef",
     "c0ffee",
@@ -307,87 +314,24 @@ class ObjectInventoryTest(unittest.TestCase):
             bucket_entry_problems("example-landing", [entry("a.vital", "null")], [["example-landing", "a.vital", "null"]]),
         )
 
-    def test_only_the_data_prefixes_hold_data_and_only_this_runs_keys_hold_its_state(self) -> None:
+    def test_only_the_data_prefixes_hold_data(self) -> None:
         found = [
             entry("landing/a.vital", "v1"),
-            entry(STATE_KEYS[0], "v2"),
             entry("state/prod/terraform.tfstate", "v3"),
-            entry(STATE_KEYS[1], "v4"),
             entry("warehouse/table/data.parquet", "v5"),
             entry("landing", "v6"),
             entry("other/notes.txt", "v7"),
         ]
-        self.assertEqual(([found[0], found[4]], [found[1], found[3]], [found[2], found[5], found[6]]), classify_entries(found, RUN))
-        self.assertEqual(([found[0], found[4]], [], [found[1], found[2], found[3], found[5], found[6]]), classify_entries(found, LOCAL))
+        self.assertEqual(([found[0], found[2]], [found[1], found[3], found[4]]), classify_entries(found))
 
-    def test_an_entry_that_is_neither_data_nor_this_runs_state_stops_the_removal_of_a_bucket_this_run_created(self) -> None:
+    def test_an_entry_that_is_not_data_stops_the_removal_of_a_bucket_this_run_created_and_the_old_state_with_it(self) -> None:
         other = [entry("state/prod/terraform.tfstate", "v3")]
-        expected = ["bucket: entry outside the data prefixes and this run's state keys: state/prod/terraform.tfstate"]
+        expected = ["bucket: entry outside the data prefixes, kept for the owner to delete: state/prod/terraform.tfstate"]
         self.assertEqual(expected, other_entry_problems(other, RUN))
 
-    def test_such_an_entry_is_left_alone_in_a_bucket_this_run_did_not_create(self) -> None:
+    def test_the_old_state_is_left_alone_in_a_bucket_this_run_did_not_create(self) -> None:
         adopted = RunBinding(**{**RUN.__dict__, "bucket_creation": "none"})
         self.assertEqual([], other_entry_problems([entry("state/prod/terraform.tfstate", "v3")], adopted))
-
-    def test_approved_state_entries_pass(self) -> None:
-        approved = [[STATE_KEYS[0], "v1"], [STATE_KEYS[1], "v2"]]
-        self.assertEqual([], state_entry_problems([entry(STATE_KEYS[0], "v1"), entry(STATE_KEYS[1], "v2")], STATE_KEYS, approved))
-
-    def test_foreign_state_key_is_refused(self) -> None:
-        self.assertEqual(
-            ["bucket: key outside this run's state keys: other/terraform.tfstate"],
-            state_entry_problems([entry("other/terraform.tfstate", "v1")], STATE_KEYS, [["other/terraform.tfstate", "v1"]]),
-        )
-
-    def test_unapproved_noncurrent_state_version_is_refused(self) -> None:
-        approved = [[STATE_KEYS[0], "v2"]]
-        expected = [f"bucket: state version outside the approved inventory: {STATE_KEYS[0]}"]
-        self.assertEqual(expected, state_entry_problems([entry(STATE_KEYS[0], "v1"), entry(STATE_KEYS[0], "v2")], STATE_KEYS, approved))
-
-    def test_entries_written_by_the_destroy_apply_pass_once_recorded(self) -> None:
-        approved = [[STATE_KEYS[0], "v1"]]
-        found = [entry(STATE_KEYS[0], "v1"), entry(STATE_KEYS[0], "v3")]
-        self.assertEqual([], state_entry_problems(found, STATE_KEYS, approved, [[STATE_KEYS[0], "v3"]]))
-
-
-LINEAGE = "1b2c3d4e-0000-0000-0000-000000000000"
-
-
-def state_bytes(**changes: object) -> bytes:
-    return json.dumps({"version": 4, "lineage": LINEAGE, "serial": 9, "resources": []} | changes).encode()
-
-
-class DestroyWriteTest(unittest.TestCase):
-    def check(self, key: str, content: bytes | None, marker: bool = False) -> str | None:
-        return destroy_write_problem(key, content, marker, STATE_KEYS, LINEAGE, 7)
-
-    def test_empty_state_of_this_lineage_with_a_higher_serial_is_the_destroys_own(self) -> None:
-        self.assertIsNone(self.check(STATE_KEYS[0], state_bytes()))
-
-    def test_state_of_another_lineage_is_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], state_bytes(lineage="other")))
-
-    def test_state_that_still_holds_resources_is_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], state_bytes(resources=[{"type": "aws_instance"}])))
-
-    def test_state_with_an_older_serial_is_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], state_bytes(serial=7)))
-
-    def test_unreadable_state_and_a_delete_marker_at_the_state_key_are_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], b"not json"))
-        self.assertEqual("a delete marker at the state key", self.check(STATE_KEYS[0], None, marker=True))
-
-    def test_lock_entries_for_this_state_are_the_destroys_own(self) -> None:
-        lock = json.dumps({"ID": "x", "Operation": "OperationTypeApply", "Path": f"example-project/{STATE_KEYS[0]}"}).encode()
-        self.assertIsNone(self.check(STATE_KEYS[1], lock))
-        self.assertIsNone(self.check(STATE_KEYS[1], None, marker=True))
-
-    def test_lock_entry_for_another_state_is_not(self) -> None:
-        lock = json.dumps({"ID": "x", "Operation": "OperationTypeApply", "Path": "example-project/other/terraform.tfstate"}).encode()
-        self.assertEqual("a lock entry that is not for this run's state", self.check(STATE_KEYS[1], lock))
-
-    def test_entry_at_another_key_is_not(self) -> None:
-        self.assertEqual("an entry outside this run's state keys", self.check("other/terraform.tfstate", state_bytes()))
 
 
 class TeardownStageTest(unittest.TestCase):
@@ -396,7 +340,7 @@ class TeardownStageTest(unittest.TestCase):
         state.write_text("{}")
         unchanged = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
         self.assertIsNone(local_state_problem(state, unchanged))
-        self.assertEqual("the local state changed after the destroy plan was saved", local_state_problem(state, "0" * 64))
+        self.assertIn("the local state changed after the destroy plan was saved", local_state_problem(state, "0" * 64) or "")
         self.assertEqual("the bound local state file does not exist", local_state_problem(state.with_name("missing.tfstate"), unchanged))
 
     def test_a_new_teardown_runs_every_stage(self) -> None:

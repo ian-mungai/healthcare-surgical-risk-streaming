@@ -47,7 +47,7 @@ from scripts.stack.yaml_text import load_yaml
 from tests.fast.secret_inputs import Marker, listed_names, make_marker, scan_text, scan_tree
 from tests.fast.traceback_support import raised_text
 from tests.slow.ansible_support import ROLES, SHARED_MODULE_UTILS, environment, shared_module
-from tests.slow.openbao_stand_in import ADMIN_ROLE, Role, StandIn
+from tests.slow.openbao_stand_in import ADMIN_ROLE, NO_CONTENT, Role, StandIn
 
 PLAYBOOK_SECONDS = 180
 OWNER = f"{os.getuid()}:{os.getgid()}"
@@ -117,6 +117,8 @@ number = len(list(calls.glob("*.stdin")))
 with open(calls / "calls.jsonl", "a") as handle:
     handle.write(json.dumps({"argv": sys.argv, "env": dict(os.environ)}) + "\n")
 mode = json.loads((calls / "mode.json").read_text())
+if arguments[0] == "get" and "--ignore-not-found" in arguments:
+    sys.exit(0)
 if arguments[0] == "get":
     sys.stderr.write('Error from server (NotFound): secrets "x" not found\n')
     sys.exit(1)
@@ -296,8 +298,8 @@ class OpenBaoStandIn:
             def log_message(self, *arguments: object) -> None:
                 return
 
-            def reply(self, status: int, document: dict[str, Any]) -> None:
-                body = json.dumps(document).encode()
+            def reply(self, status: int, document: dict[str, Any] | None) -> None:
+                body = b"" if status == NO_CONTENT else json.dumps(document).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -359,7 +361,7 @@ class OpenBaoStandIn:
         self.server.server_close()
         self.thread.join(timeout=10)
 
-    def route(self, method: str, path: str, body: dict[str, Any], listing: bool) -> tuple[int, dict[str, Any]]:
+    def route(self, method: str, path: str, body: dict[str, Any], listing: bool) -> tuple[int, dict[str, Any] | None]:
         if listing and path == "auth/approle/role":
             return 200, {"data": {"keys": sorted(self.roles)}}
         if listing and path == "sys/policies/acl":
@@ -369,14 +371,14 @@ class OpenBaoStandIn:
             name = parts[-1]
             if method == "PUT":
                 self.policies[name] = body["policy"]
-                return 204, {}
+                return NO_CONTENT, None
             return (200, {"data": {"policy": self.policies[name]}}) if name in self.policies else (404, {"errors": []})
         if path.startswith("auth/approle/role/"):
             name = parts[3]
             rest = "/".join(parts[4:])
             if rest == "" and method == "POST":
                 self.roles[name] = body
-                return 204, {}
+                return NO_CONTENT, None
             if rest == "":
                 return (200, {"data": self.roles[name]}) if name in self.roles else (404, {"errors": []})
             if rest == "role-id":
@@ -674,7 +676,7 @@ class EvidenceSinks(unittest.TestCase):
                 (folder / relative).parent.mkdir(parents=True, exist_ok=True)
                 (folder / relative).write_text(text)
             binding = root / "binding.json"
-            RunBinding(run_id, "c0ffee", "s3", "us-west-2", "example-project", "default", ["a", "b"], "verified").write(binding, state_root=root)
+            RunBinding(run_id, "c0ffee", "local", "us-west-2", "example-project", "default", ["a"], "verified").write(binding, state_root=root)
             with (
                 mock.patch.object(export, "ROOT", root),
                 mock.patch.object(export, "build_manifest", wraps=build_manifest) as built,

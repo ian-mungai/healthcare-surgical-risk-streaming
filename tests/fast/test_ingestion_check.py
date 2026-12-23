@@ -14,7 +14,6 @@ from typing import Any
 
 from scripts.ingestion.check import ChecksumListError, PinnedListError, parse_checksum_list, run_check
 from scripts.ingestion.landing import LANDING_PREFIX, PairingError, PairingRecord, load_pairing_records
-from scripts.ingestion.notice import render
 from scripts.ingestion.selection import Selection, SelectionError, selection_digest
 from tests.fast.ingestion_support import (
     SOURCE,
@@ -97,11 +96,6 @@ class CheckCausesTest(unittest.TestCase):
             {SOURCE_PREFIX + "vital_files/0002.vital": "checksum_differs", SOURCE_PREFIX + "clinical_data.csv": "missing"},
             causes(landed),
         )
-
-    def test_a_message_names_the_key_and_the_cause(self) -> None:
-        landed = landed_set(skip=("clinical_data.csv",))
-        (finding,) = landed.check().findings
-        self.assertEqual(f"{SOURCE_PREFIX}clinical_data.csv: missing", render(finding.notice))
 
 
 class PairingTest(unittest.TestCase):

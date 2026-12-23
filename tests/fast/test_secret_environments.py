@@ -42,8 +42,8 @@ FILE_VARIABLES: dict[tuple[str, str], str] = {
         (
             "dagster_code_location",
             f"AIRBYTE_{name}_FILE",
-        ): "the project's own code reads the file (scripts/ingestion/record_run.py) and writes no environment variable"
-        for name in ("API_URL", "NESSIE_URL", "CLIENT_ID", "CLIENT_SECRET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+        ): "the project's own code reads the file (scripts/ingestion/raw_copy.py) and writes no environment variable"
+        for name in ("API_URL", "CLIENT_ID", "CLIENT_SECRET", "AISTOR_ENDPOINT", "PUBLISHER_ENDPOINT", "AISTOR_STATE")
     },
 }
 

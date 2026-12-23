@@ -16,16 +16,25 @@ Failure modes covered here:
 - A producer writes a counted flag (``table_compared;equal=23``), a check that its table does not have (``separator_in_field;rows=23`` for a sealed table), a
   flag its code does not give or a check out of order, and the receiver is the first to refuse it.
 - A saved result of the earlier format, or one with a count of a sealed table, is returned again or written into a new receipt when a run is repeated.
+- A staged file that Spark reads as malformed makes the JVM write a row's value to standard error: rows of mixed endings, a wrong field count or bad quoting.
+  The same files go through real Spark in ``tests/slow/test_table_checks_spark_csv.py``.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib
 import json
+import os
 import re
+import sys
+import tempfile
 import unittest
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from spark import table_checks as rules
 from tests.fast.test_table_checks_job import COLUMNS, ROWS, frames
@@ -77,6 +86,83 @@ def numbers(value: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
     if isinstance(value, list):
         return [found for item in value for found in numbers(item, path)]
     return []
+
+
+MARKER = "sealed-synthetic-5512907"
+# Each is a staged file that Spark's reader and the job's reader do not both read as one table, with a synthetic value in the row that differs.
+UNSUPPORTED = {
+    "rows of mixed endings": f"caseid,note\r\n1,{MARKER}\n2,second\r\n".encode(),
+    "a last row of another ending": f"caseid,note\r\n1,{MARKER}\n".encode(),
+    "a row of another ending among line feeds": f"caseid,note\n1,{MARKER}\r\n2,x\n".encode(),
+    "a bare carriage return that ends a row": f"caseid,note\r\n1,{MARKER}\r2,x\r\n".encode(),
+    "a row with a field too many": f"caseid,note\r\n1,{MARKER},extra\r\n".encode(),
+    "a row with a field too few": f"caseid,note\r\n{MARKER}\r\n".encode(),
+    "a quote that never closes": f'caseid,note\r\n1,"{MARKER}\r\n'.encode(),
+    "text after a closing quote": f'caseid,note\r\n1,"{MARKER}"x\r\n'.encode(),
+    "bytes that are not UTF-8": b"caseid,note\r\n1,\xff" + MARKER.encode() + b"\r\n",
+    "a header over two lines": f'caseid,"no\r\nte"\r\n1,{MARKER}\r\n'.encode(),
+    "a repeated column": f"caseid,caseid\r\n1,{MARKER}\r\n".encode(),
+}
+SUPPORTED = (
+    b'caseid,note\r\n1,"two\r\nlines"\r\n2,"one\nline"\r\n\r\n3,"a\rreturn"\r\n',
+    b'\xef\xbb\xbfcaseid,note\r\n1,""\r\n2,"q ""in"" q"',
+    b'caseid,note\n1,"x\r\ny"\n',
+    b"caseid,note\r\n",
+)
+
+
+class UnsupportedCsvTest(unittest.TestCase):
+    def check(self, data: bytes) -> tuple[Any, mock.MagicMock, str]:
+        """The checks of a staged clinical file with a Spark that writes the file's bytes to the process's standard error, as the JVM's report of a
+        malformed row does. Returns the result, the session and everything written to the process's standard error."""
+        session = mock.MagicMock()
+
+        def reads(*_: object, **__: object) -> None:
+            os.write(2, data)
+            raise RuntimeError("Spark read the staged file")
+
+        session.read.format.side_effect = reads
+        entry = rules.PlanTable("clinical_data", 117, "clinical_data.csv", hashlib.sha256(data).hexdigest(), len(data))
+        plan = rules.Plan("review", "load_review", "a" * 64, "empty_string", (entry,))
+        spark = mock.MagicMock()
+        spark.errors.AnalysisException = type("AnalysisException", (Exception,), {})
+        found: Any = None
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            tempfile.TemporaryFile() as captured,
+            mock.patch.dict(sys.modules, {"pyspark": spark, "pyspark.errors": spark.errors, "pyspark.sql": spark.sql, "pyspark.sql.types": spark.sql.types}),
+            mock.patch.object(job, "snapshot_of", return_value=117),
+        ):
+            staging = Path(scratch)
+            (staging / entry.file).write_bytes(data)
+            saved = os.dup(2)
+            os.dup2(captured.fileno(), 2)
+            try:
+                with contextlib.suppress(RuntimeError):
+                    found = job.check_table(session, staging, plan, entry, [])
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+            captured.seek(0)
+            written = captured.read().decode("utf-8", "replace")
+        return found, session, written
+
+    def test_unsupported_csv_is_refused_by_one_fixed_code_before_spark_reads_it_and_no_value_reaches_standard_error(self) -> None:
+        for label, data in UNSUPPORTED.items():
+            with self.subTest(label):
+                result, session, written = self.check(data)
+                self.assertNotIn(MARKER, written)
+                self.assertIsNotNone(result, "the check ends with a result, not with Spark's failure")
+                self.assertEqual([("staged file", False, "csv_unsupported")], [(item.name, item.passed, item.detail) for item in result.checks])
+                session.read.format.assert_not_called()
+                self.assertNotIn(MARKER, json.dumps(rules.job_document(rules.Plan("r", "load_r", "a" * 64, "empty_string", ()), []), default=str))
+
+    def test_control_supported_csv_passes_the_staged_file_check_and_reaches_spark(self) -> None:
+        for data in SUPPORTED:
+            with self.subTest(data=data[:24]):
+                self.assertTrue(rules.supported_csv(data))
+                _, session, _ = self.check(data)
+                session.table.assert_called_once()
 
 
 class SealedTables(unittest.TestCase):

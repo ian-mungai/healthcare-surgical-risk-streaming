@@ -12,9 +12,9 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
-from urllib.parse import quote
 
-from scripts.stack.nessie import NessieClient, NessieError, Reference
+from scripts.stack.nessie import CONTENT_NOT_FOUND, NessieClient, NessieError, Reference, absent
+from scripts.stack.tags import reaches, verified_head
 from spark.bronze_clinical_lab import (
     BRONZE_NAMESPACE,
     OCCURRENCE_COLUMN,
@@ -56,8 +56,6 @@ CHECKS_PASSED = {
         "occurrence rule",
     ),
 }
-HISTORY_PAGE_SIZE = 500
-HISTORY_PAGE_LIMIT = 200
 Row = tuple[str | None, str | None, str | None, str | None, int]
 
 
@@ -94,9 +92,9 @@ class SparkOps(Protocol):
 
     def difference(self, kind: str, columns: list[str]) -> tuple[int, int]: ...
 
-    def null_keys(self, kind: str, columns: list[str]) -> tuple[int, int]: ...
+    def keys_not_null(self, kind: str, columns: list[str]) -> bool: ...
 
-    def key_duplicates(self, kind: str) -> int: ...
+    def key_unique(self, kind: str) -> bool: ...
 
     def occurrence_gaps(self) -> int: ...
 
@@ -160,7 +158,7 @@ def parser() -> argparse.ArgumentParser:
     for name, text in (
         ("write", "create the branch from the source hash, write both Bronze tables and verify them"),
         ("verify", "check the Bronze tables of a branch"),
-        ("publish", "check the Bronze tables of a branch and merge it into Nessie's default branch only when every check passed"),
+        ("publish", "check the Bronze tables of a branch and assign Nessie's default branch to it only when every check passed"),
     ):
         sub = commands.add_parser(name, help=text)
         sub.add_argument("--branch", required=True, help="the private branch that holds (write: will hold) the Bronze tables")
@@ -191,15 +189,13 @@ def verify_table(nessie: NessieOps, spark: SparkOps, branch: str, pinned: str, k
     report.add("columns", [name for name, _ in found] == wanted and dict(found) == wanted_types)
     if [name for name, _ in found] != wanted:
         return report
-    loaded_nulls, bronze_nulls = spark.null_keys(kind, columns)
-    report.add("key not null", loaded_nulls == 0 and bronze_nulls == 0)
-    if loaded_nulls or bronze_nulls:
+    if not report.add("key not null", spark.keys_not_null(kind, columns)):
         return report
     source_rows = spark.source_count(kind, columns)
     report.add("row count", spark.bronze_count(kind) == source_rows)
     missing, extra = spark.difference(kind, columns)
     report.add("no value changed", missing == 0 and extra == 0)
-    report.add("key unique", spark.key_duplicates(kind) == 0)
+    report.add("key unique", spark.key_unique(kind))
     if kind == "lab":
         report.add("occurrence numbers from 1 without a gap", spark.occurrence_gaps() == 0)
         in_groups = spark.repeated_row_count()
@@ -237,7 +233,7 @@ def run_job(
 
     ``verify`` reads the branch at one hash for everything it does: ``branch_hash``, or the head that it resolves once, after it has found that the branch is
     a branch, when none is given. With it every read of the branch is at that hash: Nessie's metadata through ``branch@hash`` and the Spark catalog of the run
-    branch pinned to it, so the checks judge exactly the commit that a publication will merge, whatever the branch's head is by then.
+    branch pinned to it, so the checks judge exactly the commit that a publication will assign, whatever the branch's head is by then.
     """
     if branch_hash is not None and (command != "verify" or not HASH.fullmatch(branch_hash)):
         raise SettingsError("only verify takes a branch hash, and it is 64 lowercase hexadecimal digits")
@@ -285,33 +281,24 @@ class NessieAdapter:
         return name
 
     def history_contains(self, branch: str, source_hash: str) -> bool:
-        """Whether ``source_hash`` is a commit in the history of ``branch``.
-
-        Nessie serves ``name@hash`` for any commit it holds, so the history is read page by page.
-        """
-        token: str | None = None
-        for _ in range(HISTORY_PAGE_LIMIT):
-            query = {"max-records": str(HISTORY_PAGE_SIZE), **({"page-token": token} if token else {})}
-            page = self.client.request("GET", f"/trees/{quote(branch, safe='')}/history", query=query) or {}
-            if any((entry.get("commitMeta") or {}).get("hash") == source_hash for entry in page.get("logEntries") or []):
-                return True
-            token = page.get("token")
-            if not token:
-                return False
-        return False
+        """Whether ``source_hash`` is a commit in the log of ``branch`` from the head that is read now and verified (``scripts.stack.tags.reaches``): a log
+        that is not one checked chain of parents from that head is a ``NessieError``. Nessie serves ``name@hash`` for any commit it holds, so the log is the
+        proof."""
+        return reaches(self.client, branch, verified_head(self.client, branch), source_hash)
 
     def content(self, reference: str, table: str) -> TableContent | None:
-        """The metadata location and snapshot of ``table`` on ``reference`` (a name or ``name@hash``) as Nessie holds them.
+        """The metadata location and snapshot of ``table`` on ``reference`` (a name or ``name@hash``) as Nessie holds them, read at the reference that it
+        names (``pinned``: a name's head is read once) through the client's ``content``, which refuses an answer of another type, name or hash.
 
-        None when the reference has no such table.
+        None when Nessie's own whole refusal of status 404 names ``CONTENT_NOT_FOUND`` (``absent``); a 404 of another code or of a body that is not JSON is
+        an error, never a missing table.
         """
         try:
-            document = self.client.request("GET", f"/trees/{quote(reference, safe='@')}/contents/{table}") or {}
+            found = self.client.content(self.client.pinned(reference), table)
         except NessieError as error:
-            if error.status == 404:
+            if absent(error, CONTENT_NOT_FOUND):
                 return None
             raise
-        found = document.get("content") or {}
         location, snapshot = found.get("metadataLocation"), found.get("snapshotId")
         if not isinstance(location, str) or snapshot is None:
             raise NessieError(f"Nessie holds no metadata location and snapshot for {table} on {reference}")

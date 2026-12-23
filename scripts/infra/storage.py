@@ -36,11 +36,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from scripts.exact_framing import WholeResponse, whole_reply
+from scripts.held_output import show_error
+from scripts.infra import local_state
 from scripts.infra.host import HostError, host_peer, ssh_output
 from scripts.infra.state_bootstrap import DEFAULT_BINDING, RunBinding
+from scripts.infra.strict_reply import decode_json, read_json, strict_text
 from scripts.infra.terraform_wrapper import (
     APPLY_TIMEOUT_SECONDS,
     INIT_TIMEOUT_SECONDS,
+    OTHER_LOCATION,
     PLAN_TIMEOUT_SECONDS,
     WrapperError,
     clean_environment,
@@ -54,8 +59,9 @@ from scripts.infra.terraform_wrapper import (
 )
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.folder import list_folder
-from scripts.ingestion.notice import describe_error
-from scripts.process import TimeoutExpired, partial_text, run_command, timeout_text
+from scripts.ingestion.notice import FixedTextError, describe_error
+from scripts.operator_output import operator_command
+from scripts.process import TimeoutExpired, partial_text, run_bytes, timeout_text
 from scripts.project_config import ROOT, ConfigurationError, load_configuration
 from scripts.stack.caddy import RoutesError, load_routes
 from scripts.stack.yaml_text import load_yaml
@@ -82,8 +88,26 @@ WORKSPACE = "default"
 SOURCE_FOLDER = Path("infra") / "storage"
 
 
+# The fixed refusals of a reply or a record that is not strict UTF-8 JSON of its form. None holds a byte or a value of it.
+MESSAGES = {
+    "openbao_not_json": "OpenBao through the gateway answered with something that is not strict UTF-8 JSON of an object, so nothing in it was used",
+    "backend_record": "Terraform's record of the run's backend is not strict UTF-8 JSON of an object, so the backend cannot be checked",
+    "plan_json": "the JSON of the saved plan is not strict UTF-8 JSON of an object, so its changes cannot be listed",
+    "apply_binding": "the saved apply binding of the run is not strict UTF-8 JSON of an object: run the command without a code first",
+}
+
+
 class StorageError(RuntimeError):
-    """The storage command refused to continue, a wait passed its deadline or a call failed. A message holds no credential."""
+    """The storage command refused to continue, a wait passed its deadline or a call failed. A message holds no credential. Every raise is of the fixed
+    subclass; this class is the one that callers catch."""
+
+
+class FixedStorageError(StorageError, FixedTextError):
+    """A storage refusal whose whole text is fixed advice: constants, a fixed reason, the type name of a cause and the name of the run file that holds a
+    status, a bucket, a workspace or a path. A command shows it."""
+
+
+FIGURES = "record of the figures"
 
 
 @dataclass(frozen=True)
@@ -98,11 +122,11 @@ def expected_user() -> str:
     """The name of the project user that the deploy makes, from the group variables of the playbooks: the one account that this command signs in as."""
     try:
         document = load_yaml(GROUP_VARIABLES.read_text())
-    except OSError as error:
-        raise StorageError(f"the group variables cannot be read: {error.strerror}") from None
+    except OSError:
+        raise FixedStorageError("the group variables of the playbooks cannot be read") from None
     name = document.get("compose_stack_aistor_project_user") if isinstance(document, dict) else None
     if not (isinstance(name, str) and USER_FORM.fullmatch(name)):
-        raise StorageError("the group variables name no project user of the expected form")
+        raise FixedStorageError("the group variables name no project user of the expected form")
     return name
 
 
@@ -132,7 +156,7 @@ def require_provider_hashes(lock: Path) -> None:
     except OSError:
         text = ""
     if (problem := lock_problem(text)) is not None:
-        raise StorageError(problem)
+        raise FixedStorageError(problem)
 
 
 def endpoint(address: str, route: str = STORAGE_ROUTE) -> str:
@@ -140,30 +164,30 @@ def endpoint(address: str, route: str = STORAGE_ROUTE) -> str:
     try:
         routes = [item for item in load_routes() if item.name == route]
     except RoutesError as error:
-        raise StorageError(f"the gateway's route list cannot be read: {error}") from None
+        raise FixedStorageError(f"the gateway's route list cannot be read: {describe_error(error)}") from None
     if len(routes) != 1:
-        raise StorageError(f"the gateway's route list must hold exactly one route named {route}")
+        raise FixedStorageError(f"the gateway's route list must hold exactly one route named {route}")
     return f"{address}:{routes[0].port}"
 
 
 def openbao_call(host: str, port: int, method: str, path: str, body: dict[str, Any] | None = None, token: str | None = None) -> tuple[int, dict[str, Any]]:
     """One call to OpenBao through the gateway over HTTPS. A failure to answer is a fixed message: the library's text may hold an address or a value."""
     if token is not None and TOKEN_FORM.fullmatch(token) is None:
-        raise StorageError("OpenBao gave a token of a form that a header cannot carry")
+        raise FixedStorageError("OpenBao gave a token of a form that a header cannot carry")
     connection = http.client.HTTPSConnection(host, port, timeout=OPENBAO_SECONDS)
+    connection.response_class = WholeResponse
     try:
         connection.request(method, path, json.dumps(body) if body is not None else None, {"X-Vault-Token": token} if token else {})
-        response = connection.getresponse()
-        raw = response.read().decode(errors="replace")
+        with connection.getresponse() as response:
+            status, answer = whole_reply(response)
     except OSError, http.client.HTTPException:
-        raise StorageError("OpenBao through the gateway gave no answer: is the host up, and does the gateway's certificate match its name?") from None
+        raise FixedStorageError("OpenBao through the gateway gave no answer: is the host up, and does the gateway's certificate match its name?") from None
     finally:
         connection.close()
-    try:
-        document = json.loads(raw) if raw else {}
-    except ValueError:
-        document = {}
-    return response.status, document if isinstance(document, dict) else {}
+    if not answer:
+        return status, {}
+    document: dict[str, Any] = decode_json(answer, lambda: StorageError(MESSAGES["openbao_not_json"]), dict)
+    return status, document
 
 
 def read_credentials(run_id: str, address: str) -> Credentials:
@@ -174,12 +198,13 @@ def read_credentials(run_id: str, address: str) -> Credentials:
     answer = ssh_output(run_id, address, f"sudo -n cat {SECRETS_DIRECTORY}/openbao/{OPENBAO_ROLE}.secret_id", SSH_SECONDS)
     login_id = (answer or "").removesuffix("\n")
     if LOGIN_FORM.fullmatch(login_id) is None:
-        raise StorageError("the host gave no valid OpenBao secret ID for the aistor role: the deploy creates the file, so run make host-up first")
+        raise FixedStorageError("the host gave no valid OpenBao secret ID for the aistor role: the deploy creates the file, so run make host-up first")
     host, _, port = endpoint(address, OPENBAO_ROUTE).rpartition(":")
     status, document = openbao_call(host, int(port), "POST", "/v1/auth/approle/login", {"role_id": OPENBAO_ROLE, "secret_id": login_id})
     token = (document.get("auth") or {}).get("client_token")
     if status != 200 or not isinstance(token, str) or not token:
-        raise StorageError(f"OpenBao refused the login of the {OPENBAO_ROLE} role (HTTP {status}): the deploy makes the role, so run make host-up first")
+        kept = kept_note(run_id, "storage_openbao.txt", f"the login of the {OPENBAO_ROLE} role: HTTP {status}\n", FIGURES)
+        raise FixedStorageError(f"OpenBao refused the login of the {OPENBAO_ROLE} role: the deploy makes the role, so run make host-up first; {kept}")
     try:
         status, document = openbao_call(host, int(port), "GET", f"/v1/{OPENBAO_PATH}", token=token)
     finally:
@@ -189,11 +214,12 @@ def read_credentials(run_id: str, address: str) -> Credentials:
     stored = stored if isinstance(stored, dict) else {}
     user, password = stored.get("user"), stored.get("password")
     if status != 200:
-        raise StorageError(f"OpenBao holds no project user sign-in for the {OPENBAO_ROLE} role (HTTP {status}): the deploy makes it, so run make host-up first")
+        kept = kept_note(run_id, "storage_openbao.txt", f"the read of the project user's sign-in: HTTP {status}\n", FIGURES)
+        raise FixedStorageError(f"OpenBao holds no project user sign-in for the {OPENBAO_ROLE} role: the deploy makes it, so run make host-up first; {kept}")
     if not (isinstance(user, str) and USER_FORM.fullmatch(user) and isinstance(password, str) and PASSWORD_FORM.fullmatch(password)):
-        raise StorageError("the project user's sign-in in OpenBao is not of the expected form")
+        raise FixedStorageError("the project user's sign-in in OpenBao is not of the expected form")
     if user != expected_user():
-        raise StorageError("the sign-in in OpenBao is for an account that is not the project user that the deploy makes: Terraform is not started with it")
+        raise FixedStorageError("the sign-in in OpenBao is for an account that is not the project user that the deploy makes: Terraform is not started with it")
     return Credentials(user, password)
 
 
@@ -222,11 +248,27 @@ def plans_folder(run: RunBinding) -> Path:
     return ROOT / "runs" / run.run_id / "storage" / "plans"
 
 
+ERRORED_STATE = "Terraform could not save the storage state and left newer state in a recovery folder, and no command deletes it"
+
+
+def errored_advice(run: RunBinding) -> str:
+    """The storage state has no seal, so its advice names its own state file and no state-adopt step."""
+    state = state_file(run).relative_to(ROOT)
+    return (
+        f"Terraform could not save the storage state and left newer state in {state.parent / local_state.RECOVERY_FOLDER}: review it with terraform state list "
+        f"on a copy, copy it over {state}, then move the file out of the recovery folder to a place of your own; no command deletes it"
+    )
+
+
 def prepare_configuration(run: RunBinding) -> Path:
     """Give the run its own copy of the storage root: its Terraform files and its provider lock, and no test folder."""
     require_provider_hashes(ROOT / SOURCE_FOLDER / ".terraform.lock.hcl")
     target = configuration_folder(run)
     target.mkdir(parents=True, exist_ok=True)
+    local_state.keep_errored(target, state_file(run).parent)
+    if local_state.errored_problem(state_file(run).parent) is not None:
+        kept = kept_note(run.run_id, "storage_errored_state.txt", errored_advice(run) + "\n", "recovery advice")
+        raise FixedStorageError(f"refused before any plan or change: {ERRORED_STATE}; {kept}")
     for stale in list_folder(target):
         if stale.name != ".terraform":
             shutil.rmtree(stale) if stale.is_dir() else stale.unlink()
@@ -241,17 +283,26 @@ def terraform(run: RunBinding, arguments: list[str], timeout: float, credentials
     """One call of the pinned Terraform in the run's copy. A failure keeps its output privately with the credentials replaced and names the file."""
     action = arguments[0]
     try:
-        result = run_command(
+        # Read as the bytes Terraform wrote: no locale decoder sits between them and the strict UTF-8 check.
+        result = run_bytes(
             str(pinned_terraform()), [f"-chdir={configuration_folder(run)}", *arguments], cwd=ROOT, env=environment_for(credentials), timeout=timeout
         )
     except TimeoutExpired as error:
         partial = redact(partial_text(error.stdout) + partial_text(error.stderr), credentials)
         note = f"; {kept_note(run.run_id, f'storage_terraform_{action}_failure.txt', partial, 'partial output')}" if partial else ""
-        raise StorageError(timeout_text(f"terraform {action}", timeout) + note) from None
+        raise FixedStorageError(timeout_text(f"terraform {action}", timeout) + note) from None
+    stdout, whole = strict_text(result.stdout), strict_text(result.stdout + result.stderr)
     if result.returncode != 0:
-        kept = kept_note(run.run_id, f"storage_terraform_{action}_failure.txt", redact(result.stdout + result.stderr, credentials), "full output")
-        raise StorageError(f"terraform {action} failed with exit status {result.returncode}; {kept}")
-    return result.stdout
+        name = f"storage_terraform_{action}_failure.txt"
+        kept = (
+            kept_note(run.run_id, name, redact(whole, credentials), "full output")
+            if whole is not None
+            else "its full output is not UTF-8 text and was not kept"
+        )
+        raise FixedStorageError(f"terraform {action} failed; {kept}")
+    if stdout is None:
+        raise FixedStorageError(f"terraform {action} wrote output that is not UTF-8 text")
+    return stdout
 
 
 def initialise(run: RunBinding, credentials: Credentials) -> None:
@@ -262,7 +313,8 @@ def initialise(run: RunBinding, credentials: Credentials) -> None:
     state.parent.chmod(0o700)
     terraform(run, ["init", "-input=false", "-reconfigure", "-lockfile=readonly", f"-backend-config=path={state}"], INIT_TIMEOUT_SECONDS, credentials)
     record_file = folder / ".terraform" / "terraform.tfstate"
-    backend = (json.loads(record_file.read_text()) if record_file.is_file() else {}).get("backend", {})
+    record = read_json(record_file, lambda: StorageError(MESSAGES["backend_record"]), dict) if record_file.is_file() else {}
+    backend = record.get("backend", {})
     workspace = terraform(run, ["workspace", "show"], PLAN_TIMEOUT_SECONDS, credentials).strip()
     problems = []
     if backend.get("type") != "local" or backend.get("config", {}).get("path") != str(state):
@@ -270,7 +322,8 @@ def initialise(run: RunBinding, credentials: Credentials) -> None:
     if workspace != WORKSPACE:
         problems.append(f"Terraform selected the workspace {workspace}, not {WORKSPACE}")
     if problems:
-        raise StorageError("refused before any plan or change: " + "; ".join(problems))
+        kept = kept_note(run.run_id, "storage_terraform_location.txt", "\n".join(problems) + "\n", FIGURES)
+        raise FixedStorageError(f"refused before any plan or change: {OTHER_LOCATION}; {kept}")
 
 
 def binding_record(run: RunBinding, plan: bytes, configuration: dict[str, str], address: str) -> dict[str, str]:
@@ -295,7 +348,7 @@ def save_plan(run: RunBinding, configuration: dict[str, str], address: str, cred
     terraform(run, ["plan", "-input=false", "-no-color", *variables, f"-out={candidate}"], PLAN_TIMEOUT_SECONDS, credentials)
     plan_json = terraform(run, ["show", "-json", str(candidate)], PLAN_TIMEOUT_SECONDS, credentials)
     counts: dict[str, int] = {}
-    for actions, name in plan_changes(json.loads(plan_json)):
+    for actions, name in plan_changes(decode_json(plan_json, lambda: StorageError(MESSAGES["plan_json"]), dict)):
         counts[actions] = counts.get(actions, 0) + 1
         sys.stdout.write(f"{actions}: {name}\n")
     label = plan_label("apply", changes=sum(counts.values()), reviewed_exists=(folder / "apply.tfplan").is_file())
@@ -341,9 +394,9 @@ def check_state(run: RunBinding, credentials: Credentials) -> None:
     state = state_file(run)
     leaks = state_leaks(state.read_text(), credentials) if state.is_file() else []
     if leaks:
-        raise StorageError(
-            f"the Terraform state of this run holds the project user's {' and '.join(leaks)}: do not use it; "
-            f"the file is runs/{run.run_id}/storage/terraform.tfstate"
+        raise FixedStorageError(
+            f"the Terraform state of this run holds the project user's {' and '.join(leaks)}: do not use it; the file is terraform.tfstate in the run's "
+            "storage folder"
         )
 
 
@@ -352,11 +405,12 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str], addres
     folder = plans_folder(run)
     plan_file, binding_file = folder / "apply.tfplan", folder / "apply_binding.json"
     if not plan_file.is_file() or not binding_file.is_file():
-        raise StorageError("no saved apply plan for this run: run the command without a code first")
+        raise FixedStorageError("no saved apply plan for this run: run the command without a code first")
     plan = plan_file.read_bytes()
-    problems = binding_problems(run, json.loads(binding_file.read_text()), plan, code, configuration, address)
+    saved = read_json(binding_file, lambda: StorageError(MESSAGES["apply_binding"]), dict)
+    problems = binding_problems(run, saved, plan, code, configuration, address)
     if problems:
-        raise StorageError("refused before any change: " + "; ".join(problems))
+        raise FixedStorageError("refused before any change: " + "; ".join(problems))
     approved = folder / f"approved_{os.getpid()}.tfplan"
     write_private(approved, plan)
     try:
@@ -366,11 +420,12 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str], addres
         sys.stdout.write(next((line for line in output.splitlines() if line.startswith("Apply complete")), "the apply finished") + f"; {kept}\n")
     finally:
         approved.unlink(missing_ok=True)
+        local_state.keep_errored(configuration_folder(run), state_file(run).parent)
     check_state(run, credentials)
     return 0
 
 
-def check_versioning(address: str, bucket: str, credentials: Credentials) -> None:
+def check_versioning(run_id: str, address: str, bucket: str, credentials: Credentials) -> None:
     """Ask AIStor through the AWS command line and refuse any answer but Enabled.
 
     The project user is in the call's environment only: the AWS command line takes a sign-in no other way unless a profile file holds it.
@@ -396,36 +451,34 @@ def check_versioning(address: str, bucket: str, credentials: Credentials) -> Non
         "json",
     ]
     try:
-        result = run_command("aws", arguments, env=environment, timeout=CHECK_SECONDS)
+        result = run_bytes("aws", arguments, env=environment, timeout=CHECK_SECONDS)
     except FileNotFoundError:
-        raise StorageError("the AWS command line is not installed or not on PATH, so the bucket's versioning cannot be read") from None
+        raise FixedStorageError("the AWS command line is not installed or not on PATH, so the bucket's versioning cannot be read") from None
     except TimeoutExpired:
-        raise StorageError(timeout_text("the versioning check", CHECK_SECONDS)) from None
+        raise FixedStorageError(timeout_text("the versioning check", CHECK_SECONDS)) from None
     if result.returncode != 0:
-        raise StorageError(
-            f"the AWS command line could not read the versioning of the bucket {bucket} (exit status {result.returncode}); are the licence and AIStor in place?"
-        )
-    try:
-        document = json.loads(result.stdout)
-    except ValueError:
-        document = None
-    status = document.get("Status") if isinstance(document, dict) else None
+        raise FixedStorageError("the AWS command line could not read the versioning of the run's bucket; are the licence and AIStor in place?")
+    unreadable = FixedStorageError("the run's bucket answers versioning no status, not Enabled")
+    document = decode_json(result.stdout, lambda: unreadable, dict)
+    status = document.get("Status")
     if status != "Enabled":
         shown = repr(status) if isinstance(status, str) and status else "no status"
-        raise StorageError(f"the bucket {bucket} answers versioning {shown}, not Enabled")
+        note = kept_note(run_id, "storage_versioning.txt", f"the bucket {bucket} answers versioning {shown}, not Enabled\n", FIGURES)
+        raise FixedStorageError(f"the run's bucket does not answer versioning Enabled; {note}")
     sys.stdout.write(f"versioning of the bucket {bucket} is Enabled\n")
 
 
 def require_started(run_id: str, address: str) -> None:
-    """Refuse a host whose AIStor step did not start the server. The step records ``started`` or ``skipped`` (for want of a licence) in a file of the host."""
-    state = (ssh_output(run_id, address, f"cat {STATE_FILE}", SSH_SECONDS) or "").strip()
+    """Refuse a host whose AIStor step did not start the server. The step records ``started`` or ``skipped`` (for want of a licence) in a file of the host.
+    Only the one record ``started`` and its line end counts: a copy with a second record, other text or a CR says more than one thing."""
+    state = ssh_output(run_id, address, f"cat {STATE_FILE}", SSH_SECONDS, keep_newlines=True) or ""
     if state.startswith("skipped"):
-        raise StorageError(
+        raise FixedStorageError(
             "AIStor is not running on the host: the last deploy skipped it because no licence file was there. Store the licence at secret/aistor_licence "
             "in this computer's OpenBao (references/local_machine.md, Local secrets) and run make host-up again"
         )
-    if not state.startswith("started"):
-        raise StorageError("the host holds no record that AIStor started (or SSH did not answer): run make host-up first")
+    if state != "started\n":
+        raise FixedStorageError("the host holds no record that AIStor started (or SSH did not answer): run make host-up first")
 
 
 def storage_up(configuration: dict[str, str], binding: Path, confirm: str) -> int:
@@ -435,7 +488,7 @@ def storage_up(configuration: dict[str, str], binding: Path, confirm: str) -> in
     try:
         address = host_peer(host_name).address
     except HostError as error:
-        raise StorageError(f"the host {host_name} is not reachable over Tailscale: {error}") from None
+        raise FixedStorageError(f"the host {host_name} is not reachable over Tailscale: {describe_error(error)}") from None
     require_started(run.run_id, address)
     credentials = read_credentials(run.run_id, address)
     if confirm:
@@ -445,11 +498,12 @@ def storage_up(configuration: dict[str, str], binding: Path, confirm: str) -> in
         return 0
     else:
         check_state(run, credentials)
-    check_versioning(address, configuration["S3_BUCKET"], credentials)
+    check_versioning(run.run_id, address, configuration["S3_BUCKET"], credentials)
     sys.stdout.write(f"run {run.run_id}: the bucket {configuration['S3_BUCKET']} on AIStor is up with versioning Enabled\n")
     return 0
 
 
+@operator_command
 def main() -> int:
     """Plan or apply the storage root and return a non-zero code on a refusal, an expired deadline or a failure."""
     parser = QuietParser(description=(__doc__ or "").splitlines()[0])
@@ -460,8 +514,7 @@ def main() -> int:
     try:
         return storage_up(load_configuration(), arguments.binding, arguments.confirm)
     except (ConfigurationError, WrapperError, HostError, StorageError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
+        return show_error(error)
 
 
 if __name__ == "__main__":

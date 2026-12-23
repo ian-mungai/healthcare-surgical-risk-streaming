@@ -1,9 +1,10 @@
 """Each Spark job service holds what only a one-off batch job can get wrong, and the shared service rules hold it to what applies to a batch job.
 
-There is one service for each Spark workload (Bronze, Silver, Gold and maintenance), and each reads the credentials of its own workload only. The generic
-checks of ``test_compose_services`` hold every service to the shared rules. These checks hold each one-off Spark job service: it must not start with the
+There is one service for each Spark workload, and each reads the credentials of its own workload only. The generic checks of ``test_compose_services`` hold
+every service to the shared rules. The batch checks hold each one-off Spark job service (Bronze, Silver, Gold and maintenance): it must not start with the
 stack, must get its memory from the limits file, must reach no host credential, must run as the numeric user of its image and must differ from its
-siblings in nothing but its workload.
+siblings in nothing but its workload. The streaming job's service is the one that runs always: it is in the always-on group, starts the job through the same
+launcher, keeps its checkpoint on a named volume, reads the access of the ``stream`` workload only and never holds the one Spark slot of the batch jobs.
 """
 
 from __future__ import annotations
@@ -14,10 +15,13 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from replay.events.formats import FEATURE_READY_TOPIC, INPUT_TOPIC
 from scripts.infra.host import PROJECT_WORKLOAD_GIDS
-from scripts.stack.job_workloads import JOB_WORKLOADS, SERVICE_WORKLOADS
+from scripts.stack.job_workloads import JOB_WORKLOADS, SERVICE_WORKLOADS, SPARK_GROUPS, SPARK_SERVICES, refusal_of
 from scripts.stack.limits import load_limits
-from tests.fast.test_compose_services import load, service_problems
+from scripts.stack.spark_slot import spark_holders
+from spark.streaming.settings import StreamSettings, from_environment
+from tests.fast.test_compose_services import load, resolve, service_problems
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ROOT / "compose"
@@ -37,11 +41,12 @@ class SparkServiceTest(unittest.TestCase):
         return [f"spark_{workload}" for workload in SERVICE_WORKLOADS]
 
     def test_there_is_one_service_for_each_workload_that_runs_a_job_and_no_other_spark_service(self) -> None:
+        expected = [*self.each(), "spark_stream"]
         found = sorted(path.stem for path in (COMPOSE / "services").glob("spark*.yml"))
-        self.assertEqual(sorted(self.each()), found)
+        self.assertEqual(sorted(expected), found)
         self.assertEqual(set(SERVICE_WORKLOADS), set(JOB_WORKLOADS.values()) - {"stream"})
         root = (COMPOSE / "compose.yml").read_text()
-        self.assertEqual([f"services/{name}.yml" for name in self.each()], [line.split()[-1] for line in root.splitlines() if "services/spark" in line])
+        self.assertEqual([f"services/{name}.yml" for name in expected], [line.split()[-1] for line in root.splitlines() if "services/spark" in line])
 
     def test_each_service_is_a_batch_service_in_its_own_group_that_the_stack_start_does_not_run_and_that_is_never_restarted(self) -> None:
         for name in self.each():
@@ -119,6 +124,107 @@ class SparkServiceTest(unittest.TestCase):
         for name, text in shapes.items():
             with self.subTest(name=name):
                 self.assertEqual(shapes["spark_bronze"], text)
+
+
+class StreamServiceTest(unittest.TestCase):
+    """The streaming job's service runs always, beside the one batch Spark job that the slot allows."""
+
+    def mounts(self) -> dict[str, str]:
+        return {entry.split(":")[1]: entry.split(":")[0] for entry in service("spark_stream")["volumes"]}
+
+    def environment(self) -> dict[str, str]:
+        return {name: resolve(str(value)) for name, value in service("spark_stream")["environment"].items()}
+
+    def test_it_is_in_the_always_on_group_with_only_the_lake_profile_its_own_limit_and_no_restart_by_docker(self) -> None:
+        job = service("spark_stream")
+        entry = load_limits().services["spark_stream"]
+        self.assertEqual(("compose", "supporting"), (entry.runtime, entry.group))
+        self.assertEqual(["lake"], job["profiles"])
+        self.assertEqual("no", job["restart"])
+        self.assertEqual("${MEM_LIMIT_SPARK_STREAM:?render the limits first}", job["mem_limit"])
+        self.assertNotRegex((COMPOSE / "services" / "spark_stream.yml").read_text(), r"(?i)spark\.(driver|executor)\.memory|-Xmx|-Xms")
+
+    def test_it_holds_no_spark_slot_so_a_batch_job_runs_beside_it(self) -> None:
+        self.assertIn("spark_stream", load_limits().services)
+        self.assertNotIn("spark_stream", SPARK_SERVICES)
+        self.assertNotIn(load_limits().services["spark_stream"].group, SPARK_GROUPS)
+        self.assertEqual((), spark_holders({"spark_stream"}))
+
+    def test_it_starts_the_streaming_job_through_the_launcher_which_accepts_the_job_for_its_workload(self) -> None:
+        job = service("spark_stream")
+        self.assertEqual(["python", "-m", "spark.launcher"], job["entrypoint"])
+        self.assertEqual(["stream_features"], job["command"])
+        self.assertEqual("stream", job["environment"]["SPARK_WORKLOAD"])
+        self.assertIsNone(refusal_of(job["command"][0], job["environment"]["SPARK_WORKLOAD"]))
+
+    def test_it_runs_as_the_image_s_user_in_the_stream_workload_s_group_and_holds_no_capability_port_or_credential_value(self) -> None:
+        job = service("spark_stream")
+        users = [line.split()[1] for line in (ROOT / "spark" / "Dockerfile").read_text().splitlines() if line.startswith("USER ")]
+        self.assertEqual([job["user"]], users)
+        self.assertEqual([str(PROJECT_WORKLOAD_GIDS["stream"])], job["group_add"])
+        self.assertNotIn("ports", job)
+        self.assertEqual(["ALL"], job["cap_drop"])
+        self.assertEqual(["no-new-privileges:true"], job["security_opt"])
+        self.assertFalse([key for key in job["environment"] if CREDENTIAL_PROPERTY.search(key)])
+
+    def test_it_reads_the_access_of_the_stream_workload_read_only_and_never_the_host_role(self) -> None:
+        document = load(COMPOSE / "services" / "spark_stream.yml")
+        job = document["services"]["spark_stream"]
+        self.assertEqual("/etc/workload_access/client_config", job["environment"]["AWS_CONFIG_FILE"])
+        self.assertEqual("true", job["environment"]["AWS_EC2_METADATA_DISABLED"])
+        self.assertIn("workload_access_stream:/run/workload_access:ro", job["volumes"])
+        self.assertEqual("${STREAM_ACCESS_DIR:-/run/workload_access/stream}", document["volumes"]["workload_access_stream"]["driver_opts"]["device"])
+        self.assertEqual([{"source": "stream_aws_client_config", "target": "/etc/workload_access/client_config"}], job["configs"])
+        self.assertEqual("${AWS_CLIENT_CONFIG_FILE:-/etc/workload_access/client_config}", document["configs"]["stream_aws_client_config"]["file"])
+
+    def test_the_checkpoint_is_a_folder_of_a_named_volume_that_the_image_gives_its_user_and_no_other_service_mounts(self) -> None:
+        document = load(COMPOSE / "services" / "spark_stream.yml")
+        self.assertEqual("stream_checkpoints", self.mounts()["/checkpoints"])
+        self.assertIsNone(document["volumes"]["stream_checkpoints"])
+        self.assertTrue(self.environment()["STREAM_CHECKPOINT_DIR"].startswith("/checkpoints/"))
+        self.assertEqual("spark_stream_scratch", self.mounts()["/scratch"])
+        owned = re.search(r"chown 10100:10100 ([^&]+)", (ROOT / "spark" / "Dockerfile").read_text())
+        self.assertIsNotNone(owned)
+        self.assertLessEqual({"/checkpoints", "/scratch"}, set(owned.group(1).split()))  # type: ignore[union-attr]
+        others = [path.stem for path in (COMPOSE / "services").glob("*.yml") if "stream_checkpoints" in path.read_text()]
+        self.assertEqual(["spark_stream"], others)
+
+    def test_it_mounts_only_its_checkpoint_its_scratch_and_its_own_access_and_no_warehouse_folder_shared_with_other_services(self) -> None:
+        """Every Spark service runs as one numeric user, so a shared warehouse volume would let the always-on job change any layer's local files."""
+        self.assertEqual(
+            {"/checkpoints": "stream_checkpoints", "/scratch": "spark_stream_scratch", "/run/workload_access": "workload_access_stream"}, self.mounts()
+        )
+        document = load(COMPOSE / "services" / "spark_stream.yml")
+        self.assertEqual({"stream_checkpoints", "spark_stream_scratch", "workload_access_stream"}, set(document["volumes"]))
+
+    def test_the_job_s_settings_come_from_the_service_which_sets_no_deadline_test_input_or_lateness_figure(self) -> None:
+        environment = self.environment()
+        self.assertEqual(["STREAM_CHECKPOINT_DIR"], [name for name in environment if name.startswith("STREAM_")])
+        settings = from_environment(environment)
+        self.assertEqual(
+            StreamSettings("kafka:9092", "http://apicurio:8080/apis/registry/v3", environment["STREAM_CHECKPOINT_DIR"]),
+            settings,
+        )
+        self.assertEqual(
+            (INPUT_TOPIC, FEATURE_READY_TOPIC, 0.0, None), (settings.input_topic, settings.output_topic, settings.max_seconds, settings.test_exit_after_sink)
+        )
+        self.assertIn("INTERNAL://kafka:9092", service("kafka")["environment"]["KAFKA_ADVERTISED_LISTENERS"])
+        self.assertTrue(service("apicurio")["ports"][0].endswith(":8080"))
+        self.assertEqual("${NESSIE_URI:-http://nessie:19120/api/v2}", service("spark_stream")["environment"]["NESSIE_URI"])
+        self.assertEqual("${WAREHOUSE_LOCATION:-}", service("spark_stream")["environment"]["WAREHOUSE_LOCATION"])
+        self.assertEqual("${AWS_REGION:-}", service("spark_stream")["environment"]["AWS_REGION"])
+
+    def test_it_waits_for_the_broker_the_registry_and_the_catalog_to_be_healthy(self) -> None:
+        self.assertEqual({name: {"condition": "service_healthy"} for name in ("kafka", "apicurio", "nessie")}, service("spark_stream")["depends_on"])
+
+    def test_its_health_check_reads_the_running_query_s_mark_and_a_stop_reaches_the_job(self) -> None:
+        job = service("spark_stream")
+        self.assertEqual(["CMD", "python", "-m", "spark.streaming.health"], job["healthcheck"]["test"])
+        self.assertIs(True, job["init"])
+        self.assertEqual("60s", job["stop_grace_period"])
+
+    def test_the_real_file_has_no_problem_under_the_shared_rules(self) -> None:
+        self.assertEqual([], service_problems("spark_stream", load(COMPOSE / "services" / "spark_stream.yml")))
 
 
 class BatchExceptionTest(unittest.TestCase):

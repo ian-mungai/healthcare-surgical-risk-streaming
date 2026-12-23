@@ -3,11 +3,11 @@
 Failure modes covered here:
 
 - A checkpoint folder that cannot be listed (no read right) or made (a parent that is a file) escapes as a traceback that holds the path. It is the fixed
-  checkpoint refusal (``checkpoint_state_format_refused``, exit 3).
-- A Nessie or registry address with a port that is not a number, or is out of range, escapes as a ``ValueError`` that holds the port. It is the type name
-  ``SettingsError`` and exit 2.
+  checkpoint row (``stream_features_checkpoint_format``, exit 3).
+- A Nessie or registry address with a port that is not a number, or is out of range, escapes as a ``ValueError`` that holds the port. It is the fixed
+  settings row of the job (``stream_features_settings``), which names no address and no text, and exit 2.
 - A number setting that is infinite, not a number, negative or beyond its range (``STREAM_LATE_LIMIT_SECONDS`` and the others) escapes as an ``OverflowError``
-  or builds an impossible figure. It is ``StreamSettingsError`` and exit 2.
+  or builds an impossible figure. It is the settings row of the job, which names no setting and no value, and exit 2.
 
 Each case runs the real ``main`` with the real settings and the real checkpoint check, and asserts that the two streams hold no marker from the input.
 """
@@ -22,11 +22,23 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from scripts import results
 from scripts.stack.nessie import NessieClient
 from spark.jobs import stream_features
-from spark.streaming.checkpoint import EXIT_CODE, REFUSAL_CODE
+from spark.streaming.checkpoint import EXIT_CODE
 
 MARKER = "marker_value_x9"
+# Every setting that cannot be used ends the job with its one row of the result table (``scripts/results.py``): the family row ``stream_features_settings``,
+# exit 2. The row names no setting and no value.
+SETTINGS = results.line("stream_features_settings")
+NESSIE_ADDRESS = REGISTRY_ADDRESS = OFFSETS = SETTINGS
+# A checkpoint that cannot be used: the job's checkpoint row, whose status is the checkpoint's exit code.
+CHECKPOINT = results.line("stream_features_checkpoint_format")
+
+
+def number_line(name: str, value: str) -> str:
+    """The job's line for the bad ``value`` of the number setting ``name``: the settings row, whatever the setting."""
+    return SETTINGS
 
 
 class StartupRefusals(unittest.TestCase):
@@ -68,9 +80,7 @@ class StartupRefusals(unittest.TestCase):
         self.checkpoint.chmod(0)
         self.addCleanup(self.checkpoint.chmod, 0o700)
         code, out, err = self.run_main()
-        self.assertEqual((EXIT_CODE, ""), (code, out))
-        self.assertTrue(err.startswith(f"stream_features: {REFUSAL_CODE}"), err)
-        self.assertEqual(1, err.count("\n"))
+        self.assertEqual((EXIT_CODE, "", CHECKPOINT), (code, out, err))
         self.assertNotIn(MARKER, err)
         self.assertNotIn(str(self.root), err)
 
@@ -78,8 +88,7 @@ class StartupRefusals(unittest.TestCase):
         (self.root / "file").write_text("x")
         self.checkpoint = self.root / "file" / f"ck_{MARKER}"
         code, out, err = self.run_main()
-        self.assertEqual((EXIT_CODE, ""), (code, out))
-        self.assertTrue(err.startswith(f"stream_features: {REFUSAL_CODE}"), err)
+        self.assertEqual((EXIT_CODE, "", CHECKPOINT), (code, out, err))
         self.assertNotIn(MARKER, err)
         self.assertNotIn(str(self.root), err)
 
@@ -87,29 +96,30 @@ class StartupRefusals(unittest.TestCase):
         for port in (f"{MARKER}", "99999", "-1", "1_0", "80x"):
             with self.subTest(port=port):
                 self.checkpoint = self.root / f"ck_{port}"
-                self.assert_fixed(*self.run_main(NESSIE_URI=f"http://nessie.invalid:{port}/api/v2"), 2, "stream_features: SettingsError\n")
+                self.assert_fixed(*self.run_main(NESSIE_URI=f"http://nessie.invalid:{port}/api/v2"), 2, NESSIE_ADDRESS)
 
     def test_a_registry_port_that_is_not_usable_is_the_settings_exit_and_shows_no_value(self) -> None:
         for port in (f"{MARKER}", "99999", "-1", "80x"):
             with self.subTest(port=port):
                 self.checkpoint = self.root / f"ck_{port}"
-                self.assert_fixed(*self.run_main(REGISTRY_URL=f"http://registry:{port}/apis/registry/v3"), 2, "stream_features: SettingsError\n")
+                self.assert_fixed(*self.run_main(REGISTRY_URL=f"http://registry:{port}/apis/registry/v3"), 2, REGISTRY_ADDRESS)
 
     def test_an_address_that_urlsplit_refuses_is_the_settings_exit_and_shows_no_value(self) -> None:
         for host in ("[::1", f"[{MARKER}", f"nes\u2100{MARKER}"):
             for name, path in (("NESSIE_URI", "/api/v2"), ("REGISTRY_URL", "/apis/registry/v3")):
                 with self.subTest(name=name, host=host):
                     self.checkpoint = self.root / f"ck_{name}"
-                    self.assert_fixed(*self.run_main(**{name: f"http://{host}:80{path}"}), 2, "stream_features: SettingsError\n")
+                    line = NESSIE_ADDRESS if name == "NESSIE_URI" else REGISTRY_ADDRESS
+                    self.assert_fixed(*self.run_main(**{name: f"http://{host}:80{path}"}), 2, line)
 
     def test_an_offsets_setting_with_a_fraction_or_below_one_is_the_settings_exit_and_shows_no_value(self) -> None:
         for value in ("0.5", "1.5", "0.9999999"):
             with self.subTest(value=value):
                 self.checkpoint = self.root / f"ck_{value}"
-                self.assert_fixed(*self.run_main(STREAM_MAX_OFFSETS_PER_TRIGGER=value), 2, "stream_features: StreamSettingsError\n")
+                self.assert_fixed(*self.run_main(STREAM_MAX_OFFSETS_PER_TRIGGER=value), 2, OFFSETS)
 
     def test_a_cutoff_step_that_rounds_to_zero_is_the_settings_exit(self) -> None:
-        self.assert_fixed(*self.run_main(STREAM_CUTOFF_STEP_SECONDS="1e-7"), 2, "stream_features: StreamSettingsError\n")
+        self.assert_fixed(*self.run_main(STREAM_CUTOFF_STEP_SECONDS="1e-7"), 2, SETTINGS)
 
     def test_a_number_setting_that_is_not_finite_or_not_in_range_is_the_settings_exit_and_shows_no_value(self) -> None:
         names = (
@@ -123,7 +133,14 @@ class StartupRefusals(unittest.TestCase):
             for value in ("inf", "-inf", "nan", "1e400", "1e30", f"{MARKER}", "-1"):
                 with self.subTest(name=name, value=value):
                     self.checkpoint = self.root / f"ck_{name}_{value}"
-                    self.assert_fixed(*self.run_main(**{name: value}), 2, "stream_features: StreamSettingsError\n")
+                    self.assert_fixed(*self.run_main(**{name: value}), 2, number_line(name, value))
+
+    def test_an_offset_count_that_a_float_would_round_to_a_whole_number_is_the_settings_exit_and_leaves_no_checkpoint_marker(self) -> None:
+        for value in ("1.0000000000000001", "0.99999999999999999", "2147483647.0000000001"):
+            with self.subTest(value=value):
+                self.checkpoint = self.root / f"ck_{len(value)}"
+                self.assert_fixed(*self.run_main(STREAM_MAX_OFFSETS_PER_TRIGGER=value), 2, OFFSETS)
+                self.assertFalse(self.checkpoint.exists())
 
     def test_a_late_limit_of_zero_and_an_ordinary_one_still_start(self) -> None:
         for value in ("0", "30", "86400"):

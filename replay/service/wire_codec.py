@@ -15,6 +15,8 @@ import fastavro
 from replay.events.formats import FORMATS, REGISTRY_GROUP, schema_of, schema_text
 from replay.events.wire import frame, unframe
 from replay.service.registry import RegistryClient, RegistryError
+from scripts.ingestion.closed import strict_json
+from scripts.ingestion.notice import Refusal
 
 
 class FormatMismatch(RuntimeError):
@@ -22,7 +24,7 @@ class FormatMismatch(RuntimeError):
 
 
 def canonical(text: str) -> str:
-    return json.dumps(json.loads(text), sort_keys=True, separators=(",", ":"))
+    return json.dumps(strict_json(text), sort_keys=True, separators=(",", ":"))
 
 
 def encode_body(parsed: Any, payload: dict[str, Any]) -> bytes:
@@ -66,10 +68,12 @@ class Reader:
         content_id, body = unframe(message)
         if content_id not in self.parsed:
             try:
-                self.parsed[content_id] = fastavro.parse_schema(json.loads(self.registry.schema_by_content_id(content_id)))
+                self.parsed[content_id] = fastavro.parse_schema(strict_json(self.registry.schema_by_content_id(content_id)))
             except RegistryError, ValueError:
-                raise RegistryError(f"the schema of content ID {content_id} cannot be read from the registry") from None
+                raise RegistryError(f"the schema of content ID {content_id} cannot be read from the registry").coded(
+                    Refusal.REGISTRY_SCHEMA_UNREADABLE
+                ) from None
         record = fastavro.schemaless_reader(io.BytesIO(body), self.parsed[content_id])
         if not isinstance(record, dict):
-            raise RegistryError(f"a message of content ID {content_id} is not a record")
+            raise RegistryError(f"a message of content ID {content_id} is not a record").coded(Refusal.REGISTRY_MESSAGE_NOT_RECORD)
         return content_id, record

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from scripts.ingestion.notice import Code, Notice, Subject, render
 from scripts.process import CompletedProcess, TimeoutExpired
 from scripts.sample import candidates, publisher
@@ -127,7 +128,7 @@ class LongNumbers(unittest.TestCase):
                     contextlib.redirect_stderr(errors),
                 ):
                     self.assertEqual(1, candidates.main())
-                self.assertEqual("fixed sample: the candidate file, line 2: not a candidate line\n", errors.getvalue())
+                self.assertEqual(results.line("notice_candidate_line"), errors.getvalue())
 
     def test_a_track_list_or_clinical_line_with_a_number_over_the_conversion_limit_is_refused_by_its_line(self) -> None:
         cases = (
@@ -456,11 +457,9 @@ class QuietMessages(unittest.TestCase):
                 self.subTest(arguments=arguments),
                 mock.patch("sys.argv", ["candidates", *arguments]),
                 contextlib.redirect_stderr(errors),
-                self.assertRaises(SystemExit) as stopped,
             ):
-                candidates.main()
-            self.assertEqual(2, stopped.exception.code)
-            self.assertNotIn(self.MARKER, errors.getvalue())
+                self.assertEqual(2, candidates.main())
+            self.assertEqual(results.line("notice_usage"), errors.getvalue())
 
     def run_command(self, release: object, candidates_text: str | None = None) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as folder:
@@ -476,14 +475,13 @@ class QuietMessages(unittest.TestCase):
                 code = candidates.main()
         return code, errors.getvalue()
 
-    def test_the_command_reports_a_bad_pin_by_field_and_never_by_value(self) -> None:
+    def test_the_command_reports_a_bad_pin_by_its_row_and_never_by_value(self) -> None:
         pin = json.loads(Path(RELEASE_FILE).read_text())
         pin["checksum_list"]["key"] = f"{self.MARKER}/SHA256SUMS.txt"
         pin["tables"] = self.MARKER
         code, errors = self.run_command(pin)
         self.assertEqual(1, code)
-        self.assertIn("checksum_list", errors)
-        self.assertNotIn(self.MARKER, errors)
+        self.assertEqual(results.line("notice_pin_key_outside"), errors)
 
     def test_a_pin_that_repeats_a_field_is_refused_before_any_read(self) -> None:
         text = Path(RELEASE_FILE).read_text()
@@ -506,8 +504,7 @@ class QuietMessages(unittest.TestCase):
                 errors = io.StringIO()
                 with self.subTest(arguments=arguments[-1]), mock.patch("sys.argv", ["candidates", *arguments]), contextlib.redirect_stderr(errors):
                     self.assertEqual(1, candidates.main())
-                self.assertIn("cannot read the release pin", errors.getvalue())
-                self.assertNotIn(self.MARKER, errors.getvalue())
+                self.assertEqual(results.line("notice_cannot_read"), errors.getvalue())
             errors = io.StringIO()
             arguments = ["candidates", "check", "--candidates", str(private / "absent.tsv")]
             with (
@@ -516,8 +513,7 @@ class QuietMessages(unittest.TestCase):
                 contextlib.redirect_stderr(errors),
             ):
                 self.assertEqual(1, candidates.main())
-            self.assertIn("cannot read the candidate file", errors.getvalue())
-            self.assertNotIn(self.MARKER, errors.getvalue())
+            self.assertEqual(results.line("notice_cannot_read_candidate_file"), errors.getvalue())
 
     def test_a_build_whose_output_has_no_folder_is_refused_before_the_release_is_read(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -541,9 +537,7 @@ class QuietMessages(unittest.TestCase):
             with self.subTest(key=key):
                 code, errors = self.run_command(pin)
                 self.assertEqual(1, code)
-                self.assertIn("tables[0]", errors)
-                self.assertNotIn(self.MARKER, errors)
-                self.assertNotIn("Traceback", errors)
+                self.assertEqual(results.line("notice_shape"), errors)
 
     def test_the_command_reports_a_pin_that_is_not_valid_json_without_echoing_it(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -592,7 +586,7 @@ class ClosedCandidateMessages(unittest.TestCase):
     def test_a_release_with_no_development_case_for_the_three_last_rules_is_refused_with_its_rule(self) -> None:
         facts = [candidates.CaseFacts(1, patient, 600, 10, "0" * 64, False) for patient in range(1, 5)]
         with self.assertRaisesRegex(PublisherError, "no development patient with one case and the arterial waveform"):
-            candidates.select_candidates(facts)
+            candidates.select_candidates(facts, [])
 
 
 class RebuildChecks(unittest.TestCase):

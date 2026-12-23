@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from spark.bronze.checks import Verdict, result_document
-from spark.bronze.publication import PublishOps, publish, verify
+from spark.publication import Key, PublishOps, publish, verify
 
 
 def command_problem(command: str, has_manifest: bool, has_cases: bool, has_landed_folder: bool, publish_flag: bool) -> str | None:
@@ -25,7 +25,7 @@ def command_problem(command: str, has_manifest: bool, has_cases: bool, has_lande
 
 
 def branch_report(
-    ops: PublishOps, run_checks: Callable[[str], Verdict], branch: str, base: str, expected: Mapping[str, int | None], *, publishing: bool
+    ops: PublishOps, run_checks: Callable[[str], Verdict], branch: str, base: str, expected: Mapping[Key, int | None], *, publishing: bool
 ) -> dict[str, Any]:
     """The checks of the branch at its head and, when ``publishing``, its publication to the base. The document holds names, counts and hashes, never a value.
 

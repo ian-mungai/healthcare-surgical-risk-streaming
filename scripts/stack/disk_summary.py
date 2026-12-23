@@ -25,9 +25,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import show_error
 from scripts.ingestion.closed import ClosedInputError, QuietParser
-from scripts.ingestion.notice import describe_error
 from scripts.ingestion.output_file import write_new_file
+from scripts.operator_output import operator_command
 from scripts.stack.capacity_sampler import SCHEMA, SamplerError, parse_staging
 
 SUMMARY_FORMAT = "disk_measurements_1"
@@ -204,6 +205,7 @@ def describe(name: str, summary: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None) -> int:
     command = QuietParser(prog="python -m scripts.stack.disk_summary", description=(__doc__ or "").split("\n\n")[0])
     command.add_argument(
@@ -220,8 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         document = summarize(dict(arguments.phase), dict(arguments.limit))
         write_record(arguments.output, document)
     except SummaryError as error:
-        sys.stderr.write(f"disk summary: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     for name, summary in document["phases"].items():
         sys.stdout.write("\n".join(describe(name, summary)) + "\n")
     return 0

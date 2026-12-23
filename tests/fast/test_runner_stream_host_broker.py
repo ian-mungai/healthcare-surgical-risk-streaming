@@ -1,21 +1,29 @@
-"""The broker restart of the host batch (``tests/e2e/stream_host.py``, with the cases of ``tests/e2e/stream_features.py``) always starts the broker again and
-proves the recovery with the job that was running when the broker went down.
+"""The broker restart of the local streaming run (``tests/e2e/stream_features.py``), on the broker of the run's own Compose project, always starts the broker
+again and proves the recovery with the job that was running when the broker went down. The restart of the deployed broker is not a case of the host batch: it is
+a case of a separate procedure, ``tests/e2e/deployed_faults.py``, which runs the same restart after the host batch's control on the owner's confirmation.
 
-The runners are untracked, so the tests run only where they are on disk. Nothing starts: stand-ins answer every command and the clock is a counter.
+The runner is untracked, so the tests run only where it is on disk. Nothing starts: stand-ins answer every command and the clock is a counter.
 
 Failure modes covered here:
 
 - A read of the committed offsets, the check that input is still unread, the deadline of the gate or the stop itself fails with the broker down, and the
-  start is skipped, so the deployed broker stays stopped for every other user of the host.
-- The start does not wait for the broker to be healthy, waits with no deadline, or starts another container than the deployed one (a recreation).
+  start is skipped, so the broker stays stopped.
 - The recovery is shown by a replacement job, by a job that ran to its deadline and exited 0, or by offsets that were committed before the broker went down.
-- A Ctrl-C or a SIGTERM that arrives while the broker is down stops the start (or the wait for the same container to be healthy), so the deployed broker stays
-  stopped for every other user of the host.
+- A Ctrl-C or a SIGTERM that arrives while the broker is down stops the start, so the broker stays stopped.
 - A read of the committed offsets that succeeds only after the deadline of the recovery is taken as the recovery.
+- A restore that fails is not recorded as a failed observation that names the fix to make by hand, before the error goes on.
+- A stop that answers 0 while the broker still runs is taken as the broker going down, so the unread offsets are checked against a broker that never stopped.
+- The stop or the recovery acts on, or is shown by, another container than the run's own broker: one whose labels are not the run's, or one that took its
+  place.
+- With no ID read before the stop, the restore starts a container by its name and records a restore that no baseline supports.
+- The restore sends its start by name, so it can start another container than the one that was read before the stop, or it passes without that one running
+  healthy.
+- A health read or a pause of the restore is given more time than the restore has left, so a healthy reply after the deadline passes the restore.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import tempfile
@@ -27,11 +35,13 @@ from typing import Any
 from unittest import mock
 
 from scripts.process import CompletedProcess
-from tests.e2e.run_record import Record
+from tests.fast import run_minimal, run_registry
+from tests.fast.gate_stand_in import bare
 from tests.fast.runner_import import import_runner
+from tests.fast.test_run_registry import inspect_reply
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNNERS = (ROOT / "tests" / "e2e" / "stream_host.py", ROOT / "tests" / "e2e" / "stream_features.py")
+RUNNERS = (ROOT / "tests" / "e2e" / "stream_features.py",)
 
 
 def done(code: int = 0, text: str = "", error: str = "") -> CompletedProcess[str]:
@@ -65,6 +75,7 @@ class FakeStack:
         self.on_stop: Callable[[], None] | None = None
         self.on_start: Callable[[], None] | None = None
         self.on_read: Callable[[], None] | None = None
+        self.record = run_minimal.MinimalRecord(feature="stand-in", slug="stream_features", rerun="none", sources=(Path(str(module.__file__)),))
 
     def stop_broker(self, timeout: float) -> None:
         self.events.append("stop")
@@ -102,12 +113,10 @@ class FakeStack:
 class RestartCase(unittest.TestCase):
     def setUp(self) -> None:
         self.features: ModuleType = import_runner("stream_features")
-        self.host: ModuleType = import_runner("stream_host")
         self.clock = Clock()
-        for module in (self.features, self.host):
-            patched = mock.patch.object(module, "time", mock.Mock(monotonic=self.clock.monotonic, sleep=self.clock.sleep))
-            patched.start()
-            self.addCleanup(patched.stop)
+        patched = mock.patch.object(self.features, "time", mock.Mock(monotonic=self.clock.monotonic, sleep=self.clock.sleep))
+        patched.start()
+        self.addCleanup(patched.stop)
         self.blocked = self.features.Blocked
 
     def deadline(self) -> float:
@@ -159,10 +168,223 @@ class StopAndStart(RestartCase):
         with self.assertRaisesRegex(self.blocked, "did not become healthy") as caught:
             self.features.restart_broker_while_unread(stack, "job", "case", {0: 10}, self.deadline())
         self.assertIn("the read failed", str(caught.exception.__context__))
+        (restore,) = stack.record.observations
+        self.assertEqual((False, True), (restore.passed, "by hand with docker start" in restore.expected))
+
+    def test_a_restore_that_holds_is_recorded_before_the_case_goes_on(self) -> None:
+        stack = FakeStack(self.features, [{0: 5}])
+        self.features.restart_broker_while_unread(stack, "job", "case", {0: 10}, self.deadline())
+        (restore,) = stack.record.observations
+        self.assertEqual((True, "restore"), (restore.passed, restore.step))
+
+
+class Engine:
+    """The Docker engine of a run's own stack as the runner reaches it: it holds the broker's container with the run's labels and answers the reads of its
+    state, by its name or by its ID. ``stops`` says whether a stop takes the broker down; a stop answers 0 either way. ``state`` replaces the reply to each
+    read of the broker's state after a stop, ``first`` each read before a stop, ``replaced`` gives the container that a start brings up another ID, and
+    ``unhealthy`` keeps the broker from reading as healthy."""
+
+    def __init__(
+        self,
+        name: str,
+        label: str,
+        *,
+        stops: bool = True,
+        state: CompletedProcess[str] | None = None,
+        replaced: bool = False,
+        first: CompletedProcess[str] | None = None,
+        unhealthy: bool = False,
+    ) -> None:
+        self.name, self.label, self.stops, self.state, self.replaced = name, label, stops, state, replaced
+        # The reply to each read of the broker's state before a stop, in place of the true one, and whether the broker stays unhealthy once it is started.
+        self.first, self.unhealthy = first, unhealthy
+        self.identity, self.running, self.stopped = "a" * 64, True, False
+        self.sent: list[tuple[str, ...]] = []
+
+    def __call__(self, *words: str, **_: object) -> CompletedProcess[str]:
+        self.sent.append(words)
+        if words[:2] == ("container", "inspect") and words[-1] == self.name:
+            key, value = self.label.split("=", 1)
+            return done(0, inspect_reply(list(words), {key: value}))
+        if words[0] == "inspect" and words[-1] in (self.name, self.identity):
+            if self.stopped and self.state is not None:
+                return self.state
+            if self.first is not None and not any("stop" in sent for sent in self.sent):
+                return self.first
+            running = "true" if self.running else "false"
+            if "{{.State.Health.Status}}" in " ".join(words):
+                return done(0, f"{self.identity} {running} {'unhealthy' if self.unhealthy or not self.running else 'healthy'}\n")
+            return done(0, f"{self.identity} {running}\n" if "{{.Id}}" in " ".join(words) else f"{running}\n")
+        if words[0] == "inspect" and len(words[-1]) == 64:
+            # No container of that ID is there.
+            return done(1)
+        if words[0] == "inspect":
+            return done(0, "true\n")
+        if "stop" in words:
+            self.stopped = True
+            if self.stops:
+                self.running = False
+        elif "start" in words:
+            self.running, self.stopped = True, False
+            if self.replaced:
+                self.identity = "b" * 64
+        elif words[0] == "exec":
+            return done(0, json.dumps({"replay_events": {"0": 5}}) + "\n")
+        elif words[1:2] == ("inspect",):
+            return done(1)
+        return done()
+
+    def offsets_read(self) -> bool:
+        return any(words[0] == "exec" for words in self.sent)
+
+    def verbs(self) -> list[str]:
+        """The stops and starts that were sent, in order."""
+        return [verb for words in self.sent for verb in ("stop", "start") if verb in words]
+
+
+@unittest.skipUnless(all(path.is_file() for path in RUNNERS), "the temporary runners are not in this checkout")
+class OwnBroker(RestartCase):
+    """The runner's own stack over a stand-in engine: the stop and the recovery are of the run's broker container, and a stopped state is read before the
+    unread offsets are checked."""
+
+    def stack(
+        self,
+        *,
+        label: str | None = None,
+        stops: bool = True,
+        state: CompletedProcess[str] | None = None,
+        replaced: bool = False,
+        first: CompletedProcess[str] | None = None,
+        unhealthy: bool = False,
+        owned: bool = True,
+    ) -> tuple[Any, Engine]:
+        """The run's stack with its broker's container the run's by its registry (``owned``), over an engine that holds that container with ``label``, by
+        default the run's own."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="own_broker_")))
+        registry = run_registry.Registry(folder, "0123abcd")
+        record = run_minimal.MinimalRecord(feature="stand-in", slug="stream_features", rerun="none", sources=(Path(str(self.features.__file__)),))
+        stack = self.features.StreamStack(record, registry, "replay:test", "spark:test", folder, folder)
+        stack.register_project()
+        broker = next(entry for entry in registry.entries("container") if entry.name == f"{stack.project}-kafka-1")
+        if owned:
+            registry.clear(broker)
+        engine = Engine(
+            broker.name, label if label is not None else broker.label, stops=stops, state=state, replaced=replaced, first=first, unhealthy=unhealthy
+        )
+        stack.docker = engine
+        # Round 8 (F3c): the broker's stop goes through the gate's own stop, which reads the owner and sends by the module's launcher; both reach the engine.
+        self.enterContext(mock.patch.object(self.features, "run_command", bare(lambda _program, words, **_: engine(*words))))
+        return stack, engine
+
+    def restart(self, stack: Any) -> tuple[dict[int, int], dict[int, int]]:
+        found: tuple[dict[int, int], dict[int, int]] = self.features.restart_broker_while_unread(stack, "job", "broker_restart", {0: 10}, self.deadline())
+        return found
+
+    def test_control_the_runs_own_broker_is_stopped_read_as_stopped_and_started_again(self) -> None:
+        stack, engine = self.stack()
+        self.assertEqual(({0: 5}, {0: 10}), self.restart(stack))
+        self.assertEqual(["stop", "start"], engine.verbs()[:2])
+        stop = next(index for index, words in enumerate(engine.sent) if "stop" in words)
+        read = next(index for index, words in enumerate(engine.sent) if words[0] == "exec")
+        broker = f"{stack.project}-kafka-1"
+        self.assertTrue(any(words[0] == "inspect" and words[-1] == broker for words in engine.sent[stop + 1 : read]), "no state was read after the stop")
+        # Design M4: the stop and the start go to the broker's exact registered name, never to an ID that a read answered.
+        # Round 8 (F3c): the planned stop is the gate's, which names its grace period (``BROKER_STOP_SECONDS``, Docker's own default of 10 seconds).
+        grace = str(self.features.BROKER_STOP_SECONDS)
+        self.assertEqual(
+            [("stop", "--time", grace, broker), ("start", broker)], [words for words in engine.sent if "stop" in words or "start" in words or "up" in words]
+        )
+        self.assertEqual([(True, "restore")], [(item.passed, item.step) for item in stack.record.observations])
+
+    def test_a_stop_that_answers_0_while_the_broker_still_runs_blocks_the_case_before_the_offsets_are_read(self) -> None:
+        stack, engine = self.stack(stops=False)
+        with self.assertRaises(self.blocked):
+            self.restart(stack)
+        self.assertFalse(engine.offsets_read(), "the unread offsets were checked with the broker never down")
+        self.assertIn("start", engine.verbs(), "the broker was not started again")
+
+    def test_a_stopped_state_that_cannot_be_read_or_is_of_another_form_blocks_the_case(self) -> None:
+        replies = {
+            "the read fails": done(1, f"{'a' * 64} false\n"),
+            "a blank reply": done(0, ""),
+            "no ID": done(0, "false\n"),
+            "more words": done(0, f"{'a' * 64} false false\n"),
+            "two lines": done(0, f"{'a' * 64} false\n{'a' * 64} false\n"),
+            "another container": done(0, f"{'b' * 64} false\n"),
+        }
+        for label, reply in replies.items():
+            with self.subTest(label):
+                stack, engine = self.stack(state=reply)
+                with self.assertRaises(self.blocked):
+                    self.restart(stack)
+                self.assertFalse(engine.offsets_read())
+
+    def test_a_broker_whose_name_the_run_did_not_launch_is_never_stopped_or_started(self) -> None:
+        """Design M4: the broker is the run's by its registry alone (its name was read free before its launch); no label read decides."""
+        stack, engine = self.stack(owned=False)
+        with self.assertRaises(self.blocked):
+            self.restart(stack)
+        self.assertEqual([], [words for words in engine.sent if "stop" in words or "start" in words or "up" in words])
+        self.assertFalse(engine.offsets_read())
+
+    @staticmethod
+    def started(engine: Engine) -> list[tuple[str, ...]]:
+        """Each command that was sent that can start a container: a start, or a Compose ``up``."""
+        return [words for words in engine.sent if "start" in words or "up" in words]
+
+    def test_with_no_id_read_before_the_stop_nothing_is_started_and_the_restore_does_not_pass(self) -> None:
+        replies = {"the read fails": done(1, f"{'a' * 64} true\n"), "a blank reply": done(0, ""), "no ID": done(0, "true\n")}
+        for label, reply in replies.items():
+            with self.subTest(label):
+                stack, engine = self.stack(first=reply)
+                with self.assertRaises(self.blocked):
+                    self.restart(stack)
+                self.assertEqual([], self.started(engine), "a container was started with no ID read before the stop")
+                self.assertEqual([], [words for words in engine.sent if "stop" in words])
+                self.assertEqual([(False, "restore")], [(item.passed, item.step) for item in stack.record.observations])
+
+    def test_a_read_of_another_id_after_the_stop_starts_only_the_broker_s_registered_name(self) -> None:
+        stack, engine = self.stack(state=done(0, f"{'b' * 64} false\n"))
+        with self.assertRaises(self.blocked):
+            self.restart(stack)
+        self.assertEqual([("start", f"{stack.project}-kafka-1")], self.started(engine))
+
+    def test_a_restore_passes_only_when_the_id_that_was_read_before_the_stop_runs_healthy(self) -> None:
+        stack, engine = self.stack(unhealthy=True)
+        with self.assertRaises(self.blocked):
+            self.restart(stack)
+        self.assertEqual([("start", f"{stack.project}-kafka-1")], self.started(engine))
+        self.assertEqual([(False, "restore")], [(item.passed, item.step) for item in stack.record.observations])
+
+    def test_a_start_that_brings_up_another_container_is_no_restore(self) -> None:
+        stack, _ = self.stack(replaced=True)
+        with self.assertRaises(self.blocked):
+            self.restart(stack)
+        self.assertEqual([(False, "restore")], [(item.passed, item.step) for item in stack.record.observations])
+
+    def test_a_healthy_reply_that_arrives_after_the_restore_deadline_is_no_restore(self) -> None:
+        stack, engine = self.stack()
+        limits: list[float] = []
+
+        def slow(*words: str, timeout: float = 60, **rest: object) -> CompletedProcess[str]:
+            # After the start, each health read takes all the time it is given and the broker answers healthy only at its end.
+            if words[0] == "inspect" and "{{.State.Health.Status}}" in " ".join(words):
+                limits.append(timeout)
+                self.clock.now += timeout
+            return engine(*words, timeout=timeout, **rest)
+
+        stack.docker = slow
+        stack.broker_identity, stack.broker_target = "a" * 64, f"{stack.project}-kafka-1"
+        engine.running = False
+        start = self.clock.now
+        with self.assertRaises(self.blocked):
+            stack.start_broker(30)
+        self.assertTrue(all(limit <= 30 for limit in limits), f"a health read was given more time than the restore had left: {limits}")
+        self.assertLessEqual(self.clock.now - start, 30 + 1e-9, "the restore waited past its deadline")
 
 
 class Terminated(BaseException):
-    """What the run's SIGTERM handler raises (the host runner's own ``Terminated`` does the same)."""
+    """What a handler of SIGTERM raises in these cases."""
 
 
 class Interrupts(RestartCase):
@@ -212,36 +434,6 @@ class Interrupts(RestartCase):
             self.features.restart_broker_while_unread(stack, "job", "case", {0: 10}, self.deadline())
         self.assertIn("did not become healthy", str(caught.exception.__context__))
 
-    def test_the_health_check_of_the_same_container_is_not_cut_short_either(self) -> None:
-        """The real host stack: the signal arrives while the first health reading is taken, and the reading that says healthy is still taken."""
-        calls: list[tuple[str, ...]] = []
-        health = ["true starting\n", "true healthy\n"]
-
-        def runner(program: str, args: list[str], **options: Any) -> CompletedProcess[str]:
-            calls.append(tuple(args))
-            if "inspect" in args:
-                if len(health) == 2:
-                    os.kill(os.getpid(), signal.SIGINT)
-                return done(0, health.pop(0))
-            if "ps" in args:
-                return done(0, "abc123\n")
-            if args[0] == "exec":
-                return done(0, '{"replay_events": {"0": 5}}\n')
-            return done()
-
-        record = Record(feature="stand-in", slug="stand_in", rerun="none")
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        work = Path(scratch.name)
-        (work / "run").mkdir()
-        with mock.patch.object(self.host, "run_command", runner):
-            stack = self.host.HostStack(record, [], "replay:test", "spark:test", work / "landed", work / "run", work)
-            stack.input_topic = "replay_events"
-            with self.assertRaises(KeyboardInterrupt):
-                self.features.restart_broker_while_unread(stack, "abc123", "case", {0: 10}, self.deadline())
-        self.assertEqual([], health)
-        self.assertEqual(1, len([call for call in calls if call[-2:] == ("start", "kafka")]))
-
 
 class Recovery(RestartCase):
     def test_the_recovery_is_the_original_jobs_commit_of_the_unread_offsets(self) -> None:
@@ -281,62 +473,6 @@ class Recovery(RestartCase):
         stack = FakeStack(self.features, [{0: 10}])
         self.features.await_recovery(stack, "original", "case", {0: 10}, self.deadline())
         self.assertEqual({"original"}, set(stack.containers))
-
-
-class HostBroker(RestartCase):
-    def stack(self, answers: dict[str, list[CompletedProcess[str]]]) -> tuple[Any, list[tuple[str, ...]]]:
-        calls: list[tuple[str, ...]] = []
-
-        def runner(program: str, args: list[str], **options: Any) -> CompletedProcess[str]:
-            calls.append(tuple(args))
-            for word, queue in answers.items():
-                if word in args:
-                    return queue.pop(0) if len(queue) > 1 else queue[0]
-            return done()
-
-        record = Record(feature="stand-in", slug="stand_in", rerun="none")
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        work = Path(scratch.name)
-        (work / "run").mkdir()
-        with mock.patch.object(self.host, "run_command", runner):
-            stack = self.host.HostStack(record, [], "replay:test", "spark:test", work / "landed", work / "run", work)
-        patched = mock.patch.object(self.host, "run_command", runner)
-        patched.start()
-        self.addCleanup(patched.stop)
-        stack.broker_container = "abc123"
-        return stack, calls
-
-    def test_the_start_sends_start_kafka_only_and_waits_for_the_same_container_to_be_healthy(self) -> None:
-        stack, calls = self.stack({"inspect": [done(0, "true starting\n"), done(0, "true healthy\n")], "ps": [done(0, "abc123\n")]})
-        stack.start_broker(300)
-        commands = [call for call in calls if "compose" in call]
-        self.assertEqual(1, len(commands))
-        self.assertEqual(("start", "kafka"), commands[0][-2:])
-        self.assertFalse([call for call in calls if "up" in call])
-        self.assertIn("abc123", [call for call in calls if "inspect" in call][0])
-
-    def test_a_broker_that_is_not_healthy_by_the_deadline_blocks_the_run(self) -> None:
-        stack, _ = self.stack({"inspect": [done(0, "true starting\n")], "ps": [done(0, "abc123\n")]})
-        with self.assertRaisesRegex(self.blocked, "healthy"):
-            stack.start_broker(30)
-        self.assertLess(self.clock.now, 1000 + 120)
-
-    def test_a_recreated_broker_is_refused(self) -> None:
-        stack, _ = self.stack({"inspect": [done(0, "true healthy\n")], "ps": [done(0, "def456\n")]})
-        with self.assertRaisesRegex(self.blocked, "recreated|another container"):
-            stack.start_broker(300)
-
-    def test_a_start_command_that_fails_blocks_the_run(self) -> None:
-        stack, _ = self.stack({"start": [done(1, "", "no")], "ps": [done(0, "abc123\n")]})
-        with self.assertRaises(self.blocked):
-            stack.start_broker(300)
-
-    def test_the_stop_sends_stop_kafka_only(self) -> None:
-        stack, calls = self.stack({"ps": [done(0, "abc123\n")]})
-        stack.stop_broker(60)
-        commands = [call for call in calls if "compose" in call]
-        self.assertEqual(("stop", "kafka"), commands[0][-2:])
 
 
 if __name__ == "__main__":

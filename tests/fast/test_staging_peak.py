@@ -82,14 +82,16 @@ def sample_file(answers: Sequence[tuple[int, str]], *, max_seconds: float = 20.0
     return code, lines, kubectl, output
 
 
-def lines_for(totals: Sequence[dict[str, int]], *, available: Sequence[int] | None = None) -> str:
-    """A sample file as the sampler writes it, from the pods' bytes at each sample."""
+def lines_for(totals: Sequence[dict[str, int]], *, available: Sequence[int] | None = None, times: Sequence[tuple[int, int]] | None = None) -> str:
+    """A sample file as the sampler writes it, from the pods' bytes at each sample, each reading timed as ``timed`` times it (by default one second apart)."""
     free = list(available or [90_000] * len(totals))
+    walls = list(times or [(seq * 5_000_000_000, seq * 5_000_000_000 + 1_000_000) for seq in range(len(totals))])
     rows = [
         {"kind": "header", "schema": staging_peak.SCHEMA, "started_utc": "2026-11-24T00:00:00Z", "interval_seconds": 5.0, "namespace": NAMESPACE, "node": NODE}
     ]
     for seq, pods in enumerate(totals):
-        body = {"node_fs_available_bytes": free[seq], "node_fs_capacity_bytes": 100_000, "pods": pods}
+        before, after = walls[seq]
+        body = {"wall_ns_before": before, "wall_ns_after": after, "node_fs_available_bytes": free[seq], "node_fs_capacity_bytes": 100_000, "pods": pods}
         rows.append({"kind": "sample", "seq": seq, "summary": body, "missing": []})
     rows.append({"kind": "end", "reason": "stop_flag", "samples": len(totals)})
     return "".join(json.dumps(row) + "\n" for row in rows)
@@ -144,6 +146,8 @@ class SamplerTest(unittest.TestCase):
             "{}",
             json.dumps({"node": {"fs": {}}, "pods": []}),
             json.dumps({"node": {"fs": {"availableBytes": "1", "capacityBytes": 2}}, "pods": []}),
+            '{"node": {"fs": {"availableBytes": 1, "availableBytes": 2, "capacityBytes": 3}}, "pods": []}',
+            '{"node": {"fs": {"availableBytes": 1, "capacityBytes": 3}}, "pods": [], "pods": []}',
         ):
             with self.subTest(text=text):
                 _, lines, _, _ = sample_file([(0, text)], max_seconds=5.0)
@@ -270,6 +274,36 @@ class PeakTest(unittest.TestCase):
             peak_record("\n".join(lines) + "\n")
         self.assertEqual([Code.STAGING_FORM], codes(refused.exception.notices))
         self.assertEqual(3, refused.exception.notices[0].position)
+
+    def test_readings_count_only_in_increasing_well_formed_intervals(self) -> None:
+        pods = [{"a": 1}, {"a": 2}, {"a": 3}]
+        second = 1_000_000_000
+        self.assertEqual(3, staging_peak.peak_record(lines_for(pods, times=[(0, second), (5 * second, 6 * second), (6 * second, 7 * second)]))["samples"])
+        for name, times, position in (
+            ("a reading that ends before it starts", [(0, second), (6 * second, 5 * second), (10 * second, 11 * second)], 3),
+            ("a reading that starts before the last ended", [(0, second), (5 * second, 6 * second), (4 * second, 11 * second)], 4),
+            ("a reading that starts before the last started", [(0, 12 * second), (5 * second, 6 * second), (10 * second, 11 * second)], 3),
+            ("a time that is no whole number", [(0, second), (5 * second, 6.5 * second), (10 * second, 11 * second)], 3),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(StagingRefused) as caught:
+                    staging_peak.peak_record(lines_for(pods, times=times))  # type: ignore[arg-type]
+                self.assertEqual(([Code.STAGING_FORM], position), (codes(caught.exception.notices), caught.exception.notices[0].position))
+        rows = lines_for(pods).replace('"wall_ns_after"', '"wall_ns_later"', 1)
+        with self.assertRaises(StagingRefused):
+            staging_peak.peak_record(rows)
+
+    def test_a_sample_that_names_a_time_twice_or_a_file_whose_last_newline_was_cut_is_refused(self) -> None:
+        pods = [{"a": 1}, {"a": 2}, {"a": 3}]
+        second = 1_000_000_000
+        whole = lines_for(pods, times=[(0, second), (5 * second, 6 * second), (6 * second, 7 * second)])
+        self.assertEqual(3, staging_peak.peak_record(whole)["samples"])
+        reversed_hidden = whole.replace('"wall_ns_after": 6000000000', '"wall_ns_after": 4000000000, "wall_ns_after": 6000000000', 1)
+        self.assertNotEqual(whole, reversed_hidden)
+        for name, text in (("a time named twice", reversed_hidden), ("a cut final newline", whole[:-1])):
+            with self.subTest(name), self.assertRaises(StagingRefused) as caught:
+                staging_peak.peak_record(text)
+            self.assertEqual([Code.STAGING_FORM], codes(caught.exception.notices))
 
     def test_a_file_that_does_not_start_with_its_header_is_refused(self) -> None:
         lines = lines_for([{"a": 1}]).splitlines()

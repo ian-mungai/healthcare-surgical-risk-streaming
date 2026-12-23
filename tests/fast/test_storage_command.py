@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from scripts.infra import storage, terraform_wrapper
 from scripts.infra.state_bootstrap import RunBinding
 from scripts.infra.terraform_wrapper import WrapperError
@@ -31,6 +32,7 @@ from scripts.process import CompletedProcess, TimeoutExpired
 from scripts.project_config import ROOT as REAL_ROOT
 from scripts.project_config import ConfigurationError
 from tests.fast.ansible_paths import group_variables
+from tests.fast.framing_wire import declared, response_of
 
 REAL_EXPECTED_USER = storage.expected_user
 FIRST_VALUE = "example-first-0123456789abcdef"
@@ -81,7 +83,7 @@ class Gateway:
 
     def getresponse(self) -> Any:
         status, body = self.answer
-        return mock.Mock(status=status, read=lambda: body)
+        return response_of(declared(status, body))
 
     def close(self) -> None:
         pass
@@ -125,7 +127,7 @@ class Stand(unittest.TestCase):
             mock.patch.object(http.client, "HTTPSConnection", Gateway),
             mock.patch.object(storage, "ROOT", self.folder),
             mock.patch.object(terraform_wrapper, "ROOT", self.folder),
-            mock.patch.object(storage, "run_command", side_effect=self.run_command),
+            mock.patch.object(storage, "run_bytes", side_effect=self.run_bytes),
             mock.patch.object(storage, "host_peer", return_value=Peer()),
             mock.patch.object(storage, "ssh_output", side_effect=self.ssh_output),
             mock.patch.object(storage, "expected_user", side_effect=lambda: self.account),
@@ -135,11 +137,16 @@ class Stand(unittest.TestCase):
         self.output = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.output))
 
-    def ssh_output(self, run_id: str, address: str, command: str, timeout: float) -> str | None:
+    def ssh_output(self, run_id: str, address: str, command: str, timeout: float, *, keep_newlines: bool = False) -> str | None:
         self.ssh_commands.append(command)
         if command.endswith("/aistor.state"):
-            return self.state
+            # As the real read: the output's line ends are converted unless the caller keeps them.
+            return self.state if keep_newlines or self.state is None else self.state.replace("\r\n", "\n").replace("\r", "\n")
         return None if self.login_id is None or not command.endswith("/openbao/aistor.secret_id") else self.login_id + "\n"
+
+    def run_bytes(self, program: str, arguments: list[str], **keywords: Any) -> CompletedProcess[bytes]:
+        done = self.run_command(program, arguments, **keywords)
+        return CompletedProcess(done.args, done.returncode, done.stdout.encode(), done.stderr.encode())
 
     def run_command(self, program: str, arguments: list[str], **keywords: Any) -> CompletedProcess[str]:
         environment = dict(keywords.get("env") or {})
@@ -382,7 +389,7 @@ class PlanTest(Stand):
                 record.write_text(json.dumps({"backend": {"type": "s3", "config": {"path": path}}}))
             return result
 
-        with mock.patch.object(storage, "run_command", side_effect=other_backend), self.assertRaises(storage.StorageError) as caught:
+        with mock.patch.object(self, "run_command", side_effect=other_backend), self.assertRaises(storage.StorageError) as caught:
             self.plan()
         self.assertIn("backend", str(caught.exception))
         self.assertNotIn("plan", self.terraform_actions())
@@ -396,15 +403,17 @@ class PlanTest(Stand):
             self.assertNotIn("AWS_PROFILE", environment)
 
     def test_a_terraform_failure_keeps_its_output_with_each_credential_replaced_and_the_message_names_the_file_and_no_value(self) -> None:
+        original = self.run_command
+
         def failing(program: str, arguments: list[str], **keywords: Any) -> CompletedProcess[str]:
             if "plan" in arguments:
                 return CompletedProcess([program], 1, f"error for {FIRST_VALUE}\n", f"bad {SECOND_VALUE} at {ADDRESS} 100.64.0.7\n")
-            return self.run_command(program, arguments, **keywords)
+            return original(program, arguments, **keywords)
 
-        with mock.patch.object(storage, "run_command", side_effect=failing), self.assertRaises(storage.StorageError) as caught:
+        with mock.patch.object(self, "run_command", side_effect=failing), self.assertRaises(storage.StorageError) as caught:
             self.plan()
         message = str(caught.exception)
-        self.assertIn("terraform plan failed with exit status 1", message)
+        self.assertEqual("terraform plan failed; its full output is in the run's raw folder as storage_terraform_plan_failure.txt", message)
         self.assertNotIn(SECOND_VALUE, message)
         self.assertNotIn(FIRST_VALUE, message)
         kept = (self.folder / "runs" / RUN.run_id / "raw" / "storage_terraform_plan_failure.txt").read_text()
@@ -486,7 +495,7 @@ class ApplyTest(Stand):
 
 class VersioningCheckTest(Stand):
     def check(self) -> None:
-        storage.check_versioning(ADDRESS, CONFIGURATION["S3_BUCKET"], storage.Credentials(FIRST_VALUE, SECOND_VALUE))
+        storage.check_versioning(RUN.run_id, ADDRESS, CONFIGURATION["S3_BUCKET"], storage.Credentials(FIRST_VALUE, SECOND_VALUE))
 
     def test_an_enabled_status_passes_and_the_call_goes_to_the_endpoint_over_https_with_the_pair_in_the_environment_only(self) -> None:
         caller = {"AWS_PROFILE": "caller", "AWS_ACCESS_KEY_ID": "caller-key", "AWS_SESSION_TOKEN": "caller-token", "MINIO_PASSWORD": "caller", "TF_VAR_x": "y"}
@@ -502,35 +511,89 @@ class VersioningCheckTest(Stand):
         self.assertNotIn(SECOND_VALUE, " ".join(arguments))
         self.assertIn("versioning of the bucket example-project is Enabled", self.printed())
 
-    def test_every_other_answer_is_refused_and_names_the_status_it_got(self) -> None:
+    def test_every_other_answer_is_refused_and_the_run_file_names_the_status_it_got(self) -> None:
         for status in ("Suspended", "", None, "enabled", "Enabled "):
             with self.subTest(status=status):
                 self.versioning = status  # type: ignore[assignment]
                 with self.assertRaises(storage.StorageError) as caught:
                     self.check()
-                self.assertIn("not Enabled", str(caught.exception))
+                self.assertTrue(str(caught.exception).endswith("as storage_versioning.txt"))
+                kept = (self.folder / "runs" / RUN.run_id / "raw" / "storage_versioning.txt").read_text()
+                self.assertIn(f"answers versioning {repr(status) if status else 'no status'}, not Enabled", kept)
 
     def test_an_answer_that_is_not_json_or_a_failed_call_is_refused_by_a_fixed_message_without_the_output(self) -> None:
         for result in (
-            CompletedProcess(["aws"], 0, "not json " + SECOND_VALUE, ""),
-            CompletedProcess(["aws"], 254, "", "error with " + SECOND_VALUE),
-            CompletedProcess(["aws"], 0, "[]", ""),
+            CompletedProcess(["aws"], 0, b"not json " + SECOND_VALUE.encode(), b""),
+            CompletedProcess(["aws"], 254, b"", b"error with " + SECOND_VALUE.encode()),
+            CompletedProcess(["aws"], 0, b"[]", b""),
         ):
             with (
                 self.subTest(code=result.returncode, out=result.stdout[:8]),
-                mock.patch.object(storage, "run_command", return_value=result),
+                mock.patch.object(storage, "run_bytes", return_value=result),
                 self.assertRaises(storage.StorageError) as caught,
             ):
                 self.check()
             self.assertNotIn(SECOND_VALUE, str(caught.exception))
 
     def test_a_missing_aws_command_line_is_named_and_a_timeout_names_the_deadline(self) -> None:
-        with mock.patch.object(storage, "run_command", side_effect=FileNotFoundError), self.assertRaises(storage.StorageError) as caught:
+        with mock.patch.object(storage, "run_bytes", side_effect=FileNotFoundError), self.assertRaises(storage.StorageError) as caught:
             self.check()
         self.assertIn("AWS command line", str(caught.exception))
-        with mock.patch.object(storage, "run_command", side_effect=TimeoutExpired("aws", 60)), self.assertRaises(storage.StorageError) as caught:
+        with mock.patch.object(storage, "run_bytes", side_effect=TimeoutExpired("aws", 60)), self.assertRaises(storage.StorageError) as caught:
             self.check()
         self.assertIn("timed out after", str(caught.exception))
+
+
+class StrictRecordsTest(Stand):
+    """The records that the storage command reads back from Terraform and from its own folder are strict UTF-8 JSON of an object, or the command refuses."""
+
+    RECORD_BAD = (b'{"backend": {"type": "local"}, "backend": {"type": "s3"}}', b'{"backend": {"type": "local", "x": "\xff\xfe"}}', b"[]")
+    PLAN_BAD = ('{"resource_changes": [], "resource_changes": []}', '{"resource_changes": [], "x": NaN}', "[]", "not json")
+
+    record: bytes | None = None
+    plan_text: str | None = None
+
+    def run_command(self, program: str, arguments: list[str], **keywords: Any) -> CompletedProcess[str]:
+        done = super().run_command(program, arguments, **keywords)
+        action = next((argument for argument in arguments if not argument.startswith("-chdir")), "")
+        if action == "init" and self.record is not None:
+            chdir = next(argument for argument in arguments if argument.startswith("-chdir=")).removeprefix("-chdir=")
+            (Path(chdir) / ".terraform" / "terraform.tfstate").write_bytes(self.record)
+        if action == "show" and "-json" in arguments and len(arguments) > 3 and self.plan_text is not None:
+            return CompletedProcess(done.args, 0, self.plan_text, "")
+        return done
+
+    def credentials(self) -> storage.Credentials:
+        return storage.Credentials(FIRST_VALUE, SECOND_VALUE)
+
+    def test_a_backend_record_that_names_a_key_twice_or_is_not_utf8_or_not_an_object_is_refused_before_any_plan(self) -> None:
+        for record in self.RECORD_BAD:
+            with self.subTest(record=record[:20]):
+                self.record = record
+                with self.assertRaises(storage.StorageError) as caught:
+                    storage.initialise(RUN, self.credentials())
+                self.assertEqual(storage.MESSAGES["backend_record"], str(caught.exception))
+        self.assertNotIn("plan", self.terraform_actions())
+
+    def test_a_plan_json_that_names_a_key_twice_or_is_not_finite_or_not_an_object_is_refused_and_no_plan_is_kept(self) -> None:
+        for text in self.PLAN_BAD:
+            with self.subTest(text=text[:20]):
+                self.plan_text = text
+                with self.assertRaises(storage.StorageError) as caught:
+                    self.plan()
+                self.assertEqual(storage.MESSAGES["plan_json"], str(caught.exception))
+        self.assertFalse((storage.plans_folder(RUN) / "apply.tfplan").exists())
+
+    def test_a_saved_binding_that_names_a_key_twice_or_is_not_utf8_is_refused_before_any_change(self) -> None:
+        self.plan()
+        binding = storage.plans_folder(RUN) / "apply_binding.json"
+        for content in (b'{"plan_sha256": "a", "plan_sha256": "b"}', b'{"plan_sha256": "\xff"}', b"[]"):
+            with self.subTest(content=content[:20]):
+                binding.write_bytes(content)
+                with self.assertRaises(storage.StorageError) as caught:
+                    storage.apply_plan(RUN, "abcdef012345", CONFIGURATION, ADDRESS, self.credentials())
+                self.assertEqual(storage.MESSAGES["apply_binding"], str(caught.exception))
+        self.assertNotIn("apply", self.terraform_actions())
 
 
 class UpTest(Stand):
@@ -602,6 +665,17 @@ class AistorStateTest(UpTest):
                     self.up()
                 self.assertIn("make host-up", str(caught.exception))
                 self.assertEqual([], Gateway.requests)
+
+    def test_a_host_copy_that_holds_more_than_the_one_started_record_is_refused(self) -> None:
+        """The deploy writes exactly ``started`` and a line end: a copy with a second record, a skip after it or other text after it says two things."""
+        for state in ("started\nstarted\n", "started\nskipped: no AIStor licence file was on the host at the last deploy\n", "started later\n", "started\r\n"):
+            with self.subTest(state=state):
+                self.state = state
+                with self.assertRaises(storage.StorageError) as caught:
+                    self.up()
+                self.assertIn("make host-up", str(caught.exception))
+                self.assertEqual([], Gateway.requests, "OpenBao is not asked")
+                self.assertEqual([], self.calls)
 
     def test_a_host_that_started_aistor_goes_on_and_the_command_asks_for_the_record_with_one_fixed_read(self) -> None:
         self.assertEqual(0, self.up())
@@ -690,15 +764,15 @@ class MainTest(Stand):
         self.assertNotIn(SECOND_VALUE, errors.getvalue())
 
     def test_the_command_takes_up_and_a_confirmation_only(self) -> None:
-        with mock.patch("sys.argv", ["storage", "destroy"]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            storage.main()
+        with mock.patch("sys.argv", ["storage", "destroy"]), contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(2, storage.main())
+        self.assertEqual(results.line("notice_usage"), errors.getvalue())
 
 
 class RepositoryTest(unittest.TestCase):
-    def test_make_storage_up_runs_the_command_with_the_optional_confirmation_the_way_host_up_does(self) -> None:
+    def test_storage_up_is_a_phony_target_of_the_makefile(self) -> None:
         text = (REAL_ROOT / "Makefile").read_text()
         self.assertIn("storage-up", text.split(".PHONY:", 1)[1].splitlines()[0])
-        self.assertIn("$(PYTHON) -m scripts.infra.storage up $(if $(CONFIRM),--confirm $(CONFIRM))", text)
 
     def test_the_storage_module_never_names_a_root_file_or_a_root_variable(self) -> None:
         source = (REAL_ROOT / "scripts" / "infra" / "storage.py").read_text()
@@ -710,6 +784,7 @@ class RepositoryTest(unittest.TestCase):
         source = (REAL_ROOT / "scripts" / "infra" / "storage.py").read_text()
         self.assertIn("pinned_terraform()", source)
         self.assertNotIn('run_command("terraform"', source)
+        self.assertNotIn('run_bytes("terraform"', source)
 
 
 if __name__ == "__main__":

@@ -5,13 +5,14 @@ the rest is the Avro binary body of one record. The ID is never in a header. The
 from __future__ import annotations
 
 from replay.events.errors import EventModelError
+from scripts.ingestion.notice import FixedTextError
 
 MAGIC_BYTE = 0
 PREFIX_LENGTH = 5
 MAX_CONTENT_ID = 2**31 - 1
 
 
-class WireError(EventModelError):
+class WireError(EventModelError, FixedTextError):
     """A message that does not follow the wire format."""
 
 

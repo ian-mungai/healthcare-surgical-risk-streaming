@@ -8,9 +8,9 @@ import unittest
 from typing import Any
 
 from scripts.stack.nessie import NessieError
-from spark.bronze.publication import PublicationError
 from spark.bronze_clinical_lab_publish import publish_job, verdict_of
 from spark.bronze_clinical_lab_run import run_job
+from spark.publication import PublicationError
 from tests.fast.test_bronze_job_sequence import BRANCH, BRONZE, HASH, SOURCES, TRUNK, Harness
 from tests.fast.test_bronze_publish import BASE_HEAD, HEAD, FakeNessie, table
 
@@ -40,14 +40,14 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(HEAD, harness.spark.pinned)
 
     def test_a_failed_check_trips_its_guard_and_publishes_nothing(self) -> None:
-        for plant, guard in (("null_counts", "key"), ("difference_counts", "equality"), ("duplicates", "key")):
+        for plant, guard in (("keys_held", "key"), ("difference_counts", "equality"), ("unique_held", "key")):
             harness, publisher = Harness(), Publisher()
-            if plant == "null_counts":
-                harness.spark.null_counts = (1, 0)
+            if plant == "keys_held":
+                harness.spark.keys_held = False
             elif plant == "difference_counts":
                 harness.spark.difference_counts = (1, 0)
             else:
-                harness.spark.duplicates = 2
+                harness.spark.unique_held = False
             result = publish_run(harness, publisher)
             self.assertFalse(result["passed"], plant)
             self.assertEqual(("blocked", [guard]), (result["publication"]["status"], result["publication"]["blocked_by"]), plant)
@@ -70,7 +70,7 @@ class PublishTest(unittest.TestCase):
 
     def test_a_branch_that_also_carries_an_unchecked_table_is_refused_and_nothing_is_published(self) -> None:
         harness, publisher = Harness(), Publisher()
-        publisher.entries_at[f"{BRANCH}@{HEAD}"]["bronze.waveform_seconds"] = table(77)
+        publisher.entries_at[f"{BRANCH}@{HEAD}"][("bronze", "waveform_seconds")] = table(77)
         with self.assertRaises(PublicationError) as raised:
             publish_run(harness, publisher)
         self.assertIn("bronze.waveform_seconds", str(raised.exception))
@@ -92,6 +92,16 @@ class PublishTest(unittest.TestCase):
             [("clinical_cases", "row count", "equality"), ("lab_results", "row count", "equality")], [(f.table, f.name, f.guard) for f in result.failed]
         )
         self.assertEqual({"key": True, "structure": True, "source": True, "equality": False}, result.guards)
+
+    def test_a_check_flag_that_is_not_exactly_true_fails_the_verdict(self) -> None:
+        for flag in ("false", "true", 1, None, [True]):
+            harness = Harness()
+            document = run_job("verify", BRANCH, HASH, harness.nessie, harness.open_spark)
+            document["tables"]["clinical_cases"]["checks"][0]["passed"] = flag
+            with self.subTest(flag=flag):
+                result = verdict_of(document)
+                self.assertFalse(result.passed)
+                self.assertEqual([("clinical_cases", document["tables"]["clinical_cases"]["checks"][0]["name"])], [(f.table, f.name) for f in result.failed])
 
     def test_a_result_that_holds_fewer_tables_than_the_job_checks_is_not_a_pass(self) -> None:
         harness = Harness()

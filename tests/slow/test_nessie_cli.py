@@ -20,6 +20,7 @@ from typing import Any
 from unittest import mock
 from urllib.parse import unquote
 
+from scripts import results
 from scripts.stack import nessie
 
 EMPTY = "2e1cfa82b035c26cbbbdae632cea070514eb8b773f616aaeaf668e2f0be8f10d"
@@ -60,7 +61,7 @@ class StandIn:
                 return (state.hash, state.namespaces) if name == state.default else ("d" * 64, ["surgical_risk"])
 
             def do_GET(self) -> None:
-                target = unquote(self.path.removeprefix("/api/v2"))
+                target = unquote(self.path.removeprefix("/api/v2")).partition("?")[0]
                 state.asked.append(target)
                 if state.refuse:
                     self.answer(state.refuse, {"errorCode": "UNKNOWN", "message": "refused"})
@@ -71,7 +72,7 @@ class StandIn:
                     hash_, namespaces = self.held(name)
                     reference = {"type": "BRANCH", "name": name, "hash": state.entries_hash or asked_hash or hash_}
                     entries = [{"type": state.entry_type, "name": {"elements": [namespace]}} for namespace in namespaces]
-                    self.answer(200, {"entries": entries, "effectiveReference": reference})
+                    self.answer(200, {"entries": entries, "effectiveReference": reference, "hasMore": False})
                 else:
                     name = target.removeprefix("/trees/")
                     self.answer(200, {"reference": {"type": "BRANCH", "name": name, "hash": self.held(name)[0]}})
@@ -138,8 +139,8 @@ class InitialiseCommandTest(unittest.TestCase):
                 with serving(state) as uri:
                     code, out, err = run(["initialise", "--namespace", "surgical_risk"], uri)
                 self.assertEqual(1, code)
-                self.assertIn("NessieError", err)
-                self.assertNotIn("unchanged", out)
+                self.assertEqual(results.line("nessie_s_configuration_answer_holds_no_2"), err)
+                self.assertEqual("", out)
                 self.assertEqual([], state.commits)
 
     def test_a_head_past_the_empty_history_without_the_namespace_is_not_unchanged_and_gets_the_namespace_once(self) -> None:
@@ -181,20 +182,21 @@ class InitialiseCommandTest(unittest.TestCase):
             first = run(["initialise", "--namespace", "surgical_risk"], uri)
             second = run(["initialise", "--namespace", "surgical_risk"], uri)
         self.assertEqual((0, 0), (first[0], second[0]))
-        self.assertIn("initialised: trunk holds", first[1])
+        self.assertIn("initialised: the default branch holds the namespace surgical_risk", first[1])
         self.assertNotIn("unchanged", first[1])
-        self.assertIn("unchanged: trunk already holds", second[1])
+        self.assertIn("unchanged: the default branch already holds the namespace surgical_risk", second[1])
+        self.assertNotIn("trunk", first[1] + second[1])
         self.assertEqual(1, len(state.commits))
         self.assertTrue(all("/trees/main" not in asked for asked in state.asked), state.asked)
 
-    def test_a_branch_that_is_not_the_default_is_refused_with_both_names_and_nothing_is_committed(self) -> None:
+    def test_a_branch_that_is_not_the_default_is_refused_and_nothing_is_committed(self) -> None:
         for default, given in (("trunk", "main"), ("main", "trunk")):
             with self.subTest(default=default, given=given):
                 state = StandIn(default=default)
                 with serving(state) as uri:
                     code, out, err = run(["initialise", "--namespace", "surgical_risk", "--branch", given], uri)
                 self.assertEqual(1, code)
-                self.assertIn("NessieError", err)
+                self.assertEqual(results.line("nessie_error"), err)
                 self.assertNotIn(given, err)
                 self.assertEqual("", out)
                 self.assertEqual([], state.commits)
@@ -220,9 +222,8 @@ class InitialiseCommandTest(unittest.TestCase):
                 with serving(state) as uri:
                     code, out, err = run(["initialise", "--namespace", "surgical_risk"], uri)
                 self.assertEqual(1, code)
-                self.assertIn("NessieError", err)
-                self.assertNotIn("unchanged", out)
-                self.assertNotIn("initialised", out)
+                self.assertEqual(results.line("nessie_nessie_answered_a_page_of_a_listing_6"), err)
+                self.assertEqual("", out)
                 self.assertEqual(commits, len(state.commits))
 
     def test_a_commit_that_leaves_the_namespace_missing_is_refused(self) -> None:
@@ -231,15 +232,16 @@ class InitialiseCommandTest(unittest.TestCase):
         with serving(state) as uri:
             code, out, err = run(["initialise", "--namespace", "surgical_risk"], uri)
         self.assertEqual(1, code)
-        self.assertIn("NessieError", err)
-        self.assertNotIn("initialised", out)
+        self.assertEqual(results.line("nessie_error"), err)
+        self.assertEqual("", out)
 
-    def test_a_refusal_exits_1_and_names_the_call_and_nothing_is_committed(self) -> None:
+    def test_a_refusal_exits_1_with_the_nessie_error_row_and_nothing_is_committed(self) -> None:
         state = StandIn(refuse=500)
         with serving(state) as uri:
             code, out, err = run(["initialise", "--namespace", "surgical_risk"], uri)
         self.assertEqual(1, code)
-        self.assertIn("NessieError", err)
+        self.assertEqual(results.line("nessie_error"), err)
+        self.assertEqual("", out)
         self.assertEqual([], state.commits)
 
     def test_no_address_or_a_bad_namespace_exits_2_before_any_call(self) -> None:
@@ -247,8 +249,9 @@ class InitialiseCommandTest(unittest.TestCase):
         with serving(state) as uri:
             unset = run(["initialise", "--namespace", "surgical_risk"], None)
             bad = run(["initialise", "--namespace", "Surgical Risk"], uri)
-        self.assertEqual((2, 2), (unset[0], bad[0]))
-        self.assertIn("NESSIE_URI", unset[2])
+        # Each refusal is exactly its own row: the status written here, nothing on standard output and the row's line alone on standard error.
+        self.assertEqual((2, "", results.line("nessie_uri_is_not_set_it")), unset)
+        self.assertEqual((2, "", results.line("the_namespace_must_be_lower_case")), bad)
         self.assertEqual([], state.commits)
 
 

@@ -1,7 +1,8 @@
 """The publisher's checksum list is fetched as verification metadata: pinned by its release path, size and SHA-256, and kept apart from the payloads.
 
 The tracked pin fixes the list's key, size and SHA-256, and a synthetic list stands in for the published one in these cases. A fetched file is verified before
-it takes its place (it is created and never replaces a path), so no unverified byte is ever at the target, and a second fetch of a verified file reads nothing.
+it takes its place (it is created and never replaces a path), so no unverified byte is ever at the target, and a second fetch of a verified file downloads
+nothing. The folders are real paths, because a link on the way to the target is refused.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
+from scripts import results
 from scripts.ingestion import fetch_list
 from scripts.ingestion.closed import ClosedInputError
 from scripts.ingestion.fetch_list import ListPin, fetch_checksum_list, tracked_list_pin
@@ -45,7 +47,7 @@ class FetchTest(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory(prefix="ingestion_fetch_list_")
         self.addCleanup(folder.cleanup)
-        self.folder = Path(folder.name)
+        self.folder = Path(folder.name).resolve()
         self.target = self.folder / "metadata" / "SHA256SUMS.txt"
 
     def leftovers(self) -> list[str]:
@@ -78,7 +80,7 @@ class FetchTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertEqual([], self.leftovers())
 
-    def test_a_second_fetch_of_a_verified_list_reads_nothing(self) -> None:
+    def test_a_second_fetch_of_a_verified_list_downloads_nothing(self) -> None:
         fetch_checksum_list(self.target, SYNTHETIC, Download())
         again = Download()
         self.assertFalse(fetch_checksum_list(self.target, SYNTHETIC, again))
@@ -144,19 +146,19 @@ class CommandTest(unittest.TestCase):
 
     def test_the_command_reads_the_tracked_pins_key_and_refuses_a_list_that_is_not_the_pinned_one(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            target = Path(scratch) / "SHA256SUMS.txt"
+            target = Path(scratch).resolve() / "SHA256SUMS.txt"
             download = Download()
             code, output, errors = self.run_main("--output", str(target), download=download)
             self.assertEqual([PIN["checksum_list"]["key"]], download.keys)
             self.assertEqual((1, ""), (code, output))
-            self.assertEqual("reading the checksum list does not have the pinned size\n", errors)
+            self.assertEqual("an input does not have the pinned size\n", errors)
             self.assertFalse(target.exists())
 
     def test_a_usage_error_names_no_word_of_the_command_line(self) -> None:
         errors = io.StringIO()
-        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
-            fetch_list.main(["--unknown-word-xyz"])
-        self.assertNotIn("unknown-word-xyz", errors.getvalue())
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(2, fetch_list.main(["--unknown-word-xyz"]))
+        self.assertEqual(results.line("notice_usage"), errors.getvalue())
 
 
 if __name__ == "__main__":

@@ -116,7 +116,7 @@ class FakeConsumer:
         self.messages = list(messages)
 
     def list_topics(self, topic: str, timeout: float) -> Any:
-        return mock.Mock(topics={topic: mock.Mock(partitions={0: None})})
+        return mock.Mock(topics={topic: mock.Mock(partitions={0: None}, error=None)})
 
     def get_watermark_offsets(self, partition: Any, timeout: float) -> tuple[int, int]:
         return 0, len(self.messages)
@@ -162,8 +162,8 @@ class FakeReader:
         return "NumericReading"
 
 
-class ReadAppendTimes(unittest.TestCase):
-    """The reader keeps the broker's own append time of a message when the topic stamps it, and never takes a producer's time for it."""
+class Reading(unittest.TestCase):
+    """The reader module, imported with stand-ins for the libraries that this check's environment may not hold, and a read of fixed messages."""
 
     def setUp(self) -> None:
         stand_ins = {name: mock.MagicMock() for name in LIBRARIES if importlib.util.find_spec(name.split(".")[0]) is None}
@@ -181,6 +181,10 @@ class ReadAppendTimes(unittest.TestCase):
             received: list[Any] = self.kafka_io.read_all("kafka:9092", FakeReader(), ["replay_events_p8h_x"], 5.0)
         return received
 
+
+class ReadAppendTimes(Reading):
+    """The reader keeps the broker's own append time of a message when the topic stamps it, and never takes a producer's time for it."""
+
     def test_a_message_of_a_topic_that_stamps_append_time_carries_it(self) -> None:
         received = self.read([(self.kafka_io.TIMESTAMP_LOG_APPEND_TIME, 1_700_000_000_123), (self.kafka_io.TIMESTAMP_LOG_APPEND_TIME, 1_700_000_000_456)])
         self.assertEqual([1_700_000_000_123, 1_700_000_000_456], [item.appended_ms for item in received])
@@ -188,6 +192,44 @@ class ReadAppendTimes(unittest.TestCase):
     def test_a_producers_create_time_is_not_an_append_time(self) -> None:
         received = self.read([(CREATE_TIME, 5), (NOT_AVAILABLE, 0)])
         self.assertEqual([None, None], [item.appended_ms for item in received])
+
+
+class UnlistedConsumer(FakeConsumer):
+    """A consumer whose metadata answer holds ``listed`` for the topics that it names."""
+
+    def __init__(self, listed: dict[str, Any]) -> None:
+        super().__init__([])
+        self.listed = listed
+
+    def list_topics(self, topic: str, timeout: float) -> Any:
+        return mock.Mock(topics=self.listed)
+
+
+class ReadRefusesAnUnlistedTopic(Reading):
+    """A metadata answer that carries an error, lists no partitions or leaves the topic out is no empty topic: the read fails, so no check of it can pass on a
+    read of nothing."""
+
+    def test_a_topic_whose_metadata_does_not_list_its_partitions_fails_the_read(self) -> None:
+        error = mock.Mock()
+        error.name.return_value = "UNKNOWN_TOPIC_OR_PART"
+        for name, metadata in (
+            ("an error and no partitions", {"partitions": {}, "error": error}),
+            ("an error beside partitions", {"partitions": {0: None}, "error": error}),
+            ("no partitions and no error", {"partitions": {}, "error": None}),
+            ("no answer for the topic", None),
+        ):
+            listed = {} if metadata is None else {"replay_events_p8h_x": mock.Mock(**metadata)}
+            for reader in ("read_all", "read_messages"):
+                with self.subTest(name, reader=reader):
+                    consumer = UnlistedConsumer(listed)
+                    with (
+                        mock.patch.object(self.kafka_io, "Consumer", lambda settings, made=consumer: made),
+                        self.assertRaisesRegex(self.kafka_io.DeliveryError, "replay_events_p8h_x"),
+                    ):
+                        list(getattr(self.kafka_io, reader)("kafka:9092", FakeReader(), ["replay_events_p8h_x"], 5.0))
+
+    def test_control_a_listed_topic_with_no_message_is_read_as_empty(self) -> None:
+        self.assertEqual([], self.read([]))
 
 
 CREATE_TIME, NOT_AVAILABLE = 1, 0
@@ -224,7 +266,10 @@ class CommandsUseTheRecordsTopic(unittest.TestCase):
         self.assertIn("input_topic=record.input_topic", sinks[0])
 
     def test_observe_reads_the_records_topic_only(self) -> None:
-        self.assertEqual(["read_all(record.kafka_bootstrap, reader, [record.input_topic], READ_DEADLINE_SECONDS)"], self.calls("command_observe", "read_all"))
+        self.assertEqual(
+            ["read_messages(record.kafka_bootstrap, reader, [record.input_topic], READ_DEADLINE_SECONDS)"], self.calls("command_observe", "read_messages")
+        )
+        self.assertEqual([], self.calls("command_observe", "read_all"), "observe reads one message at a time and never the whole topic into a list")
 
     def test_neither_command_names_the_deployed_topic_itself(self) -> None:
         for function in ("replay_record", "command_observe"):

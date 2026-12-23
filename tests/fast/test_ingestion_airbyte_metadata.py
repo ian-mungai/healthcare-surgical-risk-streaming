@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from scripts import results
 from scripts.ingestion import cli
 from scripts.ingestion.landing import PairingError, PairingRecord, pairings_from_metadata
 from tests.fast.ingestion_support import SOURCE_PREFIX, Landed, landed_set, pin_the_synthetic_list
@@ -287,7 +288,7 @@ class CommandTest(unittest.TestCase):
     def test_control_the_pairings_of_a_complete_copy_pass_the_check(self) -> None:
         self.put_metadata(self.metadata_lines(self.landed))
         code, output, errors = self.pairings()
-        self.assertEqual((0, ""), (code, errors), output)
+        self.assertEqual((0, "the command finished\n"), (code, errors), output)
         self.assertIn("3 pairing records", output)
         self.assertEqual(0, self.check()[0])
         self.assertEqual(0o600, (self.folder / "pairings.json").stat().st_mode & 0o777)
@@ -303,14 +304,15 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(0, self.pairings()[0])
         code, _, errors = self.check()
         self.assertEqual(1, code)
-        self.assertIn("landed_object_missing", errors)
+        self.assertEqual(results.line("notice_check_failed"), errors)
 
     def test_a_file_with_no_metadata_record_fails_the_check_as_missing(self) -> None:
         self.put_metadata(self.metadata_lines(self.landed, skip=("vital_files/0002.vital",)))
         self.assertEqual(0, self.pairings()[0])
         code, _, errors = self.check()
         self.assertEqual(1, code)
-        self.assertIn("vitaldb/1.0.0/vital_files/0002.vital: missing", errors)
+        # A failure shows each finding by its cause only (lead rule E4); the result file keeps the key.
+        self.assertEqual(results.line("notice_check_failed"), errors)
 
     def test_a_file_copied_twice_fails_the_check_as_a_duplicate_pairing(self) -> None:
         text = self.metadata_lines(self.landed)
@@ -319,7 +321,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(0, self.pairings()[0])
         code, _, errors = self.check()
         self.assertEqual(1, code)
-        self.assertIn("duplicate_pairing", errors)
+        self.assertEqual(results.line("notice_check_failed"), errors)
 
     def stopped_sync_metadata(self, sync: int) -> str:
         """The records that a stopped sync committed for two files, each naming a landed key of its own."""
@@ -334,7 +336,7 @@ class CommandTest(unittest.TestCase):
                 for name in ("pairings.json", "result.json"):
                     (self.folder / name).unlink(missing_ok=True)
                 code, output, errors = self.pairings(*succeeded)
-                self.assertEqual((0, ""), (code, errors), output)
+                self.assertEqual((0, "the command finished\n"), (code, errors), output)
                 self.assertIn("3 pairing records", output)
                 checked, _, check_errors = self.check()
                 self.assertEqual(0, checked, check_errors)
@@ -348,8 +350,7 @@ class CommandTest(unittest.TestCase):
 
     def test_a_succeeded_sync_that_is_not_a_whole_number_is_a_usage_error_that_shows_no_value(self) -> None:
         self.put_metadata(self.metadata_lines(self.landed))
-        with self.assertRaises(SystemExit):
-            self.pairings(MARKER)
+        self.assertEqual((2, "", results.line("notice_usage")), self.pairings(MARKER))
         self.assertFalse((self.folder / "pairings.json").exists())
 
     def test_a_listed_key_outside_the_landing_prefix_is_refused_before_it_is_read_and_no_pairing_file_is_written(self) -> None:
@@ -380,7 +381,7 @@ class CommandTest(unittest.TestCase):
         self.put_metadata(record("vital_files/0001.vital", "landing/Files/../../outside/a", 1) + "\n")
         code, _, errors = self.pairings()
         self.assertEqual(1, code)
-        self.assertIn("line 1", errors)
+        self.assertEqual(results.line("notice_metadata_line"), errors)
         self.assertFalse((self.folder / "pairings.json").exists())
 
     def test_two_sources_that_name_one_landed_file_stop_the_command_and_write_no_pairing_file(self) -> None:
@@ -388,14 +389,14 @@ class CommandTest(unittest.TestCase):
         self.put_metadata(text)
         code, _, errors = self.pairings()
         self.assertEqual(1, code)
-        self.assertIn("record 2", errors)
+        self.assertEqual(results.line("notice_pairing_landed_twice"), errors)
         self.assertFalse((self.folder / "pairings.json").exists())
 
     def test_a_metadata_file_that_is_not_valid_stops_the_command_and_writes_no_pairing_file(self) -> None:
         self.put_metadata(f"not json {MARKER}\n")
         code, _, errors = self.pairings()
         self.assertEqual(1, code)
-        self.assertIn("line 1", errors)
+        self.assertEqual(results.line("notice_metadata_line"), errors)
         self.assertNotIn(MARKER, errors)
         self.assertFalse((self.folder / "pairings.json").exists())
 

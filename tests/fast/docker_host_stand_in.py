@@ -9,10 +9,22 @@ from __future__ import annotations
 
 import hashlib
 import shlex
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 PROJECT = "surgical_risk"
 HEALTHY = {"postgres": "healthy", "prometheus": "healthy", "grafana": "healthy", "loki": "healthy", "alloy": "healthy", "caddy": "healthy"}
+
+
+def without_daemon(arguments: Sequence[str]) -> list[str]:
+    """The words after ``sudo`` of a host runner's command, without the daemon that a command of Docker names (``Gate.docker`` under sudo), so that a
+    stand-in reads the command's own words. A command of Docker under ``sudo`` that names no daemon is a failure of the test."""
+    words = list(arguments)
+    if words[:2] != ["-n", "docker"]:
+        return words
+    if words[2:3] != ["--host"]:
+        raise AssertionError("a command of Docker under sudo names no daemon")
+    return [*words[:2], *words[4:]]
 
 
 class DockerHost:
@@ -24,7 +36,7 @@ class DockerHost:
         self.commands: list[str] = []
 
     def identifier(self, service: str) -> str:
-        return hashlib.sha256(service.encode()).hexdigest()[:12]
+        return hashlib.sha256(service.encode()).hexdigest()
 
     def service_of(self, identifier: str) -> str | None:
         return next((service for service in self.services if self.identifier(service) == identifier), None)

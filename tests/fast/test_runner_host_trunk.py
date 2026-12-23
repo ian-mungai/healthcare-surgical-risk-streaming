@@ -17,12 +17,15 @@ Failure modes covered here:
 from __future__ import annotations
 
 import ast
+import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 from scripts.stack.nessie import Initialised, NessieError, put_namespace
 from tests.e2e.run_record import Record
+from tests.fast import run_minimal, run_registry
 from tests.fast.host_nessie_stand_in import EMPTY, HostNessie
 from tests.fast.runner_import import import_runner
 
@@ -33,8 +36,14 @@ def runner(name: str) -> ModuleType:
     return import_runner(name)
 
 
-def record() -> Record:
-    return Record(feature="host trunk", slug="host_trunk", rerun="none")
+def record() -> run_minimal.MinimalRecord:
+    return run_minimal.MinimalRecord(feature="host trunk", slug="stack_nessie", rerun="none", sources=(Path(str(runner("stack_nessie").__file__)),))
+
+
+def references_of(case: unittest.TestCase, client: HostNessie) -> Any:
+    """The Nessie runner's references of a run of its own, over ``client``."""
+    folder = Path(case.enterContext(tempfile.TemporaryDirectory(prefix="host_trunk_")))
+    return runner("stack_nessie").References(client, run_registry.Registry(folder, "0a1b2c3d"))
 
 
 def writes_to_main(client: HostNessie) -> list[str]:
@@ -45,11 +54,10 @@ class NessieRunnerHostTrunk(unittest.TestCase):
     def private_run(self) -> tuple[HostNessie, Record, str]:
         nessie = runner("stack_nessie")
         client, run = HostNessie(), record()
-        names = nessie.Names()
-        trunk = names("stack_nessie_trunk")
-        client.create_branch(trunk, "main")
-        made: list[tuple[str, str]] = [("branch", trunk)]
-        nessie.empty_trunk_cases(client, run, trunk, names, made, client.config()["noAncestorHash"], private=True)
+        references = references_of(self, client)
+        trunk = references("stack_nessie_trunk")
+        references.branch(trunk, "main")
+        nessie.empty_trunk_cases(references, run, trunk, client.config()["noAncestorHash"], private=True)
         return client, run, trunk
 
     def test_every_case_passes_and_the_live_main_is_not_written(self) -> None:
@@ -64,7 +72,7 @@ class NessieRunnerHostTrunk(unittest.TestCase):
         cases = {item.case: item for item in run.observations}
         self.assertIn("initialise on a private trunk", cases)
         self.assertTrue(cases["initialise on a private trunk"].passed)
-        self.assertIn(f"the branch {trunk} is not Nessie's default branch main", cases["initialise on a private trunk"].observed)
+        self.assertIn("refused with the fixed text: True", cases["initialise on a private trunk"].observed)
         self.assertNotIn("default branch given by name", cases)
         self.assertNotIn("first commit of the trunk", cases)
 
@@ -92,10 +100,10 @@ class NessieRunnerHostTrunk(unittest.TestCase):
         nessie = runner("stack_nessie")
         client, run = HostNessie(), record()
         client.initialise = lambda branch, namespace: Initialised(branch or "", False)  # type: ignore[method-assign]
-        names = nessie.Names()
-        trunk = names("t")
-        client.create_branch(trunk, "main")
-        nessie.empty_trunk_cases(client, run, trunk, names, [], EMPTY, private=True)
+        references = references_of(self, client)
+        trunk = references("t")
+        references.branch(trunk, "main")
+        nessie.empty_trunk_cases(references, run, trunk, EMPTY, private=True)
         self.assertIn("initialise on a private trunk", [item.case for item in run.observations if not item.passed])
 
     def test_a_refusal_with_another_text_fails_the_check(self) -> None:
@@ -106,10 +114,10 @@ class NessieRunnerHostTrunk(unittest.TestCase):
             raise NessieError("the branch is not usable")
 
         client.initialise = refuse_otherwise  # type: ignore[method-assign]
-        names = nessie.Names()
-        trunk = names("t")
-        client.create_branch(trunk, "main")
-        nessie.empty_trunk_cases(client, run, trunk, names, [], EMPTY, private=True)
+        references = references_of(self, client)
+        trunk = references("t")
+        references.branch(trunk, "main")
+        nessie.empty_trunk_cases(references, run, trunk, EMPTY, private=True)
         self.assertIn("initialise on a private trunk", [item.case for item in run.observations if not item.passed])
 
     def test_the_first_commit_check_fails_when_the_commit_changes_nothing(self) -> None:
@@ -121,10 +129,10 @@ class NessieRunnerHostTrunk(unittest.TestCase):
                 return self.answer(200, {"targetBranch": {"type": "BRANCH", "name": name, "hash": self.head(name)}})
 
         client, run = Dropping(), record()
-        names = nessie.Names()
-        trunk = names("t")
-        client.create_branch(trunk, "main")
-        nessie.empty_trunk_cases(client, run, trunk, names, [], EMPTY, private=True)
+        references = references_of(self, client)
+        trunk = references("t")
+        references.branch(trunk, "main")
+        nessie.empty_trunk_cases(references, run, trunk, EMPTY, private=True)
         self.assertIn("first commit of the private trunk", [item.case for item in run.observations if not item.passed])
 
     def test_the_host_mode_runs_its_cases_as_private_and_the_local_mode_does_not(self) -> None:
@@ -144,7 +152,7 @@ class NessieRunnerHostTrunk(unittest.TestCase):
     def test_the_local_mode_keeps_every_initialise_case_on_main(self) -> None:
         nessie = runner("stack_nessie")
         client, run = HostNessie(), record()
-        nessie.empty_trunk_cases(client, run, "main", nessie.Names(), [], EMPTY, private=False)
+        nessie.empty_trunk_cases(references_of(self, client), run, "main", EMPTY, private=False)
         cases = [item.case for item in run.observations]
         self.assertEqual([item.case for item in run.observations if not item.passed], [])
         for wanted in ("first commit of the trunk", "default branch given by name", "entries for another hash", "head without the namespace"):
@@ -153,17 +161,26 @@ class NessieRunnerHostTrunk(unittest.TestCase):
 
 
 class CatalogProofHostTrunk(unittest.TestCase):
-    def test_the_trunk_gets_a_first_commit_before_the_first_branch(self) -> None:
+    TRUNK = "proof_trunk_0a1b2c3d"
+
+    def start(self, client: HostNessie) -> tuple[ModuleType, Any]:
         proof = runner("catalog_proof")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="host_trunk_")))
+        registry = run_registry.Registry(folder, "0a1b2c3d")
+        record_ = run_minimal.MinimalRecord(feature="t", slug="catalog_proof", rerun="none", sources=())
+        made = proof.Proof(SimpleNamespace(), client, None, record_, registry, self.TRUNK)
+        return proof, proof.start_private_trunk(made)
+
+    def test_the_trunk_gets_a_first_commit_before_the_first_branch(self) -> None:
         client = HostNessie()
-        trunk = proof.start_private_trunk(client, "proof_trunk_x")
-        self.assertEqual(trunk.name, "proof_trunk_x")
-        self.assertNotEqual(client.head("proof_trunk_x"), EMPTY)
-        self.assertEqual(client.entries("proof_trunk_x"), [proof.NAMESPACE])
-        branch = client.create_branch("work", "proof_trunk_x")
+        proof, trunk = self.start(client)
+        self.assertEqual(trunk.name, self.TRUNK)
+        self.assertNotEqual(client.head(self.TRUNK), EMPTY)
+        self.assertEqual(client.entries(self.TRUNK), [proof.NAMESPACE])
+        branch = client.create_branch("work", self.TRUNK)
         client.commit(branch.name, branch.hash, "write", [put_namespace(proof.NAMESPACE, "numbers")])
-        merged = client.merge("work", "proof_trunk_x", client.head("proof_trunk_x"), "merge", source_hash=client.head("work"))
-        self.assertEqual(client.head("proof_trunk_x"), merged)
+        merged = client.merge("work", self.TRUNK, client.head(self.TRUNK), "merge", source_hash=client.head("work"))
+        self.assertEqual(client.head(self.TRUNK), merged)
 
     def test_the_host_mode_makes_its_trunk_with_the_helper_and_not_from_main_alone(self) -> None:
         runner("catalog_proof")
@@ -174,9 +191,8 @@ class CatalogProofHostTrunk(unittest.TestCase):
         self.assertNotIn("create_branch", called)
 
     def test_the_live_main_is_not_written(self) -> None:
-        proof = runner("catalog_proof")
         client = HostNessie()
-        proof.start_private_trunk(client, "proof_trunk_x")
+        self.start(client)
         self.assertEqual(writes_to_main(client), [])
         self.assertEqual(client.head("main"), EMPTY)
 
@@ -187,8 +203,8 @@ class CatalogProofHostTrunk(unittest.TestCase):
         client.commit(first.name, first.hash, "seed", [put_namespace(proof.NAMESPACE)])
         client.references["main"] = client.references["seed"]
         before = client.head("main")
-        proof.start_private_trunk(client, "proof_trunk_x")
-        self.assertEqual(client.head("proof_trunk_x"), before)
+        self.start(client)
+        self.assertEqual(client.head(self.TRUNK), before)
 
 
 if __name__ == "__main__":

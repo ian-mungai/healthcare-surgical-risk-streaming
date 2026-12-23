@@ -1,9 +1,9 @@
-"""The routes and the files that the record load needs on the host, through the real ``ansible-playbook``.
+"""The route and the files that the raw copy needs on the host, through the real ``ansible-playbook``.
 
-The code location container reaches Airbyte's API and Airbyte's pods reach Nessie through socket-activated forwarders on the k3s bridge address, in the form
-of the PostgreSQL route. A network policy admits the Airbyte namespace to the Nessie forwarder and no pod to the API forwarder. The container reads the
-instance's client credentials and the destination's AWS access key from files that its own user owns. Starting the units, applying the policy and reading the
-cluster's secret need k3s and are proven on the host; these cases cover what a clean computer shows.
+The code location container reaches Airbyte's API through a socket-activated forwarder on the k3s bridge address, in the form of the PostgreSQL route, which
+no pod is admitted to. The container reads the instance's client credentials from files that its own user owns. Starting the units and reading the cluster's
+secret need k3s and are proven on the host; these cases cover what a clean computer shows. The removal of the earlier release's Nessie route is in
+``tests/slow/test_airbyte_record_cutover.py``.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-import re
+import signal
 import stat
 import tempfile
 import time
@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from scripts.process import TimeoutExpired, run_command
+from scripts.process import run_command
 from scripts.stack.yaml_text import load_yaml
 from tests.slow.ansible_support import environment
 from tests.slow.test_airbyte_role import BRIDGE, CHANGED_NONE, ROLE, flatten, run_tasks, values
@@ -30,12 +30,7 @@ CLIENT_VALUE = "client-value-2"
 KEY_ID = "AKIAEXAMPLEEXAMPLE0"
 KEY_VALUE = "access-value-3"
 USER = str(os.getuid())
-
-
-def mapping(document: object) -> dict[str, Any]:
-    if not isinstance(document, dict):
-        raise TypeError("expected a mapping")
-    return document
+FILES = {"api_url", "client_id", "client_secret", "aistor_endpoint", "publisher_endpoint"}
 
 
 def record_values(folder: Path, **changes: object) -> dict[str, object]:
@@ -44,8 +39,6 @@ def record_values(folder: Path, **changes: object) -> dict[str, object]:
         values(folder)
         | {
             "airbyte_api_route_port": 8001,
-            "airbyte_nessie_route_port": 19120,
-            "compose_stack_nessie_port": 19120,
             "airbyte_secrets_directory": str(folder / "secrets"),
             "airbyte_record_container_user": USER,
             "airbyte_record_container_group": str(os.getgid()),
@@ -76,10 +69,10 @@ class RouteUnitsTest(unittest.TestCase):
             return code, output, unit_files(folder, str(route["airbyte_route_unit"]))
 
     API = {"airbyte_route_unit": "airbyte-api-route", "airbyte_route_listen_port": 8001, "airbyte_route_target_port": 8000}
-    NESSIE = {"airbyte_route_unit": "airbyte-nessie-route", "airbyte_route_listen_port": 19120, "airbyte_route_target_port": 19120}
+    OTHER = {"airbyte_route_unit": "airbyte-other-route", "airbyte_route_listen_port": 19120, "airbyte_route_target_port": 19120}
 
     def test_each_socket_listens_on_the_bridge_address_and_its_port_only_and_may_bind_before_the_bridge_exists(self) -> None:
-        for route in (self.API, self.NESSIE):
+        for route in (self.API, self.OTHER):
             with self.subTest(unit=route["airbyte_route_unit"]):
                 code, output, (socket, _) = self.units(route)
                 self.assertEqual(0, code, output)
@@ -91,7 +84,7 @@ class RouteUnitsTest(unittest.TestCase):
                 self.assertNotRegex(socket, r"0\.0\.0\.0|\[::\]|ListenStream=\d+\s")
 
     def test_each_service_forwards_to_the_servers_local_address_with_the_shipped_proxy_and_stays_in_the_host_network(self) -> None:
-        for route in (self.API, self.NESSIE):
+        for route in (self.API, self.OTHER):
             with self.subTest(unit=route["airbyte_route_unit"]):
                 _, _, (_, service) = self.units(route)
                 command = next(line for line in service.splitlines() if line.startswith("ExecStart="))
@@ -125,45 +118,6 @@ class RouteUnitsTest(unittest.TestCase):
                 self.assertEqual(("", ""), (socket, service))
 
 
-class PolicyTest(unittest.TestCase):
-    def policy(self, **changes: object) -> tuple[int, str, list[dict[str, Any]]]:
-        with tempfile.TemporaryDirectory() as scratch:
-            folder = Path(scratch)
-            code, output = run_tasks(["record_route_policy.yml"], record_values(folder, **changes))
-            written = folder / "airbyte" / "record_route_policy.yaml"
-            documents = [item for item in re.split(r"^---$", written.read_text(), flags=re.MULTILINE) if item.strip()] if written.exists() else []
-            return code, output, [mapping(load_yaml(item)) for item in documents]
-
-    def test_one_policy_admits_the_airbyte_namespace_to_the_bridge_address_on_the_nessie_port_only(self) -> None:
-        code, output, documents = self.policy()
-        self.assertEqual(0, code, output)
-        self.assertEqual(1, len(documents))
-        policy = documents[0]
-        self.assertEqual(("NetworkPolicy", "airbyte", "nessie-bridge"), (policy["kind"], policy["metadata"]["namespace"], policy["metadata"]["name"]))
-        self.assertEqual({}, policy["spec"]["podSelector"])
-        self.assertEqual(["Egress"], policy["spec"]["policyTypes"])
-        self.assertEqual([{"to": [{"ipBlock": {"cidr": f"{BRIDGE}/32"}}], "ports": [{"protocol": "TCP", "port": 19120}]}], policy["spec"]["egress"])
-
-    def test_no_pod_is_admitted_to_the_api_forwarder_and_no_other_namespace_to_anything(self) -> None:
-        _, _, documents = self.policy(airbyte_api_route_port=8001)
-        text = json.dumps(documents)
-        self.assertNotIn("8001", text)
-        self.assertEqual({"airbyte"}, {document["metadata"]["namespace"] for document in documents})
-
-    def test_the_port_and_the_namespace_follow_the_variables(self) -> None:
-        _, _, documents = self.policy(airbyte_nessie_route_port=19999, airbyte_namespace="other")
-        self.assertEqual("other", documents[0]["metadata"]["namespace"])
-        self.assertEqual(19999, documents[0]["spec"]["egress"][0]["ports"][0]["port"])
-
-    def test_a_second_run_changes_nothing(self) -> None:
-        with tempfile.TemporaryDirectory() as scratch:
-            folder = Path(scratch)
-            run_tasks(["record_route_policy.yml"], record_values(folder))
-            code, output = run_tasks(["record_route_policy.yml"], record_values(folder))
-        self.assertEqual(0, code, output)
-        self.assertRegex(output, CHANGED_NONE)
-
-
 class ClientFilesTest(unittest.TestCase):
     def write(self, folder: Path, **changes: object) -> tuple[int, str]:
         return run_tasks(["record_client_files.yml"], record_values(folder, **changes))
@@ -175,21 +129,23 @@ class ClientFilesTest(unittest.TestCase):
             found[path.name] = (path.read_text(), stat.S_IMODE(status.st_mode), status.st_uid)
         return found
 
-    def test_the_four_files_are_owned_by_the_container_user_with_mode_0400_in_a_folder_only_its_owner_enters_and_no_key_file_is_among_them(self) -> None:
+    def test_the_five_files_are_owned_by_the_container_user_with_mode_0400_in_a_folder_only_its_owner_enters_and_no_key_file_is_among_them(self) -> None:
+        """The two endpoint files hold the route ports of the saved bridge record, here other ports than the defaults."""
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             place_aws_files(folder)
-            code, output = self.write(folder)
+            code, output = self.write(folder, airbyte_aistor_port=9200, airbyte_publisher_proxy_port=9300)
             found = self.files(folder)
             mode = stat.S_IMODE((folder / "secrets" / "airbyte_api").stat().st_mode)
         self.assertEqual(0, code, output)
-        self.assertEqual({"api_url", "nessie_url", "client_id", "client_secret"}, set(found))
+        self.assertEqual(FILES, set(found))
         self.assertEqual(
             {
                 "api_url": f"http://{BRIDGE}:8001",
-                "nessie_url": f"http://{BRIDGE}:19120/api/v2",
                 "client_id": CLIENT_ID,
                 "client_secret": CLIENT_VALUE,
+                "aistor_endpoint": f"http://{BRIDGE}:9200",
+                "publisher_endpoint": f"http://{BRIDGE}:9300",
             },
             {name: text.rstrip("\n") for name, (text, _, _) in found.items()},
         )
@@ -202,7 +158,7 @@ class ClientFilesTest(unittest.TestCase):
             folder = Path(scratch)
             code, output = self.write(folder)
             self.assertEqual(0, code, output)
-            self.assertEqual({"api_url", "nessie_url", "client_id", "client_secret"}, set(self.files(folder)), "no key file is needed")
+            self.assertEqual(FILES, set(self.files(folder)), "no key file is needed")
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             place_aws_files(folder)
@@ -221,15 +177,6 @@ class ClientFilesTest(unittest.TestCase):
             self.write(folder, airbyte_bridge_address="10.42.9.1", airbyte_api_route_port=8123)
             found = self.files(folder)
         self.assertEqual("http://10.42.9.1:8123", found["api_url"][0].rstrip("\n"))
-        self.assertEqual("http://10.42.9.1:19120/api/v2", found["nessie_url"][0].rstrip("\n"))
-
-    def test_the_nessie_address_file_follows_the_nessie_route_port(self) -> None:
-        with tempfile.TemporaryDirectory() as scratch:
-            folder = Path(scratch)
-            place_aws_files(folder)
-            self.write(folder, airbyte_nessie_route_port=19999)
-            found = self.files(folder)
-        self.assertEqual(f"http://{BRIDGE}:19999/api/v2", found["nessie_url"][0].rstrip("\n"))
 
     def test_a_bridge_address_that_is_not_a_private_IPv4_literal_or_a_port_that_is_not_a_port_stops_the_run_before_any_file_is_placed(self) -> None:
         for change in (
@@ -249,8 +196,6 @@ class ClientFilesTest(unittest.TestCase):
             {"airbyte_api_route_port": 0},
             {"airbyte_api_route_port": 70000},
             {"airbyte_api_route_port": "80/x"},
-            {"airbyte_nessie_route_port": 0},
-            {"airbyte_nessie_route_port": "19120/x"},
         ):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as scratch:
                 folder = Path(scratch)
@@ -525,14 +470,27 @@ class ReadFailureTest(unittest.TestCase):
         self.assertEqual((0, "aWQ=:c2VjcmV0", "", []), (result.returncode, result.stdout, result.stderr, left))
 
     def test_no_file_holds_kubectls_text_after_the_wait_is_killed_without_a_signal_to_catch(self) -> None:
+        """``timeout`` sends SIGKILL to the wait at its deadline, so no trap runs; the run's stop then confirms that no process of the wait is left.
+
+        The kill is proved before the files are judged: the run lasted the whole deadline, the wait still ran after its first failed attempt (it called
+        kubectl again, which its loop does 2 seconds later) and ``timeout`` itself ended by SIGKILL, which it sends to its own process group only when its
+        deadline passes (a wait that exits 137 by itself leaves ``timeout`` to exit 137 normally)."""
+        deadline = 3
         with tempfile.TemporaryDirectory() as scratch:
             folder, temporary = Path(scratch), Path(scratch) / "tmp"
             temporary.mkdir()
-            argv = self.argv(60)
+            argv = self.argv(deadline)
+            self.assertEqual("timeout", argv[0])
             env = self.sequence(folder, FAIL.format(text=MALFORMED_ERROR)) | {"TMPDIR": str(temporary)}
-            with self.assertRaises(TimeoutExpired):
-                run_command(argv[0], argv[1:], env=env, timeout=3)
+            started = time.monotonic()
+            result = run_command(argv[0], ["--signal=KILL", *argv[1:]], env=env, timeout=30)
+            elapsed = time.monotonic() - started
             left = {path.name: path.read_text() for path in temporary.iterdir()}
+            calls = int((folder / "count").read_text())
+        self.assertGreaterEqual(elapsed, deadline, "the wait ran until the deadline of timeout")
+        self.assertGreaterEqual(calls, 2, "the wait still ran after its first failed attempt")
+        self.assertEqual(-signal.SIGKILL, result.returncode, "timeout killed the wait and its own group with SIGKILL at its deadline")
+        self.assertEqual(("", []), (result.stdout, reasons(result.stderr)), "no trap of the wait ran")
         self.assertEqual({}, left)
 
     def test_the_run_stops_with_the_secret_name_and_a_fixed_reason_and_not_kubectls_message(self) -> None:
@@ -634,16 +592,16 @@ class RoleIncludeTest(unittest.TestCase):
 
 
 class StaticRulesTest(unittest.TestCase):
-    FILES = ("record_routes.yml", "record_route.yml", "record_route_units.yml", "record_route_policy.yml", "record_client_files.yml", "record_client_read.yml")
+    FILES = ("record_routes.yml", "record_route.yml", "record_route_units.yml", "record_client_files.yml", "record_client_read.yml")
 
     def tasks(self) -> dict[str, list[dict[str, Any]]]:
         return {name: flatten(load_yaml((ROLE_TASKS / name).read_text())) for name in self.FILES}
 
-    def test_the_entry_file_runs_the_units_the_policy_and_the_client_files_in_that_order(self) -> None:
+    def test_the_entry_file_runs_the_one_route_and_the_client_files_in_that_order(self) -> None:
         text = (ROLE_TASKS / "record_routes.yml").read_text()
-        order = [text.index(name) for name in ("record_route.yml", "record_route_policy.yml", "record_client_read.yml", "record_client_files.yml")]
+        order = [text.index(name) for name in ("record_route.yml", "record_client_read.yml", "record_client_files.yml")]
         self.assertEqual(sorted(order), order)
-        self.assertEqual(2, text.count("record_route.yml"), "one route for Airbyte's API and one for Nessie")
+        self.assertEqual(1, text.count("record_route.yml"), "one route, for Airbyte's API only")
 
     def test_every_task_that_holds_a_credential_hides_its_values(self) -> None:
         for name, tasks in self.tasks().items():
@@ -688,7 +646,7 @@ class StaticRulesTest(unittest.TestCase):
             self.assertNotIn("ansible.builtin.slurp", task)
 
     def test_the_files_are_owned_by_the_container_user_with_mode_0400(self) -> None:
-        place = next(task for task in self.tasks()["record_client_files.yml"] if task.get("name", "").startswith("Place the four files"))
+        place = next(task for task in self.tasks()["record_client_files.yml"] if task.get("name", "").startswith("Place the five files"))
         copy = place["ansible.builtin.copy"]
         self.assertIn("airbyte_record_container_user", copy["owner"])
         self.assertIn("airbyte_record_container_user", copy["group"])

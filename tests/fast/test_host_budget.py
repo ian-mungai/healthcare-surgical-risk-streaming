@@ -7,11 +7,12 @@ between them.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import unittest
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import jinja2
@@ -45,6 +46,7 @@ class Occurrence:
     file: str
     task: dict[str, Any]
     siblings: tuple[dict[str, Any], ...]
+    given: dict[str, Any] = field(default_factory=dict)
 
 
 def flatten(tasks: object) -> list[dict[str, Any]]:
@@ -62,12 +64,13 @@ def module_name(task: dict[str, Any], names: tuple[str, ...]) -> str | None:
     return next((key for key in task if key.removeprefix("ansible.builtin.") in names), None)
 
 
-def occurrences(role: str, file: str, tasks: list[dict[str, Any]]) -> list[Occurrence]:
-    """The runs of the tasks and, for each include, the runs of the file it includes, in order."""
+def occurrences(role: str, file: str, tasks: list[dict[str, Any]], given: dict[str, Any] | None = None) -> list[Occurrence]:
+    """The runs of the tasks and, for each include, the runs of the file it includes, in order. ``given`` holds the variables of the includes on the way."""
+    given = given or {}
     found: list[Occurrence] = []
     siblings = tuple(tasks)
     for task in tasks:
-        found.append(Occurrence(role, file, task, siblings))
+        found.append(Occurrence(role, file, task, siblings, given))
         if (key := module_name(task, UNSUPPORTED_INCLUDES)) is not None:
             raise AssertionError(
                 f"{role}/{file}: {key} is not followed by this test, so the sum could miss the tasks it brings; use include_tasks or include_role"
@@ -77,16 +80,16 @@ def occurrences(role: str, file: str, tasks: list[dict[str, Any]]) -> list[Occur
         target = task[key]
         if key.removeprefix("ansible.builtin.") == "include_tasks":
             name = target["file"] if isinstance(target, dict) else target
-            found.extend(file_occurrences(role, str(name)))
+            found.extend(file_occurrences(role, str(name), given | task.get("vars", {})))
         else:
-            found.extend(file_occurrences(str(target["name"]), str(target.get("tasks_from", "main.yml"))))
+            found.extend(file_occurrences(str(target["name"]), str(target.get("tasks_from", "main.yml")), given | task.get("vars", {})))
     return found
 
 
-def file_occurrences(role: str, file: str) -> list[Occurrence]:
+def file_occurrences(role: str, file: str, given: dict[str, Any] | None = None) -> list[Occurrence]:
     if "{{" in file or "{{" in role:
         raise AssertionError(f"{role}/{file}: the name of an included file or role must be fixed text, so that the sum finds it")
-    return occurrences(role, file, flatten(load_yaml((ROLES / role / "tasks" / file).read_text())))
+    return occurrences(role, file, flatten(load_yaml((ROLES / role / "tasks" / file).read_text())), given)
 
 
 def playbook_occurrences(playbook: str) -> list[Occurrence]:
@@ -115,15 +118,16 @@ def variables() -> dict[str, Any]:
     return found | group_variables()
 
 
-def number(expression: object) -> int:
-    """A whole number from a number or from a template (``{{ x | int + 120 }}``, ``{{ (x / 25) | int }}``) worked out with the group variables."""
+def number(expression: object, given: dict[str, Any] | None = None) -> int:
+    """A whole number from a number or from a template (``{{ x | int + 120 }}``, ``{{ (x / 25) | int }}``) worked out with the group variables, over which the
+    variables that an include gave win."""
     if isinstance(expression, int):
         return expression
     try:
         return int(
             jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=jinja2.select_autoescape(default_for_string=False))
             .from_string(str(expression))
-            .render(variables())
+            .render(variables() | (given or {}))
         )
     except (jinja2.TemplateError, ValueError) as error:
         raise AssertionError(f"{expression!r} is not a number or a template of the group variables: {error}") from None
@@ -147,17 +151,17 @@ def loop_length(occurrence: Occurrence) -> int:
     return len(variables()[variable.group(1)])
 
 
-def one_try_seconds(task: dict[str, Any]) -> int | None:
+def one_try_seconds(task: dict[str, Any], given: dict[str, Any] | None = None) -> int | None:
     """The deadline of one try: the async deadline when the task waits for it, else the task's timeout, else the timeout of a download or request."""
     if "async" in task:
         if not number(task.get("poll", 0)) > 0:
             raise AssertionError(f"{task['name']}: an async task with no polling starts and does not wait, and its deadline would not be time spent")
-        return number(task["async"])
+        return number(task["async"], given)
     if "timeout" in task:
-        return number(task["timeout"])
+        return number(task["timeout"], given)
     key = module_name(task, tuple(name.removeprefix("ansible.builtin.") for name in MODULE_TIMEOUT))
     if key is not None and isinstance(task[key], dict) and "timeout" in task[key]:
-        return number(task[key]["timeout"])
+        return number(task[key]["timeout"], given)
     return None
 
 
@@ -171,7 +175,7 @@ def attempts(task: dict[str, Any]) -> int:
 def task_seconds(occurrence: Occurrence) -> int:
     """The longest one run of a task takes: its tries, each for its deadline, and the waits between them, for each item of its loop."""
     task = occurrence.task
-    one = one_try_seconds(task)
+    one = one_try_seconds(task, occurrence.given)
     if one is None and "until" not in task:
         return 0
     tries = attempts(task)
@@ -249,6 +253,12 @@ class HostSetupBudgetTest(unittest.TestCase):
         self.assertGreaterEqual(required_seconds(), total + total / 10)
         self.assertLess(required_seconds(), total + total / 10 + 300)
         self.assertEqual(0, required_seconds() % 300)
+
+    def test_a_deadline_that_depends_on_the_variables_of_an_include_is_worked_out_with_the_variables_of_each_call(self) -> None:
+        name = "Run the group command in a temporary container of the code location service"
+        for playbook, expected in (("stack.yml", 900 + 90), ("connection.yml", 600 + 90)):
+            with self.subTest(playbook=playbook):
+                self.assertEqual(expected, task_seconds(one(playbook_occurrences(playbook), "group_command.yml", name)))
 
     def test_a_task_that_two_calls_reach_counts_twice_and_the_counts_come_from_the_calls_in_the_files(self) -> None:
         found = deployment()
@@ -394,6 +404,67 @@ class HostSetupBudgetTest(unittest.TestCase):
             {name: budget for name, (_, _, budget) in host.PLAYBOOKS.items()},
         )
         self.assertGreater(host.CONNECTION_TIMEOUT_SECONDS, int(group_variables()["airbyte_connection_run_seconds"]))
+
+
+DEPLOY_PLAYBOOKS = ("host.yml", "stack.yml", "storage.yml", "connection.yml")
+RUNNING_MODULES = ("command", "shell", "raw", "script", "expect")
+ADDRESS_READER = ("compose_stack", "tailscale_address.yml")
+SAVED_RULE = "Write the pod network and the address that the pod guard keeps it from"
+GATEWAY_SETTINGS = "Write the settings Caddy reads"
+POLICIES = "Write the network policies"
+
+
+def runs_tailscale(task: dict[str, Any]) -> bool:
+    """Whether a task runs a program and names ``tailscale`` in what it runs."""
+    key = module_name(task, RUNNING_MODULES)
+    return key is not None and re.search(r"\btailscale\b", json.dumps(task[key])) is not None
+
+
+class OneAddressReadPerDeployTest(unittest.TestCase):
+    """A deploy runs the four playbooks in order. The pod guard's rule, the gateway's settings and the network policy hold one address if one task reads it."""
+
+    def deploy(self) -> list[tuple[str, Occurrence]]:
+        return [(playbook, item) for playbook in DEPLOY_PLAYBOOKS for item in playbook_occurrences(playbook)]
+
+    def test_one_task_of_a_whole_deploy_asks_tailscale_for_anything(self) -> None:
+        found = [(playbook, item.role, item.file) for playbook, item in self.deploy() if runs_tailscale(item.task)]
+        self.assertEqual([("host.yml", *ADDRESS_READER)], found)
+
+    def test_no_other_task_file_or_playbook_asks_tailscale_for_anything(self) -> None:
+        files = [*ROLES.glob("*/tasks/*.yml"), *(ANSIBLE / playbook for playbook in DEPLOY_PLAYBOOKS)]
+        found = []
+        for path in sorted(files):
+            document: Any = load_yaml(path.read_text())
+            plays = [task for play in document for key in ("pre_tasks", "tasks", "post_tasks") for task in flatten(play.get(key))]
+            if any(runs_tailscale(task) for task in (plays if path.parent == ANSIBLE else flatten(document))):
+                found.append(str(path.relative_to(ANSIBLE)))
+        self.assertEqual([f"roles/{ADDRESS_READER[0]}/tasks/{ADDRESS_READER[1]}"], found)
+
+    def test_a_deploy_writes_the_saved_rule_then_the_gateway_settings_and_then_the_policy_each_once_after_the_read(self) -> None:
+        found = self.deploy()
+        read = [index for index, (_, item) in enumerate(found) if runs_tailscale(item.task)]
+        self.assertEqual(1, len(read))
+        written = [
+            (index, playbook, item.task["name"])
+            for index, (playbook, item) in enumerate(found)
+            if item.task.get("name") in (SAVED_RULE, GATEWAY_SETTINGS) or (item.file == "network_policy_files.yml" and item.task.get("name") == POLICIES)
+        ]
+        self.assertEqual(
+            [("host.yml", SAVED_RULE), ("host.yml", GATEWAY_SETTINGS), ("stack.yml", POLICIES)],
+            [(playbook, name) for _, playbook, name in written],
+        )
+        self.assertLess(read[0], written[0][0])
+
+    def test_control_the_search_finds_a_read_in_each_form_a_task_runs_a_program(self) -> None:
+        for task in (
+            {"ansible.builtin.command": {"argv": ["tailscale", "ip", "-4"]}},
+            {"command": "tailscale status --json"},
+            {"ansible.builtin.shell": "ip=$(tailscale ip -4)"},
+        ):
+            with self.subTest(task=task):
+                self.assertTrue(runs_tailscale(task))
+        self.assertFalse(runs_tailscale({"ansible.builtin.assert": {"fail_msg": "tailscale status failed"}}))
+        self.assertFalse(runs_tailscale({"ansible.builtin.command": {"argv": ["systemctl", "is-active", "tailscaled.service"]}}))
 
 
 if __name__ == "__main__":

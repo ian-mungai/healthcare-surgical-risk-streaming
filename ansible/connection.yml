@@ -1,7 +1,10 @@
-# The last run of the host deployment, after the host, stack and AIStor playbooks and the placement of the project profile's access key (scripts.infra.host). It makes the raw
-# connection of the release copy in Airbyte. The module reads the two key files on the host; no Ansible variable, fact or argument holds the key. It then starts
-# the orchestration services (the code location and what waits for it), because the code location mounts the two copies of the key that the same placement made
-# for it, and Compose cannot start a service whose secret file is not there.
+# The last run of the host deployment, after the host, stack and AIStor playbooks (scripts.infra.host). It makes the raw connection of the release copy in
+# Airbyte when the AIStor step started AIStor (it skips it with a notice when AIStor was skipped for want of a licence). The module reads the two key files of
+# AIStor's account for Airbyte on the host; no Ansible variable, fact or argument holds the key. The role then deletes the job pods that this work started and
+# stops Airbyte's ingestion group, also when the connection work was skipped or failed. After that the playbook starts the orchestration services (the code
+# location and what waits for it), which start only after the stack playbook's Airbyte role has checked that no earlier record object is left and made the files
+# that the code location mounts, because Compose cannot start a service whose secret file is not there. The same step then gives Nessie's main branch its first
+# commit and starts the streaming job.
 - name: Make the raw connection of the release copy
   hosts: platform
   become: true
@@ -13,7 +16,100 @@
         name: airbyte
         tasks_from: connection.yml
 
-    - name: Start the orchestration services, which mount files that the Airbyte role and the key placement made
+    - name: Refuse the release when Nessie main moved during the cutover
+      ansible.builtin.include_role:
+        name: airbyte
+        tasks_from: verify_main_head.yml
+
+    # Trino, the replay, the orchestration services and the streaming job read and write the lake, so they start only on a check of this run that finds the
+    # project's bucket on AIStor with versioning Enabled (aistor_bucket_ready.yml). A marker file that an earlier run left is never evidence: the check runs again
+    # here where the AIStor step recorded that it started AIStor, and the marker goes where it did not.
+    # A container that an earlier release made can still have the restart policy unless-stopped, and Docker starts such a container at its daemon's start,
+    # before any check. So on every run, whatever the bucket check below finds, each existing container of the services that use the lake is set to restart
+    # "no": only the gated start below starts them.
+    - name: Read the containers of the services that use the lake
+      ansible.builtin.command:
+        argv: "{{ compose_stack_docker + ['ps', '--all', '--quiet'] + compose_stack_lake_services + compose_stack_orchestration_services + compose_stack_stream_services }}"
+      register: compose_stack_lake_containers
+      changed_when: false
+      check_mode: false
+      timeout: 60
+
+    - name: Make Docker never start the services that use the lake on its own, whatever the bucket check finds
+      ansible.builtin.command:
+        argv: "{{ [compose_stack_docker_command, 'update', '--restart', 'no'] + compose_stack_lake_containers.stdout_lines }}"
+      when: compose_stack_lake_containers.stdout_lines | length > 0
+      changed_when: false
+      timeout: 60
+
+    # The lake profile is turned on in one place, compose_stack_profiles_file, which every Compose command reads: only for a bucket that this run's check found
+    # ready. Any failure from the read of the AIStor step's record to the stop below (OpenBao unreachable, a refusal, AIStor offline, a reply that is not whole,
+    # a Compose command that cannot start) runs the rescue, which turns the profile off and stops the services that use the lake before the run fails.
+    - name: Check the bucket and turn the lake profile on only for a bucket that is ready, else stop what uses the lake
+      block:
+        - name: Read whether the AIStor step started AIStor on this host
+          ansible.builtin.slurp:
+            src: "{{ compose_stack_aistor_state_file }}"
+          register: compose_stack_aistor_state
+          failed_when: false
+
+        - name: Check now that the project's bucket exists on AIStor with versioning Enabled
+          ansible.builtin.include_role:
+            name: compose_stack
+            tasks_from: aistor_bucket_ready.yml
+          when: (compose_stack_aistor_state.content | default('') | b64decode) == 'started\n'
+
+        - name: Remove the marker of the bucket, because AIStor is not started on this host
+          ansible.builtin.file:
+            path: "{{ compose_stack_aistor_bucket_marker }}"
+            state: absent
+          when: (compose_stack_aistor_state.content | default('') | b64decode) != 'started\n'
+
+        # The YAML escape \n puts a newline into the Jinja literal: Ansible keeps a backslash in a Jinja literal as it is, so '\\n' would write a backslash and an n.
+        - name: Turn the lake profile on for a bucket that this run's check found ready, and off otherwise
+          ansible.builtin.copy:
+            dest: "{{ compose_stack_profiles_file }}"
+            content: "{{ 'COMPOSE_PROFILES=' ~ compose_stack_lake_profile ~ '\n' if (compose_stack_aistor_bucket_check | default({})).bucket_ready | default(false) is sameas true else '' }}"
+            owner: "{{ compose_stack_owner }}"
+            group: "{{ compose_stack_group }}"
+            mode: "0644"
+
+        - name: Say that nothing that uses the lake is started
+          ansible.builtin.debug:
+            msg: >-
+              Trino, the replay, the orchestration services and the streaming job are stopped and not started: AIStor is skipped (no licence), or the project's bucket does not
+              exist on it yet or its versioning is not Enabled, so nothing may read or write the lake. Place the licence if it is missing, run make storage-up, then
+              run make host-up again.
+          when: not ((compose_stack_aistor_bucket_check | default({})).bucket_ready | default(false) is sameas true)
+
+        - name: Stop the services that use the lake, because this run's check did not find the bucket ready
+          ansible.builtin.command:
+            argv: "{{ compose_stack_docker + ['stop'] + compose_stack_lake_services + compose_stack_orchestration_services + compose_stack_stream_services }}"
+          when: not ((compose_stack_aistor_bucket_check | default({})).bucket_ready | default(false) is sameas true)
+          changed_when: false
+          timeout: 300
+
+      rescue:
+        - name: Turn the lake profile off, because the bucket check failed
+          ansible.builtin.copy:
+            dest: "{{ compose_stack_profiles_file }}"
+            content: ""
+            owner: "{{ compose_stack_owner }}"
+            group: "{{ compose_stack_group }}"
+            mode: "0644"
+
+        - name: Stop the services that use the lake, because the bucket check failed
+          ansible.builtin.command:
+            argv: "{{ compose_stack_docker + ['stop'] + compose_stack_lake_services + compose_stack_orchestration_services + compose_stack_stream_services }}"
+          changed_when: false
+          timeout: 300
+
+        - name: Fail the run, because the bucket check failed
+          ansible.builtin.fail:
+            msg: "the check of the project's bucket failed at the step '{{ ansible_failed_task.name | default('unknown') }}': the lake profile is off and the services that use the lake are stopped"
+
+    - name: Start the lake services and the orchestration services, which mount files that the Airbyte role made
       ansible.builtin.include_role:
         name: compose_stack
         tasks_from: start_orchestration.yml
+      when: (compose_stack_aistor_bucket_check | default({})).bucket_ready | default(false) is sameas true

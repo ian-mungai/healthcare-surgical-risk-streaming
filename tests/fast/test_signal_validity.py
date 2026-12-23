@@ -126,7 +126,7 @@ class Boundaries(unittest.TestCase):
         overfull = second_extent((100.0,) * 8, RATE, 0)
         self.assertEqual(Verdict(False, FLAT), arterial(constant, prior=full_prior(100.0, 100.0)))
         self.assertEqual(VALID, arterial(constant, prior=combine_extents([full_prior(100.0, 100.0, missing=1), overfull])))
-        late = second_extent((100.0,) * 4, RATE, 7)
+        late = second_extent((100.0,) * 4, RATE, 1_000_000 // RATE)
         self.assertEqual(VALID, arterial(constant, prior=combine_extents([full_prior(100.0, 100.0, missing=1), late])))
 
     def test_an_out_of_range_sample_in_a_complete_second_is_not_counted_in_the_range_but_the_second_is_(self) -> None:
@@ -185,7 +185,7 @@ class Causes(unittest.TestCase):
     def test_a_second_that_is_short_or_long_or_late_is_incomplete(self) -> None:
         self.assertEqual(Verdict(False, INCOMPLETE), arterial(second(100.0, 120.0, 100.0)))
         self.assertEqual(Verdict(False, INCOMPLETE), arterial(second(100.0, 120.0, 100.0, 120.0, 100.0)))
-        self.assertEqual(Verdict(False, INCOMPLETE), arterial(second(100.0, 120.0, 100.0, 120.0), offset_us=1))
+        self.assertEqual(Verdict(False, INCOMPLETE), arterial(second(100.0, 120.0, 100.0, 120.0), offset_us=1_000_000 // RATE))
         self.assertEqual(Verdict(False, INCOMPLETE), arterial(second(100.0, 120.0, 100.0, 120.0), offset_us=-1))
 
     def test_a_rate_that_is_not_a_positive_whole_number_leaves_no_complete_second(self) -> None:
@@ -225,7 +225,7 @@ class Extents(unittest.TestCase):
             ((math.nan, 100.0, 100.0, 100.0), RATE, 0),
             ((100.0,) * 8, RATE, 0),
             ((100.0,) * 3, RATE, 0),
-            ((100.0,) * 4, RATE, 7),
+            ((100.0,) * 4, RATE, 1_000_000 // RATE),
             ((100.0,) * 4, 4.5, 0),
             ((100.0,) * 4, 0.0, 0),
         ):
@@ -249,7 +249,7 @@ class OtherWaveforms(unittest.TestCase):
     def test_structure_still_decides_for_them(self) -> None:
         self.assertEqual(Verdict(False, MISSING), waveform_verdict(ECG, second(0.0, math.nan, 0.0, 0.0), RATE, 0, None))
         self.assertEqual(Verdict(False, INCOMPLETE), waveform_verdict(ECG, second(0.0, 0.0), RATE, 0, None))
-        self.assertEqual(Verdict(False, INCOMPLETE), waveform_verdict(ECG, second(0.0, 0.0, 0.0, 0.0), RATE, 7, None))
+        self.assertEqual(Verdict(False, INCOMPLETE), waveform_verdict(ECG, second(0.0, 0.0, 0.0, 0.0), RATE, 1_000_000 // RATE, None))
 
 
 class Physical(unittest.TestCase):

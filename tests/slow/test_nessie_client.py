@@ -99,7 +99,8 @@ class ClientTest(unittest.TestCase):
         with serving(404, refusal) as (url, _handler), self.assertRaises(NessieError) as caught:
             NessieClient(url, timeout_seconds=5).reference("missing")
         self.assertNotIsInstance(caught.exception, NessieConflict)
-        self.assertIn("REFERENCE_NOT_FOUND", str(caught.exception))
+        self.assertEqual((404, "REFERENCE_NOT_FOUND"), (caught.exception.status, caught.exception.error_code))
+        self.assertNotIn("REFERENCE_NOT_FOUND", str(caught.exception))
 
     def test_an_address_that_is_not_a_plain_http_url_is_refused(self) -> None:
         for url in ("file:///etc/passwd", "ftp://127.0.0.1/api/v2", "http:///api/v2", "127.0.0.1:19120/api/v2"):
@@ -150,7 +151,8 @@ def recording_handler(answers: list[tuple[str, str, dict[str, Any] | None]]) -> 
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length)) if length else None
             answers.append((self.command, self.path, body))
-            reply = {"wasApplied": True, "wasSuccessful": True, "resultantTargetHash": "c" * 64} if self.command == "POST" else {"reference": BRANCH}
+            merged = {"targetBranch": "main", "expectedHash": "b" * 64, "wasApplied": True, "wasSuccessful": True, "resultantTargetHash": "c" * 64}
+            reply = merged if self.command == "POST" else {"reference": BRANCH}
             payload = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -264,11 +266,12 @@ class AnswerFormTest(unittest.TestCase):
             with self.subTest(body=body), self.assertRaisesRegex(NessieError, "not JSON"):
                 self.call(200, body)
 
-    def test_a_refusal_with_a_plain_text_body_still_names_its_status_and_the_start_of_the_text(self) -> None:
+    def test_a_refusal_with_a_plain_text_body_still_names_its_status_and_no_word_of_the_text(self) -> None:
         with self.assertRaises(NessieError) as caught:
             self.call(502, b"bad gateway")
         self.assertEqual(502, caught.exception.status)
-        self.assertIn("bad gateway", str(caught.exception))
+        self.assertIn("was refused with status 502", str(caught.exception))
+        self.assertNotIn("bad gateway", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ SUDOERS = ROLES / "compose_stack" / "files" / "aistor_licence_install.sudoers"
 OWNER = f"{os.getuid()}:{os.getgid()}"
 LICENCE = "marker.licence.text-that-must-not-leak-0123456789"
 OTHER = "marker.other.licence-text-that-must-not-leak-9876543210"
+READY = "ready_for_licence\n"
 
 
 def install_form(folder: Path) -> Path:
@@ -68,7 +69,8 @@ class ScriptTest(unittest.TestCase):
         done = run_command(
             sys.executable, ["-I", str(self.script), "--directory", str(directory or self.directory), "--owner", owner, *extra], input_text=text, timeout=30
         )
-        return done.returncode, done.stdout, done.stderr
+        # The script says it is ready before it reads the licence, unless its owner option is refused; the cases below look at what follows that line.
+        return done.returncode, done.stdout.removeprefix(READY), done.stderr
 
     def test_the_licence_is_written_as_a_root_only_file_of_mode_0400_and_the_only_output_is_one_code(self) -> None:
         code, out, err = self.run_script(LICENCE + "\n")
@@ -159,7 +161,7 @@ class ScriptTest(unittest.TestCase):
         stdin = mock.Mock(buffer=io.BytesIO((LICENCE + "\n").encode()))
         with redirect_stdout(out), redirect_stderr(err), mock.patch.object(sys, "stdin", stdin):
             code = self.module.main(["--directory", str(self.directory), "--owner", OWNER])
-        self.assertEqual((0, "placed\n", ""), (code, out.getvalue(), err.getvalue()))
+        self.assertEqual((0, f"{READY}placed\n", ""), (code, out.getvalue(), err.getvalue()))
 
     def test_the_script_names_the_licence_folder_and_file_of_the_compose_secret_and_no_other_file(self) -> None:
         self.assertEqual(("aistor", "licence"), (self.module.FOLDER, self.module.FILE))

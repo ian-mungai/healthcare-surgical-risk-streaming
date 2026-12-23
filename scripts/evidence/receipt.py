@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from scripts.infra.state_bootstrap import RunBinding
+from scripts.ingestion.notice import Problem, Refusal
 from scripts.ingestion.output_file import write_new_file
 from scripts.process import run_command
 from scripts.project_config import ROOT
@@ -40,23 +41,23 @@ def signature_is_valid(receipt: bytes | None, signature: bytes | None, signers: 
         return run_command("ssh-keygen", arguments, input_text=receipt.decode(errors="replace"), timeout=SIGNATURE_TIMEOUT_SECONDS).returncode == 0
 
 
-def receipt_problems(receipt: bytes | None, signed_by_owner: bool, run: RunBinding, manifest_hash: str) -> list[str]:
+def receipt_problems(receipt: bytes | None, signed_by_owner: bool, run: RunBinding, manifest_hash: str) -> list[Problem]:
     """Each reason to refuse the receipt: absent, corrupt, unsigned, stale or bound to another run or commit."""
     if receipt is None:
-        return ["no receipt: the evidence readback is not verified on the owner's computer"]
+        return [Problem(Refusal.RECEIPT_ABSENT, "no receipt: the evidence readback is not verified on the owner's computer")]
     try:
         record = json.loads(receipt)
     except ValueError:
-        return ["the receipt is corrupt: it is not a JSON record"]
+        return [Problem(Refusal.RECEIPT_CORRUPT, "the receipt is corrupt: it is not a JSON record")]
     if not isinstance(record, dict):
-        return ["the receipt is corrupt: it is not a JSON record"]
+        return [Problem(Refusal.RECEIPT_CORRUPT, "the receipt is corrupt: it is not a JSON record")]
     if not signed_by_owner:
-        return ["the receipt is not signed by the owner's verifier"]
-    problems = []
+        return [Problem(Refusal.RECEIPT_UNSIGNED, "the receipt is not signed by the owner's verifier")]
+    problems: list[Problem] = []
     if record.get("run_id") != run.run_id:
-        problems.append("the receipt belongs to another run")
+        problems.append(Problem(Refusal.RECEIPT_OTHER_RUN, "the receipt belongs to another run"))
     if record.get("commit") != run.commit:
-        problems.append("the receipt belongs to another commit")
+        problems.append(Problem(Refusal.RECEIPT_OTHER_COMMIT, "the receipt belongs to another commit"))
     if record.get("manifest_sha256") != manifest_hash:
-        problems.append("the receipt is stale: it verifies a different export manifest")
+        problems.append(Problem(Refusal.RECEIPT_STALE, "the receipt is stale: it verifies a different export manifest"))
     return problems

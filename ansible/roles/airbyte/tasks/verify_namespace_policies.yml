@@ -1,0 +1,48 @@
+# Reads airbyte_namespace, airbyte_allowed_namespaces, airbyte_bridge_address, airbyte_database_port, airbyte_aistor_port and airbyte_publisher_proxy_port (saved_bridge.yml). The host's rule on the k3s
+# bridge address cannot tell namespaces apart, so PostgreSQL's route, the route to AIStor and the publisher proxy are kept from every namespace other than Airbyte's by the
+# deny policy that network_policy.yml writes for each namespace of the deploy's allow list. This reads the cluster again after the policies were applied, as JSON, and the namespace_policies
+# module stops the deploy unless both answers are complete lists (the namespaces' holds Airbyte's own) and, in every other namespace, the deny policy isolates every pod's
+# egress and no egress rule of any policy there admits the bridge address on a route's port (Kubernetes allows the union of the rules). A list can be older than the cluster,
+# so the module then reads each listed policy of those namespaces by its name (k3s kubectl, each read with its own limit) and stops the deploy unless each answers as listed and
+# the deny policy holds the rules that the template writes. A namespace outside the allow list was made before the admission policy (admission_policy.yml), which
+# refuses to make one now, so it stops the deploy too. It counts the namespaces and policies that fail and names none.
+# The cluster's replies can hold any text that someone put in it, so no reply reaches the output at any verbosity: the reads are no_log and do not fail by
+# themselves, a failed read stops the deploy with fixed text, and the module takes the replies as no_log parameters and gives only fixed text with counts.
+- name: Read the namespaces of the cluster after the policies were applied
+  ansible.builtin.command:
+    argv: [k3s, kubectl, get, namespaces, --output, json]
+  register: airbyte_checked_namespaces
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Read the network policies of every namespace
+  ansible.builtin.command:
+    argv: [k3s, kubectl, get, networkpolicies, --all-namespaces, --output, json]
+  register: airbyte_checked_policies
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Stop when kubectl did not read the namespaces or the network policies
+  ansible.builtin.fail:
+    msg: kubectl did not read the cluster's namespaces and network policies, so the policies are not checked. Its output is not shown; run the read on the host.
+  when: airbyte_checked_namespaces.rc != 0 or airbyte_checked_policies.rc != 0
+
+- name: Stop unless every namespace other than Airbyte's is kept from the routes on the bridge address
+  namespace_policies:
+    namespaces: "{{ airbyte_checked_namespaces.stdout }}"
+    policies: "{{ airbyte_checked_policies.stdout }}"
+    airbyte_namespace: "{{ airbyte_namespace }}"
+    allowed_namespaces: "{{ airbyte_allowed_namespaces }}"
+    bridge_address: "{{ airbyte_bridge_address }}"
+    ports:
+      - "{{ airbyte_database_port | int }}"
+      - "{{ airbyte_aistor_port | int }}"
+      - "{{ airbyte_publisher_proxy_port | int }}"
+  check_mode: false
+  timeout: 60

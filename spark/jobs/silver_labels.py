@@ -2,6 +2,7 @@
 
 ``python -m spark.jobs.silver_labels build --branch <name> --result <path> [--base <name>]``
 ``python -m spark.jobs.silver_labels verify --branch <name> --result <path>``
+``python -m spark.jobs.silver_labels publish --branch <name> --result <path> [--base <name>]``
 
 The result is one JSON file at ``--result`` (an absolute path that does not exist; it is written whole and linked in, see ``spark/silver/cli.py``), also a
 refusal, whose file holds the refusal codes. Standard output stays empty and standard error is for an operator: a caller reads the exit code and the file.
@@ -9,10 +10,13 @@ refusal, whose file holds the refusal codes. Standard output stays empty and sta
 ``build`` creates the branch from ``main`` (or from ``--base``, which must hold ``silver.cases`` and ``silver.lab_results``), refuses a branch that exists and
 takes the base hash from the answer that created it. It reads ``silver.cases``, ``silver.lab_results`` and ``silver.patient_split`` at that hash and writes the
 three tables on the branch (the tables are in ``spark/silver/tables.py``, the rules in ``features/icu_label.py`` and ``features/kidney_label.py``). The measure
-of ``icu_days`` is written first, from the development patients' values only, and the labels after it. It never writes to the base: the merge is the caller's
-step after its checks. ``verify`` runs the checks on the tables that a branch holds and writes nothing. The order, the freeze of a rerun that changes nothing,
-the writes and the read-back are in ``spark/silver/label_run.py``; the command line, its codes and its exit codes are those of ``spark/silver/cli.py``. The
-settings come from the environment, as the other Silver jobs' do.
+of ``icu_days`` is written first, from the development patients' values only, and the labels after it. It never writes to the base. ``verify`` runs the checks
+on the tables that a branch holds and writes nothing.
+``publish`` runs ``verify`` at the head of the branch, every read at that hash, and assigns ``--base`` to that commit only when every check passed, each table
+was read at the snapshot that the commit holds and the change from the base is within the job's tables; a declared table may be one that the base already holds
+(``spark/publication.py``). Every read at a hash is also pinned to the snapshot that the commit's inventory holds for the table.
+The order, the freeze of a rerun that changes nothing, the writes and the read-back are in ``spark/silver/label_run.py``; the command line, its codes and its
+exit codes are those of ``spark/silver/cli.py``. The settings come from the environment, as the other Silver jobs' do.
 
 The test set is sealed. No rule is estimated from data. A label table has a row for every case, but the patient split is read after the check of who owns each
 case, only to find the development cases (training and validation) for the measure, and it is trusted after its own rule check, which comes first. The labels
@@ -25,11 +29,13 @@ from __future__ import annotations
 
 import importlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from scripts.held_output import run_held
 from scripts.stack.nessie import NessieClient
 from spark.jobs.patient_split import WRITE_CATALOG, Lake
+from spark.publication import Key, NessiePublisher, publish_checked, report_of, table_reads
 from spark.session import build_session
 from spark.silver import label_frames as frames
 from spark.silver.checks import FLAG, SilverSignalsError
@@ -37,7 +43,7 @@ from spark.silver.cli import run
 from spark.silver.frames import fingerprint as fingerprint_of
 from spark.silver.frames import functions
 from spark.silver.label_checks import ICU, KIDNEY, MEASURE, TABLES, InputFacts, TableFacts, fixed_codes, split_rule_problems
-from spark.silver.label_run import InputRead, MeasurePlan, Operations, TableRead, run_build, run_verify
+from spark.silver.label_run import InputRead, MeasurePlan, Operations, Outcome, TableRead, run_build, run_verify
 from spark.silver.run import BRANCH_MOVED, Fingerprint
 from spark.silver.tables import LABEL_TABLES, NAMESPACE
 from spark.silver_cases import CASE_COLUMNS, LAB_COLUMNS
@@ -49,6 +55,9 @@ JOB = "silver_labels"
 CASES_TABLE = f"{NAMESPACE}.cases"
 LAB_TABLE = f"{NAMESPACE}.lab_results"
 SPLIT_TABLE = f"{NAMESPACE}.patient_split"
+OUTPUT_NAMES = tuple(f"{NAMESPACE}.{table}" for table in TABLES)
+# The tables that the job reads, in the order of the snapshots of ``InputRead``.
+INPUT_NAMES = (CASES_TABLE, LAB_TABLE, SPLIT_TABLE)
 CASE_FIELDS = ("caseid", "subjectid", "anestart", "opend", "icu_days")  # every published column of the cases that the label frames read
 CASE_TYPES = {column.name: column.type for column in CASE_COLUMNS}
 CASES_NEEDED = tuple((name, CASE_TYPES[name]) for name in CASE_FIELDS)
@@ -73,35 +82,35 @@ class LabelsLake(Lake):
     def fields_of(self, frame: Any) -> list[tuple[str, str]]:
         return [(field.name, field.dataType.simpleString()) for field in frame.schema.fields]
 
-    def source_frame(self, at: str, name: str) -> tuple[Any, str]:
+    def table_columns(self, at: str, name: str) -> list[tuple[str, str]]:
+        """The columns of the source table ``name`` at ``at``, which must be there."""
         table = f"{self.catalog(at)}.{name}"
         if not self.session.catalog.tableExists(table):
             raise SilverSignalsError(*fixed_codes(["source_table: 0 tables"]))
-        return self.session.table(table), table
+        return self.fields_of(self.session.table(table))
 
-    def checked_frame(self, at: str, name: str, needed: tuple[tuple[str, str], ...], code: str = "schema") -> tuple[Any, str]:
-        """A source table whose needed columns are there with their types. A table that differs is refused with the fixed code ``code``."""
-        frame, table = self.source_frame(at, name)
-        held = dict(self.fields_of(frame))
+    def checked_frame(self, at: str, name: str, needed: tuple[tuple[str, str], ...], code: str = "schema") -> tuple[Any, int | None]:
+        """The rows of a source table at ``at``, pinned, with the snapshot that they are read at, after its needed columns are checked to be there with their
+        types. A table that differs is refused with the fixed code ``code``."""
+        held = dict(self.table_columns(at, name))
         problems = schema_problems([(column, held.get(column, "")) for column, _ in needed], needed)
         if problems:
             raise SilverSignalsError(f"{code}: {FLAG}")
-        return frame, table
+        return self.pinned_frame(at, name)
 
-    def cases(self, at: str) -> tuple[Any, str]:
+    def cases(self, at: str) -> tuple[Any, int | None]:
         """``silver.cases`` at ``at``, only when every column that the labels read has its type. A table of another schema (``icu_days`` as a whole number, the
         schema before the double) is refused as ``cases_schema_changed``: the labels read only the table that Silver cases rebuilt and checked."""
         return self.checked_frame(at, CASES_TABLE, CASES_NEEDED, CASES_CHANGED)
 
-    def lab(self, at: str) -> tuple[Any, str]:
+    def lab(self, at: str) -> tuple[Any, int | None]:
         return self.checked_frame(at, LAB_TABLE, LAB_NEEDED)
 
-    def split(self, at: str) -> tuple[Any, str]:
-        frame, table = self.source_frame(at, SPLIT_TABLE)
-        problems = schema_problems(self.fields_of(frame), SPLIT_COLUMNS)
+    def split(self, at: str) -> tuple[Any, int | None]:
+        problems = schema_problems(self.table_columns(at, SPLIT_TABLE), SPLIT_COLUMNS)
         if problems:
             raise SilverSignalsError(*fixed_codes(problems))
-        return frame, table
+        return self.pinned_frame(at, SPLIT_TABLE)
 
     def split_problems(self, frame: Any) -> list[str]:
         """The patient split table checked by the split job's own rules: a set is trusted only when this is empty."""
@@ -111,10 +120,10 @@ class LabelsLake(Lake):
     def read_input(self, at: str) -> InputRead:
         """The three inputs at ``at``. The checks of who owns a case and of the split come first, and the facts that join a case to a set are read only when
         both passed, so no set is used before it is trusted."""
-        cases, cases_table = self.cases(at)
-        lab, lab_table = self.lab(at)
-        split, split_table = self.split(at)
-        snapshots = (self.snapshot_id(cases_table), self.snapshot_id(lab_table), self.snapshot_id(split_table))
+        cases, cases_snapshot = self.cases(at)
+        lab, lab_snapshot = self.lab(at)
+        split, split_snapshot = self.split(at)
+        snapshots = (cases_snapshot, lab_snapshot, split_snapshot)
         if any(snapshot is None for snapshot in snapshots):
             raise SilverSignalsError(*fixed_codes(["source_no_snapshot: failed"]))
         held = (snapshots[0], snapshots[1], snapshots[2])
@@ -148,12 +157,11 @@ class LabelsLake(Lake):
         name = f"{self.catalog(at)}.{NAMESPACE}.{table}"
         if not self.session.catalog.tableExists(name):
             return None
-        frame = self.session.table(name)
-        problems = schema_problems(self.fields_of(frame), LABEL_TABLES[table].columns)
+        problems = schema_problems(self.fields_of(self.session.table(name)), LABEL_TABLES[table].columns)
         if problems:
             raise SilverSignalsError(*fixed_codes(problems))
+        frame, snapshot = self.pinned_frame(at, f"{NAMESPACE}.{table}")
         held: Fingerprint = fingerprint_of(frame)
-        snapshot = self.snapshot_id(name)
         if not with_facts:
             return TableRead(held, snapshot)
         cases, _ = self.cases(at)
@@ -202,6 +210,11 @@ class LabelsLake(Lake):
         )
 
 
+def reads_of(outcome: Outcome) -> dict[str, int | None]:
+    """The snapshot of each table that a verify read, by its name."""
+    return table_reads(INPUT_NAMES, outcome.source.snapshots, NAMESPACE, outcome.tables)
+
+
 def execute(arguments: Any) -> dict[str, Any]:
     """Run one call. Every local step comes first: the settings, the Nessie client, the deadline and the Spark session. Then the first call to Nessie, which
     creates the branch (build) or finds it (verify), resolves its hash once and builds or checks the tables at that hash."""
@@ -213,6 +226,23 @@ def execute(arguments: Any) -> dict[str, Any]:
         session = build_session(JOB, arguments.branch)
         lake = LabelsLake(session, client, arguments.branch, {"nessie_uri": settings.nessie_uri, "warehouse": settings.warehouse, "region": settings.region})
         client.config()
+        if arguments.mode == "publish":
+
+            def check_at(at: str, pins: Mapping[Key, int | None]) -> tuple[dict[str, int | None], dict[str, Any]]:
+                lake.pin(at, pins)
+                return report_of(run_verify(lake.operations(), at), reads_of)
+
+            facts, publication = publish_checked(
+                NessiePublisher(client),
+                check_at,
+                arguments.branch,
+                arguments.base,
+                OUTPUT_NAMES,
+                INPUT_NAMES,
+                lake.field_ids,
+            )
+            identity = {"mode": arguments.mode, "branch": arguments.branch, "base_hash": None, "job": JOB, "tables": list(OUTPUT_NAMES)}
+            return {**identity, **facts, "publication": publication}
         building = arguments.mode == "build"
         base = client.create_branch(arguments.branch, arguments.base).hash if building else client.reference(arguments.branch).hash
         outcome = (run_build if building else run_verify)(lake.operations(), base)
@@ -221,7 +251,7 @@ def execute(arguments: Any) -> dict[str, Any]:
             "branch": arguments.branch,
             "base_hash": base if building else None,
             "job": JOB,
-            "tables": [f"{NAMESPACE}.{table}" for table in TABLES],
+            "tables": list(OUTPUT_NAMES),
             **outcome.facts(),
         }
     finally:
@@ -230,7 +260,9 @@ def execute(arguments: Any) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run(argv, execute, JOB)
+    """The command inside the output boundary: a runner starts this module itself (``python -m spark.jobs.silver_labels``), so the reply ends with the
+    one row of the result table that its reader requires (lead rule E9.9), also with no launcher around it (a nested boundary keeps one row)."""
+    return run_held(lambda: run(argv, execute, JOB))
 
 
 if __name__ == "__main__":

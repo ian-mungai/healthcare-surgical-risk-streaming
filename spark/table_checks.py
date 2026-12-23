@@ -12,8 +12,7 @@ result's row counts are null. The column counts stay: they follow the file's hea
 outcome and keeps its counts.
 
 An empty field of a CSV file is one published value, the empty string. A loaded table holds it in exactly one form, ``EMPTY_FORM``: ``empty`` (the
-empty string, which the record connections are set to write) unless a run declares ``null`` (the connector's null). The other form is a different value and
-fails the check. Which form the connector writes is measured on the host.
+empty string, which the record job writes) unless a run declares ``null``. The other form is a different value and fails the check.
 """
 
 from __future__ import annotations
@@ -25,11 +24,13 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TextIO
+
+from scripts.ingestion.notice import FixedTextError, Refusal
 
 NAMESPACE = "raw_records"
-# The metadata columns of the Airbyte destination that writes the tables. Source: the Airbyte page "Airbyte metadata fields" and the bulk load toolkit's
-# ``Meta.kt`` (``COLUMN_NAMES``), read for the S3 Data Lake destination. The names the real load writes are a measurement on the host.
+# The metadata columns of Airbyte's S3 Data Lake destination, which wrote the tables before the record job did. Source: the Airbyte page "Airbyte metadata
+# fields" and the bulk load toolkit's ``Meta.kt`` (``COLUMN_NAMES``). The record job writes none of them; the checks still set these names aside.
 CONNECTOR_COLUMNS = ("_airbyte_raw_id", "_airbyte_extracted_at", "_airbyte_meta", "_airbyte_generation_id")
 STRING_TYPE = "string"
 EMPTY_FORM = "empty"
@@ -42,6 +43,11 @@ MAX_COLUMN_COUNT = 4096
 SEPARATOR_PATTERN = "[\\t\\n\\r]"
 LAB_DATA_NOTE = "lab_data has no unique key (some whole rows repeat), so its key is the whole row: its key check and its payload check are the same comparison"
 HASH = re.compile(r"[0-9a-f]{64}")
+# The most that a plan may declare for one staged file: over three times the larger pinned table, ``lab_data.csv``. A larger one is refused with the plan.
+STAGED_FILE_LIMIT_BYTES = 64 * 1024 * 1024
+# The most characters that the CSV check reads of one line, and of one record over its lines: far above any row of either pinned table, and the header
+# line's limit in bytes.
+ROW_LIMIT_CHARS = 64 * 1024
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 PLAN_FORMAT = "table_check_plan_2"
 RESULT_FORMAT = "table_checks_5"
@@ -53,6 +59,7 @@ RESULT_FORMAT = "table_checks_5"
 DETAIL_RULES: Mapping[str, tuple[tuple[str, ...], Callable[[Mapping[str, int]], bool]]] = {
     "ok": ((), lambda counts: True),
     "bytes_differ": ((), lambda counts: False),
+    "csv_unsupported": ((), lambda counts: False),
     "table_missing": ((), lambda counts: False),
     "snapshot_differs": ((), lambda counts: False),
     "digest_compared": (("equal",), lambda counts: counts["equal"] == 1),
@@ -64,7 +71,7 @@ DETAIL_RULES: Mapping[str, tuple[tuple[str, ...], Callable[[Mapping[str, int]], 
 DETAIL_CODES: Mapping[str, tuple[str, ...]] = {code: fields for code, (fields, _) in DETAIL_RULES.items()}
 # The codes that each check may hold, for any table. ``allowed_codes`` narrows them to one table.
 CHECK_CODES: Mapping[str, tuple[str, ...]] = {
-    "staged file": ("ok", "bytes_differ"),
+    "staged file": ("ok", "bytes_differ", "csv_unsupported"),
     "snapshot": ("ok", "table_missing", "snapshot_differs"),
     "columns": ("columns_differ",),
     "row count": ("row_count", "table_compared"),
@@ -94,6 +101,16 @@ TABLES = (
 SPEC_BY_NAME: Mapping[str, TableSpec] = {spec.name: spec for spec in TABLES}
 FILE_CHECKS = ("staged file", "snapshot", "columns", "row count", "key multiset", "row payload")
 # The exact checks of each table, in the order the job runs them. A result that differs from this list in any way never authorises a merge.
+# The closed code of each check kind that failed, never a table or a number: the job names its failed checks with them and the controller keeps them.
+FAILED_CHECK_CODES: Mapping[str, Refusal] = {
+    "staged file": Refusal.CHECK_FAILED_STAGED_FILE,
+    "snapshot": Refusal.CHECK_FAILED_SNAPSHOT,
+    "columns": Refusal.CHECK_FAILED_COLUMNS,
+    "row count": Refusal.CHECK_FAILED_ROW_COUNT,
+    "key multiset": Refusal.CHECK_FAILED_KEY_MULTISET,
+    "row payload": Refusal.CHECK_FAILED_ROW_PAYLOAD,
+    "rows digest": Refusal.CHECK_FAILED_ROWS_DIGEST,
+}
 REQUIRED_CHECKS: Mapping[str, tuple[str, ...]] = {
     "clinical_data": FILE_CHECKS,
     "lab_data": FILE_CHECKS,
@@ -103,6 +120,11 @@ REQUIRED_CHECKS: Mapping[str, tuple[str, ...]] = {
 
 class RulesError(ValueError):
     """A plan or a pin is not of the form the checks accept. The message names the field and never holds a data value."""
+
+
+class FixedRulesError(RulesError, FixedTextError):
+    """A refusal of the rules whose whole text is fixed advice: constants, the name of a field or an object and the names of the fixed table list. A
+    command shows it."""
 
 
 def allowed_codes(table: str, name: str) -> tuple[str, ...]:
@@ -116,15 +138,67 @@ def header_columns(header_line: str) -> list[str]:
     text = header_line.removeprefix(BYTE_ORDER_MARK).rstrip("\r\n")
     rows = list(csv.reader(io.StringIO(text, newline="")))
     if len(rows) != 1 or not rows[0] or any(not name for name in rows[0]):
-        raise RulesError("the header line holds no column names, or an empty one")
+        raise FixedRulesError("the header line holds no column names, or an empty one")
     return rows[0]
+
+
+class RowLines:
+    """The lines of a CSV text with their endings kept, the ending of the last line that was read and the characters of the record that is being read. A line
+    is read at most one character past ``ROW_LIMIT_CHARS``, and a record over that limit, on one line or over many, is a ``csv.Error``, so no line and no
+    record waits whole in memory. ``record_chars`` is set back to 0 after each record."""
+
+    def __init__(self, text: TextIO) -> None:
+        self.text = text
+        self.ending = ""
+        self.record_chars = 0
+
+    def __iter__(self) -> RowLines:
+        return self
+
+    def __next__(self) -> str:
+        line = self.text.readline(ROW_LIMIT_CHARS + 1)
+        if not line:
+            raise StopIteration
+        self.record_chars += len(line)
+        if self.record_chars > ROW_LIMIT_CHARS:
+            raise csv.Error("a record is over the limit")
+        self.ending = next((ending for ending in ("\r\n", "\n", "\r") if line.endswith(ending)), "")
+        return line
+
+
+def supported_lines(text: TextIO) -> bool:
+    """Whether Spark's reader reads the lines of a staged file as a table without reporting a row: UTF-8 text, a header of one line with distinct names, one
+    field for each column in every row, closed quotes, and every row ending as the header line does (the last one may have no ending). A blank line is no
+    row. ``text`` is a text stream opened with ``newline=""``, so each line keeps its ending, and it is read a line at a time. A line or a record over
+    ``ROW_LIMIT_CHARS`` is not read further and the file is refused. Spark's report of a row that it cannot read is written by its JVM and holds the row's
+    values, so the checks refuse any other file before Spark sees it."""
+    try:
+        lines = RowLines(text)
+        reader = csv.reader(lines, strict=True)
+        header = next(reader, [])
+        if reader.line_num != 1 or not header or not all(header) or len(set(header)) != len(header):
+            return False
+        ending = lines.ending
+        lines.record_chars = 0
+        for row in reader:
+            if lines.ending not in (ending, "") or (row and len(row) != len(header)):
+                return False
+            lines.record_chars = 0
+        return True
+    except UnicodeDecodeError, csv.Error:
+        return False
+
+
+def supported_csv(data: bytes) -> bool:
+    """``supported_lines`` of a staged file's bytes."""
+    return supported_lines(io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline=""))
 
 
 def detail(code: str, **counts: int) -> str:
     """A detail from a code of ``DETAIL_CODES`` and exactly its fields, each a whole number of at least 0."""
     fields = DETAIL_CODES.get(code)
     if fields is None or set(counts) != set(fields) or any(type(counts[name]) is not int or counts[name] < 0 for name in fields):
-        raise RulesError("a detail is a code of the table with exactly its fields, each a whole number")
+        raise FixedRulesError("a detail is a code of the table with exactly its fields, each a whole number")
     return ";".join([code, *(f"{name}={counts[name]}" for name in fields)])
 
 
@@ -134,7 +208,7 @@ def parse_detail(text: str) -> tuple[str, dict[str, int]]:
     fields = DETAIL_CODES.get(code)
     pairs = [item.split("=", 1) for item in items]
     if fields is None or [pair[0] for pair in pairs] != list(fields) or any(len(pair) != 2 or not COUNT.fullmatch(pair[1]) for pair in pairs):
-        raise RulesError("a detail is a code of the table with exactly its fields, each a whole number")
+        raise FixedRulesError("a detail is a code of the table with exactly its fields, each a whole number")
     return code, {name: int(value) for name, value in pairs}
 
 
@@ -163,7 +237,7 @@ def row_line(values: Iterable[str]) -> str:
     """One row as its digest reads it: the fields joined by a tab. A field with a tab or a newline is refused, as it makes that form ambiguous."""
     fields = list(values)
     if any(mark in field for field in fields for mark in "\t\n\r"):
-        raise RulesError("a field holds a tab or a newline, so the tab-joined row of the digest would be ambiguous")
+        raise FixedRulesError("a field holds a tab or a newline, so the tab-joined row of the digest would be ambiguous")
     return "\t".join(fields)
 
 
@@ -188,7 +262,7 @@ def track_pin(release: Mapping[str, Any]) -> TrackPin:
     pin = release.get("track_list")
     rows, sha256 = (pin or {}).get("rows"), (pin or {}).get("rows_sha256")
     if type(rows) is not int or rows <= 0 or type(sha256) is not str or not HASH.fullmatch(sha256):
-        raise RulesError("the release file's track_list pin has no positive row count `rows` and no digest `rows_sha256`")
+        raise FixedRulesError("the release file's track_list pin has no positive row count `rows` and no digest `rows_sha256`")
     return TrackPin(rows, sha256)
 
 
@@ -223,13 +297,13 @@ PLAIN_FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 def closed(value: Any, fields: Mapping[str, type], what: str) -> dict[str, Any]:
     """The object ``value`` when its fields are exactly ``fields``, each of exactly its type. The message names the object and fields, never a value."""
     if type(value) is not dict or set(value) != set(fields) or any(type(value[name]) is not kind for name, kind in fields.items() if kind is not object):
-        raise RulesError(f"{what} must be an object with exactly the fields {', '.join(fields)}, each of its type")
+        raise FixedRulesError(f"{what} must be an object with exactly the fields {', '.join(fields)}, each of its type")
     return value
 
 
 def reject_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len({name for name, _ in pairs}) != len(pairs):
-        raise RulesError("a plan object names one field twice")
+        raise FixedRulesError("a plan object names one field twice")
     return dict(pairs)
 
 
@@ -240,17 +314,19 @@ def plan_table(spec: TableSpec, entry: Any) -> PlanTable:
             not PLAIN_FILE_NAME.fullmatch(fields["file"])
             or fields["file"].strip(".") == ""
             or not HASH.fullmatch(fields["file_sha256"])
-            or fields["file_size"] < 0
+            or not 0 <= fields["file_size"] <= STAGED_FILE_LIMIT_BYTES
         ):
-            raise RulesError(f"the plan entry of {spec.name} holds a file that is not a plain name, a digest that is not SHA-256 or a negative size")
+            raise FixedRulesError(
+                f"the plan entry of {spec.name} holds a file name that is not plain, a digest that is not SHA-256 or a size below 0 or over the limit"
+            )
         table = PlanTable(spec.name, fields["snapshot_id"], fields["file"], fields["file_sha256"], fields["file_size"])
     else:
         fields = closed(entry, PIN_TABLE_FIELDS, f"the plan entry of {spec.name}")
         if fields["rows"] < 0 or not HASH.fullmatch(fields["rows_sha256"]):
-            raise RulesError(f"the plan entry of {spec.name} holds a negative row count or a digest that is not SHA-256")
+            raise FixedRulesError(f"the plan entry of {spec.name} holds a negative row count or a digest that is not SHA-256")
         table = PlanTable(spec.name, fields["snapshot_id"], rows=fields["rows"], rows_sha256=fields["rows_sha256"])
     if fields["name"] != spec.name or type(fields["snapshot_id"]) is bool:
-        raise RulesError(f"the plan entry {spec.name} is out of place or has a snapshot ID that is not a number")
+        raise FixedRulesError(f"the plan entry {spec.name} is out of place or has a snapshot ID that is not a number")
     return table
 
 
@@ -261,14 +337,14 @@ def parse_plan(text: str) -> Plan:
     except ValueError as error:
         if isinstance(error, RulesError):
             raise
-        raise RulesError("the plan is not JSON") from None
+        raise FixedRulesError("the plan is not JSON") from None
     fields = closed(document, PLAN_FIELDS, "the plan")
     if fields["format"] != PLAN_FORMAT or fields["empty_form"] not in EMPTY_FORMS or not fields["branch"] or not HASH.fullmatch(fields["branch_hash"]):
-        raise RulesError("the plan has another format, an unknown empty form, no branch or a branch hash that is not 64 hex digits")
+        raise FixedRulesError("the plan has another format, an unknown empty form, no branch or a branch hash that is not 64 hex digits")
     if not RUN_ID.fullmatch(fields["run_id"]):
-        raise RulesError("the plan's run ID is not 32 lower-case hex digits")
+        raise FixedRulesError("the plan's run ID is not 32 lower-case hex digits")
     if len(fields["tables"]) != len(TABLES):
-        raise RulesError(f"the plan must name exactly the {len(TABLES)} tables of the list")
+        raise FixedRulesError(f"the plan must name exactly the {len(TABLES)} tables of the list")
     tables = tuple(plan_table(spec, entry) for spec, entry in zip(TABLES, fields["tables"], strict=True))
     return Plan(fields["run_id"], fields["branch"], fields["branch_hash"], fields["empty_form"], tables)
 
@@ -308,7 +384,7 @@ class TableResult:
         validate_check(self.table, check, self.rows_source, self.rows_table, self.columns_source, self.columns_table)
         required = REQUIRED_CHECKS[self.table]
         if self.checks and required.index(name) <= required.index(self.checks[-1].name):
-            raise RulesError("a check is added after a check that comes later in the required order, or twice")
+            raise FixedRulesError("a check is added after a check that comes later in the required order, or twice")
         self.checks.append(check)
         return check.passed
 
@@ -330,6 +406,12 @@ class TableResult:
 def job_passed(results: Sequence[TableResult]) -> bool:
     """Whether every table of the job passed: the job's exit code. It is never in the result, which holds the checks only."""
     return len(results) == len(TABLES) and all(result.passed for result in results)
+
+
+def failed_codes(tables: Iterable[TableResult | TableOutcome]) -> list[str]:
+    """One code for each check kind that failed, in one order; the code of a missing check when none failed and the tables still did not pass."""
+    failed = {FAILED_CHECK_CODES[check.name].value for table in tables for check in table.checks if not check.passed}
+    return sorted(failed) or [Refusal.CHECK_FAILED_MISSING.value]
 
 
 def job_document(plan: Plan, results: Sequence[TableResult]) -> dict[str, Any]:
@@ -439,23 +521,23 @@ def bounded(
 def check_counts(table: str, rows_table: int | None, rows_source: int | None, columns_source: int | None, columns_table: int | None) -> None:
     """The row and column counts of a table's result: each a whole number within its bound or null, and no row count at all for a sealed table."""
     if any(count is not None and not whole(count, MAX_ROWS) for count in (rows_table, rows_source)):
-        raise RulesError("a row count of the result is not a whole number or null")
+        raise FixedRulesError("a row count of the result is not a whole number or null")
     if any(count is not None and not whole(count, MAX_COLUMN_COUNT) for count in (columns_source, columns_table)):
-        raise RulesError("a column count of the result is not a whole number within its bound or null")
+        raise FixedRulesError("a column count of the result is not a whole number within its bound or null")
     if SPEC_BY_NAME[table].sealed and (rows_table is not None or rows_source is not None):
-        raise RulesError("a sealed table of the result holds a row count")
+        raise FixedRulesError("a sealed table of the result holds a row count")
 
 
 def validate_check(table: str, check: Check, rows_source: int | None, rows_table: int | None, columns_source: int | None, columns_table: int | None) -> None:
     """One check of a table: it is one of the table's required checks, its code is allowed for its name and table, its flag is the one that the rule of its code
     gives and its counts are within the bounds. The producer and the receiver both use it, so a result that one writes the other accepts."""
     if check.name not in REQUIRED_CHECKS[table]:
-        raise RulesError("a check is not one of the required checks of its table")
+        raise FixedRulesError("a check is not one of the required checks of its table")
     code, counts = parse_detail(check.detail)
     if code not in allowed_codes(table, check.name) or check.passed != DETAIL_RULES[code][1](counts):
-        raise RulesError("a check holds a code that its name may not hold, or a flag that the rule of its code does not give")
+        raise FixedRulesError("a check holds a code that its name may not hold, or a flag that the rule of its code does not give")
     if not bounded(code, counts, rows_source, rows_table, columns_source, columns_table):
-        raise RulesError("a count of a check is outside the bound that the other values of its table give it")
+        raise FixedRulesError("a count of a check is outside the bound that the other values of its table give it")
 
 
 def validate_checks(
@@ -465,25 +547,25 @@ def validate_checks(
     required = REQUIRED_CHECKS[table]
     names = tuple(check.name for check in checks)
     if not names or names != required[: len(names)]:
-        raise RulesError("the checks of a table are not the required checks in order")
+        raise FixedRulesError("the checks of a table are not the required checks in order")
     for check in checks:
         validate_check(table, check, rows_source, rows_table, columns_source, columns_table)
     if len(names) < len(required) and checks[-1].passed:
-        raise RulesError("a table stopped before its last required check without a failed check")
+        raise FixedRulesError("a table stopped before its last required check without a failed check")
 
 
 def table_outcome(entry: Any, expected: PlanTable) -> TableOutcome:
     """One table of a result, held to its shape and to the plan. Every check's flag must be the one that the rule of its code gives for its counts."""
     table = closed(entry, TABLE_RESULT_FIELDS, "a table of the result")
     if table["table"] != expected.name or table["snapshot_id"] != expected.snapshot_id or type(table["snapshot_id"]) is bool:
-        raise RulesError("a table of the result is not the planned table at the planned snapshot")
+        raise FixedRulesError("a table of the result is not the planned table at the planned snapshot")
     rows_table, rows_source, columns_source, columns_table = (table[name] for name in ("rows_table", "rows_source", "columns_source", "columns_table"))
     check_counts(expected.name, rows_table, rows_source, columns_source, columns_table)
     spec = SPEC_BY_NAME[expected.name]
     if spec.source == "pin" and rows_source is not None and rows_source != expected.rows:
-        raise RulesError("the pinned row count of the result is not the planned one")
+        raise FixedRulesError("the pinned row count of the result is not the planned one")
     if spec.source == "pin" and columns_source is not None and columns_source != len(spec.pinned_columns):
-        raise RulesError("the column count of the track list in the result is not the pinned one")
+        raise FixedRulesError("the column count of the track list in the result is not the pinned one")
     checks = tuple(Check(**closed(check, CHECK_FIELDS, "a check of the result")) for check in table["checks"])
     validate_checks(expected.name, checks, rows_source, rows_table, columns_source, columns_table)
     return TableOutcome(expected.name, checks, expected.snapshot_id, rows_table, rows_source, columns_source, columns_table)
@@ -504,13 +586,13 @@ def parse_result(text: str, plan: Plan) -> JobResult:
     except RulesError:
         raise
     except ValueError:
-        raise RulesError("the result is not JSON") from None
+        raise FixedRulesError("the result is not JSON") from None
     fields = closed(document, RESULT_FIELDS, "the result")
     repeated = (fields["format"], fields["run_id"], fields["branch"], fields["branch_hash"], fields["empty_form"])
     if repeated != (RESULT_FORMAT, plan.run_id, plan.branch, plan.branch_hash, plan.empty_form):
-        raise RulesError("the result is not for the plan it was run for: another format, run, branch, hash or empty form")
+        raise FixedRulesError("the result is not for the plan it was run for: another format, run, branch, hash or empty form")
     if len(fields["tables"]) != len(plan.tables):
-        raise RulesError("the result names another number of tables than the plan")
+        raise FixedRulesError("the result names another number of tables than the plan")
     tables = tuple(table_outcome(entry, expected) for entry, expected in zip(fields["tables"], plan.tables, strict=True))
     return JobResult(plan.run_id, plan.branch, plan.branch_hash, plan.empty_form, tables)
 
@@ -527,10 +609,10 @@ def parse_saved_result(document: Any, plan: Plan) -> JobResult:
     fields = closed(document, SAVED_RESULT_FIELDS, "the saved result")
     entries = fields["tables"]
     if any(type(entry) is not dict or type(entry.get("passed")) is not bool for entry in entries):
-        raise RulesError("a table of the saved result has no verdict")
+        raise FixedRulesError("a table of the saved result has no verdict")
     stripped = {name: value for name, value in fields.items() if name != "passed"}
     stripped["tables"] = [{name: value for name, value in entry.items() if name != "passed"} for entry in entries]
     result = parse_result(json.dumps(stripped), plan)
     if fields["passed"] is not result.passed or any(entry["passed"] is not table.passed for entry, table in zip(entries, result.tables, strict=True)):
-        raise RulesError("a verdict of the saved result is not the one that its checks give")
+        raise FixedRulesError("a verdict of the saved result is not the one that its checks give")
     return result

@@ -158,10 +158,12 @@ not_clients:
   - grafana
   - loki
   - aistor
+  - spark_records
   - spark_bronze
   - spark_silver
   - spark_gold
   - spark_maintenance
+  - spark_stream
   - trino
   - kafka
   - replay

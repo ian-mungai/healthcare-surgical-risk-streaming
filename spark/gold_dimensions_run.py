@@ -1,16 +1,16 @@
 """The sequence of the Gold dimensions job and its command line, with the Spark steps as parameters. This module imports no Spark, so the whole sequence runs on
 stand-in steps in the fast tests.
 
-``build`` runs every input check and the check of the members that the tables already hold before it writes anything, writes the six dimensions, and then checks
-the written tables against their sources. A rerun that changes nothing writes nothing. ``verify`` runs the input checks and the output checks on what a branch
-holds and writes nothing. The merge or the publication of the branch is the caller's step.
+``build`` runs every input check and the check of the members that the tables already hold before it writes anything, writes the six dimensions, pins the reads
+of the checks to the commit that holds the writes, and then checks the written tables against their sources. A rerun that changes nothing writes nothing.
+``verify`` runs the input checks and the output checks on what a branch holds and writes nothing. ``publish`` runs ``verify`` and then publishes the branch
+(``spark/publication.py``).
 
 The test set is sealed. A message or the result holds codes, dimension names and counts, and never a case, a patient, a key or an argument. The lab test
 dimension reads the laboratory table, which holds the results of held-out patients: its counts and its write stay inside the job, the result holds one pass
-flag for it, and its failures print as ``<code>: failed``. The command line writes two kinds of line on standard error and no other. The first is a fixed code:
-``usage``, ``settings``, ``branch_missing``, ``catalog_error``, ``internal_error`` or the code of a failed check. The second is the one diagnostic of an
-``internal_error``, directly after its code: the class labels of a fixed list and the frames of the tracked code in the fixed inventory
-(``spark/internal_diagnostic.py``), and no text of an error.
+flag for it, and its failures print as ``<code>: failed``. The command line ends with one row of the result table
+(``scripts/results.py``) on standard error: ``usage``, ``settings``, ``branch_missing``, ``catalog_error``, ``internal_error`` or the job's row of a refusal,
+and no text of an error.
 """
 
 from __future__ import annotations
@@ -22,11 +22,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from scripts.held_output import show
 from scripts.stack.nessie import NessieError
 from spark.gold_dimensions import BY_NAME, DIMENSIONS, Dimension, GoldDimensionsError, frozen_problems, input_problems, output_problems, unit, version_date
-from spark.internal_diagnostic import internal_error_line
+from spark.result_file import SealedError, job_row
 from spark.settings import SettingsError
-from spark.split_cli import INTERNAL_EXIT_CODE, NOT_FOUND, REFERENCE_NOT_FOUND, reference_name
+from spark.split_cli import NOT_FOUND, REFERENCE_NOT_FOUND, reference_name
 
 JOB = "gold_dimensions"
 RESULT_PREFIX = "RESULT "
@@ -47,13 +48,16 @@ CHECKS = [
 
 
 class DimensionOps(Protocol):
-    """The Spark steps of the job. A write gives ``True`` when it changed the table and ``False`` when the table already held the rows."""
+    """The Spark steps of the job. A write gives ``True`` when it changed the table and ``False`` when the table already held the rows. ``pin_written`` pins
+    every later read to the commit that holds the writes, and ``snapshot_ids`` gives the pins that the reads used."""
 
     def source_facts(self) -> dict[str, dict[str, int]]: ...
 
     def held_changes(self) -> dict[str, tuple[int, int]]: ...
 
     def write(self, item: Dimension) -> bool: ...
+
+    def pin_written(self) -> None: ...
 
     def tables_missing(self) -> int: ...
 
@@ -115,6 +119,7 @@ def run_build(ops: DimensionOps) -> Outcome:
     if problems:
         raise GoldDimensionsError(*problems)
     written = {item.name: ops.write(item) for item in DIMENSIONS}
+    ops.pin_written()
     output = checked_output(ops)
     wrote = any(done for name, done in written.items() if not BY_NAME[name].sealed)
     return Outcome("written" if wrote else "unchanged", written, output, ops.snapshot_ids())
@@ -147,24 +152,24 @@ def date_argument(text: str) -> str:
 
 
 def parser() -> argparse.ArgumentParser:
-    command = QuietParser(prog=f"python -m spark.jobs.{JOB}", description="Build or verify the Gold dimensions on a private Nessie branch.")
+    command = QuietParser(prog=f"python -m spark.jobs.{JOB}", description="Build, verify or publish the Gold dimensions on a private Nessie branch.")
     modes = command.add_subparsers(dest="mode", required=True)
     for name, text in (
         ("build", "create the branch from the base and write the six Gold dimensions on it"),
         ("verify", "check the Gold dimensions that the branch holds"),
+        ("publish", "check the Gold dimensions at the head of the branch and assign the base to that commit"),
     ):
         mode = modes.add_parser(name, help=text)
         mode.add_argument("--branch", required=True, type=reference_name, help="the private branch" + (" to create" if name == "build" else " to check"))
+        if name != "verify":
+            mode.add_argument(
+                "--base", default="main", type=reference_name, help="the branch to create the private branch from (publish: the branch to assign)"
+            )
         if name == "build":
-            mode.add_argument("--base", default="main", type=reference_name, help="the branch to create the private branch from")
             mode.add_argument(
                 "--valid-from", required=True, type=date_argument, help="the version date of this run, YYYY-MM-DD (the nightly batch passes its data date)"
             )
     return command
-
-
-def report(message: str) -> None:
-    sys.stderr.write(f"{JOB}: {message}\n")
 
 
 def run(argv: Sequence[str] | None, execute: Callable[[argparse.Namespace], dict[str, Any]]) -> int:
@@ -175,19 +180,14 @@ def run(argv: Sequence[str] | None, execute: Callable[[argparse.Namespace], dict
     arguments = parser().parse_args(argv)
     try:
         result = execute(arguments)
-    except GoldDimensionsError as error:
-        for problem in error.problems:
-            report(problem)
-        return 1
+    except (GoldDimensionsError, SealedError) as error:
+        # The job's row of the problem's code when the table names one (``read_differs``), else its row of a refusal; the problem's text is never shown.
+        return show(job_row(JOB, 1, [str(error)]))
     except NessieError as error:
-        report("branch_missing" if error.status == NOT_FOUND and error.error_code == REFERENCE_NOT_FOUND else "catalog_error")
-        return 1
+        return show(f"{JOB}_branch_missing" if error.status == NOT_FOUND and error.error_code == REFERENCE_NOT_FOUND else f"{JOB}_catalog_error")
     except SettingsError:
-        report("settings")
-        return 2
-    except Exception as error:
-        report("internal_error")
-        report(internal_error_line(error))
-        return INTERNAL_EXIT_CODE
+        return show(f"{JOB}_settings")
+    except Exception:  # noqa: BLE001 - no text of the error is shown: the job's row of the table
+        return show(f"{JOB}_internal_error")
     sys.stdout.write(RESULT_PREFIX + json.dumps(result, sort_keys=True) + "\n")
     return 0

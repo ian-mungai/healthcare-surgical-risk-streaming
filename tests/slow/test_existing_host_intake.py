@@ -110,10 +110,11 @@ class OneDeployTest(ExistingHostCase):
         result = self.deploy()
         self.assertEqual(before, self.snapshot())
         self.assertIn("write role external_intake", result["actions"])
-        new = ("external_intake", "deploy", "aistor")
+        new = [name for name in services_text().split() if name not in OLD_SERVICES]
+        self.assertTrue({"external_intake", "deploy", "aistor", "workload_access"} <= set(new), new)
         self.assertTrue(
-            all(any(name in action for name in new) for action in result["actions"]),
-            f"only the new intake role, the new deploy consumer and the new AIStor client are written: {result['actions']}",
+            all(any(action.endswith((f" {name}", f" service_{name}")) for name in new) for action in result["actions"]),
+            f"only the services that the old host did not have are written: {result['actions']}",
         )
         self.assertEqual(OLD_ADMIN_POLICY, self.server.policies["bootstrap_admin"])
 

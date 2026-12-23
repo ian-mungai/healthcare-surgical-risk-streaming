@@ -21,6 +21,7 @@ from scripts.stack import heavy_inputs
 from scripts.stack.heavy_inputs import heavy_inputs_document, heavy_inputs_text, main
 from scripts.stack.limits import LIMITS_FILE, LimitsError, load_limits, parse_limits
 from scripts.stack.yaml_text import load_yaml
+from tests.fast.whole_reply import reply_row
 
 GOOD = """\
 host_reserve_mib: 5000
@@ -49,6 +50,10 @@ services:
     runtime: compose
     group: batch_maintenance
     memory_limit_mib: 1000
+  spark_records:
+    runtime: compose
+    group: batch_records
+    memory_limit_mib: 1000
   airbyte_server:
     runtime: k3s
     group: ingestion
@@ -73,12 +78,12 @@ class DocumentTest(unittest.TestCase):
             heavy_inputs_document(parse_limits(GOOD.replace("group: supporting", "group: renamed")))
 
     def test_a_limits_file_without_one_of_the_spark_job_services_is_refused_and_names_it(self) -> None:
-        for name in ("spark_bronze", "spark_silver", "spark_gold", "spark_maintenance"):
+        for name in ("spark_records", "spark_bronze", "spark_silver", "spark_gold", "spark_maintenance"):
             with self.subTest(name=name), self.assertRaisesRegex(LimitsError, name):
                 heavy_inputs_document(parse_limits(GOOD.replace(f"  {name}:", f"  {name}_renamed:")))
 
     def test_the_largest_spark_limit_is_the_figure_whichever_service_holds_it(self) -> None:
-        for name, large in (("spark_silver", 3600), ("spark_gold", 3700), ("spark_maintenance", 3800)):
+        for name, large in (("spark_silver", 3600), ("spark_gold", 3700), ("spark_maintenance", 3800), ("spark_records", 3900)):
             with self.subTest(name=name):
                 text = re.sub(rf"(  {name}:\n(?:.*\n){{2}}    memory_limit_mib: )\d+", rf"\g<1>{large}", GOOD)
                 self.assertEqual(large, heavy_inputs_document(parse_limits(text))["spark_limit_mib"])
@@ -89,7 +94,9 @@ class DocumentTest(unittest.TestCase):
         expected = {
             "host_reserve_mib": document["host_reserve_mib"],
             "always_on_limits_mib": sum(entry["memory_limit_mib"] for entry in services.values() if entry["group"] == "supporting"),
-            "spark_limit_mib": max(services[name]["memory_limit_mib"] for name in ("spark_bronze", "spark_silver", "spark_gold", "spark_maintenance")),
+            "spark_limit_mib": max(
+                services[name]["memory_limit_mib"] for name in ("spark_records", "spark_bronze", "spark_silver", "spark_gold", "spark_maintenance")
+            ),
         }
         self.assertEqual(expected, heavy_inputs_document(load_limits(LIMITS_FILE)))
         self.assertTrue(all(isinstance(value, int) and value > 0 for value in expected.values()))
@@ -98,15 +105,29 @@ class DocumentTest(unittest.TestCase):
 class ReviewPromptTest(unittest.TestCase):
     """The heavy figure of the tracked limits on the 32768 MiB host is a figure that the owner chose. A limit that changes it must be reviewed, not drift."""
 
-    def test_the_tracked_limits_leave_9984_mib_on_the_32768_mib_host(self) -> None:
+    def test_the_tracked_limits_leave_5888_mib_on_the_32768_mib_host(self) -> None:
         inputs = heavy_inputs_document(load_limits(LIMITS_FILE))
         figure = 32768 - inputs["host_reserve_mib"] - inputs["always_on_limits_mib"] - inputs["spark_limit_mib"]
         self.assertEqual(
-            9984,
+            5888,
             figure,
-            f"the heavy figure of compose/limits.yml is now {figure} MiB, not the 9984 MiB. Review the heavy-job rule in the "
+            f"the heavy figure of compose/limits.yml is now {figure} MiB, not the 5888 MiB. Review the heavy-job rule in the "
             "project standard (Service groups and memory) before you change this number: a job above the figure runs alone.",
         )
+
+
+class StreamingJobTest(unittest.TestCase):
+    """The streaming job runs beside the one batch Spark job, so its limit is part of the always-on sum and is not the Spark job's figure."""
+
+    def test_a_larger_streaming_limit_raises_the_always_on_sum_and_leaves_the_batch_spark_figure(self) -> None:
+        text = LIMITS_FILE.read_text()
+        found = re.findall(r"(  spark_stream:\n(?:.*\n){2}    memory_limit_mib: )(\d+)", text)
+        self.assertEqual(1, len(found))
+        before = heavy_inputs_document(load_limits(LIMITS_FILE))
+        larger = text.replace("".join(found[0]), f"{found[0][0]}{int(found[0][1]) + 8192}")
+        after = heavy_inputs_document(parse_limits(larger))
+        self.assertEqual(before["always_on_limits_mib"] + 8192, after["always_on_limits_mib"])
+        self.assertEqual(before["spark_limit_mib"], after["spark_limit_mib"])
 
 
 class CommandTest(unittest.TestCase):
@@ -122,7 +143,7 @@ class CommandTest(unittest.TestCase):
 
     def test_the_command_prints_the_json_and_nothing_else(self) -> None:
         code, out, err = self.run_main(GOOD)
-        self.assertEqual((0, ""), (code, err))
+        self.assertEqual((0, "the command finished\n"), (code, err))
         self.assertEqual({"host_reserve_mib": 5000, "always_on_limits_mib": 3000, "spark_limit_mib": 3000}, json.loads(out))
 
     def test_a_file_the_loader_refuses_prints_no_json_and_names_the_reason(self) -> None:
@@ -135,7 +156,7 @@ class CommandTest(unittest.TestCase):
             with self.subTest(text=text):
                 code, out, err = self.run_main(text)
                 self.assertEqual((1, ""), (code, out))
-                self.assertIn("limits:", err)
+                self.assertIsNotNone(reply_row(out, err, code), err)
 
 
 if __name__ == "__main__":

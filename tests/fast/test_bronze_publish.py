@@ -13,12 +13,13 @@ import unittest
 from collections.abc import Callable
 from typing import Any
 
-from scripts.stack.nessie import NessieClient, NessieConflict, NessieError, Reference
+from scripts.stack.nessie import PAGE_SIZE, NessieClient, NessieConflict, NessieError, Reference
 from spark.bronze.checks import GUARD_KEY, GUARD_STRUCTURE, CheckResult, Verdict, plan, verdict
-from spark.bronze.publication import (
+from spark.publication import (
     GUARD_BASE_MOVED,
     GUARD_BRANCH_MOVED,
     Entry,
+    Key,
     NessiePublisher,
     PublicationError,
     publish,
@@ -28,8 +29,11 @@ from spark.bronze.publication import (
 BRANCH, BASE = "bronze_run", "main"
 HEAD, MOVED = "a" * 64, "b" * 64
 BASE_HEAD = "c" * 64
+EMPTY = "0" * 64
 KEYS = ["bronze.numeric_observations", "bronze.tracks"]
-EXPECTED: dict[str, int | None] = {KEYS[0]: 10, KEYS[1]: 11}
+TABLE_KEYS: list[Key] = [("bronze", "numeric_observations"), ("bronze", "tracks")]
+WAVEFORM_KEY: Key = ("bronze", "waveform_seconds")
+EXPECTED: dict[Key, int | None] = {TABLE_KEYS[0]: 10, TABLE_KEYS[1]: 11}
 NAMESPACE = Entry("NAMESPACE")
 
 
@@ -49,8 +53,8 @@ class FakeNessie:
         self.base = base
         self.heads = {BRANCH: HEAD, base: BASE_HEAD}
         self.tags: set[str] = set()
-        written = {key: table(10 + number) for number, key in enumerate(keys or KEYS)}
-        self.entries_at = {f"{BRANCH}@{HEAD}": {"bronze": NAMESPACE, **written}, f"{base}@{BASE_HEAD}": {}}
+        written = {tuple(key.split(".")): table(10 + number) for number, key in enumerate(keys or KEYS)}
+        self.entries_at: dict[str, dict[Key, Entry]] = {f"{BRANCH}@{HEAD}": {("bronze",): NAMESPACE, **written}, f"{base}@{BASE_HEAD}": {}}
         self.assign_calls: list[tuple[str, str, str, str]] = []
         self.assign_error: Exception | None = None
         self.assign_applies = False
@@ -70,7 +74,7 @@ class FakeNessie:
             return MOVED
         return self.heads[ref]
 
-    def entries(self, reference: str) -> dict[str, Entry]:
+    def entries(self, reference: str) -> dict[Key, Entry]:
         return dict(self.entries_at.get(reference, {}))
 
     def descends(self, branch: str, branch_hash: str, base_hash: str) -> bool:
@@ -192,7 +196,7 @@ class PlantedFaultTest(unittest.TestCase):
     def test_a_table_that_the_branch_does_not_hold_is_refused_before_any_assignment(self) -> None:
         nessie = FakeNessie()
         with self.assertRaises(PublicationError) as raised:
-            publish(nessie, Checker(), BRANCH, BASE, {**EXPECTED, "bronze.waveform_seconds": None})
+            publish(nessie, Checker(), BRANCH, BASE, {**EXPECTED, WAVEFORM_KEY: None})
         self.assertIn("bronze.waveform_seconds", str(raised.exception))
         self.assertEqual([], nessie.assign_calls)
 
@@ -274,7 +278,7 @@ class OutputBindingTest(unittest.TestCase):
     """The branch differs from its base by exactly the tables that the job wrote, at the snapshots it wrote, and the namespaces that hold them if they are
     new."""
 
-    def refused(self, nessie: FakeNessie, expected: dict[str, int | None] | None = None) -> str:
+    def refused(self, nessie: FakeNessie, expected: dict[Key, int | None] | None = None) -> str:
         with self.assertRaises(PublicationError) as raised:
             publish(nessie, Checker(), BRANCH, BASE, EXPECTED if expected is None else expected)
         self.assertEqual([], nessie.assign_calls)
@@ -283,17 +287,17 @@ class OutputBindingTest(unittest.TestCase):
 
     def test_a_table_that_the_branch_changes_and_the_job_did_not_write_is_refused_before_any_assignment(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BRANCH}@{HEAD}"]["bronze.waveform_seconds"] = table(77)
+        nessie.entries_at[f"{BRANCH}@{HEAD}"][WAVEFORM_KEY] = table(77)
         self.assertIn("bronze.waveform_seconds", self.refused(nessie))
 
     def test_a_table_of_the_job_that_the_branch_does_not_change_is_refused_because_it_was_inherited(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {KEYS[1]: table(11)}
+        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {TABLE_KEYS[1]: table(11)}
         self.assertIn(KEYS[1], self.refused(nessie))
 
     def test_a_namespace_that_is_not_a_parent_of_a_written_table_is_refused(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BRANCH}@{HEAD}"]["other"] = NAMESPACE
+        nessie.entries_at[f"{BRANCH}@{HEAD}"][("other",)] = NAMESPACE
         self.assertIn("other", self.refused(nessie))
 
     def test_a_namespace_that_holds_the_tables_and_is_new_on_the_branch_is_the_only_namespace_change_that_is_allowed(self) -> None:
@@ -301,40 +305,40 @@ class OutputBindingTest(unittest.TestCase):
 
     def test_an_edit_of_an_existing_namespace_that_holds_the_tables_is_refused(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {"bronze": Entry("NAMESPACE", content='{"properties": {"a": "1"}}')}
-        nessie.entries_at[f"{BRANCH}@{HEAD}"]["bronze"] = Entry("NAMESPACE", content='{"properties": {"a": "2"}}')
+        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {("bronze",): Entry("NAMESPACE", content='{"properties": {"a": "1"}}')}
+        nessie.entries_at[f"{BRANCH}@{HEAD}"][("bronze",)] = Entry("NAMESPACE", content='{"properties": {"a": "2"}}')
         self.assertIn("bronze", self.refused(nessie))
 
     def test_an_existing_namespace_that_the_branch_leaves_as_it_is_may_hold_the_new_tables(self) -> None:
         nessie = FakeNessie()
         same = Entry("NAMESPACE", content='{"properties": {"a": "1"}}')
-        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {"bronze": same}
-        nessie.entries_at[f"{BRANCH}@{HEAD}"]["bronze"] = same
+        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {("bronze",): same}
+        nessie.entries_at[f"{BRANCH}@{HEAD}"][("bronze",)] = same
         self.assertEqual("published", publish(nessie, Checker(), BRANCH, BASE, EXPECTED).status)
 
     def test_a_namespace_that_the_branch_removes_is_refused(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {"gold": NAMESPACE}
+        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {("gold",): NAMESPACE}
         self.assertIn("gold", self.refused(nessie))
 
     def test_a_snapshot_other_than_the_one_the_job_wrote_is_refused(self) -> None:
-        self.assertIn(KEYS[0], self.refused(FakeNessie(), {KEYS[0]: 12, KEYS[1]: 11}))
+        self.assertIn(KEYS[0], self.refused(FakeNessie(), {TABLE_KEYS[0]: 12, TABLE_KEYS[1]: 11}))
 
     def test_a_table_that_the_job_wrote_and_the_branch_does_not_hold_is_refused(self) -> None:
-        self.assertIn("bronze.waveform_seconds", self.refused(FakeNessie(), {**EXPECTED, "bronze.waveform_seconds": 5}))
+        self.assertIn("bronze.waveform_seconds", self.refused(FakeNessie(), {**EXPECTED, WAVEFORM_KEY: 5}))
 
     def test_a_standalone_publication_that_knows_no_snapshot_publishes_the_exact_set_of_tables(self) -> None:
-        self.assertEqual("published", publish(FakeNessie(), Checker(), BRANCH, BASE, {KEYS[0]: None, KEYS[1]: None}).status)
+        self.assertEqual("published", publish(FakeNessie(), Checker(), BRANCH, BASE, dict.fromkeys(TABLE_KEYS)).status)
 
     def test_a_standalone_publication_that_knows_no_snapshot_still_refuses_another_table(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BRANCH}@{HEAD}"]["bronze.waveform_seconds"] = table(77)
-        self.assertIn("bronze.waveform_seconds", self.refused(nessie, {KEYS[0]: None, KEYS[1]: None}))
+        nessie.entries_at[f"{BRANCH}@{HEAD}"][WAVEFORM_KEY] = table(77)
+        self.assertIn("bronze.waveform_seconds", self.refused(nessie, dict.fromkeys(TABLE_KEYS)))
 
     def test_an_entry_of_another_table_that_differs_only_in_its_content_is_refused(self) -> None:
         nessie = FakeNessie()
-        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {"bronze.other": Entry("ICEBERG_TABLE", "s3://w/o.json", 3, '{"schemaId": 0}')}
-        nessie.entries_at[f"{BRANCH}@{HEAD}"]["bronze.other"] = Entry("ICEBERG_TABLE", "s3://w/o.json", 3, '{"schemaId": 1}')
+        nessie.entries_at[f"{BASE}@{BASE_HEAD}"] = {("bronze", "other"): Entry("ICEBERG_TABLE", "s3://w/o.json", 3, '{"schemaId": 0}')}
+        nessie.entries_at[f"{BRANCH}@{HEAD}"][("bronze", "other")] = Entry("ICEBERG_TABLE", "s3://w/o.json", 3, '{"schemaId": 1}')
         self.assertIn("bronze.other", self.refused(nessie))
 
 
@@ -387,14 +391,15 @@ def table_item(name: list[str], location: Any = "s3://w/m.json", snapshot: Any =
 
 
 class EntriesTest(unittest.TestCase):
-    def read(self, items: list[dict[str, Any]]) -> dict[str, Entry]:
+    def read(self, items: list[dict[str, Any]]) -> dict[Key, Entry]:
         target = f"/api/v2/trees/main@{BASE_HEAD}/entries?content=true&max-records=100"
-        client = ScriptedClient({f"GET {target}": (200, {"entries": items, "hasMore": False})})
+        named = {"type": "BRANCH", "name": "main", "hash": BASE_HEAD}
+        client = ScriptedClient({f"GET {target}": (200, {"entries": items, "hasMore": False, "effectiveReference": named})})
         found = NessiePublisher(client).entries(f"main@{BASE_HEAD}")
         self.assertEqual([("GET", target, None)], client.requests)
         return found
 
-    def test_a_table_is_its_dotted_name_with_its_metadata_location_and_snapshot_and_a_namespace_is_its_kind_alone(self) -> None:
+    def test_a_table_is_its_name_parts_with_its_metadata_location_and_snapshot_and_a_namespace_is_its_kind_alone(self) -> None:
         found = self.read(
             [
                 table_item(["bronze", "tracks"]),
@@ -403,8 +408,8 @@ class EntriesTest(unittest.TestCase):
         )
         self.assertEqual(
             {
-                "bronze.tracks": Entry("ICEBERG_TABLE", "s3://w/m.json", 5, json.dumps(table_item(["bronze", "tracks"])["content"], sort_keys=True)),
-                "bronze": Entry("NAMESPACE", content=json.dumps({"properties": {"a": "1"}, "type": "NAMESPACE"}, sort_keys=True)),
+                ("bronze", "tracks"): Entry("ICEBERG_TABLE", "s3://w/m.json", 5, json.dumps(table_item(["bronze", "tracks"])["content"], sort_keys=True)),
+                ("bronze",): Entry("NAMESPACE", content=json.dumps({"properties": {"a": "1"}, "type": "NAMESPACE"}, sort_keys=True)),
             },
             found,
         )
@@ -412,10 +417,29 @@ class EntriesTest(unittest.TestCase):
     def test_two_namespaces_that_differ_only_in_a_property_are_two_entries(self) -> None:
         first = self.read([{"type": "NAMESPACE", "name": {"elements": ["a"]}, "content": {"type": "NAMESPACE", "properties": {"k": "1"}}}])
         second = self.read([{"type": "NAMESPACE", "name": {"elements": ["a"]}, "content": {"type": "NAMESPACE", "properties": {"k": "2"}}}])
-        self.assertNotEqual(first["a"], second["a"])
+        self.assertNotEqual(first[("a",)], second[("a",)])
+
+    def test_two_keys_whose_components_join_into_one_dotted_name_are_refused_and_no_entry_is_used(self) -> None:
+        with self.assertRaises(NessieError):
+            self.read([table_item(["silver", "patient_split"], snapshot=5), table_item(["silver.patient_split"], snapshot=6)])
+        self.assertEqual(
+            {("silver", "patient_split"): 5},
+            {key: entry.snapshot_id for key, entry in self.read([table_item(["silver", "patient_split"], snapshot=5)]).items()},
+        )
+
+    def test_the_same_key_twice_is_an_error_and_not_the_last_entry(self) -> None:
+        with self.assertRaises(NessieError):
+            self.read([table_item(["bronze", "tracks"], snapshot=5), table_item(["bronze", "tracks"], snapshot=6)])
+
+    def test_a_reference_with_no_hash_is_refused_before_anything_is_asked(self) -> None:
+        client = ScriptedClient({})
+        for reference in ("main", "main@", "main@x"):
+            with self.subTest(reference=reference), self.assertRaises(NessieError):
+                NessiePublisher(client).entries(reference)
+        self.assertEqual([], client.requests)
 
     def test_a_table_with_no_snapshot_is_none_and_not_a_number(self) -> None:
-        self.assertEqual(None, self.read([table_item(["bronze", "tracks"], snapshot=-1)])["bronze.tracks"].snapshot_id)
+        self.assertEqual(None, self.read([table_item(["bronze", "tracks"], snapshot=-1)])[("bronze", "tracks")].snapshot_id)
 
     def test_an_entry_that_is_incomplete_is_an_error_and_not_a_missing_table(self) -> None:
         for item in (
@@ -430,7 +454,7 @@ class EntriesTest(unittest.TestCase):
 
 
 class LogClient(NessieClient):
-    """A Nessie client that answers the log of the base with prepared pages and records each request. It starts no server."""
+    """A Nessie client that answers the configuration, and the log of the branch with prepared pages, and records each request. It starts no server."""
 
     def __init__(self, pages: list[dict[str, Any]]) -> None:
         super().__init__("http://nessie.invalid:19120/api/v2", 5)
@@ -438,12 +462,14 @@ class LogClient(NessieClient):
         self.requests: list[tuple[str, str]] = []
 
     def send(self, method: str, target: str, payload: bytes | None) -> tuple[int, bytes]:
+        if target.endswith("/config"):
+            return 200, json.dumps({"defaultBranch": "main", "noAncestorHash": EMPTY}).encode()
         self.requests.append((method, target))
         return 200, json.dumps(self.pages[min(len(self.requests), len(self.pages)) - 1]).encode()
 
 
-def entry(commit: str, message: str) -> dict[str, Any]:
-    return {"commitMeta": {"hash": commit, "message": message}}
+def entry(commit: str, parent: str) -> dict[str, Any]:
+    return {"commitMeta": {"hash": commit, "message": "commit"}, "parentCommitHash": parent}
 
 
 def page(entries: list[dict[str, Any]], token: str | None = None) -> dict[str, Any]:
@@ -456,15 +482,15 @@ class DescendsTest(unittest.TestCase):
         return NessiePublisher(client).descends(BRANCH, HEAD, BASE_HEAD), client
 
     def test_the_branch_descends_from_a_base_head_that_is_a_commit_in_its_log_at_the_checked_hash(self) -> None:
-        found, client = self.ask([page([entry(HEAD, "tip"), entry(BASE_HEAD, "base")])])
+        found, client = self.ask([page([entry(HEAD, BASE_HEAD), entry(BASE_HEAD, EMPTY)])])
         self.assertTrue(found)
-        self.assertEqual([("GET", f"/api/v2/trees/{BRANCH}@{HEAD}/history?max-records=500")], client.requests)
+        self.assertEqual([("GET", f"/api/v2/trees/{BRANCH}@{HEAD}/history?max-records={PAGE_SIZE}")], client.requests)
 
     def test_a_branch_whose_log_does_not_hold_the_base_head_does_not_descend_from_it(self) -> None:
-        self.assertFalse(self.ask([page([entry(HEAD, "tip"), entry(MOVED, "other")])])[0])
+        self.assertFalse(self.ask([page([entry(HEAD, MOVED), entry(MOVED, EMPTY)])])[0])
 
     def test_the_log_is_followed_through_its_pages(self) -> None:
-        found, client = self.ask([page([entry(HEAD, "tip")], "t1"), page([entry(BASE_HEAD, "base")])])
+        found, client = self.ask([page([entry(HEAD, BASE_HEAD)], "t1"), page([entry(BASE_HEAD, EMPTY)])])
         self.assertTrue(found)
         self.assertIn("page-token=t1", client.requests[1][1])
 

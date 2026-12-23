@@ -20,12 +20,13 @@ import unittest
 from argparse import Namespace
 from typing import Any
 
+from scripts import results
 from scripts.stack.nessie import NessieError
 from spark.gold_dimensions import DIMENSIONS, Dimension, GoldDimensionsError
 from spark.gold_dimensions_run import CHECKS, JOB, run, run_build, run_verify
 from spark.jobs import gold_dimensions
 from spark.settings import SettingsError
-from tests.fast.internal_line_support import ENTRY_FRAME, assert_internal, error_with_raising_loader
+from tests.fast.internal_line_support import assert_row_only, error_with_raising_loader
 
 NAMES = tuple(item.name for item in DIMENSIONS)
 OPEN_NAMES = tuple(item.name for item in DIMENSIONS if item.name != "dim_lab_test")
@@ -74,6 +75,9 @@ class Ops:
         self.log.append(f"write {item.name}")
         return self.written_by_name.get(item.name, self.writes)
 
+    def pin_written(self) -> None:
+        self.log.append("pin_written")
+
     def tables_missing(self) -> int:
         self.log.append("tables_missing")
         return self.missing
@@ -95,7 +99,8 @@ class BuildTests(unittest.TestCase):
     def test_a_clean_build_checks_the_inputs_and_the_held_members_then_writes_each_dimension_then_checks_what_it_wrote(self) -> None:
         ops = Ops()
         outcome = run_build(ops)
-        self.assertEqual(["source_facts", "held_changes", *(f"write {name}" for name in NAMES), "output_schema", "table_facts", "snapshot_ids"], ops.log)
+        checked = ["pin_written", "output_schema", "table_facts", "snapshot_ids"]
+        self.assertEqual(["source_facts", "held_changes", *(f"write {name}" for name in NAMES), *checked], ops.log)
         self.assertEqual("written", outcome.outcome)
         self.assertEqual({name: True for name in NAMES}, outcome.written)
         self.assertEqual({name: True for name in OPEN_NAMES}, outcome.facts()["written"])
@@ -265,6 +270,7 @@ class UsageTests(unittest.TestCase):
             [
                 "``python -m spark.jobs.gold_dimensions build --branch <name> [--base <name>] --valid-from <YYYY-MM-DD>``",
                 "``python -m spark.jobs.gold_dimensions verify --branch <name>``",
+                "``python -m spark.jobs.gold_dimensions publish --branch <name> [--base <name>]``",
             ],
             lines,
         )
@@ -325,7 +331,8 @@ class CommandTests(unittest.TestCase):
 
         code, out, err = self.call(["verify", "--branch", MARKER], execute)
         self.assertEqual((1, ""), (code, out))
-        self.assertEqual(f"{JOB}: key_rule: dim_case, 1 member\n{JOB}: unknown_member: dim_track, 0 rows\n", err)
+        # The job ends with the row of its first failed check.
+        self.assertEqual(results.line("gold_dimensions_key_rule"), err)
 
     def test_an_upstream_failure_prints_a_fixed_code_and_never_its_text(self) -> None:
         cases = {
@@ -351,7 +358,7 @@ class CommandTests(unittest.TestCase):
                 code, out, err = self.call(["verify", "--branch", "x"], execute)
                 if wanted[1] == "internal_error":
                     self.assertEqual((wanted[0], ""), (code, out))
-                    assert_internal(self, err, JOB, f"{JOB}: internal_error", ("builtins.RuntimeError",), MARKER)
+                    assert_row_only(self, err, f"{JOB}: internal_error", MARKER)
                 else:
                     self.assertEqual((wanted[0], "", f"{JOB}: {wanted[1]}\n"), (code, out, err))
 
@@ -363,7 +370,7 @@ class CommandTests(unittest.TestCase):
 
         code, out, err = self.call(["verify", "--branch", "x"], execute)
         self.assertEqual((70, ""), (code, out))
-        self.assertEqual(ENTRY_FRAME, assert_internal(self, err, JOB, f"{JOB}: internal_error", ("builtins.KeyError",), "the loader failed")[-1])
+        assert_row_only(self, err, f"{JOB}: internal_error", "the loader failed")
 
 
 if __name__ == "__main__":

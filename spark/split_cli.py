@@ -14,13 +14,13 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import show_now
 from scripts.ingestion.closed import QuietParser
 from scripts.stack.nessie import NessieClient, NessieError
 from spark.result_file import INTERNAL_EXIT_CODE, NOT_FOUND, REFERENCE_NOT_FOUND, add_result_option, release_reserved, run_sealed
@@ -51,15 +51,21 @@ def reference_name(text: str) -> str:
 
 
 def parser() -> argparse.ArgumentParser:
-    command = QuietParser(prog=f"python -m spark.jobs.{JOB}", description="Build or verify the patient split table on a private Nessie branch.")
+    command = QuietParser(prog=f"python -m spark.jobs.{JOB}", description="Build, verify or publish the patient split table on a private Nessie branch.")
     modes = command.add_subparsers(dest="mode", required=True)
-    for name, text in (("build", "create the branch from the base and write the table on it"), ("verify", "check the table that the branch holds")):
+    for name, text in (
+        ("build", "create the branch from the base and write the table on it"),
+        ("verify", "check the table that the branch holds"),
+        ("publish", "check the table at the head of the branch and assign the base to that commit"),
+    ):
         mode = modes.add_parser(name, help=text)
         mode.add_argument("--branch", required=True, type=reference_name, help="the private branch" + (" to create" if name == "build" else " to check"))
         mode.add_argument("--pinned-release", action="store_true", help="the full cohort: require the shares and the exact counts and refuse a new patient")
         mode.add_argument("--fixed-sample", type=Path, help="the complete tracked candidate file of the fixed sample, to check each case's set")
-        if name == "build":
-            mode.add_argument("--base", default="main", type=reference_name, help="the branch to create the private branch from")
+        if name != "verify":
+            mode.add_argument(
+                "--base", default="main", type=reference_name, help="the branch to create the private branch from (publish: the branch to assign)"
+            )
         add_result_option(mode)
     return command
 
@@ -95,8 +101,7 @@ def start_deadline(seconds: float, exit_with: Callable[[int], object] = os._exit
     """Stop the whole process, with the fixed code ``timeout`` and exit 124, when the job runs past ``seconds``. The message names ``job``, not a duration."""
 
     def expire() -> None:
-        sys.stderr.write(f"{job}: timeout\n")
-        sys.stderr.flush()
+        show_now(f"{job}_timeout")
         release_reserved()
         exit_with(DEADLINE_EXIT_CODE)
 

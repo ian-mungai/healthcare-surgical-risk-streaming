@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from scripts.process import CompletedProcess, ProcessGroupSurvived, TimeoutExpired, run_command
+from scripts import results
+from scripts.process import CompletedProcess, ProcessGroupSurvived, TimeoutExpired
 from scripts.stack.capacity_sampler import (
     CAUSES,
     MAX_INTERVAL_SECONDS,
@@ -41,6 +42,7 @@ from scripts.stack.capacity_sampler import (
 )
 from scripts.stack.host_figures import FiguresError, HostReading, HostSources, Memory, read_host
 from scripts.stack.limits import LIMITS_FILE, load_limits
+from tests.fast import own_process
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "proc"
@@ -479,12 +481,14 @@ class BoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, mock.patch("scripts.stack.capacity_sampler.shutil.which", return_value=None) as which:
             output = Path(folder) / "s.jsonl"
             errors = io.StringIO()
-            with mock.patch.object(sys, "stderr", errors):
+            with mock.patch.object(sys, "stdout", stdout := io.StringIO()), mock.patch.object(sys, "stderr", errors):
                 code = run_sampler(output, interval_seconds=0.5, max_seconds=0.5, sources=sources(folder), runner=Runner(), say=lambda t: None)
-            self.assertNotEqual(0, code)
+            self.assertEqual(1, code)
             self.assertFalse(output.exists())
-            self.assertEqual("capacity sampler: the docker program cannot be found\n", errors.getvalue())
+            self.assertEqual(results.line("the_docker_program_cannot_be_found"), errors.getvalue())
             which.assert_called_once_with("docker")
+        # A refusal writes nothing on standard output: its one row goes to standard error.
+        self.assertEqual("", stdout.getvalue())
 
     def test_the_program_is_found_once_and_every_call_gets_the_resolved_path(self) -> None:
         programs: list[str] = []
@@ -530,6 +534,7 @@ class BoundaryTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as folder,
             mock.patch("scripts.stack.capacity_sampler.os.write", side_effect=short),
+            mock.patch.object(sys, "stdout", stdout := io.StringIO()),
             mock.patch.object(sys, "stderr", errors),
         ):
             output = Path(folder) / "s.jsonl"
@@ -545,11 +550,13 @@ class BoundaryTest(unittest.TestCase):
             )
             written = output.read_text()
         first, _, rest = written.partition("\n")
-        self.assertNotEqual(0, code)
+        self.assertEqual(1, code)
         self.assertEqual(2, len(calls), "one call for the header and one for the sample, never a second for the rest")
         self.assertEqual("header", json.loads(first)["kind"])
         self.assertEqual(9, len(rest.encode()), "only the nine bytes the call accepted are in the file, and the file has no end line")
-        self.assertEqual("capacity sampler: cannot append to the output file\n", errors.getvalue())
+        self.assertEqual(results.line("cannot_append_to_the_output_file"), errors.getvalue())
+        # A refusal writes nothing on standard output: its one row goes to standard error.
+        self.assertEqual("", stdout.getvalue())
 
     def test_nothing_is_printed_to_standard_output_and_the_messages_go_to_standard_error(self) -> None:
         clock, out, err = Clock(), io.StringIO(), io.StringIO()
@@ -651,6 +658,7 @@ class WriterTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as folder,
             mock.patch("scripts.stack.capacity_sampler.os.fsync", side_effect=syncs),
+            mock.patch.object(sys, "stdout", stdout := io.StringIO()),
             mock.patch.object(sys, "stderr", errors),
         ):
             clock = Clock()
@@ -667,16 +675,19 @@ class WriterTest(unittest.TestCase):
                 say=lambda t: None,
             )
             kinds = [line["kind"] for line in lines_of(output)]
-        self.assertNotEqual(0, code)
-        self.assertEqual("capacity sampler: cannot append to the output file\n", errors.getvalue())
+        self.assertEqual(1, code)
+        self.assertEqual(results.line("cannot_append_to_the_output_file"), errors.getvalue())
         self.assertEqual(["header", "sample", "sample"], kinds)
+        # A refusal writes nothing on standard output: its one row goes to standard error.
+        self.assertEqual("", stdout.getvalue())
 
     def test_the_end_line_that_cannot_be_written_is_a_non_zero_exit(self) -> None:
         syncs = [None, None, OSError(errno.EIO, "input/output error")]
         with (
             tempfile.TemporaryDirectory() as folder,
             mock.patch("scripts.stack.capacity_sampler.os.fsync", side_effect=syncs),
-            mock.patch.object(sys, "stderr", io.StringIO()),
+            mock.patch.object(sys, "stdout", stdout := io.StringIO()),
+            mock.patch.object(sys, "stderr", io.StringIO()) as errors,
         ):
             clock = Clock()
             code = drive(
@@ -690,7 +701,10 @@ class WriterTest(unittest.TestCase):
                 pause=clock.pause,
                 say=lambda t: None,
             )
-        self.assertNotEqual(0, code)
+        self.assertEqual(1, code)
+        self.assertEqual(results.line("cannot_append_to_the_output_file"), errors.getvalue())
+        # A refusal writes nothing on standard output: its one row goes to standard error.
+        self.assertEqual("", stdout.getvalue())
 
 
 class StopTest(unittest.TestCase):
@@ -773,12 +787,25 @@ class OutputTest(unittest.TestCase):
             self.assertEqual("keep\n", existing.read_text())
 
     def test_a_file_that_appears_between_the_check_and_the_open_is_not_overwritten_and_not_appended_to(self) -> None:
+        """The file appears after the sampler's own path check and before its exclusive open (round 5 review: the file made before the check met the check's
+        refusal and never reached the open): the open refuses it, the file stays as it was, and the reply is exactly the row of a path that cannot be
+        created."""
+        from scripts.stack import capacity_sampler
+
+        real_check = capacity_sampler.check_output
+
+        def check_then_appear(path: Path) -> None:
+            real_check(path)
+            path.write_text("someone else\n")
+
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "s.jsonl"
-            check_output(target)
-            target.write_text("someone else\n")
             clock = Clock()
-            with mock.patch.object(sys, "stderr", io.StringIO()):
+            with (
+                mock.patch.object(capacity_sampler, "check_output", check_then_appear),
+                mock.patch.object(sys, "stdout", stdout := io.StringIO()),
+                mock.patch.object(sys, "stderr", errors := io.StringIO()),
+            ):
                 code = drive(
                     target,
                     interval_seconds=0.5,
@@ -790,7 +817,7 @@ class OutputTest(unittest.TestCase):
                     pause=clock.pause,
                     say=lambda t: None,
                 )
-            self.assertNotEqual(0, code)
+            self.assertEqual((1, "", results.line("the_output_path_cannot_be_created")), (code, stdout.getvalue(), errors.getvalue()))
             self.assertEqual("someone else\n", target.read_text())
 
     def test_both_durations_are_finite_above_zero_and_at_most_their_stated_upper_bound(self) -> None:
@@ -802,10 +829,14 @@ class OutputTest(unittest.TestCase):
 
     def test_a_command_line_that_is_not_valid_is_refused_without_repeating_any_value_of_it(self) -> None:
         for bad in (["--bogus", "private-value"], ["--staging", "bad private-path"], ["--interval-seconds", "private-text"], ["--stagingg=private-path"]):
-            with self.subTest(bad=bad), mock.patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+            with (
+                self.subTest(bad=bad),
+                mock.patch.object(sys, "stdout", io.StringIO()) as out,
+                mock.patch.object(sys, "stderr", io.StringIO()) as err,
+                self.assertRaises(SystemExit) as stop,
+            ):
                 parser().parse_args(["--output", "x", *bad])
-            self.assertEqual(2, stop.exception.code)
-            self.assertEqual([], [word for word in ("private-value", "private-path", "private-text", "--bogus") if word in err.getvalue()])
+            self.assertEqual((2, "", results.line("notice_usage")), (stop.exception.code, out.getvalue(), err.getvalue()))
 
     def test_the_usage_text_says_that_the_status_tells_nothing_about_capacity_and_that_a_file_with_no_end_line_was_cut_off(self) -> None:
         text = " ".join(parser().format_help().split())
@@ -898,7 +929,7 @@ class EntryPointTest(unittest.TestCase):
             )
             self.assertEqual(first, output.read_text(), "a second run did not touch the file")
         self.assertEqual(0, process.returncode, err)
-        self.assertNotEqual(0, again.returncode)
+        self.assertEqual((1, "", results.line("the_output_path_is_held_or")), (again.returncode, again.stdout, again.stderr))
         seqs = [line["seq"] for line in map(json.loads, first.splitlines()) if line["kind"] == "sample"]
         self.assertEqual(len(seqs), len(set(seqs)))
         for text in (out, err, again.stdout, again.stderr, first):
@@ -1206,8 +1237,6 @@ class StagingTest(unittest.TestCase):
 class StagingChildTest(unittest.TestCase):
     """Each staging source is read by a child program that the sampler kills at the reading's deadline. A stand-in program takes the child's place."""
 
-    SLEEPER = "import time; time.sleep(30)  # {marker}"
-
     def stand_in(self, code: str) -> list[str]:
         return [sys.executable, "-c", code]
 
@@ -1250,8 +1279,8 @@ class StagingChildTest(unittest.TestCase):
                 self.assertIn("host", line)
 
     def test_a_child_that_outlives_the_deadline_is_killed_and_is_a_timeout_and_the_loop_stays_on_time(self) -> None:
-        marker = f"p4-marker-{os.getpid()}-{time.monotonic_ns()}"
         with tempfile.TemporaryDirectory() as folder:
+            own = Path(folder) / "own_ids.txt"
             output = Path(folder) / "samples.jsonl"
             began = time.monotonic()
             code = drive(
@@ -1262,11 +1291,12 @@ class StagingChildTest(unittest.TestCase):
                 runner=Runner(),
                 say=lambda text: None,
                 staging=[StagingSource("copy_stage", "/unused")],
-                staging_program=self.stand_in(self.SLEEPER.format(marker=marker)),
+                staging_program=["/bin/sh", "-c", f"echo $$ >> '{own}'; exec '{sys.executable}' -c 'import time; time.sleep(30)'"],
             )
             elapsed = time.monotonic() - began
             found = sample_lines(output)
-            left = run_command("/usr/bin/pgrep", ["-f", marker], timeout=30)
+            launched = len(own_process.own_ids(own))
+            left = own_process.gone_within(own, 5)
         self.assertEqual(0, code)
         self.assertGreaterEqual(len(found), 3)
         self.assertEqual([[{"reading": "staging", "cause": "timeout"}]] * len(found), [line["missing"] for line in found])
@@ -1274,7 +1304,9 @@ class StagingChildTest(unittest.TestCase):
         starts = [line["host"]["mono_before"] for line in found]
         self.assertLessEqual(max(b - a for a, b in zip(starts, starts[1:], strict=False)), 0.5 + 0.3, "no sample is late by more than a short margin")
         self.assertLessEqual(elapsed, 2.0 + 1.0, "the run ends at its maximum, not after a slow reading")
-        self.assertEqual(1, left.returncode, "no child is left running")
+        self.assertGreaterEqual(launched, 3, "the readings started their children; each child registers its ID when it starts")
+        self.assertLessEqual(launched, len(found), "no reading started more than one child")
+        self.assertTrue(left, "no child is left running")
 
     def test_no_child_is_started_when_the_reading_has_no_time_left(self) -> None:
         clock, started = Clock(), []

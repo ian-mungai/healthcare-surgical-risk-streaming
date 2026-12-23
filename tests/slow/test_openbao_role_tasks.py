@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.project_config import ROOT
+from tests.fast.ansible_paths import SHARED_MODULE_UTILS
 from tests.slow.ansible_support import ROLES, run_role_tasks
 from tests.slow.openbao_stand_in import ADMIN_ROLE, Role, StandIn
 
@@ -63,14 +64,17 @@ class IntakeScriptTaskTest(unittest.TestCase):
         result = run_role_tasks("openbao", ["intake_script.yml"], variables)
         return result.returncode, result.stdout + result.stderr
 
-    def test_the_script_its_helper_and_the_drop_in_are_placed_with_the_modes_that_keep_them_private_and_nothing_else_is_installed(self) -> None:
+    def test_the_script_its_helpers_and_the_drop_in_are_placed_with_the_modes_that_keep_them_private_and_nothing_else_is_installed(self) -> None:
         code, output = self.play()
         self.assertEqual(0, code, output)
         self.assertEqual(0o700, mode_of(self.bin), "the folder is private to its owner")
         self.assertEqual(0o700, mode_of(self.bin / "external_secret_intake"))
         self.assertEqual(0o600, mode_of(self.bin / "external_secrets.py"))
+        self.assertEqual(0o600, mode_of(self.bin / "exact_framing.py"))
+        self.assertEqual((SHARED_MODULE_UTILS / "exact_framing.py").read_text(), (self.bin / "exact_framing.py").read_text())
         self.assertEqual(0o440, mode_of(self.sudoers))
-        self.assertEqual(["external_secret_intake", "external_secrets.py"], sorted(path.name for path in self.bin.iterdir()), "no unused helper is installed")
+        installed = ["exact_framing.py", "external_secret_intake", "external_secrets.py"]
+        self.assertEqual(installed, sorted(path.name for path in self.bin.iterdir()), "no unused helper is installed")
         self.assertEqual((FILES / "external_secret_intake.py").read_text(), (self.bin / "external_secret_intake").read_text())
         self.assertEqual((FILES / "external_secret_intake.sudoers").read_text(), self.sudoers.read_text())
 

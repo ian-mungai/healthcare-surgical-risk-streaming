@@ -34,8 +34,11 @@ READ_TIMEOUT_SECONDS = 300
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHECKSUM_LINE = re.compile(r"([0-9a-f]{64}) {1,2}(\S+)")
 CASE_NUMBER = re.compile(r"[0-9]+")
+CASE_KEY = re.compile(re.escape(CASE_PREFIX) + r"[0-9]{4,}\.vital")
 TIME_SECONDS = re.compile(r"-?[0-9]+")
-KEY_READS: Mapping[str, Subject] = MappingProxyType({CHECKSUM_LIST_KEY: Subject.READING_LIST, CLINICAL_KEY: Subject.READING_CLINICAL})
+KEY_READS: Mapping[str, Subject] = MappingProxyType(
+    {CHECKSUM_LIST_KEY: Subject.READING_LIST, CLINICAL_KEY: Subject.READING_CLINICAL, LAB_KEY: Subject.READING_LAB}
+)
 URL_READS: Mapping[str, Subject] = MappingProxyType({TRACK_LIST_URL: Subject.READING_TRACKS})
 MISSING_PROGRAM: Mapping[str, Code] = MappingProxyType({"aws": Code.NEEDS_AWS, "curl": Code.NEEDS_CURL})
 
@@ -91,6 +94,14 @@ def download_key(key: str, target: Path) -> None:
     """Read one of the keys in ``KEY_READS``, whose role names the read in every message."""
     arguments = ["s3", "cp", f"s3://{BUCKET}/{key}", str(target), "--no-sign-request", "--only-show-errors"]
     run_public(KEY_READS[key], "aws", arguments, READ_TIMEOUT_SECONDS)
+
+
+def download_case_file(key: str, target: Path) -> None:
+    """Read one case file of the release, whose key is the case prefix and a case number. Any other key is refused before a read."""
+    if CASE_KEY.fullmatch(key) is None:
+        raise KeyError(Subject.READING_CASE)
+    arguments = ["s3", "cp", f"s3://{BUCKET}/{key}", str(target), "--no-sign-request", "--only-show-errors"]
+    run_public(Subject.READING_CASE, "aws", arguments, READ_TIMEOUT_SECONDS)
 
 
 def download_url(url: str, target: Path) -> None:

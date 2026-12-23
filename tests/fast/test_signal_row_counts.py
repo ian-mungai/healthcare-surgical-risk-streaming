@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -33,16 +34,16 @@ class RowCountExpectation(unittest.TestCase):
     """``row_count_is`` asks Great Expectations whether a table has exactly the expected rows, and the Silver facts hold the flag that it gives."""
 
     class Batch:
-        def __init__(self, success: bool, asked: list[Any]) -> None:
-            self.success, self.asked = success, asked
+        def __init__(self, success: bool, observed: int, asked: list[Any]) -> None:
+            self.success, self.observed, self.asked = success, observed, asked
 
         def validate(self, expectation: Any, result_format: Any) -> Any:
             self.asked.append((expectation, result_format))
-            return mock.Mock(success=self.success)
+            return SimpleNamespace(success=self.success, result={"observed_value": self.observed})
 
     def ask(self, success: bool, expected: int) -> tuple[bool, list[Any]]:
         asked: list[Any] = []
-        batch = self.Batch(success, asked)
+        batch = self.Batch(success, expected, asked)
         asset = mock.Mock()
         asset.add_batch_definition_whole_dataframe.return_value.get_batch.return_value = batch
         source = mock.Mock()
@@ -81,7 +82,7 @@ class AtLeastExpectation(unittest.TestCase):
 
     def ask(self, success: bool, minimum: int = 1) -> tuple[bool, Any]:
         batch = mock.Mock()
-        batch.validate.return_value = mock.Mock(success=success)
+        batch.validate.return_value = SimpleNamespace(success=success, result={"observed_value": minimum})
         asset = mock.Mock()
         asset.add_batch_definition_whole_dataframe.return_value.get_batch.return_value = batch
         context = mock.Mock()

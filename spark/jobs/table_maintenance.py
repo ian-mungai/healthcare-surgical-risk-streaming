@@ -8,7 +8,7 @@ snapshots, and the tags that point to them, still reference them. The job never 
 or a file.
 
 The job compacts only the namespaces that its role may write (``COMPACTED_NAMESPACES`` in ``spark/maintenance.py``). The default selection leaves out
-the ``raw_records`` namespace, which the Airbyte load owns, and names the namespaces it left out in ``skipped_namespaces``. A table of another namespace asked
+the ``raw_records`` namespace, which the record load writes, and names the namespaces it left out in ``skipped_namespaces``. A table of another namespace asked
 for by name is refused (``table_not_compactable``). The tag checks still read every table, ``raw_records`` included.
 
 Each run:
@@ -28,9 +28,11 @@ A table that holds an outcome or a label (every table except the Bronze signal t
 the tag, the table and the snapshot ID, and its rewrite holds one flag (``compacted`` after a rewrite, ``dry_run`` on a dry run, which rewrites nothing),
 because a row count, a checksum or a file count of it changes when a held-out outcome does. The job still reads, compares and refuses on those counts
 inside. Every refusal is one fixed code on standard error and nothing of the error's text, a table, a tag or Spark: ``usage``, ``settings``,
-``catalog_error``, ``internal_error`` or the code of the refusal (``unsafe_table``, ``branches_in_flight``, ``tag_changed`` and the others in
-``spark/maintenance.py``). It reads ``NESSIE_URI``, ``WAREHOUSE_LOCATION`` and ``AWS_REGION`` from the environment, like the catalog proof, and ends at
-``--deadline-seconds``. With ``--rewrite-all`` every data file is rewritten, which a small table needs, because Iceberg's size rules leave a few small files
+``catalog_error``, ``internal_error`` or the code of the refusal (``unsafe_gc_enabled``, ``unsafe_delete_after_commit`` or ``unsafe_both_properties`` from
+``spark/preconditions.py``, ``tag_unreadable`` for a read before the rewrite and ``tag_unreadable_after_rewrite`` for one after it, ``branches_in_flight``,
+``tag_changed`` and the others in ``spark/maintenance.py``). It reads ``NESSIE_URI``, ``WAREHOUSE_LOCATION`` and ``AWS_REGION`` from the environment, like
+the catalog proof, and ends at ``--deadline-seconds``.
+With ``--rewrite-all`` every data file is rewritten, which a small table needs, because Iceberg's size rules leave a few small files
 as they are.
 """
 
@@ -41,10 +43,10 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+from scripts.held_output import show
 from scripts.stack.nessie import NessieError
 from scripts.stack.tags import TableSnapshot, TagClient, default_branch, list_references, list_tags, table_snapshots
 from spark.catalog import add_catalog, required_environment
-from spark.internal_diagnostic import internal_error_line
 from spark.maintenance import (
     CHECKS_RUN,
     JOB,
@@ -58,7 +60,7 @@ from spark.maintenance import (
     select_tables,
     table_identifier,
 )
-from spark.preconditions import PROPERTY_KEYS, precondition_problems
+from spark.preconditions import PROPERTY_KEYS, precondition_problems, refusal_code, unsafe_properties
 from spark.session import build_session, start_deadline
 from spark.settings import CATALOG, SettingsError
 
@@ -70,10 +72,13 @@ def iceberg_table(session: Any, name: str) -> Any:
     return session._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(session._jsparkSession, name)
 
 
-def read_tagged(session: Any, tagged: dict[str, tuple[TableSnapshot, ...]], pins: dict[str, str]) -> list[dict[str, Any]]:
+def read_tagged(
+    session: Any, tagged: dict[str, tuple[TableSnapshot, ...]], pins: dict[str, str], unreadable_code: str = "tag_unreadable"
+) -> list[dict[str, Any]]:
     """Read each tagged table through the catalog opened on its tag: the snapshot it is at, its row count and a checksum over every value.
 
-    The checksum reads every column of every row, so a data file that is gone fails here. A snapshot that differs from Nessie's is an error.
+    The checksum reads every column of every row, so a data file that is gone fails here, with ``unreadable_code``. A snapshot that differs from Nessie's is
+    an error.
     """
     reads = []
     for tag in sorted(tagged):
@@ -94,7 +99,7 @@ def read_tagged(session: Any, tagged: dict[str, tuple[TableSnapshot, ...]], pins
             except RetentionError:
                 raise
             except Exception as error:
-                raise RetentionError(f"the tag {tag} no longer reads {item.table}", code="tag_unreadable") from error
+                raise RetentionError(f"the tag {tag} no longer reads {item.table}", code=unreadable_code) from error
             if snapshot != item.snapshot_id:
                 raise RetentionError(f"the tag {tag} reads {item.table} at snapshot {snapshot}, not at {item.snapshot_id}", code="tag_snapshot_mismatch")
             checksum = None if row["checksum"] is None else int(row["checksum"])
@@ -117,11 +122,14 @@ def row_dict(row: Any) -> dict[str, int]:
 def refuse_unsafe_tables(session: Any, tables: Sequence[str]) -> None:
     """Read the two properties of each table and refuse every table that could lose a file, before any rewrite."""
     problems: list[str] = []
+    unsafe: set[str] = set()
     for table in tables:
         properties = iceberg_table(session, f"{CATALOG}.{table}").properties()
-        problems += precondition_problems(table, {key: properties.get(key) for key in PROPERTY_KEYS})
+        values = {key: properties.get(key) for key in PROPERTY_KEYS}
+        problems += precondition_problems(table, values)
+        unsafe.update(unsafe_properties(values))
     if problems:
-        raise RetentionError("; ".join(problems), code="unsafe_table")
+        raise RetentionError("; ".join(problems), code=refusal_code(unsafe))
 
 
 def compact(session: Any, table: str, rewrite_all: bool, dry_run: bool) -> dict[str, Any]:
@@ -171,7 +179,7 @@ def maintain(arguments: Any) -> dict[str, Any]:
         tags_after = list_tags(client)
         tagged_after = {tag: table_snapshots(client, tag) for tag in sorted(tags_after)}
         open_pins(session, sorted(tagged_after), pins)
-        after = read_tagged(session, tagged_after, pins)
+        after = read_tagged(session, tagged_after, pins, "tag_unreadable_after_rewrite")
     finally:
         session.stop()
     changed, added = compare_tags(tags_before, tags_after)
@@ -197,23 +205,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         start_deadline(arguments.deadline_seconds, JOB)
         result = maintain(arguments)
     except RetentionError as error:
-        return refuse(error.code, 1)
+        return show(f"{JOB}_{error.code}")
     except NessieError:
-        return refuse("catalog_error", 1)
+        return show(f"{JOB}_catalog_error")
     except SettingsError:
-        return refuse("settings", 2)
-    except Exception as error:
-        return refuse("internal_error", INTERNAL_EXIT_CODE, internal_error_line(error))
+        return show(f"{JOB}_settings")
+    except Exception:  # noqa: BLE001 - no text of the error is shown: the job's row of the table
+        return show(f"{JOB}_internal_error")
     sys.stdout.write(RESULT_PREFIX + json.dumps(result, sort_keys=True) + "\n")
     return 0
-
-
-def refuse(code: str, status: int, diagnostic: str | None = None) -> int:
-    """End with one fixed code on standard error and no text of the error. An ``internal_error`` adds the line of its classes and frames (``diagnostic``)."""
-    sys.stderr.write(f"{JOB}: {code}\n")
-    if diagnostic is not None:
-        sys.stderr.write(f"{JOB}: {diagnostic}\n")
-    return status
 
 
 if __name__ == "__main__":

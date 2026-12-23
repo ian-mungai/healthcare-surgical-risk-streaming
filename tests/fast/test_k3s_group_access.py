@@ -1,4 +1,6 @@
-"""The service account of the group commands may read and scale Airbyte's workloads in Airbyte's namespace and do nothing else.
+"""The service account of the group commands may read and scale Airbyte's workloads and delete single pods in Airbyte's namespace, and do nothing else. The
+pod deletion is for Airbyte's finished and failed job pods, whose specifications hold values as plain text (owner, Nov 26 2026: "A"); a role cannot be held to
+a label or a phase, so the client holds that (``tests/fast/test_groups_k3s.py``).
 
 The first group renders the real template. The second plants one widening at a time in a copy of its documents and expects the checker to name it.
 """
@@ -13,7 +15,9 @@ from typing import Any
 import jinja2
 import yaml
 
-TEMPLATE = Path(__file__).resolve().parents[2] / "ansible" / "roles" / "airbyte" / "templates" / "group_access.yaml.j2"
+ROLE_FOLDER = Path(__file__).resolve().parents[2] / "ansible" / "roles" / "airbyte"
+TEMPLATE = ROLE_FOLDER / "templates" / "group_access.yaml.j2"
+CHECK_TASK = "Check what the account may do and may not do"
 ACCOUNT = "dagster-groups"
 NAMESPACE = "airbyte"
 ALLOWED = {
@@ -23,6 +27,7 @@ ALLOWED = {
     ("apps", "statefulsets", "list"),
     ("", "pods", "get"),
     ("", "pods", "list"),
+    ("", "pods", "delete"),
     ("apps", "deployments/scale", "get"),
     ("apps", "deployments/scale", "patch"),
     ("apps", "statefulsets/scale", "get"),
@@ -47,6 +52,23 @@ def granted(rules: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
         for resource in rule.get("resources", [])
         for verb in rule.get("verbs", [])
     }
+
+
+def allowed(rules: list[dict[str, Any]], verb: str, group: str, resource: str, subresource: str = "") -> bool:
+    """Whether the rules of a namespaced Role grant the request, as Kubernetes' own role authorization decides it: each part is named or is ``*``."""
+    name = f"{resource}/{subresource}" if subresource else resource
+    return any(
+        any(item in (group, "*") for item in rule.get("apiGroups", []))
+        and any(item in (name, "*") for item in rule.get("resources", []))
+        and any(item in (verb, "*") for item in rule.get("verbs", []))
+        for rule in rules
+    )
+
+
+def deploy_checks() -> list[dict[str, str]]:
+    """What the deploy asks ``kubectl auth can-i`` about the account, with the answer that it requires."""
+    document = yaml.safe_load((ROLE_FOLDER / "tasks" / "group_access.yml").read_text())
+    return list(next(task for task in document[0]["block"] if task.get("name") == CHECK_TASK)["loop"])
 
 
 def access_problems(documents: list[dict[str, Any]]) -> list[str]:
@@ -92,6 +114,35 @@ class RealTemplateTest(unittest.TestCase):
         self.assertEqual(ACCOUNT, secret["metadata"]["annotations"]["kubernetes.io/service-account.name"])
 
 
+class DeployAccessCheckTest(unittest.TestCase):
+    """The deploy stops when ``kubectl auth can-i`` answers other than its check requires, so the check is held to the rendered Role."""
+
+    def answer(self, item: dict[str, str], rules: list[dict[str, Any]]) -> str:
+        resource, _, group = item["resource"].partition(".")
+        here = item.get("namespace", NAMESPACE) == NAMESPACE
+        return "yes" if here and allowed(rules, item["verb"], group, resource, item.get("subresource", "")) else "no"
+
+    def test_every_answer_that_the_deploys_check_requires_is_the_answer_of_the_rendered_role(self) -> None:
+        rules = next(document for document in render() if document["kind"] == "Role")["rules"]
+        wrong = [
+            f"{item['verb']} {item['resource']} {item.get('subresource', '')} {item.get('namespace', NAMESPACE)}: the check requires {item['answer']}"
+            for item in deploy_checks()
+            if self.answer(item, rules) != item["answer"]
+        ]
+        self.assertEqual([], wrong)
+
+    def test_the_check_asks_for_the_pod_deletion_that_is_granted_and_for_the_wider_ones_that_are_not(self) -> None:
+        asked = {(item["verb"], item["resource"], item.get("namespace", NAMESPACE)): item["answer"] for item in deploy_checks()}
+        self.assertEqual(
+            ("yes", "no", "no"),
+            (
+                asked.get(("delete", "pods", NAMESPACE)),
+                asked.get(("deletecollection", "pods", NAMESPACE)),
+                asked.get(("delete", "pods", "kube-system")),
+            ),
+        )
+
+
 class PlantedWideningTest(unittest.TestCase):
     def widened(self, mutate: Any) -> list[str]:
         documents = copy.deepcopy(render())
@@ -102,7 +153,7 @@ class PlantedWideningTest(unittest.TestCase):
         return next(document for document in documents if document["kind"] == "Role")
 
     def test_an_extra_verb_is_named(self) -> None:
-        for verb in ("delete", "create", "update", "patch", "*"):
+        for verb in ("deletecollection", "create", "update", "patch", "*"):
             with self.subTest(verb=verb):
                 problems = self.widened(lambda documents, verb=verb: self.role(documents)["rules"][1]["verbs"].append(verb))
                 self.assertEqual(1, len(problems))

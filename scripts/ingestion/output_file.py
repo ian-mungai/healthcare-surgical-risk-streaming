@@ -4,7 +4,8 @@ Create an output file that did not exist, and never replace one that did.
 
 A command writes an output that its command line names. The rule for every one of them: the path must be free in every form. A file, a link (also one that
 leads nowhere), a folder and a name that differs from an existing one only in letter case are all refused, and so is a path whose folder does not exist
-(this module makes no folder). ``write_new_file`` writes the content to a private temporary file in the folder of the output, then puts it in place with
+(this module makes no folder). ``write_new_file`` writes the content, whole or as text that comes in pieces (so a long output never waits whole in memory), to
+a private temporary file in the folder of the output, then puts it in place with
 ``os.link``, which fails when the path has appeared since the check, so nothing is replaced even by a late writer. The temporary file is removed on every
 path (``remove_staging``): a name that is already gone is a clean end, and a removal that fails after the output was put in place (both names would stay) is
 refused with fixed text, so it is not a success and it shows no text of the system. A removal that fails after a failed write or link is dropped, so the
@@ -33,6 +34,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+from collections.abc import Iterable
 from pathlib import Path
 
 from scripts.ingestion.closed import ClosedInputError
@@ -78,10 +80,11 @@ def check_new_output(path: Path) -> None:
         raise ClosedInputError(Notice(Code.OUTPUT_EXISTS))
 
 
-def write_new_file(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
-    """Write ``data`` to a path that is free, whole or not at all. Raise ``ClosedInputError`` for a path that is not free or has no folder."""
+def write_new_file(path: Path, data: str | bytes | Iterable[str], *, mode: int = 0o600) -> None:
+    """Write ``data`` to a path that is free, whole or not at all. Pieces of text are written as they come, once the path is known to be free; an error that the
+    pieces raise leaves no output. Raise ``ClosedInputError`` for a path that is not free or has no folder."""
     check_new_output(path)
-    content = data.encode() if isinstance(data, str) else data
+    pieces: Iterable[bytes] = (data,) if isinstance(data, bytes) else (data.encode(),) if isinstance(data, str) else (piece.encode() for piece in data)
     temporary = path.parent / f".{secrets.token_hex(4)}.part"
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
@@ -92,7 +95,8 @@ def write_new_file(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
         try:
             with os.fdopen(descriptor, "wb") as handle:
                 os.fchmod(handle.fileno(), mode)
-                handle.write(content)
+                for piece in pieces:
+                    handle.write(piece)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.link(temporary, path)

@@ -63,7 +63,9 @@ class Files(unittest.TestCase):
         return [(row[1], row[2], row[5]) for row in library.case_rows(path, 7, "numeric", self.lineage, mode)]
 
     def problem(self, path: Path, mode: str = "grouped") -> Any:
-        return library.case_problem(path, 7, CASEEND_US, mode)
+        """The text of the case check's refusal, or ``None`` for a file that it accepts."""
+        found = library.case_problem(path, 7, CASEEND_US, mode)
+        return None if found is None else found.text
 
 
 def ends(tid: int, fmt: int, last: float) -> list[bytes]:

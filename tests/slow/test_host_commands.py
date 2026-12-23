@@ -26,9 +26,12 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from scripts.aws_cli import Aws
-from scripts.infra import aistor_licence, host, state_bootstrap, teardown, terraform_wrapper
+from scripts.infra import host, state_bootstrap, teardown, terraform_wrapper
 from scripts.infra.host import (
+    PROJECT_WORKLOAD_GIDS,
+    FixedHostError,
     HostError,
     Peer,
     heavy_memory_variables,
@@ -44,10 +47,10 @@ from scripts.infra.host import (
     workload_variables,
 )
 from scripts.infra.state_bootstrap import RunBinding
-from scripts.ingestion.notice import Code, Notice, render
 from scripts.process import CompletedProcess, TimeoutExpired, run_command
 from scripts.project_config import ROOT
 from scripts.stack.warehouse import WarehouseError
+from tests.fast.filesystem_decoder import filesystem_decoder
 
 
 def peer(
@@ -70,7 +73,7 @@ class SelectPeerTest(unittest.TestCase):
     def test_two_online_peers_with_the_name_and_tag_are_refused(self) -> None:
         old = peer("platform-dev", created="2026-01-01T00:00:00Z", dns="platform-dev.example.ts.net.", device="nOLDCNTRL")
         new = peer("platform-dev", created="2026-01-03T00:00:00Z", dns="platform-dev-1.example.ts.net.", device="nNEWCNTRL")
-        with self.assertRaisesRegex(HostError, "2 online peers are named platform-dev"):
+        with self.assertRaisesRegex(HostError, "more than one online peer is named platform-dev"):
             select_peer({"Peer": {"a": old, "b": new}}, "platform-dev", "tag:surgical-host")
 
     def test_an_offline_twin_does_not_make_the_peer_ambiguous(self) -> None:
@@ -243,7 +246,7 @@ def placed_after(order: list[str], name: str) -> str:
 class FakeAws(Aws):
     state: str = "running"
 
-    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 120) -> Any:
+    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 120, pass_fds: tuple[int, ...] = ()) -> Any:
         return self.state
 
 
@@ -340,7 +343,7 @@ class ReachableHostTest(unittest.TestCase):
         with (
             fake_tools(status, "i-0123456789abcdef0") as folder,
             mock.patch.object(host, "PEER_DEADLINE_SECONDS", 1),
-            self.assertRaisesRegex(HostError, "2 online peers"),
+            self.assertRaisesRegex(HostError, "more than one online peer is named platform-dev"),
         ):
             wait_until_reachable(FakeAws("project", "us-west-2"), "run-one", "i-0123456789abcdef0", "platform-dev")
         self.assertFalse((folder / "ssh.log").exists())
@@ -480,7 +483,7 @@ class TailscaleDeviceTest(unittest.TestCase):
 
     def test_two_online_peers_are_refused_before_any_logout(self) -> None:
         before = {"Peer": {"a": peer("platform-dev", device="nAAACNTRL"), "b": peer("platform-dev", device="nBBBCNTRL")}}
-        with fake_tools(before, INSTANCE) as folder, self.assertRaisesRegex(HostError, "2 online peers"):
+        with fake_tools(before, INSTANCE) as folder, self.assertRaisesRegex(HostError, "more than one online peer is named platform-dev"):
             release_tailscale_device("run-one", "platform-dev", "nAAACNTRL", INSTANCE, 5)
         self.assertFalse((folder / "ssh.log").exists())
 
@@ -580,14 +583,15 @@ class StopAndStartWithRefusedLimitsTest(unittest.TestCase):
             (self.root / "infra" / folder).mkdir(parents=True)
         (self.root / "infra" / ".terraform.lock.hcl").write_text("")
         (self.root / "infra" / "ubuntu_build.json").write_text("{}")
-        self.binding = binding_file(self.root, backend="s3", provision_host=True)
+        self.binding = binding_file(self.root, backend="environment", provision_host=True)
         record = self.root / ".tools" / "terraform" / "20260101t0000-abcdef" / "config" / ".terraform" / "terraform.tfstate"
         record.parent.mkdir(parents=True)
-        record.write_text(json.dumps({"backend": {"type": "s3", "config": {"bucket": "example-project", "key": "terraform.tfstate", "region": "us-west-2"}}}))
+        record.write_text(json.dumps({"backend": {"type": "local", "config": {"path": "terraform.tfstate"}}}))
         answers = {"init": "", "workspace": "default\n", "show": json.dumps(STATE)}
         self.enterContext(mock.patch.object(terraform_wrapper, "ROOT", self.root))
         self.enterContext(mock.patch.object(host, "ROOT", self.root))
         self.enterContext(mock.patch.object(terraform_wrapper, "bucket_problem", return_value=None))
+        self.enterContext(mock.patch.object(terraform_wrapper, "state_session", lambda run, holder: contextlib.nullcontext(self.root)))
         self.enterContext(mock.patch.object(terraform_wrapper, "terraform", side_effect=lambda run, arguments, timeout: answers[arguments[0]]))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
@@ -599,7 +603,23 @@ class StopAndStartWithRefusedLimitsTest(unittest.TestCase):
             mock.patch.object(host, "wait_until_reachable", return_value=Peer("platform-dev.example.ts.net", "nRESTARTEDCNTRL")),
             mock.patch.object(host, "write_inventory"),
         ):
-            self.assertEqual(0, host.host_start(FakeAws("project", "us-west-2"), CONFIGURATION, self.binding))
+            self.assertEqual(0, host.host_start(FakeAws("project", "us-west-2"), CONFIGURATION, self.binding, legacy_key_retired=True))
+
+
+HEAVY_RUN = "20260101t0000-abcdef"
+
+
+def save_raw_under(root: Path, run_id: str, name: str, text: str) -> None:
+    """``terraform_wrapper.save_raw`` with the run folders under ``root``: the up run's tests keep the limits of the checkout and their kept files in a
+    temporary folder."""
+    raw = root / "runs" / run_id / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    (raw / name).write_text(text)
+
+
+def kept_figures(root: Path) -> str:
+    """The figures that a heavy-figure refusal kept in the run's raw folder under ``root``."""
+    return (root / "runs" / HEAVY_RUN / "raw" / "heavy_memory.txt").read_text()
 
 
 def heavy_state(value: object) -> dict[str, Any]:
@@ -636,6 +656,7 @@ class HostUpTest(unittest.TestCase):
         on_wait: Callable[..., object] | None = None,
         configuration: dict[str, str] | None = None,
         aistor_repair: bool = False,
+        aistor_workload_repair: bool = False,
     ) -> tuple[int, dict[str, mock.Mock]]:
         """``planned`` gives the saved plan files by name as the planned figure and its age in seconds. The default is one apply plan with 11008."""
         for name, (figure, age) in ({"apply.json": (11008, 0)} if planned is None else planned).items():
@@ -650,15 +671,15 @@ class HostUpTest(unittest.TestCase):
             "place_external_secrets",
             "place_aistor_licence",
             "report_aistor_state",
-            "place_project_key",
             "instance_id",
             "platform_commit",
         )
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(host, "ROOT", path.parent))
+            stack.enter_context(mock.patch.object(terraform_wrapper, "save_raw", functools.partial(save_raw_under, path.parent)))
             calls = {name: stack.enter_context(mock.patch.object(host, name)) for name in names}
             self.manager = mock.Mock()
-            for name in ("run_ansible", "place_external_secrets", "place_aistor_licence", "report_aistor_state", "place_project_key"):
+            for name in ("run_ansible", "place_external_secrets", "place_aistor_licence", "report_aistor_state"):
                 self.manager.attach_mock(calls[name], name)
             calls["save_plan"].return_value = 0
             calls["place_aistor_licence"].return_value = "placed"
@@ -671,7 +692,14 @@ class HostUpTest(unittest.TestCase):
             self.calls = calls
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                code = host.host_up(FakeAws("project", "us-west-2"), configuration or CONFIGURATION, path, confirm, aistor_repair=aistor_repair)
+                code = host.host_up(
+                    FakeAws("project", "us-west-2"),
+                    configuration or CONFIGURATION,
+                    path,
+                    confirm,
+                    aistor_repair=aistor_repair,
+                    aistor_workload_repair=aistor_workload_repair,
+                )
             self.output = output.getvalue()
         return code, calls
 
@@ -686,25 +714,25 @@ class HostUpTest(unittest.TestCase):
         for name in ("state_json", "wait_until_reachable", "run_ansible", "instance_id"):
             calls[name].assert_not_called()
 
-    def test_a_run_that_was_given_its_host_on_s3_skips_the_instance_steps(self) -> None:
+    def test_a_run_that_was_given_its_host_on_the_environments_state_skips_the_instance_steps(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=False)
+            path = binding_file(Path(scratch), backend="environment", provision_host=False)
             with mock.patch.object(state_bootstrap, "create", return_value=0) as create:
                 code, calls = self.run_up(path)
         self.assertEqual(0, code)
-        self.assertEqual(("s3", False), create.call_args.args[3:])
+        self.assertEqual(("environment", False), create.call_args.args[3:])
         calls["write_inventory"].assert_called_once_with(path)
         for name in ("wait_until_reachable", "run_ansible", "instance_id"):
             calls[name].assert_not_called()
 
     def test_a_run_with_its_own_host_reaches_it_records_its_device_and_runs_ansible(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0) as create:
                 code, calls = self.run_up(path)
             recorded = json.loads((Path(scratch) / "runs" / "20260101t0000-abcdef" / "tailscale_device.json").read_text())
         self.assertEqual(0, code)
-        self.assertEqual(("s3", True), create.call_args.args[3:])
+        self.assertEqual(("environment", True), create.call_args.args[3:])
         calls["wait_until_reachable"].assert_called_once()
         self.assertEqual(4, calls["run_ansible"].call_count)
         self.assertEqual(
@@ -715,27 +743,41 @@ class HostUpTest(unittest.TestCase):
         calls["place_external_secrets"].assert_called_once_with("20260101t0000-abcdef", "platform-dev.example.ts.net", CONFIGURATION)
         calls["place_aistor_licence"].assert_called_once_with("20260101t0000-abcdef", "platform-dev.example.ts.net")
         calls["report_aistor_state"].assert_called_once_with("20260101t0000-abcdef", "platform-dev.example.ts.net", "placed")
-        calls["place_project_key"].assert_called_once_with("20260101t0000-abcdef", "platform-dev.example.ts.net", "example_project_dev")
         host_variables, stack_variables, storage_variables, connection_variables = [item.args[2] for item in calls["run_ansible"].call_args_list]
         self.assertEqual(host_variables, stack_variables)
         self.assertEqual(
-            host_variables | {"aistor_licence_placement": "placed", "aistor_repair_once": False},
+            host_variables | {"aistor_licence_placement": "placed", "aistor_repair_once": False, "aistor_workload_repair_once": False},
             storage_variables,
             "the AIStor playbook gets the placement as a non-secret fact and nothing else more",
         )
         self.assertEqual(host_variables, connection_variables)
-        names = ("run_ansible", "place_external_secrets", "place_aistor_licence", "report_aistor_state", "place_project_key")
+        names = ("run_ansible", "place_external_secrets", "place_aistor_licence", "report_aistor_state")
         order = [name for name, _, _ in self.manager.mock_calls if name in names]
         expected = ["run_ansible", "place_external_secrets", "run_ansible", "place_aistor_licence", "run_ansible", "report_aistor_state"]
         self.assertEqual(
-            [*expected, "place_project_key", "run_ansible"],
+            [*expected, "run_ansible"],
             order,
-            "the intake after the first playbook, the licence before the AIStor playbook, the key before the last",
+            "the intake after the first playbook, the licence before the AIStor playbook, the connection playbook right after the report",
         )
         self.assertEqual(
             {
-                "workload_access_region": "us-west-2",
-                "workload_access_workloads": [],
+                "workload_access_region": "us-east-1",
+                "airbyte_aws_region": "us-west-2",
+                "workload_access_workloads": [
+                    {"name": name, "gid": gid}
+                    for name, gid in (
+                        ("bronze", 20106),
+                        ("gold", 20108),
+                        ("ingestion_check", 20101),
+                        ("maintenance", 20110),
+                        ("orchestrator", 20105),
+                        ("records", 20111),
+                        ("replay", 20104),
+                        ("silver", 20107),
+                        ("stream", 20109),
+                        ("trino", 20103),
+                    )
+                ],
                 "compose_stack_heavy_memory_mib": 11008,
                 "compose_stack_platform_commit": "a" * 40,
                 "runner_checkout_commit": "a" * 40,
@@ -753,7 +795,7 @@ class HostUpTest(unittest.TestCase):
     def test_a_missing_image_repository_stops_the_up_run_before_it_waits_for_the_host_or_runs_ansible(self) -> None:
         bad = {key: value for key, value in CONFIGURATION.items() if key != "IMAGE_REPOSITORY"}
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "IMAGE_REPOSITORY"):
                 self.run_up(path, configuration=bad)
         for name in ("wait_until_reachable", "run_ansible", "write_inventory"):
@@ -767,7 +809,7 @@ class HostUpTest(unittest.TestCase):
         for configuration in bad:
             for confirm in ("", "123456"):
                 with self.subTest(repository=configuration.get("IMAGE_REPOSITORY", "missing"), confirm=confirm), tempfile.TemporaryDirectory() as scratch:
-                    path = binding_file(Path(scratch), backend="s3", provision_host=True)
+                    path = binding_file(Path(scratch), backend="environment", provision_host=True)
                     with mock.patch.object(state_bootstrap, "create", return_value=0) as create, self.assertRaisesRegex(HostError, "IMAGE_REPOSITORY"):
                         self.run_up(path, configuration=configuration, confirm=confirm)
                     create.assert_not_called()
@@ -784,7 +826,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_a_run_that_deploys_no_host_does_not_need_an_image_repository(self) -> None:
         missing = {key: value for key, value in CONFIGURATION.items() if key != "IMAGE_REPOSITORY"}
-        for backend, provision in (("local", False), ("s3", False)):
+        for backend, provision in (("local", False), ("environment", False)):
             with self.subTest(backend=backend, provision=provision), tempfile.TemporaryDirectory() as scratch:
                 path = binding_file(Path(scratch), backend=backend, provision_host=provision)
                 with mock.patch.object(state_bootstrap, "create", return_value=0) as create:
@@ -794,7 +836,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_the_aistor_repair_is_off_in_every_playbook_unless_the_one_run_asks_for_it(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0):
                 _, calls = self.run_up(path)
         by_playbook = {(item.args[3:] or ("host.yml",))[0]: item.args[2] for item in calls["run_ansible"].call_args_list}
@@ -804,21 +846,68 @@ class HostUpTest(unittest.TestCase):
 
     def test_the_aistor_repair_of_one_run_reaches_the_aistor_playbook_only_and_as_a_true_boolean(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0):
                 _, calls = self.run_up(path, aistor_repair=True)
         by_playbook = {(item.args[3:] or ("host.yml",))[0]: item.args[2] for item in calls["run_ansible"].call_args_list}
         self.assertIs(True, by_playbook["storage.yml"]["aistor_repair_once"])
-        self.assertEqual(by_playbook["host.yml"] | {"aistor_licence_placement": "placed", "aistor_repair_once": True}, by_playbook["storage.yml"])
+        self.assertEqual(
+            by_playbook["host.yml"] | {"aistor_licence_placement": "placed", "aistor_repair_once": True, "aistor_workload_repair_once": False},
+            by_playbook["storage.yml"],
+        )
         for name in ("host.yml", "connection.yml"):
             self.assertNotIn("aistor_repair_once", by_playbook[name], name)
 
+    def test_the_repair_of_the_workload_accounts_reaches_the_aistor_playbook_only_and_leaves_the_project_repair_off(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            with mock.patch.object(state_bootstrap, "create", return_value=0):
+                _, calls = self.run_up(path, aistor_workload_repair=True)
+        by_playbook = {(item.args[3:] or ("host.yml",))[0]: item.args[2] for item in calls["run_ansible"].call_args_list}
+        self.assertIs(True, by_playbook["storage.yml"]["aistor_workload_repair_once"])
+        self.assertIs(
+            False, by_playbook["storage.yml"]["aistor_repair_once"], "the repair of the workloads never repairs the project user or the audit identity"
+        )
+        for name in ("host.yml", "connection.yml"):
+            self.assertNotIn("aistor_workload_repair_once", by_playbook[name], name)
+
+    def test_the_workload_repair_is_a_flag_of_the_up_command_only_and_is_not_the_project_repair(self) -> None:
+        for command in ("stop", "start", "check"):
+            output, errors = io.StringIO(), io.StringIO()
+            with (
+                self.subTest(command),
+                mock.patch.object(sys, "argv", ["host", command, "--aistor-workload-repair"]),
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(errors),
+            ):
+                self.assertEqual(2, host.main())
+            self.assertEqual(("", results.line("notice_usage")), (output.getvalue(), errors.getvalue()))
+        seen: list[tuple[bool, bool]] = []
+
+        def record(*args: object, **kwargs: bool) -> int:
+            seen.append((kwargs["aistor_repair"], kwargs["aistor_workload_repair"]))
+            return 0
+
+        for flags in (["--aistor-workload-repair"], ["--aistor-repair"], []):
+            with (
+                mock.patch.object(sys, "argv", ["host", "up", *flags]),
+                mock.patch.object(host, "load_configuration", return_value=CONFIGURATION),
+                mock.patch.object(host, "host_up", side_effect=record),
+            ):
+                self.assertEqual(0, host.main())
+        self.assertEqual([(False, True), (True, False), (False, False)], seen)
+
     def test_the_aistor_repair_is_a_flag_of_the_up_command_only_and_is_not_kept_for_the_next_run(self) -> None:
         for command in ("stop", "start", "check"):
-            with self.subTest(command), mock.patch.object(sys, "argv", ["host", command, "--aistor-repair"]), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as caught:
-                    host.main()
-                self.assertNotEqual(0, caught.exception.code)
+            output, errors = io.StringIO(), io.StringIO()
+            with (
+                self.subTest(command),
+                mock.patch.object(sys, "argv", ["host", command, "--aistor-repair"]),
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(errors),
+            ):
+                self.assertEqual(2, host.main())
+            self.assertEqual(("", results.line("notice_usage")), (output.getvalue(), errors.getvalue()))
         seen: list[bool] = []
 
         def record(*args: object, **kwargs: bool) -> int:
@@ -858,7 +947,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_a_state_with_no_usable_heavy_figure_stops_the_up_run_before_it_waits_for_the_host_or_runs_ansible(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "heavy_memory_mib"):
                 self.run_up(path, state={"values": {}})
         for name in ("wait_until_reachable", "run_ansible", "write_inventory"):
@@ -866,15 +955,16 @@ class HostUpTest(unittest.TestCase):
 
     def test_a_state_figure_that_differs_from_the_planned_one_stops_the_up_run_before_it_waits_for_the_host_or_runs_ansible(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
-            with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "12544.*11008|11008.*12544"):
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
+            with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "not the figure that the plan gave"):
                 self.run_up(path, planned={"apply.json": (12544, 0)})
+            self.assertEqual("the state gives 11008 and the plan gave 12544", kept_figures(path.parent))
         for name in ("wait_until_reachable", "run_ansible", "write_inventory"):
             self.calls[name].assert_not_called()
 
     def test_a_confirmed_run_compares_the_state_with_the_plan_that_it_applied_and_not_with_a_newer_check_plan(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0):
                 code, calls = self.run_up(path, confirm="abc", planned={"apply.json": (11008, 60), "apply_check.json": (9999, 0)})
         self.assertEqual(0, code)
@@ -883,7 +973,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_an_unconfirmed_run_with_no_change_compares_the_state_with_the_newest_plan_it_saved(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0):
                 code, calls = self.run_up(path, planned={"apply.json": (9999, 60), "apply_check.json": (11008, 0)})
             self.assertEqual(0, code)
@@ -891,14 +981,15 @@ class HostUpTest(unittest.TestCase):
                 ["host.yml", "stack.yml", "storage.yml", "connection.yml"],
                 [call.args[3] if len(call.args) > 3 else "host.yml" for call in calls["run_ansible"].call_args_list],
             )
-            with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "9999"):
+            with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "not the figure that the plan gave"):
                 self.run_up(path, planned={"apply.json": (11008, 60), "apply_check.json": (9999, 0)})
+            self.assertEqual("the state gives 11008 and the plan gave 9999", kept_figures(path.parent))
 
     def test_a_saved_plan_made_with_other_inputs_than_the_limits_give_now_stops_the_up_run_before_it_waits_for_the_host(self) -> None:
         stale = current_inputs() | {"host_reserve_mib": 1}
         for confirm in ("", "abc"):
             with self.subTest(confirm=confirm), tempfile.TemporaryDirectory() as scratch:
-                path = binding_file(Path(scratch), backend="s3", provision_host=True)
+                path = binding_file(Path(scratch), backend="environment", provision_host=True)
                 write_plan_json(path.parent, "apply.json", 11008, inputs=stale)
                 with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "save a new plan"):
                     self.run_up(path, confirm=confirm, planned={})
@@ -907,7 +998,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_a_saved_plan_without_the_heavy_inputs_stops_the_up_run(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             write_plan_json(path.parent, "apply.json", 11008, inputs={})
             with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "save a new plan"):
                 self.run_up(path, planned={})
@@ -915,7 +1006,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_a_limits_change_between_the_apply_and_the_deploy_is_refused_before_ansible(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             changed = json.dumps(current_inputs() | {"host_reserve_mib": 9})
 
             def limits_change_while_the_host_starts(*arguments: object, **keywords: object) -> Peer:
@@ -928,17 +1019,17 @@ class HostUpTest(unittest.TestCase):
 
     def test_a_run_with_no_saved_plan_stops_before_it_waits_for_the_host(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0), self.assertRaisesRegex(HostError, "no saved plan"):
                 self.run_up(path, planned={})
         self.calls["wait_until_reachable"].assert_not_called()
 
-    def test_the_steps_of_an_up_run_are_each_playbook_with_the_intake_the_licence_and_the_key_between_them_and_the_inventory_last(
+    def test_the_steps_of_an_up_run_are_each_playbook_with_the_intake_and_the_licence_between_them_and_the_inventory_last(
         self,
     ) -> None:
         order: list[str] = []
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             write_plan_json(path.parent, "apply.json", 11008)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             stack.enter_context(
@@ -947,7 +1038,6 @@ class HostUpTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(host, "place_external_secrets", side_effect=lambda *arguments: order.append("intake")))
             stack.enter_context(mock.patch.object(host, "place_aistor_licence", side_effect=lambda *arguments: placed_after(order, "licence")))
             stack.enter_context(mock.patch.object(host, "report_aistor_state", side_effect=lambda *arguments: order.append("report")))
-            stack.enter_context(mock.patch.object(host, "place_project_key", side_effect=lambda *arguments: order.append("key")))
             stack.enter_context(mock.patch.object(host, "write_inventory", side_effect=lambda binding: order.append("inventory")))
             for name in ("save_plan", "apply_plan", "state_json", "wait_until_reachable", "instance_id", "platform_commit"):
                 stack.enter_context(mock.patch.object(host, name))
@@ -959,38 +1049,15 @@ class HostUpTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 host.host_up(FakeAws("project", "us-west-2"), CONFIGURATION, path, "")
         playbooks_and_steps = ["ansible host.yml", "intake", "ansible stack.yml", "licence", "ansible storage.yml", "report"]
-        self.assertEqual([*playbooks_and_steps, "key", "ansible connection.yml", "inventory"], order)
+        self.assertEqual([*playbooks_and_steps, "ansible connection.yml", "inventory"], order)
 
-    def test_a_failure_of_the_key_step_stops_the_run_before_the_connection_playbook_and_the_inventory(self) -> None:
+    def test_a_refusal_of_the_intake_stops_the_run_before_the_stack_playbook_and_the_inventory(self) -> None:
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
-            write_plan_json(path.parent, "apply.json", 11008)
-            stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
-            run = stack.enter_context(mock.patch.object(host, "run_ansible"))
-            stack.enter_context(mock.patch.object(host, "place_external_secrets"))
-            stack.enter_context(mock.patch.object(host, "place_aistor_licence", return_value="placed"))
-            stack.enter_context(mock.patch.object(host, "place_project_key", side_effect=HostError("a fixed message")))
-            inventory = stack.enter_context(mock.patch.object(host, "write_inventory"))
-            for name in ("save_plan", "apply_plan", "state_json", "wait_until_reachable", "instance_id", "platform_commit"):
-                stack.enter_context(mock.patch.object(host, name))
-            host.wait_until_reachable.return_value = Peer("platform-dev.example.ts.net", "nNEWCNTRL")  # type: ignore[attr-defined]
-            host.state_json.return_value = heavy_state(11008)  # type: ignore[attr-defined]
-            host.save_plan.return_value = 0  # type: ignore[attr-defined]
-            host.platform_commit.return_value = "a" * 40  # type: ignore[attr-defined]
-            stack.enter_context(mock.patch.object(host, "ROOT", path.parent))
-            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(HostError):
-                host.host_up(FakeAws("project", "us-west-2"), CONFIGURATION, path, "")
-        self.assertEqual(3, run.call_count, "the host, stack and AIStor playbooks ran, the connection playbook did not")
-        inventory.assert_not_called()
-
-    def test_a_refusal_of_the_intake_stops_the_run_before_the_stack_playbook_the_key_and_the_inventory(self) -> None:
-        with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             write_plan_json(path.parent, "apply.json", 11008)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             run = stack.enter_context(mock.patch.object(host, "run_ansible"))
             stack.enter_context(mock.patch.object(host, "place_external_secrets", side_effect=HostError("a fixed message")))
-            key = stack.enter_context(mock.patch.object(host, "place_project_key"))
             inventory = stack.enter_context(mock.patch.object(host, "write_inventory"))
             for name in ("save_plan", "apply_plan", "state_json", "wait_until_reachable", "instance_id", "platform_commit"):
                 stack.enter_context(mock.patch.object(host, name))
@@ -1002,16 +1069,14 @@ class HostUpTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(HostError):
                 host.host_up(FakeAws("project", "us-west-2"), CONFIGURATION, path, "")
         self.assertEqual(1, run.call_count, "only the host playbook ran")
-        key.assert_not_called()
         inventory.assert_not_called()
 
-    def test_a_failure_of_the_host_playbook_leaves_the_intake_and_the_key_step_unrun(self) -> None:
+    def test_a_failure_of_the_host_playbook_leaves_the_intake_and_the_licence_step_unrun(self) -> None:
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             write_plan_json(path.parent, "apply.json", 11008)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             stack.enter_context(mock.patch.object(host, "run_ansible", side_effect=HostError("the Ansible host setup failed")))
-            key = stack.enter_context(mock.patch.object(host, "place_project_key"))
             intake = stack.enter_context(mock.patch.object(host, "place_external_secrets"))
             licence = stack.enter_context(mock.patch.object(host, "place_aistor_licence"))
             stack.enter_context(mock.patch.object(host, "write_inventory"))
@@ -1024,24 +1089,23 @@ class HostUpTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(host, "ROOT", path.parent))
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(HostError):
                 host.host_up(FakeAws("project", "us-west-2"), CONFIGURATION, path, "")
-        key.assert_not_called()
         intake.assert_not_called()
         licence.assert_not_called()
 
-    def absent_run(self, reader: mock.Mock, state: str) -> tuple[int, str, mock.Mock, mock.Mock, mock.Mock, mock.Mock]:
-        """One up run whose licence is not placed: the read of the licence is ``reader``, and the host's state file says ``state``."""
+    def absent_run(self, placer: mock.Mock, state: str) -> tuple[int, str, mock.Mock, mock.Mock, mock.Mock]:
+        """One up run whose licence is not placed: the licence step is ``placer`` (it answers ``absent`` or ``no_source``), and the host's state file says
+        ``state``."""
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             write_plan_json(path.parent, "apply.json", 11008)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             run = stack.enter_context(
                 mock.patch.object(host, "run_ansible", side_effect=lambda *arguments: output.write(f"[{arguments[3] if len(arguments) > 3 else 'host.yml'}]\n"))
             )
             stack.enter_context(mock.patch.object(host, "place_external_secrets"))
-            stack.enter_context(mock.patch.object(aistor_licence, "read_licence", reader))
+            stack.enter_context(mock.patch.object(host, "place_aistor_licence", placer))
             ssh = stack.enter_context(mock.patch.object(host, "run_command", return_value=CompletedProcess(["ssh"], 0, state, "")))
-            key = stack.enter_context(mock.patch.object(host, "place_project_key"))
             inventory = stack.enter_context(mock.patch.object(host, "write_inventory"))
             for name in ("save_plan", "apply_plan", "state_json", "wait_until_reachable", "instance_id", "platform_commit"):
                 stack.enter_context(mock.patch.object(host, name))
@@ -1052,15 +1116,15 @@ class HostUpTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(host, "ROOT", path.parent))
             with contextlib.redirect_stdout(output):
                 code = host.host_up(FakeAws("project", "us-west-2"), CONFIGURATION, path, "")
-        return code, output.getvalue(), run, ssh, key, inventory
+        return code, output.getvalue(), run, ssh, inventory
 
     SKIPPED_STATE = "skipped: no AIStor licence file was on the host at the last deploy; place the licence and deploy again\n"
 
     def test_a_licence_that_is_absent_does_not_stop_the_run_and_the_notice_comes_after_the_host_confirmed_the_skip(self) -> None:
-        reader = mock.Mock(return_value=None)
-        code, text, run, ssh, key, inventory = self.absent_run(reader, self.SKIPPED_STATE)
+        placer = mock.Mock(return_value="absent")
+        code, text, run, ssh, inventory = self.absent_run(placer, self.SKIPPED_STATE)
         self.assertEqual(0, code)
-        reader.assert_called_once()
+        placer.assert_called_once()
         playbooks = [call.args[3] if len(call.args) > 3 else "host.yml" for call in run.call_args_list]
         self.assertEqual(["host.yml", "stack.yml", "storage.yml", "connection.yml"], playbooks)
         self.assertEqual("absent", run.call_args_list[2].args[2]["aistor_licence_placement"])
@@ -1068,7 +1132,6 @@ class HostUpTest(unittest.TestCase):
         self.assertEqual(1, ssh.call_count, "one read of the state file, and no sending of a licence")
         self.assertIn("cat /opt/platform/compose/aistor.state", ssh.call_args.args[1])
         self.assertNotIn("sudo", json.dumps(ssh.call_args.args[1]))
-        key.assert_called_once()
         inventory.assert_called_once()
         self.assertLess(text.index("[storage.yml]"), text.index("AIStor is skipped"), "the notice follows the host's confirmation")
         self.assertLess(text.index("AIStor is skipped"), text.index("[connection.yml]"))
@@ -1076,31 +1139,29 @@ class HostUpTest(unittest.TestCase):
         self.assertIn("the host platform-dev is up and its inventory is written", text)
 
     def test_a_computer_with_no_licence_source_skips_aistor_the_same_way_and_the_notice_names_the_owners_step(self) -> None:
-        reader = mock.Mock(side_effect=aistor_licence.NoLicenceSource(aistor_licence.SETUP_MESSAGE))
-        code, text, run, ssh, key, inventory = self.absent_run(reader, self.SKIPPED_STATE)
+        placer = mock.Mock(return_value="no_source")
+        code, text, run, ssh, inventory = self.absent_run(placer, self.SKIPPED_STATE)
         self.assertEqual(0, code)
         self.assertEqual("absent", run.call_args_list[2].args[2]["aistor_licence_placement"])
         self.assertIn("AIStor is skipped", text)
         self.assertIn("openbao-aistor-licence-token", text)
         self.assertIn("README.md", text)
-        key.assert_called_once()
         inventory.assert_called_once()
 
     def test_a_host_that_started_with_an_older_licence_file_gets_no_skip_notice(self) -> None:
-        code, text, run, ssh, key, inventory = self.absent_run(mock.Mock(return_value=None), "started\n")
+        code, text, run, ssh, inventory = self.absent_run(mock.Mock(return_value="absent"), "started\n")
         self.assertEqual(0, code)
         self.assertIn("started with the licence file that was already on the host", text)
         self.assertNotIn("AIStor is skipped", text)
 
-    def test_a_failure_of_the_licence_step_stops_the_run_before_the_aistor_playbook_the_key_and_the_connection_playbook(self) -> None:
+    def test_a_failure_of_the_licence_step_stops_the_run_before_the_aistor_playbook_and_the_connection_playbook(self) -> None:
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             write_plan_json(path.parent, "apply.json", 11008)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             run = stack.enter_context(mock.patch.object(host, "run_ansible"))
             stack.enter_context(mock.patch.object(host, "place_external_secrets"))
             stack.enter_context(mock.patch.object(host, "place_aistor_licence", side_effect=HostError("a fixed message")))
-            key = stack.enter_context(mock.patch.object(host, "place_project_key"))
             inventory = stack.enter_context(mock.patch.object(host, "write_inventory"))
             for name in ("save_plan", "apply_plan", "state_json", "wait_until_reachable", "instance_id", "platform_commit"):
                 stack.enter_context(mock.patch.object(host, name))
@@ -1112,7 +1173,6 @@ class HostUpTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(HostError):
                 host.host_up(FakeAws("project", "us-west-2"), CONFIGURATION, path, "")
         self.assertEqual(2, run.call_count)
-        key.assert_not_called()
         inventory.assert_not_called()
 
     def test_the_connection_run_keeps_its_own_output_file_and_names_its_playbook(self) -> None:
@@ -1133,7 +1193,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_the_success_line_of_an_up_run_names_the_host_and_not_its_address(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             with mock.patch.object(state_bootstrap, "create", return_value=0):
                 self.run_up(path)
         self.assertIn("the host platform-dev is up", self.output)
@@ -1141,7 +1201,7 @@ class HostUpTest(unittest.TestCase):
 
     def test_the_success_line_of_a_start_run_names_the_host_and_not_its_address(self) -> None:
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             stack.enter_context(mock.patch.object(host, "ROOT", Path(scratch)))
             stack.enter_context(mock.patch.object(host, "state_json", return_value={}))
             stack.enter_context(mock.patch.object(host, "instance_id", return_value=INSTANCE))
@@ -1149,13 +1209,13 @@ class HostUpTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(host, "write_inventory"))
             output = io.StringIO()
             stack.enter_context(contextlib.redirect_stdout(output))
-            host.host_start(FakeAws("project", "us-west-2"), CONFIGURATION, path)
+            host.host_start(FakeAws("project", "us-west-2"), CONFIGURATION, path, legacy_key_retired=True)
         self.assertIn("the host platform-dev is started", output.getvalue())
         self.assertNotIn("example.ts.net", output.getvalue())
 
     def test_a_started_host_records_the_device_it_has_now(self) -> None:
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             stack.enter_context(mock.patch.object(host, "ROOT", Path(scratch)))
             stack.enter_context(mock.patch.object(host, "state_json", return_value={}))
             stack.enter_context(mock.patch.object(host, "instance_id", return_value="i-0123456789abcdef0"))
@@ -1163,6 +1223,7 @@ class HostUpTest(unittest.TestCase):
             write_inventory = stack.enter_context(mock.patch.object(host, "write_inventory"))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             aws = FakeAws("project", "us-west-2")
+            host.record_cutover("20260101t0000-abcdef")
             self.assertEqual(0, host.host_start(aws, CONFIGURATION, path))
             write_inventory.assert_called_once_with(path)
             recorded = json.loads((Path(scratch) / "runs" / "20260101t0000-abcdef" / "tailscale_device.json").read_text())
@@ -1173,7 +1234,7 @@ class HostUpTest(unittest.TestCase):
             path = Path(scratch) / "run_binding.json"
             with mock.patch.object(state_bootstrap, "create", return_value=1) as create, self.assertRaisesRegex(HostError, "state bootstrap step failed"):
                 self.run_up(path)
-        self.assertEqual(("s3", True), create.call_args.args[3:])
+        self.assertEqual(("environment", True), create.call_args.args[3:])
 
     def test_a_failed_write_of_the_ansible_output_after_exit_zero_still_writes_the_inventory_and_says_so(self) -> None:
         names = (
@@ -1183,11 +1244,10 @@ class HostUpTest(unittest.TestCase):
             "wait_until_reachable",
             "instance_id",
             "place_external_secrets",
-            "place_project_key",
             "place_aistor_licence",
         )
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             stack.enter_context(mock.patch.object(host, "ROOT", Path(scratch)))
             calls = {name: stack.enter_context(mock.patch.object(host, name)) for name in names}
@@ -1214,7 +1274,7 @@ class HostUpTest(unittest.TestCase):
     def test_a_plan_with_changes_stops_for_review_before_any_instance_step(self) -> None:
         names = ("wait_until_reachable", "run_ansible", "write_inventory")
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as stack:
-            path = binding_file(Path(scratch), backend="s3", provision_host=True)
+            path = binding_file(Path(scratch), backend="environment", provision_host=True)
             stack.enter_context(mock.patch.object(state_bootstrap, "create", return_value=0))
             stack.enter_context(mock.patch.object(host, "save_plan", return_value=3))
             calls = {name: stack.enter_context(mock.patch.object(host, name)) for name in names}
@@ -1257,61 +1317,67 @@ STATE = {
 
 
 class WorkloadVariablesTest(unittest.TestCase):
-    def test_each_workload_role_gets_a_group_id_fixed_by_name_order(self) -> None:
-        state = {"values": {"outputs": {"workload_role_arns": {"value": {"writer": "arn:writer", "reader": "arn:reader"}}}}}
-        expected = [{"name": "reader", "role_arn": "arn:reader", "gid": 20000}, {"name": "writer", "role_arn": "arn:writer", "gid": 20001}]
-        self.assertEqual({"workload_access_region": "us-west-2", "workload_access_workloads": expected}, workload_variables(state, "us-west-2"))
+    def test_each_workload_of_the_grants_file_gets_its_fixed_group_id_and_no_role(self) -> None:
+        placed = workload_variables({"values": {}}, "us-west-2")
+        names = sorted(json.loads((ROOT / "compose" / "workload_grants.json").read_text())["workloads"])
+        self.assertEqual(names, [workload["name"] for workload in placed["workload_access_workloads"]])
+        for workload in placed["workload_access_workloads"]:
+            self.assertEqual({"name", "gid"}, set(workload))
+            self.assertEqual(PROJECT_WORKLOAD_GIDS[workload["name"]], workload["gid"])
+        self.assertEqual(len(names), len({workload["gid"] for workload in placed["workload_access_workloads"]}))
 
-    def test_project_workloads_keep_their_own_group_ids_whatever_other_workloads_exist(self) -> None:
-        names = ("airbyte", "ingestion_check", "trino", "replay", "orchestrator", "bronze", "silver", "gold", "stream", "maintenance")
-        for others in ((), ("reader", "writer"), ("aaa_first", "dagster", "zzz_last")):
-            with self.subTest(others=others):
-                roles = {name: f"arn:{name}" for name in (*names, *others)}
-                workloads = workload_variables({"values": {"outputs": {"workload_role_arns": {"value": roles}}}}, "us-west-2")["workload_access_workloads"]
-                by_name = {workload["name"]: workload["gid"] for workload in workloads}
-                self.assertEqual(
-                    {
-                        "airbyte": 20100,
-                        "ingestion_check": 20101,
-                        "trino": 20103,
-                        "replay": 20104,
-                        "orchestrator": 20105,
-                        "bronze": 20106,
-                        "silver": 20107,
-                        "gold": 20108,
-                        "stream": 20109,
-                        "maintenance": 20110,
-                    },
-                    {name: by_name[name] for name in names},
-                )
-                self.assertEqual(len(by_name), len(set(by_name.values())))
-                self.assertEqual(sorted(others), [name for name, _ in sorted(by_name.items(), key=lambda item: item[1]) if name in others])
-                self.assertTrue(all(by_name[name] < 20100 for name in others))
+    def test_the_workloads_region_is_the_storage_service_s_and_airbyte_keeps_the_region_that_the_caller_gives(self) -> None:
+        for region in ("us-west-2", "eu-west-1"):
+            with self.subTest(region=region):
+                found = workload_variables({"values": {"outputs": {"workload_role_arns": {"value": {"reader": "arn:reader"}}}}}, region)
+                self.assertEqual("us-east-1", found["workload_access_region"])
+                self.assertEqual(region, found["airbyte_aws_region"])
+                self.assertNotIn("reader", [workload["name"] for workload in found["workload_access_workloads"]])
 
-    def test_state_without_workloads_gives_an_empty_list(self) -> None:
-        self.assertEqual({"workload_access_region": "us-west-2", "workload_access_workloads": []}, workload_variables({"values": {}}, "us-west-2"))
+    def test_the_workloads_of_the_grants_file_are_the_ten_that_moved_and_not_airbyte(self) -> None:
+        found = workload_variables({}, "us-west-2")["workload_access_workloads"]
+        self.assertEqual(
+            sorted(("ingestion_check", "trino", "replay", "orchestrator", "bronze", "silver", "gold", "stream", "maintenance", "records")),
+            [workload["name"] for workload in found],
+        )
+
+    def test_a_workload_without_a_fixed_group_id_is_refused_by_name(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "grants.json"
+            path.write_text(json.dumps({"workloads": {"newcomer": {"access": {"warehouse": ["read"]}}}}))
+            with mock.patch.object(host, "WORKLOAD_GRANTS", path), self.assertRaisesRegex(FixedHostError, "no group ID"):
+                workload_variables({}, "us-west-2")
 
 
 class HeavyMemoryVariablesTest(unittest.TestCase):
-    def test_the_figure_that_terraform_calculated_is_passed_to_the_deploy_as_it_is(self) -> None:
-        self.assertEqual({"compose_stack_heavy_memory_mib": 11008}, heavy_memory_variables(heavy_state(11008), 11008))
-        self.assertEqual({"compose_stack_heavy_memory_mib": 1}, heavy_memory_variables(heavy_state(1), 1))
+    """The heavy-job figure: fixed advice on screen and the figures in the run's raw folder."""
 
-    def test_a_state_figure_that_is_not_the_planned_one_is_refused_with_both_named(self) -> None:
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(terraform_wrapper, "ROOT", self.root))
+
+    def test_the_figure_that_terraform_calculated_is_passed_to_the_deploy_as_it_is(self) -> None:
+        self.assertEqual({"compose_stack_heavy_memory_mib": 11008}, heavy_memory_variables(HEAVY_RUN, heavy_state(11008), 11008))
+        self.assertEqual({"compose_stack_heavy_memory_mib": 1}, heavy_memory_variables(HEAVY_RUN, heavy_state(1), 1))
+
+    def test_a_state_figure_that_is_not_the_planned_one_is_refused_and_both_figures_are_kept(self) -> None:
         for planned in (12544, None, "11008", 11008.5):
-            with self.subTest(planned=planned), self.assertRaisesRegex(HostError, r"state.*11008.*plan"):
-                heavy_memory_variables(heavy_state(11008), planned)
+            with self.subTest(planned=planned), self.assertRaisesRegex(HostError, "not the figure that the plan gave") as caught:
+                heavy_memory_variables(HEAVY_RUN, heavy_state(11008), planned)
+            self.assertNotIn("11008", str(caught.exception))
+            self.assertEqual(f"the state gives 11008 and the plan gave {planned!r}", kept_figures(self.root))
 
     def test_a_missing_output_is_refused_with_the_output_named(self) -> None:
         states: tuple[dict[str, Any], ...] = ({}, {"values": {}}, {"values": {"outputs": {}}})
         for state in states:
-            with self.subTest(state=state), self.assertRaisesRegex(HostError, "heavy_memory_mib.*missing"):
-                heavy_memory_variables(state, 11008)
+            with self.subTest(state=state), self.assertRaisesRegex(HostError, "heavy_memory_mib output: it is missing"):
+                heavy_memory_variables(HEAVY_RUN, state, 11008)
 
-    def test_a_figure_that_is_not_a_positive_whole_number_is_refused_with_the_value_named(self) -> None:
+    def test_a_figure_that_is_not_a_positive_whole_number_is_refused_and_the_value_is_kept(self) -> None:
         for value in (None, 0, -1, -11008, 1.5, 11008.0, "11008", True, [11008]):
-            with self.subTest(value=value), self.assertRaisesRegex(HostError, "heavy_memory_mib.*positive whole number"):
-                heavy_memory_variables(heavy_state(value), value)
+            with self.subTest(value=value), self.assertRaisesRegex(HostError, "heavy_memory_mib output .* is not a positive whole number"):
+                heavy_memory_variables(HEAVY_RUN, heavy_state(value), value)
+            self.assertEqual(f"the state gives {value!r}", kept_figures(self.root))
 
 
 class DeployVariablesTest(unittest.TestCase):
@@ -1402,7 +1468,9 @@ ANSIBLE_TOOL = (
     f"printf 'stderr line: {PRIVATE_TEXT}\\n' >&2\n"
     'exit "${FAKE_ANSIBLE_EXIT:-0}"\n'
 )
-RECAP = "platform                   : ok=12   changed=3    unreachable=0    failed=1    skipped=2    rescued=0    ignored=0"
+RECAP = "platform                   : ok=12   changed=3    unreachable=0    failed=0    skipped=2    rescued=0    ignored=0"
+# The one notice that a passed setup ends with, after the recap counts.
+PASSED = "the Ansible host setup passed; its full output is in the run's raw folder as ansible_output.txt\n"
 
 
 class AnsibleRunTest(unittest.TestCase):
@@ -1437,14 +1505,14 @@ class AnsibleRunTest(unittest.TestCase):
         self.assertNotIn("example-private-bucket", printed)
         self.assertNotIn("example_private_role", printed)
 
-    def test_the_recap_counts_are_printed_and_no_task_text(self) -> None:
+    def test_a_failed_setup_prints_no_recap_and_no_task_text(self) -> None:
         printed, _, _ = self.run_it(exit_code=2)
-        self.assertEqual(RECAP + "\n", printed)
-        self.assertIn("ok=12", printed)
-        self.assertIn("failed=1", printed)
-        self.assertNotIn("TASK", printed)
-        self.assertNotIn("secret task", printed)
-        self.assertNotIn("fatal", printed)
+        self.assertEqual("", printed)
+
+    def test_the_recap_counts_of_a_passed_setup_are_printed_and_no_task_text(self) -> None:
+        printed, _, _ = self.run_it(exit_code=0)
+        # The whole text of the screen: the complete recap line and the fixed success notice, and no task text, value or other line before, between or after.
+        self.assertEqual(RECAP + "\n" + PASSED, printed)
 
     def test_output_with_no_recap_prints_nothing_and_still_names_the_file(self) -> None:
         printed, message, _ = self.run_it(exit_code=2, recap="")
@@ -1452,30 +1520,66 @@ class AnsibleRunTest(unittest.TestCase):
         self.assertEqual("the Ansible host setup failed; its full output is in the run's raw folder as ansible_output.txt", message)
 
     def test_a_recap_line_that_is_not_the_counts_of_the_platform_host_is_not_printed(self) -> None:
-        printed, _, _ = self.run_it(exit_code=2, recap=f"platform : {PRIVATE_TEXT}")
-        self.assertEqual("", printed)
+        printed, _, _ = self.run_it(exit_code=0, recap=f"platform : {PRIVATE_TEXT}")
+        self.assertEqual(PASSED, printed)
 
     def test_a_recap_line_of_another_host_name_is_not_printed(self) -> None:
-        printed, _, _ = self.run_it(exit_code=2, recap=RECAP.replace("platform ", "platform-dev.example.ts.net ", 1))
-        self.assertEqual("", printed)
+        printed, _, _ = self.run_it(exit_code=0, recap=RECAP.replace("platform ", "platform-dev.example.ts.net ", 1))
+        self.assertEqual(PASSED, printed)
 
     def test_a_successful_setup_prints_the_recap_and_raises_nothing(self) -> None:
         printed, message, _ = self.run_it(exit_code=0)
         self.assertIsNone(message)
         self.assertIn("ok=12", printed)
 
-    def test_a_successful_setup_names_the_file_that_keeps_the_output(self) -> None:
-        printed, _, _ = self.run_it(exit_code=0)
-        self.assertIn("the Ansible host setup passed; its full output is in the run's raw folder as ansible_output.txt", printed)
-
 
 class TailscaleStatusFailureTest(unittest.TestCase):
-    def test_a_failing_client_is_named_by_its_exit_status_and_its_error_text_is_not_repeated(self) -> None:
+    def test_a_failing_client_is_refused_with_fixed_advice_that_names_no_exit_status_and_repeats_no_error_text(self) -> None:
         with fake_tools({"Peer": {}}, INSTANCE) as folder:
             (folder / "tailscale").write_text(f"#!/bin/sh\necho '{PRIVATE_TEXT}' >&2\necho '{PRIVATE_TEXT}'\nexit 3\n")
             with self.assertRaises(HostError) as caught:
                 host.tailscale_status(5)
-        self.assertEqual("tailscale status failed: exit status 3", str(caught.exception))
+        self.assertEqual("tailscale status failed: check that Tailscale runs and is logged in on this computer", str(caught.exception))
+
+    def test_a_status_that_a_reader_could_read_in_two_ways_or_that_is_not_json_is_refused_by_a_fixed_message(self) -> None:
+        for label, text in {
+            "a field given twice": '{"Peer": {}, "Peer": {"a": {"HostName": "platform-dev"}}}',
+            "a field given twice in a peer": '{"Peer": {"a": {"HostName": "other", "HostName": "platform-dev"}}}',
+            "NaN": '{"Peer": {"a": {"HostName": "platform-dev", "Weight": NaN}}}',
+            "Infinity": '{"Peer": {}, "Weight": Infinity}',
+            "a number too large for a float": '{"Peer": {}, "Weight": 1e999}',
+            "not JSON": f"{PRIVATE_TEXT}",
+            "not an object": "[]",
+        }.items():
+            with self.subTest(label=label), fake_tools({"Peer": {}}, INSTANCE) as folder:
+                (folder / "status.json").write_text(text)
+                with self.assertRaises(HostError) as caught:
+                    host.tailscale_status(5)
+                self.assertEqual("the Tailscale status of this computer is not a JSON object that this program reads", str(caught.exception))
+
+    def test_a_status_with_a_byte_that_is_not_utf8_is_refused_by_the_same_fixed_message(self) -> None:
+        for label, raw in {
+            "in a host name": b'{"Peer": {"a": {"HostName": "platform-dev\xff"}}}',
+            "in a field name": b'{"Peer": {}, "N\xfe": 1}',
+            "an encoded surrogate": b'{"Peer": {}, "N": "\xed\xa0\x80"}',
+        }.items():
+            with self.subTest(label=label), fake_tools({"Peer": {}}, INSTANCE) as folder:
+                (folder / "status.json").write_bytes(raw)
+                with self.assertRaises(HostError) as caught:
+                    host.tailscale_status(5)
+                self.assertEqual("the Tailscale status of this computer is not a JSON object that this program reads", str(caught.exception))
+
+    def test_a_status_is_read_from_its_bytes_whatever_the_filesystem_decoder(self) -> None:
+        for encoding in ("latin-1", "ascii"):
+            with self.subTest(encoding=encoding), filesystem_decoder(encoding):
+                with fake_tools({"Peer": {}}, INSTANCE) as folder:
+                    (folder / "status.json").write_bytes('{"Peer": {}, "Note": "\u00e9"}'.encode())
+                    self.assertEqual({"Peer": {}, "Note": "\u00e9"}, host.tailscale_status(5))
+                with fake_tools({"Peer": {}}, INSTANCE) as folder:
+                    (folder / "status.json").write_bytes(b'{"Peer": {}, "Note": "\xff"}')
+                    with self.assertRaises(HostError) as caught:
+                        host.tailscale_status(5)
+                    self.assertEqual("the Tailscale status of this computer is not a JSON object that this program reads", str(caught.exception))
 
 
 class HostCheckTest(unittest.TestCase):
@@ -1521,35 +1625,41 @@ class HostCheckTest(unittest.TestCase):
 class HostCheckArgumentsTest(unittest.TestCase):
     """``host check`` needs the host's name and an EC2 instance ID. An empty or malformed ID would let any answer pass, so it is refused at the command line."""
 
-    def run_main(self, *arguments: str) -> tuple[int | None, str]:
-        errors = io.StringIO()
-        with mock.patch.object(sys, "argv", ["host", *arguments]), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
-            host.main()
-        return caught.exception.code if isinstance(caught.exception.code, int) else None, errors.getvalue()
+    def run_main(self, *arguments: str) -> tuple[int, str]:
+        """The status that the command returns (the output boundary ends a command line that argparse refuses with the row ``notice_usage`` and its status 2,
+        so ``main`` returns it and never lets the ``SystemExit`` out) and what it wrote to standard error: the one row of the table. Every case here is a
+        refusal, so standard output must stay empty."""
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["host", *arguments]), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = host.main()
+        self.assertEqual("", output.getvalue())
+        return code, errors.getvalue()
 
     def test_a_check_without_an_instance_id_is_refused(self) -> None:
         code, errors = self.run_main("check", "--host-name", "platform-dev")
         self.assertEqual(2, code)
-        self.assertIn(render(Notice(Code.USAGE)), errors)
+        self.assertEqual(results.line("notice_usage"), errors)
 
     def test_an_empty_or_malformed_instance_id_is_refused_without_naming_it(self) -> None:
         for value in ("", " ", "i-xyz", "i-123", "i-0123456789abcdef012", "platform-dev", "i-0123456789abcdef0 extra"):
             with self.subTest(value=value):
                 code, errors = self.run_main("check", "--host-name", "platform-dev", "--instance-id", value)
                 self.assertEqual(2, code)
+                self.assertEqual(results.line("notice_usage"), errors)
                 if value.strip():
                     self.assertNotIn(value, errors)
 
     def test_a_check_without_a_host_name_is_refused(self) -> None:
         code, errors = self.run_main("check", "--instance-id", INSTANCE)
         self.assertEqual(2, code)
-        self.assertIn(render(Notice(Code.USAGE)), errors)
+        self.assertEqual(results.line("notice_usage"), errors)
 
     def test_a_host_name_that_is_not_the_name_of_an_environments_host_is_refused_without_naming_it(self) -> None:
         for value in ("planted_name", "platform", "platform-staging", "platform-dev extra", "other-dev"):
             with self.subTest(value=value):
                 code, errors = self.run_main("check", "--host-name", value, "--instance-id", INSTANCE)
                 self.assertEqual(2, code)
+                self.assertEqual(results.line("notice_usage"), errors)
                 self.assertNotIn(value, errors)
 
 

@@ -6,19 +6,33 @@ Failure modes covered here:
 - A control plan holds a case of a test patient, so a held-out patient is replayed in a development run.
 - A case that is not a candidate at all is accepted, so the run fails late, after the images are built, instead of before anything starts.
 - The check reports a test patient's facts (its arterial flag), so a held-out value leaves the check.
+- The check trusts the row's flag, which came from the publisher's web track list: a control plan stands although none of its verified case files holds
+  ``SNUADC/ART``.
+- A row whose flag disagrees with its verified case file, in either direction, passes.
+- A row passes although its checksum is not the checksum of the file whose tracks were read, so the verified value belongs to another file.
+- The stand-in case 3323 is dropped, or its tracked row and verified file no longer give it the arterial waveform.
+- The tracked row of case 1147, whose file holds no arterial waveform, claims one.
 """
 
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
+from typing import Any
 
-from scripts.sample.candidates import ARTERIAL_TRACK, CANDIDATES_FILE, plan_case_problems, read_candidates
+from scripts.sample.candidates import ARTERIAL_TRACK, CANDIDATES_FILE, Candidate, plan_case_problems, read_candidates
 
 CANDIDATES = read_candidates(CANDIDATES_FILE)
 NO_ARTERIAL_DEVELOPMENT = (908, 5754)
-ARTERIAL_DEVELOPMENT = 1147
+ARTERIAL_DEVELOPMENT = 2466
+STAND_IN = 3323  # the local stand-in for the test patient's arterial case: its verified file holds the arterial waveform
+DENIED = 1147  # the publisher's track list names the arterial waveform for it, and its verified file holds none
 ARTERIAL_TEST = 565
 NO_ARTERIAL_TEST = 5105
+
+
+def changed(case: int, **values: Any) -> list[Candidate]:
+    return [replace(item, **values) if item.case == case else item for item in CANDIDATES]
 
 
 class PlanCases(unittest.TestCase):
@@ -60,6 +74,33 @@ class PlanCases(unittest.TestCase):
             text = " ".join(plan_case_problems((ARTERIAL_DEVELOPMENT, case), CANDIDATES))
             self.assertNotIn("arterial", text)
             self.assertNotIn(ARTERIAL_TRACK, text)
+
+
+class VerifiedTracks(unittest.TestCase):
+    def test_the_stand_in_is_a_development_candidate_with_the_arterial_waveform_and_can_carry_a_control(self) -> None:
+        self.assertEqual([True], [item.arterial_waveform for item in CANDIDATES if item.case == STAND_IN])
+        self.assertEqual([], plan_case_problems((908, STAND_IN, 5754), CANDIDATES))
+
+    def test_a_control_whose_verified_files_hold_no_arterial_waveform_is_refused(self) -> None:
+        problems = plan_case_problems((908, DENIED, 5754), CANDIDATES)
+        self.assertEqual([f"no development case of the plan has {ARTERIAL_TRACK}"], problems)
+
+    def test_a_row_that_claims_a_waveform_its_verified_file_lacks_is_refused_and_does_not_count(self) -> None:
+        claimed = changed(DENIED, arterial_waveform=True)
+        problems = plan_case_problems((DENIED,), claimed)
+        self.assertTrue(any(f"case {DENIED}" in problem and "disagrees" in problem for problem in problems), problems)
+        self.assertIn(f"no development case of the plan has {ARTERIAL_TRACK}", problems)
+        self.assertEqual(1, len(plan_case_problems((DENIED,), claimed, arterial=False)))
+
+    def test_a_row_that_denies_a_waveform_its_verified_file_holds_is_refused(self) -> None:
+        problems = plan_case_problems((ARTERIAL_DEVELOPMENT,), changed(ARTERIAL_DEVELOPMENT, arterial_waveform=False))
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("disagrees", problems[0])
+
+    def test_a_row_whose_checksum_is_not_the_one_of_the_verified_file_is_refused_and_does_not_count(self) -> None:
+        problems = plan_case_problems((ARTERIAL_DEVELOPMENT,), changed(ARTERIAL_DEVELOPMENT, sha256="0" * 64))
+        self.assertTrue(any(f"case {ARTERIAL_DEVELOPMENT}" in problem and "checksum" in problem for problem in problems), problems)
+        self.assertIn(f"no development case of the plan has {ARTERIAL_TRACK}", problems)
 
 
 if __name__ == "__main__":

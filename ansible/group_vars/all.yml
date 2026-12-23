@@ -11,10 +11,21 @@ docker_log_max_file: "5"
 k3s_version: v1.37.2+k3s1
 k3s_install_script_sha256: ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b
 k3s_ready_deadline_seconds: 300
+# The k3s pod network, k3s's own default, which the k3s role sets as its cluster-cidr and the pod guard keeps from the host's Tailscale address and from the k3s
+# bridge address, PostgreSQL's port apart. Change it only for a new cluster: a node keeps the pod subnet that it got when it joined.
+k3s_cluster_cidr: 10.42.0.0/16
 
-# The host commands pass the region and one entry for each workload role in the run's Terraform outputs.
+# The host commands pass the storage service's region and the workloads that take AIStor sessions (each with its name and group ID), and Airbyte's own AWS region.
 workload_access_region: ""
 workload_access_workloads: []
+airbyte_aws_region: ""
+# The store of the lake's readers and the store that Airbyte lands the raw files in. host.yml refuses a deploy unless both are aistor and Airbyte's port, bucket
+# and prefix are the lake's (it checks those values, not this label alone). Airbyte's destination is AIStor when
+# airbyte_aistor_port (the port of AIStor that Airbyte's connectors reach, defined by the slice that moves the destination) is defined, and AWS S3 until then. Its region is
+# AIStor's with AIStor and the run's AWS region (airbyte_aws_region) with AWS S3.
+workload_access_store: aistor
+airbyte_landing_store: "{{ 'aistor' if airbyte_aistor_port is defined else 'aws_s3' }}"
+airbyte_landing_region: "{{ workload_access_region if airbyte_landing_store == 'aistor' else airbyte_aws_region }}"
 
 # The services that may reach instance metadata, as systemd unit names in system.slice. Every other process is refused.
 metadata_guard_allowed_units:
@@ -35,6 +46,11 @@ metadata_guard_runtime_units:
 
 # The folder of the systemd units and their drop-ins.
 metadata_guard_unit_directory: /etc/systemd/system
+
+# The folder of the pod guard's two saved files (its rule and its bridge record), its loader and its unit folder.
+pod_guard_directory: /etc/pod_guard
+pod_guard_loader: /usr/local/sbin/pod_guard
+pod_guard_unit_directory: /etc/systemd/system
 
 # Every secret file that a container reads is owned by the numeric user that container runs as, has mode 0400 and is read by nobody else. A file that no
 # container reads is owned by root the same way. The numeric user and group of root, and the user of the OpenBao container, are here. The user of a
@@ -67,7 +83,7 @@ compose_stack_owner: root
 compose_stack_aistor_licence_file: "{{ compose_stack_secrets_directory }}/aistor/licence"
 compose_stack_storage_services: [aistor]
 # The licence is placed by the launcher, never by a task: it reads the key at secret/aistor_licence in the owner's OpenBao and pipes it, on standard input of one SSH
-# command, to the script below, which the host playbook installs with a sudoers drop-in that turns off sudo's recording for that one command line. The folder of the
+# command and only after the script's ready line, to the script below, which the host playbook installs with a sudoers drop-in that turns off sudo's recording for that one command line. The folder of the
 # platform's scripts is shared with the key script of the Airbyte role. The state file says whether the AIStor step started the server or skipped it for want of a
 # licence; make storage-up reads it, and the playbook of the AIStor step writes it.
 compose_stack_bin_directory: /opt/platform/bin
@@ -75,6 +91,10 @@ compose_stack_aistor_licence_script: "{{ compose_stack_bin_directory }}/aistor_l
 compose_stack_aistor_licence_sudoers: /etc/sudoers.d/aistor_licence_install
 compose_stack_visudo: /usr/sbin/visudo
 compose_stack_aistor_state_file: "{{ compose_stack_compose_directory }}/aistor.state"
+# The authoritative record of the AIStor step, in the folder that the code location container mounts (a mounted file would keep the text it held when the container
+# started). The raw copy starts only while it says "started", and the connection step reads it. compose_stack_aistor_state_file above is the host's copy for make
+# storage-up and the host tools: the step writes it after this record and removes it before this record, so it never claims what this record does not.
+compose_stack_aistor_container_state_file: "{{ compose_stack_secrets_directory }}/aistor_state/state"
 # The AIStor step (aistor_project_user.yml) makes the project's one user and one policy and a read-only audit identity with AIStor's root pair on the FIRST
 # bootstrap of a host only, and ends it with a root-only marker file. Every other client (Terraform, the storage command, its checks) signs in as the project user.
 # A later deploy reads the live state as the audit identity and the project user, makes no root call and no write, and fails with a fixed message that names each
@@ -89,6 +109,15 @@ compose_stack_aistor_project_password_file: "{{ compose_stack_secrets_directory 
 compose_stack_aistor_audit_user: project_audit
 compose_stack_aistor_audit_policy: project_audit_read
 compose_stack_aistor_audit_password_file: "{{ compose_stack_secrets_directory }}/aistor/audit_password"
+# The third account of the same step is Airbyte's: its connectors take one static key and no session token. Its policy allows the destination's actions on the landing
+# prefix of the bucket and nothing else. The key ID is the user's name and the secret is a generated root-only file; both are the two files that the connection step reads
+# from the airbyte folder of the secrets. The step keeps the secret in OpenBao at its own path.
+compose_stack_aistor_airbyte_user: airbyte_landing
+compose_stack_aistor_airbyte_policy: airbyte_landing_prefix
+compose_stack_aistor_airbyte_prefix: landing
+compose_stack_aistor_airbyte_id_file: "{{ compose_stack_secrets_directory }}/airbyte/access_key_id"
+compose_stack_aistor_airbyte_password_file: "{{ compose_stack_secrets_directory }}/airbyte/secret_access_key"
+compose_stack_aistor_airbyte_openbao_path: "secret/data/services/airbyte/aistor"
 # The marker that ends the first bootstrap of this host: a root-only plain file (mode 0400) beside the state file, written last. While it is absent the next deploy is
 # the first bootstrap again. Remove it only by hand, and only to make the next deploy a first bootstrap.
 compose_stack_aistor_bootstrap_marker: "{{ compose_stack_compose_directory }}/aistor.bootstrap"
@@ -96,11 +125,32 @@ compose_stack_aistor_bootstrap_marker: "{{ compose_stack_compose_directory }}/ai
 # else, so the audit path is read and written by the admin role of the deploy only, after the sign-in has been verified.
 compose_stack_aistor_openbao_path: "secret/data/services/{{ compose_stack_aistor_service }}/aistor"
 compose_stack_aistor_audit_openbao_path: "secret/data/services/{{ compose_stack_aistor_service }}/audit"
+# The AIStor step also makes one user and one policy for each workload of compose/workload_grants.json (aistor_workload_users.yml), with the same root pair on the same
+# first bootstrap or approved repair, and ends it with a marker of its own, so a host that was bootstrapped before the workload users existed needs the approved repair
+# once. Each workload's key is a generated root-only password file beside the others and a sign-in in OpenBao that only the credential helper's role reads.
+compose_stack_aistor_workloads_marker: "{{ compose_stack_compose_directory }}/aistor.workloads"
+# The stack step's record of a first bootstrap of the workload users, in a text of its own. It is written before the project user's step when that user's marker
+# is absent and removed after the marker above, so the next plain deploy finishes an interrupted first bootstrap with no new approval. A repair writes none.
+compose_stack_aistor_workloads_first_bootstrap_record: "{{ compose_stack_compose_directory }}/aistor.workloads.first_bootstrap"
+# The earlier release wrote this file for a first bootstrap and for a repair, so it is no authority: while it exists, every run but an approved repair stops, and the
+# repair removes it.
+compose_stack_aistor_workloads_legacy_pending_marker: "{{ compose_stack_compose_directory }}/aistor.workloads.pending"
+# The marker of the last bucket check (aistor_bucket_ready.yml): written while the project's bucket exists on AIStor with versioning Enabled, removed otherwise and on
+# a read that failed. No start reads it: the connection playbook runs the check again and starts what uses the lake only on that check's answer.
+compose_stack_aistor_bucket_marker: "{{ compose_stack_compose_directory }}/aistor.bucket"
+# The one place that turns the lake profile on (compose_stack_lake_profile): a Compose environment file that every Compose command of the deploy reads
+# (compose_stack_command). The stack playbook makes it empty when it is missing; the connection playbook writes COMPOSE_PROFILES into it only after its own check
+# of the bucket in the same run found the bucket ready, and empties it for a bucket that is not ready and on any failure of the check.
+# A re-deploy that fails before that check (in the storage or the connection playbook) keeps the profile that the last passing check wrote (a limit in the README).
+compose_stack_profiles_file: "{{ compose_stack_compose_directory }}/profiles.env"
+compose_stack_aistor_workload_openbao_path: "secret/data/services/workload_access"
 # AIStor's use of the root pair for a repair is no inventory variable: the owner approves it for one run with `python -m scripts.infra.host up --aistor-repair`, and no later run keeps it.
 compose_stack_group: root
 compose_stack_postgres_port: 5432
 # The port that OpenBao's container publishes on the host's local address. The OpenBao role reaches the server on it.
 openbao_port: 8200
+# The port that Nessie's container publishes on the host's local address. The cutover's two guard tasks of the Airbyte role read main there.
+compose_stack_nessie_port: 19120
 # The Docker socket on the host. The code location reaches it through the socket's group, which the role reads from the socket at each deploy.
 compose_stack_docker_socket: /var/run/docker.sock
 # The images the project makes itself. The owner's computer builds and pushes them (make images-push, scripts/images/publish.py), which reads this list and nothing else:
@@ -111,12 +161,13 @@ compose_stack_docker_socket: /var/run/docker.sock
 compose_stack_built_images:
   - tag: surgical-risk-dagster:1.13.31
     name: dagster
-    sources: [orchestration, scripts, compose, spark, tests/fixtures/vitaldb]
+    sources: [orchestration, scripts, compose, spark, tests/fixtures/vitaldb, ansible/roles/secret_files/module_utils]
     build_contexts:
       stack_scripts: scripts
       stack_compose: compose
       stack_spark: spark
       stack_fixtures: tests/fixtures/vitaldb
+      stack_shared_checks: ansible/roles/secret_files/module_utils
   - tag: surgical-risk-spark:4.1.4
     name: spark
     sources: [spark, scripts, replay, casefile, features, tests/fixtures/vitaldb]
@@ -133,6 +184,17 @@ compose_stack_nessie_namespace: surgical_risk
 # Compose secrets (Airbyte writes the instance's client credentials only when it first starts, its release needs PostgreSQL, and the key arrives after the host
 # playbook): the code location and every service that waits for it.
 compose_stack_orchestration_services: [dagster_code_location, dagster_daemon, dagster_webserver]
+# The streaming job starts after them: it subscribes to its topic, which the stack playbook makes, and it branches from Nessie's main, whose first commit the code
+# location gives.
+compose_stack_stream_services: [spark_stream]
+# The always-on services that read the lake on AIStor and wait for no other service: Trino and the replay. They start in the connection playbook too, before
+# the orchestration services and only when the connection playbook's own check of the bucket in the same run found it with versioning Enabled, so no startup
+# path starts them on a bucket that is missing or not ready.
+compose_stack_lake_services: [trino, replay]
+# The Compose profile of the six services of the three lists above (scripts/stack/groups.py LAKE_PROFILE). Only compose_stack_profiles_file turns it on, and
+# only the connection playbook writes it there, after its own check of the bucket: no Compose command names the profile. A Compose command that names none of
+# the six services (an up, stop or config --services with no service) selects them only while the file turns the profile on.
+compose_stack_lake_profile: lake
 # An empty project name keeps the one fixed name in compose.yml.
 compose_stack_project: ""
 # Each deadline is in seconds. The start deadline covers starting the containers (and, for AIStor, the pull of its missing image) and the health deadline each
@@ -150,6 +212,7 @@ compose_stack_registry_user: ""
 compose_stack_registry_config_directory: "{{ compose_stack_directory }}/registry_docker"
 # The project's image settings come from the rendered host settings file and from nothing else, so every Compose command runs with these three names removed from the
 # environment that it inherits (env -u, because Ansible's environment setting cannot remove a name). The three names are those of scripts.stack.groups.PROJECT_IMAGE_SETTINGS.
+# COMPOSE_PROFILES is removed too: a value in the environment wins over the one in compose_stack_profiles_file.
 compose_stack_environment_unset:
   - env
   - -u
@@ -158,6 +221,8 @@ compose_stack_environment_unset:
   - IMAGE_REPLAY
   - -u
   - IMAGE_SPARK
+  - -u
+  - COMPOSE_PROFILES
 # The Docker command itself, for the calls that are not Compose commands (docker inspect).
 compose_stack_docker_command: docker
 compose_stack_command:
@@ -171,6 +236,8 @@ compose_stack_command:
   - "{{ compose_stack_compose_directory }}/limits.env"
   - --env-file
   - "{{ compose_stack_compose_directory }}/host.env"
+  - --env-file
+  - "{{ compose_stack_profiles_file }}"
 compose_stack_docker: "{{ compose_stack_environment_unset + compose_stack_command + (['--project-name', compose_stack_project] if compose_stack_project else []) }}"
 
 # Helm and Airbyte's chart. Each download is checked against its pinned SHA-256. Helm 3 is the line that Airbyte's installation guide uses.
@@ -186,6 +253,11 @@ airbyte_secrets_directory: "{{ compose_stack_secrets_directory }}"
 airbyte_owner: root
 airbyte_group: root
 airbyte_namespace: airbyte
+# The deploy's allow list of namespaces: k3s's own and Airbyte's. An admission policy that the Airbyte role applies refuses to create any other namespace,
+# the role writes a deny policy for each of them but Airbyte's and the check after it stops the deploy on a namespace outside the list. Each of these takes
+# the list from here; no other file holds it.
+k3s_system_namespaces: [default, kube-node-lease, kube-public, kube-system]
+airbyte_allowed_namespaces: "{{ k3s_system_namespaces + [airbyte_namespace] }}"
 airbyte_release: airbyte
 # The Airbyte deployments that hold database connections and that the chart leaves to a rolling update, which starts the new pod while the old one still holds its
 # connections (Temporal alone holds 24, compose/postgres_connections.yml). The upgrade passes the chart's manifests through the role's post-renderer, which gives each
@@ -198,13 +270,24 @@ airbyte_kubeconfig: /etc/rancher/k3s/k3s.yaml
 airbyte_web_port: 8000
 airbyte_server_service_port: 8001
 airbyte_web_unit: /etc/systemd/system/airbyte-web.service
-# The pods reach the shared PostgreSQL server at the k3s bridge's address on the host, which the role reads from k3s's flannel file when it deploys. A socket on
-# that address forwards to the server's local address, where PostgreSQL's published port stays. The deadline is in seconds.
+# The pods reach the shared PostgreSQL server at the k3s bridge's address on the host. The host deploy reads it from k3s's flannel file once, in the pod guard's
+# step after k3s is ready, and saves it with the database port; the stack deploy takes both from that record. A socket on the address forwards to the server's
+# local address, where PostgreSQL's published port stays. The deadline is in seconds.
 airbyte_flannel_subnet_file: /run/flannel/subnet.env
 airbyte_bridge_deadline_seconds: 120
 airbyte_postgres_unit_directory: /etc/systemd/system
 airbyte_postgres_unit: airbyte-postgres
 airbyte_database_port: "{{ compose_stack_postgres_port }}"
+# The pods' connectors write to AIStor through a second socket on the same address, in the form of the route above, on airbyte_aistor_port, which the pod guard leaves
+# open beside the database port and which the saved bridge record may hold at another value. The socket forwards to airbyte_aistor_target_port, the port where AIStor's
+# container publishes on the host's local address: Compose's default in compose/services/aistor.yml, which no deploy file overrides.
+airbyte_aistor_port: 9000
+airbyte_aistor_target_port: 9000
+airbyte_aistor_route_unit: airbyte-aistor-route
+# The source reads the publisher's bucket through a keyless read-only proxy on the same address (airbyte_publisher_proxy_port; publisher_proxy.py): the connector signs
+# every request and has no way to send one unsigned, so the proxy takes the request without its signature and asks the publisher's public bucket with none.
+airbyte_publisher_proxy_port: 9100
+airbyte_publisher_proxy_unit: airbyte-publisher-route
 airbyte_database_name: airbyte
 airbyte_database_user: airbyte
 # Temporal keeps its own two databases, owned by the same account, because the chart's database account cannot create a database.
@@ -227,20 +310,23 @@ airbyte_destination_s3_digest: sha256:877e299d77182c7cb2c833c9e4fe7ccc6849487fb1
 # The project's bucket that the raw connection lands in. The deployment's variables give it, as for the workload access region; an empty value is refused.
 airbyte_landing_bucket: ""
 # What the connection selects: full_release (the two tables and the 6,388 case files of the pin) or fixed_sample (the development candidate cases and the two tables, a part of the
-# release). Changing it repairs the source's selection and nothing else, and the files already copied stay copied. The launcher (scripts.infra.host) overrides this default
-# from the project's environment: the dev host takes fixed_sample and the prod host takes full_release.
+# release). The deploy creates the source with this selection and never changes a source that is there: on a host whose source holds another selection the
+# deploy stops, and the owner removes the raw connection's objects by hand (README.md, "Airbyte objects that the deploy does not change") so that the next deploy
+# creates them with this one; the files already copied stay copied. The launcher (scripts.infra.host) overrides this default from the project's environment:
+# the dev host takes fixed_sample and the prod host takes full_release.
 airbyte_connection_scope: full_release
-# The folder of the platform's scripts on the host, and the script that places the project profile's access key. The launcher pipes the key to it on standard input (the
-# owner's exception to the short-lived rule); the key never passes through Ansible.
+# The folder of the platform's scripts on the host, the folder of sudo's drop-in files and the program that checks a drop-in before it is placed. The retirement of the
+# project profile's key (retire_project_key.yml) removes what an earlier deploy placed there: Airbyte's connectors take AIStor's static key, which the AIStor step makes.
 airbyte_bin_directory: /opt/platform/bin
-airbyte_key_script: "{{ airbyte_bin_directory }}/airbyte_key_install"
-# The sudoers drop-in that turns off sudo's input and output recording for the command line that runs that script, and the program that checks it before it is placed.
-airbyte_key_sudoers: /etc/sudoers.d/airbyte_key_install
+airbyte_sudoers_directory: /etc/sudoers.d
 airbyte_visudo: /usr/sbin/visudo
 # The deadline of one exchange with Airbyte's API, in seconds. Creating the connection makes Airbyte read the source's schema, which takes the longest.
 airbyte_connection_deadline_seconds: 600
 # The deadline of the whole connection step, in seconds: no exchange and no kubectl call runs past it.
 airbyte_connection_run_seconds: 1800
+# The deadline of the read-only check for objects of the earlier record load and AWS destinations (check_earlier_objects.yml), in seconds. It sends no write, so
+# it needs none of the connection step's budget, and it is short of the life of one API token.
+airbyte_earlier_check_seconds: 150
 # The address that the owner's browser uses, set when Caddy's Tailscale name is known. An empty value leaves the chart's setting alone.
 airbyte_public_url: ""
 # Each deadline is in seconds. The release deadline covers pulling the images and running the chart's database migration.
@@ -297,7 +383,7 @@ runner_checkout_python_prune_script: |
           shutil.rmtree(entry.path)
 runner_checkout_python: "{{ runner_checkout_python_home }}/bin/python{{ runner_checkout_python_version.split('.')[:2] | join('.') }}"
 # The files, relative to the folder, that the environment's packages come from: every one is installed with --require-hashes, so every requirement in it must carry a hash.
-# The host process of the runners imports only PyYAML and ansible-core, both in the root lock (tests/fast/test_runner_requirements.py reads every import); the locks of spark/,
+# The host process of the runners imports only PyYAML, ansible-core and urllib3, all in the root lock (tests/fast/test_runner_requirements.py reads every import); the locks of spark/,
 # replay/ and orchestration/ are for the containers' code and are not installed here.
 runner_checkout_requirements:
   - requirements.txt

@@ -82,8 +82,10 @@ FIGURES = (FIGURE, CASE_FIGURE)
 RULE_MODULE = "spark.split_table"
 RULE_NAMES = frozenset({"patient_part", "SET_NAMES"})
 FLAG_CALLS = frozenset({"all", "any", "bool", "len"})
-WRAPPERS = frozenset({"str", "repr", "ascii", "format", "dict", "list", "tuple", "set", "frozenset", "sorted"})
-METHODS = frozenset({"format", "join", "items", "values", "copy", "get"})
+# The calls of ``tests.fast.run_data`` that make a proven text carry a value as a text call does, so the scan follows a figure through them too.
+PROVEN_WRAPPERS = frozenset({"written", "named", "joined"})
+WRAPPERS = frozenset({"str", "repr", "ascii", "format", "dict", "list", "tuple", "set", "frozenset", "sorted"}) | PROVEN_WRAPPERS
+METHODS = frozenset({"format", "join", "items", "values", "copy", "get"}) | PROVEN_WRAPPERS
 MISSING = object()
 GIT_SECONDS = 30
 EXPECTATION_POSITIONS = {2: "expected", 3: "observed"}
@@ -806,6 +808,16 @@ class ScannerFindsEveryWay(unittest.TestCase):
         ("figure_in_expect", "a module alias", "from spark import split_table as rule\n" + 'record.expect("c", "k", f"{rule.PINNED_COUNTS}", x, ok)\n'),
         ("figure_in_expect", "the module by its path", "import spark.split_table\n" + 'record.expect("c", "k", f"{spark.split_table.PINNED_COUNTS}", x, ok)\n'),
         ("figure_in_expect", "a bare expect function", "from spark.split_table import PINNED_COUNTS\n" + 'expect("c", "k", f"{PINNED_COUNTS}", x, ok)\n'),
+        (
+            "figure_in_expect",
+            "a value put into a proven template",
+            "from spark.split_table import PINNED_COUNTS\n" + 'record.expect("c", "k", run_data.named("the counts are {}", PINNED_COUNTS), x, ok)\n',
+        ),
+        (
+            "figure_in_expect",
+            "a value joined into a proven text",
+            "from spark.split_table import PINNED_COUNTS\n" + 'record.expect("c", "k", run_data.joined([PINNED_COUNTS], ", "), x, ok)\n',
+        ),
         (
             "figure_in_expect",
             "a chain of two aliases",

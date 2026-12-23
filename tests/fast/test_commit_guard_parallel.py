@@ -41,8 +41,10 @@ from unittest import mock
 from scripts.quality import worktree_scan_hook
 from tests.e2e import commit_guards, run_record
 from tests.e2e.run_record import Observation, Record
+from tests.fast import data_cache
 
 CASES = commit_guards.planted_cases()
+SAVE_CASES = ("the run folder is saved and scanned", "the retention label is written")
 MEMINFO = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    8192000 kB\nBuffers:           10000 kB\n"
 VM_STAT = (
     "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
@@ -61,8 +63,9 @@ class StubFixture:
 
     instances: list[StubFixture] = []
 
-    def __init__(self, record: Record) -> None:
+    def __init__(self, record: Record, temporary: Path | None = None) -> None:
         self.record = record
+        self.temporary = temporary
         self.filled = False
         self.removed = False
         self.workers_alive_at_removal: list[str] = []
@@ -98,7 +101,8 @@ class ParallelRunCase(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="commit_guard_parallel_")
         self.addCleanup(scratch.cleanup)
-        self.runs = Path(scratch.name) / "root"
+        self.runs = Path(scratch.name).resolve() / "root"
+        self.runs.mkdir()
         self.temp = Path(scratch.name) / "temp"
         self.temp.mkdir()
         StubFixture.instances = []
@@ -108,7 +112,8 @@ class ParallelRunCase(unittest.TestCase):
         self.output = io.StringIO()
         self.cores = 16
         self.available: int | None = 64 * commit_guards.WORKER_MIB
-        self.lock = Path(scratch.name) / "guards.lock"
+        # The machine lock lies in the temporary root that the placement check resolved (the patched tempdir below).
+        self.lock = self.temp.resolve() / commit_guards.LOCK_NAME
         for patcher in (
             mock.patch.object(run_record, "ROOT", self.runs),
             mock.patch.object(tempfile, "tempdir", str(self.temp)),
@@ -117,7 +122,6 @@ class ParallelRunCase(unittest.TestCase):
             mock.patch.object(commit_guards, "Fixture", StubFixture),
             mock.patch.object(commit_guards, "source_files", return_value=["a.txt"]),
             mock.patch.object(commit_guards, "tree_digest", return_value="digest"),
-            mock.patch.object(commit_guards, "MACHINE_LOCK", self.lock),
             mock.patch.object(os, "cpu_count", side_effect=lambda: self.cores),
             mock.patch.object(commit_guards, "available_memory_mib", side_effect=self.read_memory),
         ):
@@ -169,7 +173,7 @@ class ParallelRecordTest(ParallelRunCase):
             + [(case.name, step) for case in CASES for step in ("control", "fault")]
             + [("source tree", "snapshot"), ("shards", "coverage")]
         )
-        self.assertEqual(expected, steps)
+        self.assertEqual(expected + [(case, "control") for case in SAVE_CASES], steps)
 
     def test_the_order_does_not_depend_on_which_worker_ends_first(self) -> None:
         late = threading.Event()
@@ -192,7 +196,7 @@ class ParallelRecordTest(ParallelRunCase):
         self.assertEqual([], commit_guards.compare_records(serial, parallel))
         keep = [item for item in serial["observations"] if item["case"] != "baseline"]
         self.assertEqual(keep, [item for item in parallel["observations"] if item["case"] not in ("baseline", "shards")])
-        self.assertEqual(2 * len(CASES) + 1, len(keep))
+        self.assertEqual(2 * len(CASES) + 1 + len(SAVE_CASES), len(keep))
 
     def test_the_record_holds_the_digest_of_the_files_that_were_copied(self) -> None:
         for argv in ((), ("--parallel", "3")):
@@ -255,7 +259,7 @@ class ParallelRecordTest(ParallelRunCase):
         self.assertEqual(1, self.run_main("--parallel", "3", cases=cases))
         record = self.only_record()
         self.assertEqual("fail", record["outcome"])
-        self.assertEqual(2 * len(CASES) + 3 + 2, len(record["observations"]))
+        self.assertEqual(2 * len(CASES) + 3 + 2 + len(SAVE_CASES), len(record["observations"]))
         self.assertEqual(1, sum(not item["passed"] for item in record["observations"]))
 
     def test_a_worker_that_raises_is_named_and_the_others_still_finish(self) -> None:
@@ -534,6 +538,33 @@ class RunCaseTest(unittest.TestCase):
 class MachineLockTest(ParallelRunCase):
     """One machine-wide lock covers the planning and the whole run of a parallel request, so two runs never admit workers from the same free memory."""
 
+    def test_a_refused_placement_is_one_fixed_line_and_exit_one_before_the_lock_a_fixture_or_a_record(self) -> None:
+        cache = self.temp / "cache"
+        cache.mkdir()
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {data_cache.ENVIRONMENT_VARIABLE: str(cache)}),
+            mock.patch.object(data_cache, "refused_roots", lambda: ()),
+            mock.patch("sys.stderr", err),
+        ):
+            code = commit_guards.main(["--parallel", "2"])
+        self.assertEqual(
+            (1, [data_cache.OVERLAP], ["cache"], [], False),
+            (code, err.getvalue().splitlines(), sorted(path.name for path in self.temp.iterdir()), StubFixture.instances, (self.runs / "runs").exists()),
+        )
+
+    def test_every_fixture_is_made_in_the_placed_temporary_root(self) -> None:
+        self.assertEqual(0, self.run_main())
+        self.assertEqual([self.temp.resolve()], [fixture.temporary for fixture in StubFixture.instances])
+
+    def test_the_lock_is_taken_in_the_placed_temporary_root_when_it_differs_from_the_one_tempfile_gives(self) -> None:
+        placed = self.temp.parent / "placed"
+        placed.mkdir()
+        self.lock = placed.resolve() / commit_guards.LOCK_NAME
+        with mock.patch.object(data_cache, "temporary_root", lambda: placed):
+            self.assertEqual(0, self.run_main("--parallel", "2"))
+        self.assertEqual([True], self.memory_reads, "the memory is read while the lock in the placed temporary root is held")
+
     def test_a_parallel_run_holds_the_lock_from_before_the_planning_to_after_the_removal(self) -> None:
         held: list[bool] = []
 
@@ -622,7 +653,7 @@ class InterruptTest(ParallelRunCase):
         self.assertEqual("blocked: interrupted", record["outcome"])
         self.assertEqual([[], []], [fixture.workers_alive_at_removal for fixture in StubFixture.instances])
         self.assertEqual([True, True], [fixture.removed for fixture in StubFixture.instances])
-        merged = [(item["case"], item["step"]) for item in record["observations"] if item["case"] != "baseline"]
+        merged = [(item["case"], item["step"]) for item in record["observations"] if item["case"] not in ("baseline", *SAVE_CASES)]
         self.assertEqual([(case.name, step) for case in CASES for step in ("control", "fault")], [item for item in merged if item[0] != "shards"])
         self.assertEqual([], self.no_worker_threads())
 
@@ -694,7 +725,8 @@ class InterruptTest(ParallelRunCase):
             self.run_main("--parallel", "2")
         record = self.only_record()
         self.assertEqual("blocked: interrupted", record["outcome"])
-        self.assertEqual(2 * len(CASES), sum(item["step"] in ("control", "fault") and item["case"] != "baseline" for item in record["observations"]))
+        merged = [item for item in record["observations"] if item["step"] in ("control", "fault") and item["case"] not in ("baseline", *SAVE_CASES)]
+        self.assertEqual(2 * len(CASES), len(merged))
         self.assertEqual([True, True], [fixture.removed for fixture in StubFixture.instances])
 
     def test_the_interrupt_handler_is_put_back_after_every_run(self) -> None:

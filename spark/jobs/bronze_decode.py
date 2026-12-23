@@ -14,7 +14,9 @@ The steps of ``write``, in order:
    manifest, before any payload is read. A refusal ends the job with nothing written.
 2. Each case file is read by its bound version, checked against the manifest's SHA-256 and judged for structural corruption (``spark/bronze/structure.py``):
    the packet walk, the library's header, and the library's records of every track against the walk's counts. The records are read by the passes of the
-   decode and dropped, so no row is written. One refused case ends the job, naming each such case, before the branch exists.
+   decode and dropped, so no row is written. The check must answer once for each requested case and for no other, else the job refuses with
+   ``case_check_incomplete``. One refused case ends the job before the branch exists. The job prints ``refused: StructureError:`` and the fixed
+   code of each cause once (``spark/bronze/structure.py``); the case numbers and the causes' texts, which can name a track, stay in the job.
 3. The branch is created from ``--base`` (default ``main``). A branch that exists is refused. Nothing is written to the base before step 7.
 4. Each table is written in one pass over the cases: ``tracks``, ``numeric_observations``, ``string_events`` and ``waveform_seconds``. A worker reads
    one case file at a time, and Spark takes the rows as they are made. ``--passes`` chooses how a case file is read (``spark/bronze/plan.py``):
@@ -26,7 +28,7 @@ The steps of ``write``, in order:
    lineage hash has the form of a SHA-256, an occurrence is not negative, a second of a waveform holds a sample and a track's kind and types are ones the file
    format defines. No check judges a published value: a noisy or out-of-range reading is kept. A failed check ends the job with exit code 1 and nothing
    published.
-7. With ``--publish``, or in ``publish``, the base is assigned to the head that was checked (``spark/bronze/publication.py``): Nessie applies it only if the
+7. With ``--publish``, or in ``publish``, the base is assigned to the head that was checked (``spark/publication.py``): Nessie applies it only if the
    base is still the head that was read, and refuses it otherwise (``base_moved``, base unchanged). The base must be the commit the branch was made on, and
    the change from it to the branch must be exactly the four tables that the job wrote (at this run's snapshots, with ``write --publish``), with their
    namespace if it is new: another change, an edit of an existing namespace or a table left as the base has it is refused. The published commit is the
@@ -51,23 +53,26 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from scripts import results
+from scripts.held_output import run_held, show
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.gate import GateRefused
 from scripts.ingestion.manifest import ManifestError, ManifestRef
-from scripts.ingestion.notice import Code, Notice, Subject, describe_error
+from scripts.ingestion.notice import Code, Notice, Refusal, Subject
 from scripts.ingestion.store import StoreError
-from scripts.stack.nessie import CONFLICT_TEXT, NessieClient, NessieConflict, NessieError
+from scripts.sample.candidates import INPUT_FILE_LIMIT_BYTES, read_own_file
+from scripts.stack.nessie import NessieClient, NessieConflict, NessieError
 from spark.bronze.checks import Verdict
-from spark.bronze.commands import branch_report, command_problem, exit_code, failed_text
+from spark.bronze.commands import branch_report, command_problem, exit_code
 from spark.bronze.inputs import InputError, StoreSpec, parse_cases, verify_inputs
 from spark.bronze.passes import MaxParameter, SumByName, partition_problems, partition_rows
 from spark.bronze.plan import GROUPED, MODES
-from spark.bronze.publication import NessiePublisher, PublicationError
-from spark.bronze.quality import QualityError, run_checks
+from spark.bronze.quality import run_checks
 from spark.bronze.readers import caseend_times, create_read_log, open_store
 from spark.bronze.rows import StructureError
 from spark.bronze.tables import KIND_TABLE, NAMESPACE, TABLES, TableSpec
 from spark.catalog import required_environment
+from spark.publication import Key, NessiePublisher, PublicationError
 from spark.session import build_session, start_deadline
 from spark.settings import BYTES_PER_MIB, MAX_DEADLINE_SECONDS, MAX_NESSIE_TIMEOUT_SECONDS, SettingsError, number_setting, read_memory_limit_mib
 
@@ -143,7 +148,7 @@ def table_facts(session: Any, table: TableSpec) -> dict[str, Any]:
 def decode(arguments: argparse.Namespace) -> dict[str, Any]:
     started = time.monotonic()
     try:
-        reference = ManifestRef.from_json(arguments.manifest_reference.read_text())
+        reference = ManifestRef.from_json(read_own_file(arguments.manifest_reference, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True).decode("utf-8"))
     except OSError, UnicodeDecodeError:
         raise ManifestError(Notice(Code.CANNOT_READ, subject=Subject.REFERENCE)) from None
     wanted = parse_cases(arguments.cases)
@@ -165,9 +170,13 @@ def decode(arguments: argparse.Namespace) -> dict[str, Any]:
         slices = max(1, min(arguments.parallelism, len(inputs.cases)))
         cases = session.sparkContext.parallelize(inputs.cases, slices)
         verdicts = cases.mapPartitions(partition_problems(spec, caseends, arguments.passes)).collect()
-        problems = sorted((case, problem) for case, problem in verdicts if problem is not None)
+        if sorted(case for case, _ in verdicts) != sorted(file.case_id for file in inputs.cases):
+            unanswered = StructureError("the structural check did not answer once for each requested case")
+            raise unanswered.coded(Refusal.CASE_CHECK_INCOMPLETE)
+        problems = [problem for _, problem in sorted(verdicts, key=lambda verdict: verdict[0]) if problem is not None]
         if problems:
-            raise StructureError("; ".join(problem for _, problem in problems if problem))
+            refusal = StructureError("; ".join(problem.text for problem in problems))
+            raise refusal.coded(*(problem.refusal for problem in problems))
         checked = time.monotonic()
         client.create_branch(arguments.branch, arguments.base)
     finally:
@@ -235,50 +244,57 @@ def run_command(arguments: argparse.Namespace) -> dict[str, Any]:
     result = decode(arguments) if arguments.command == "write" else {"branch": arguments.branch}
     publishing = arguments.command == "publish" or arguments.publish
     written = {table.name: result.get("tables", {}).get(table.name, {}).get("snapshot_id") for table in TABLES}
-    expected = {f"{NAMESPACE}.{name}": snapshot for name, snapshot in written.items()}
+    expected: dict[Key, int | None] = {(NAMESPACE, name): snapshot for name, snapshot in written.items()}
     report = branch_report(
         NessiePublisher(nessie_client()), branch_checker(arguments.branch), arguments.branch, arguments.base, expected, publishing=publishing
     )
     return {**result, **report}
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def structure_row(error: StructureError) -> str:
+    """The row of a structural refusal: the row of its first cause, or the job's refusal row for a refusal with no cause that the table names."""
+    first = next(iter(error.refusal_codes), None)
+    row = f"bronze_decode_refused_{first}"
+    return row if row in results.TABLE else "bronze_decode_refused"
+
+
+def command(argv: Sequence[str] | None = None) -> int:
+    """The job's own work: its product on standard output and the row of its ending (``main`` holds it in the output boundary)."""
     arguments = parser().parse_args(argv)
     if arguments.parallelism < 1:
-        sys.stderr.write(f"{JOB}: --parallelism must be at least 1\n")
-        return 2
+        return show("bronze_decode_parallelism_must_be_at")
     try:
         start_deadline(number_setting("JOB_DEADLINE_SECONDS", DEFAULT_JOB_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS), JOB)
         result = run_command(arguments)
-    except GateRefused as error:
-        sys.stderr.write(f"{JOB}: the gate refused the inputs before any payload was read: {describe_error(error)}\n")
-        return 1
-    except ManifestError as error:
-        sys.stderr.write(f"{JOB}: the manifest cannot be trusted: {describe_error(error)}\n")
-        return 1
-    except (InputError, StructureError, StoreError) as error:
-        sys.stderr.write(f"{JOB}: refused: {describe_error(error)}\n")
-        return 1
-    except (PublicationError, QualityError) as error:
-        sys.stderr.write(f"{JOB}: {describe_error(error)}\n")
-        return 1
+    except GateRefused:
+        return show("bronze_decode_gate_refused")
+    except ManifestError:
+        return show("bronze_decode_manifest_untrusted")
+    except StructureError as error:
+        return show(structure_row(error))
+    except InputError, StoreError:
+        return show("bronze_decode_refused")
+    except PublicationError:
+        return show("bronze_decode_publication_refused")
     except NessieConflict:
-        sys.stderr.write(f"{JOB}: {CONFLICT_TEXT}\n")
-        return 1
-    except NessieError as error:
-        sys.stderr.write(f"{JOB}: cannot work with Nessie: {describe_error(error)}\n")
-        return 1
+        return show("bronze_decode_nessie_refused_the_branch")
+    except NessieError:
+        return show("bronze_decode_catalog_error")
     except ImportError:
-        sys.stderr.write(f"{JOB}: the image does not hold a package that the checks need\n")
-        return 2
-    except SettingsError as error:
-        sys.stderr.write(f"{JOB}: {describe_error(error)}\n")
-        return 2
+        return show("bronze_decode_the_image_does_not")
+    except SettingsError:
+        return show("bronze_decode_settings")
     sys.stdout.write(RESULT_PREFIX + json.dumps(result, sort_keys=True) + "\n")
     code = exit_code(result)
     if code:
-        sys.stderr.write(f"{JOB}: the checks stopped the job and the base is unchanged: {failed_text(result)}\n")
+        return show("bronze_decode_checks_stopped")
     return code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """The command inside the output boundary: a runner starts this module itself (``python -m spark.jobs.bronze_decode``), so the reply ends with the
+    one row of the result table that its reader requires (lead rule E9.9), also with no launcher around it (a nested boundary keeps one row)."""
+    return run_held(lambda: command(argv))
 
 
 if __name__ == "__main__":

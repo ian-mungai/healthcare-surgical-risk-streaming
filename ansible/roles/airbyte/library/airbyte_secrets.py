@@ -6,6 +6,11 @@ the root owner (``root_owner``) with mode 0400, as every secret file is: an exis
 ``step: secrets`` makes three secrets in the namespace match those files: ``airbyte-database``, ``airbyte-storage`` and ``airbyte-auth-secrets``. A secret
 is applied only when a key it holds differs, and keys that Airbyte added to ``airbyte-auth-secrets`` itself are left alone.
 
+Each read of a stored secret asks kubectl to print nothing when the secret is not there (``--ignore-not-found``), so absence is only that empty output and
+never a text on standard error. Any other output is taken only when the whole of it is the one Secret that was asked for, by its one declaration
+(``REPLIES``, lead rule C11, through the shared strict validator ``reply_schema``): exactly the fields of the Kubernetes API's Secret, each of its type, and
+no ``error`` or ``errors`` key at any depth.
+
 A value goes to the cluster on the standard input of ``kubectl apply --server-side``, so no value is in a command line, a rendered file or a last-applied
 annotation. No result or message holds a value or any text of kubectl: a failed call shows one fixed word (refused, not found,
 unreachable or failed). The module uses only the standard library and runs on the host's Python.
@@ -20,6 +25,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.kubernetes_values import BASE64, canonical_base64
+from ansible.module_utils.reply_schema import Boolean, Choice, Integer, ListOf, Record, ReplyError, Table, Text, accepted_json
 from ansible.module_utils.secret_files import SecretFileError, access_differs, parse_owner, set_access, write_private_file
 
 ACCOUNT_FOLDER = "airbyte"
@@ -33,6 +40,35 @@ GENERATED: dict[str, Callable[[], str]] = {
     "storage_secret_access_key": lambda: secrets.token_urlsafe(PASSWORD_BYTES),
 }
 Runner = Callable[[list[str], "str | None"], "tuple[int, str, str]"]
+# kubectl's reply of ``get secret --output json``, as the API types of Kubernetes name the fields (apimachinery ObjectMeta, core/v1 Secret). kubectl leaves
+# out managedFields; a field is optional where the API leaves it out (omitempty).
+METADATA = Record(
+    required={"name": Text(nonempty=True), "namespace": Text(nonempty=True)},
+    optional={
+        "uid": Text(),
+        "resourceVersion": Text(),
+        "creationTimestamp": Text(),
+        "generation": Integer(),
+        "generateName": Text(),
+        "labels": Table(Text()),
+        "annotations": Table(Text()),
+        "ownerReferences": ListOf(
+            Record(
+                required={"apiVersion": Text(), "kind": Text(), "name": Text(), "uid": Text()},
+                optional={"controller": Boolean(), "blockOwnerDeletion": Boolean()},
+            )
+        ),
+        "finalizers": ListOf(Text()),
+        "deletionTimestamp": Text(),
+        "deletionGracePeriodSeconds": Integer(),
+    },
+)
+REPLIES: dict[str, Record] = {
+    "kubernetes.secret": Record(
+        required={"apiVersion": Choice(("v1",)), "kind": Choice(("Secret",)), "metadata": METADATA},
+        optional={"type": Text(), "data": Table(Text(pattern=BASE64)), "immutable": Boolean()},
+    )
+}
 
 
 class SecretError(RuntimeError):
@@ -113,12 +149,18 @@ def reason(error: str) -> str:
     return "failed"
 
 
-def stored_data(output: str) -> dict[str, str]:
+def stored_data(output: str, name: str, namespace: str) -> dict[str, str] | None:
+    """The data of the secret that was asked for, None when kubectl printed nothing (no such secret), or ``SecretError`` for any other reply."""
+    if not output:
+        return None
     try:
-        data = json.loads(output).get("data") or {}
-    except (json.JSONDecodeError, AttributeError) as error:
-        raise SecretError("the cluster answered with a secret that cannot be read") from error
-    return {str(key): str(value) for key, value in data.items()}
+        document = accepted_json(REPLIES["kubernetes.secret"], output)
+    except ReplyError:
+        raise SecretError("the cluster answered with a secret that cannot be read") from None
+    data: dict[str, str] = dict(document.get("data", {}))
+    if (document["metadata"]["name"], document["metadata"]["namespace"]) != (name, namespace) or not all(map(canonical_base64, data.values())):
+        raise SecretError("the cluster answered with a secret that cannot be read")
+    return data
 
 
 def differs(stored: dict[str, str] | None, wanted: dict[str, str]) -> bool:
@@ -136,10 +178,10 @@ def apply_secrets(run: Runner, kubectl: list[str], namespace: str, files: Secret
     wanted = wanted_secrets(files, database_user)
     changed: list[str] = []
     for name in sorted(wanted):
-        code, output, error = run([*kubectl, "get", "secret", name, "--namespace", namespace, "--output", "json"], None)
-        if code != 0 and "NotFound" not in error:
+        code, output, error = run([*kubectl, "get", "secret", name, "--namespace", namespace, "--output", "json", "--ignore-not-found"], None)
+        if code != 0:
             raise SecretError(f"cannot read the secret {name} (reason: {reason(error)})")
-        if not differs(stored_data(output) if code == 0 else None, wanted[name]):
+        if not differs(stored_data(output, name, namespace), wanted[name]):
             continue
         changed.append(name)
         if check_only:

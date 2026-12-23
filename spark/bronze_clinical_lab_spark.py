@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from spark.bronze.checks import Check, CheckResult, key_checks
+from spark.bronze.checks import Check, CheckResult, holds, key_checks
 from spark.bronze_clinical_lab import (
     BRONZE_NAMESPACE,
     GROUP_COLUMNS,
@@ -132,22 +132,24 @@ class SparkAdapter:
         expected, bronze = self.expected(kind, columns), self.bronze(kind)
         return int(expected.exceptAll(bronze).count()), int(bronze.exceptAll(expected).count())
 
-    def not_null_count(self, frame: Any, table: str, key: Sequence[str]) -> int:
-        """The values that the column checks find null in the key columns of ``frame``."""
-        return sum(result.unexpected for result in self.column_checks(frame, key_checks(table, key)[:-1]))
+    def key_columns_hold(self, frame: Any, table: str, key: Sequence[str]) -> bool:
+        """Whether every not-null check of the key columns of ``frame`` holds (``holds``)."""
+        return all(holds(result) for result in self.column_checks(frame, key_checks(table, key)[:-1]))
 
     @timed
-    def null_keys(self, kind: str, columns: list[str]) -> tuple[int, int]:
-        """The null values in the key columns of the loaded table (``source_occurrence`` is Bronze's own) and in the key columns of Bronze."""
+    def keys_not_null(self, kind: str, columns: list[str]) -> bool:
+        """Whether no key column of the loaded table (``source_occurrence`` is Bronze's own) and no key column of Bronze holds a null. Both tables are
+        checked."""
         key = TABLES[kind][2]
         loaded_key = tuple(name for name in key if name != OCCURRENCE_COLUMN)
-        return self.not_null_count(self.source(kind), TABLES[kind][0], loaded_key), self.not_null_count(self.bronze(kind), TABLES[kind][1], key)
+        loaded = self.key_columns_hold(self.source(kind), TABLES[kind][0], loaded_key)
+        return self.key_columns_hold(self.bronze(kind), TABLES[kind][1], key) and loaded
 
     @timed
-    def key_duplicates(self, kind: str) -> int:
-        """The rows of Bronze that share their key with another row: the unexpected rows of the unique check over the whole key."""
+    def key_unique(self, kind: str) -> bool:
+        """Whether no two rows of Bronze share their key: the unique check over the whole key holds (``holds``)."""
         (unique,) = [check for check in key_checks(TABLES[kind][1], TABLES[kind][2]) if check.name == "key unique"]
-        return self.column_checks(self.bronze(kind), [unique])[0].unexpected
+        return holds(self.column_checks(self.bronze(kind), [unique])[0])
 
     @timed
     def occurrence_gaps(self) -> int:

@@ -172,7 +172,7 @@ class ProgramTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             code, out, err = run(str(make_pods(folder) / "*" / "stage"))
         row = json.loads(out)
-        self.assertEqual((0, ""), (code, err))
+        self.assertEqual((0, "the command finished\n"), (code, err))
         self.assertEqual(["matches", "files", "apparent_bytes", "allocated_bytes"], list(row))
         self.assertEqual(1, len(out.splitlines()))
         self.assertTrue(all(type(value) is int for value in row.values()))

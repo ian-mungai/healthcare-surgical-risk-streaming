@@ -1,4 +1,4 @@
-"""The push gate: the pre-push hook of about 2 minutes that runs before every push to any branch.
+"""The push gate: the pre-push hook that runs before every push to any branch.
 
 Run by the plain Git ``pre-push`` hook (``scripts/quality/push_hook.py``) from the repository root, with Git's standard input: one line
 ``<local ref> <local sha> <remote ref> <remote sha>`` for each ref that the push updates. A run by hand has no such line and checks the commits that no remote
@@ -10,19 +10,25 @@ branch holds. It stops at the first check that fails and names it: ``push gate s
 4. Every pushed commit that has working-tree checks to run is the checked-out HEAD.
 5. The privacy scan of every file that Git does not ignore.
 6. The changed files' own checks: Ruff's formatter and linter, MyPy, Terraform's formatter and the quick test modules that cover the changed files.
-   A rename or a delete of a Python file runs the whole quick group.
+   A rename or a delete of a Python file runs the whole quick group, and so does a selection of more than half of it.
 7. The dependency scan (the pinned Trivy) of each lock file that changed.
 
 The pushed commits are what Git's lines send, read conservatively because the receiver's history is not known: every commit of the local sha that is
 not reachable from the remote sha that the line names, and the whole history when the line names none (a new ref) or names one that this clone lacks.
 The tracking refs of a remote are never trusted for that range, since a changed push URL or a stale ref would hide commits. They only narrow the
 changed-file checks, which are quality checks that the hosted run repeats in full. A push that sends only deletes runs no check.
+
+A push takes about as long as the quick tests that it selects. A push that runs the whole quick group takes about 8 minutes, in four processes as in the
+commit hook: a rename or delete of a Python file runs it, as the first push of a large branch can. No earlier pass is recorded or reused: every push runs its
+checks.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
+import io
 import os
 import re
 import sys
@@ -34,7 +40,7 @@ from pathlib import Path
 
 from scripts.ingestion.folder import raise_error
 from scripts.process import TimeoutExpired, run_command
-from scripts.quality import repo_checks
+from scripts.quality import parallel_tests, repo_checks
 
 ROOT = Path(__file__).resolve().parents[2]
 # The version of this gate. ``make setup`` installs the shared pre-push hook for it, and the hook refuses a worktree whose gate is older or missing.
@@ -54,9 +60,14 @@ HEAD = "checked-out head"
 LOCK_FILES = ("requirements.txt", "uv.lock")
 ZERO_SHA = re.compile(r"0+")
 CHECK_TIMEOUT_SECONDS = 120
-QUICK_TIMEOUT_SECONDS = 300
+# A selection can be the whole quick group, so this deadline holds the whole group at least twice: 12,189 tests took 467 s in four processes on Dec 22 2026
+# while the computer did other work. Measure the group again when it nears half of this deadline. The modules of 13,603 tests took about 1,300 s one after
+# another on Dec 23 2026, so one process holds at most half of them within it.
+QUICK_TIMEOUT_SECONDS = 1200
 GIT_TIMEOUT_SECONDS = 60
 QUICK_FOLDER = "tests/fast"
+# The processes of the whole group, as many as in the commit hook.
+QUICK_WORKERS = 4
 UNPUSHED = ("HEAD", "--not", "--remotes")
 SKIPPED_FOLDERS = {".venv", ".tools", ".git", ".mypy_cache", ".ruff_cache", "node_modules", "runs"}
 MIN_MENTION = 4
@@ -64,13 +75,14 @@ MIN_MENTION = 4
 
 @dataclass(frozen=True)
 class Check:
-    """One command of the gate, named so that a failure names it."""
+    """One command of the gate, named so that a failure names it. The command of ``whole_group`` has no program: the gate runs it itself."""
 
     name: str
     program: str
     arguments: tuple[str, ...]
     timeout: int = CHECK_TIMEOUT_SECONDS
     input_text: str | None = None
+    whole_group: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,9 +248,16 @@ def imported_modules(source: str, own: str, files: dict[str, str]) -> set[str]:
     return found
 
 
+def packages_of(name: str, files: dict[str, str]) -> set[str]:
+    """The repository's package initializers that Python runs before the module ``name``."""
+    parts = name.split(".")
+    return {".".join(parts[:count]) for count in range(1, len(parts))} & files.keys()
+
+
 @functools.cache
 def import_graph(root: Path) -> dict[str, set[str]]:
-    """For each quick test module, every repository file that it imports, through any depth of imports (the module's own file excluded)."""
+    """For each quick test module, every repository file that running it loads: the initializers of its packages and what it and they import, through any depth
+    of imports (the module's own file excluded)."""
     files = repository_python_files(root)
     direct: dict[str, set[str]] = {}
     for name, file in files.items():
@@ -250,8 +269,8 @@ def import_graph(root: Path) -> dict[str, set[str]]:
     for name, file in files.items():
         if not (file.startswith(f"{QUICK_FOLDER}/test_") and file.endswith(".py")):
             continue
-        reached: set[str] = set()
-        pending = [name]
+        reached = packages_of(name, files)
+        pending = [name, *reached]
         while pending:
             for imported in direct.get(pending.pop(), set()) - reached - {name}:
                 reached.add(imported)
@@ -269,8 +288,8 @@ def mentions(changed: str) -> tuple[str, ...]:
 
 
 def select_tests(root: Path, changed: list[str]) -> list[str]:
-    """The quick test modules (dotted names) that cover the changed files: a changed test module, a module that imports a changed file through any depth
-    of imports and a module whose text names a changed path, file name or module."""
+    """The quick test modules (dotted names) that cover the changed files: a changed test module, a module that loads a changed file through its packages or any
+    depth of imports and a module whose text names a changed path, file name or module."""
     graph = import_graph(root)
     texts = {name: (root / f"{name.replace('.', '/')}.py").read_text(encoding="utf-8") for name in graph}
     selected = set()
@@ -285,7 +304,7 @@ def select_tests(root: Path, changed: list[str]) -> list[str]:
 def changed_file_checks(repo: Path, changed: list[str], tools: Path = ROOT, deleted: tuple[str, ...] = ()) -> list[Check]:
     """The checks of the changed files' own tools, run in ``repo`` with the pinned tools of ``tools``. Python gets Ruff and, in the folders that the
     repository's MyPy configuration checks, MyPy; Terraform gets its formatter; the quick test modules that cover the changed and deleted files run together,
-    all of them when a Python file was renamed or deleted."""
+    all of them when a Python file was renamed or deleted or when they are more than half of the group."""
     checks: list[Check] = []
     python = python_files(changed)
     if python:
@@ -301,7 +320,12 @@ def changed_file_checks(repo: Path, changed: list[str], tools: Path = ROOT, dele
     if (repo / QUICK_FOLDER).is_dir():
         modules = sorted(import_graph(repo)) if python_files(list(deleted)) else select_tests(repo, [*changed, *deleted])
     if modules:
-        checks.append(Check(QUICK, str(tools / ".venv/bin/python"), ("-m", "unittest", *modules), QUICK_TIMEOUT_SECONDS))
+        whole = 2 * len(modules) > len(import_graph(repo))
+        checks.append(
+            Check(QUICK, "", (), QUICK_TIMEOUT_SECONDS, whole_group=True)
+            if whole
+            else Check(QUICK, str(tools / ".venv/bin/python"), ("-m", "unittest", *modules), QUICK_TIMEOUT_SECONDS)
+        )
     return checks
 
 
@@ -323,8 +347,19 @@ def secret_checks(ranges: list[Range], commits: list[str], tools: Path = ROOT) -
     return [*diffs, Check(SECRETS, gitleaks, ("stdin", *common), input_text=messages)]
 
 
+def run_whole_group(seconds: float) -> str | None:
+    """Run the whole quick group of the current folder as the commit hook does, in this process. Its runner ends its own workers at the deadline, at an
+    interrupt and at a stop signal. As a program of its own it would be killed alone, and its workers would run on after the gate."""
+    shown = io.StringIO()
+    with contextlib.redirect_stdout(shown):
+        code = parallel_tests.run_group(Path(QUICK_FOLDER), QUICK_WORKERS, seconds)
+    return None if code == 0 else f"it exited with {code}\n{shown.getvalue().strip()[-3000:]}"
+
+
 def run_check(check: Check) -> str | None:
     """Run one command in the current folder. Return None when it passed, or what went wrong, at its deadline too."""
+    if check.whole_group:
+        return run_whole_group(check.timeout)
     try:
         run = run_command(check.program, list(check.arguments), timeout=check.timeout, input_text=check.input_text)
     except TimeoutExpired:

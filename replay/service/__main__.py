@@ -2,9 +2,12 @@
 
 ``freeze``    verify the inputs, freeze the schedule and its first due replay instant on the state volume, and stop. Nothing is sent.
 ``run``       freeze the schedule when it is not yet frozen, then replay into Kafka from the saved position until every admitted occurrence is complete.
-``manifest``  derive the manifest of expected events from the verified files and the frozen schedule, and write it.
+``manifest``  derive the manifest of expected events from the verified files and the frozen schedule, and write it. One case is decoded at a time, and the
+              events and occurrences wait on disk.
 ``observe``   read every message of the topics and write the digest of each payload under its event ID.
-``compare``   compare the observed file and the saved state with the manifest. Exit 0 only when every expected ID is there with its payload.
+``compare``   compare the observed file and the saved state with the manifest, with all three read piece by piece onto disk. Exit 0 only when every
+              expected ID is there with its payload; then the whole report is written. A run that did not pass writes no report, only the one fixed
+              line of its row of the result table (lead rule E4).
 ``formats``   register the Avro formats in the registry, which must already hold its global compatibility rule.
 ``serve``     the always-on service: wait for a run record in the inbox, run it as ``run`` does, keep it with its result and return to waiting.
               A record whose ``state_dir`` is not the ``--state`` folder or a folder directly inside it is refused (exit code 2 in its result), so no
@@ -24,41 +27,49 @@ log inside it) is refused with ``--inbox`` too, before the command starts, so no
 as it is. A run that ``serve``
 takes reads its manifest reference from beside its record in the inbox, not from the record's ``manifest_reference`` field. Exit codes: 0 done,
 1 the check failed or the service is not healthy, 3 the gate refused an object version, 2 anything else that stopped the command.
+
+The log on standard error is one JSON object per line: its event and only the fields of ``LOG_FIELDS``, which hold fixed codes, closed causes and the shown
+lines of a notice. No request name, run ID, exit value, count, place in a manifest or digest reaches it (lead rule E4, Dec 5 2026).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from replay.events.formats import COMPATIBILITY_RULE, FORMATS, REGISTRY_GROUP, schema_text
 from replay.events.identity import partition_of
-from replay.events.manifest import Manifest, build_manifest, compare
+from replay.events.manifest import spooled_manifest
 from replay.events.run import Replayer, RunSettings
-from replay.events.schedule import FrozenSchedule, ScheduleError, admitted_occurrences, first_due_instant, freeze
+from replay.events.schedule import FixedScheduleError, FrozenSchedule, first_due_instant, freeze
 from replay.events.stream import earliest_due_offset_us
-from replay.service.check import observed_document, observed_from, report_document
+from replay.service.check import Received, compare_files, observed_chunks
 from replay.service.inputs import InputError, VerifiedInputs, plan_of, verify_inputs
-from replay.service.kafka_io import DeliveryError, KafkaSink, KafkaStartError, partition_count, read_all
+from replay.service.kafka_io import DeliveryError, KafkaSink, KafkaStartError, partition_count, read_messages
 from replay.service.output_guard import refuse_inside_store
-from replay.service.registry import RegistryClient, RegistryError
+from replay.service.registry import FixedRegistryError, RegistryClient, RegistryError
 from replay.service.run_record import HEALTH_NAME, RunRecord, RunRecordError, is_state_folder_name, parse_run_record
-from replay.service.serve import Outcome, anchor_record, healthy, path_refusal, queued_record, serve, submit_command
+from replay.service.serve import Outcome, anchor_record, failed, healthy, path_refusal, queued_record, serve, stopped_row, submit_command
 from replay.service.state_file import ScheduleFile, StateFile
 from replay.service.stopping import StopFlag, SystemClock
 from replay.service.wire_codec import FormatMismatch, Reader, Writer
+from scripts import results
+from scripts.held_output import describe, live, show
 from scripts.ingestion.closed import ClosedInputError, QuietParser
 from scripts.ingestion.gate import GateRefused
 from scripts.ingestion.manifest import ManifestError
-from scripts.ingestion.notice import ClosedError, Code, Notice, Subject, describe_error, render
+from scripts.ingestion.notice import Cause, ClosedError, Code, Notice, Subject
 from scripts.ingestion.output_file import check_new_output, write_new_file
 from scripts.ingestion.store import StoreError
+from scripts.operator_output import operator_command
 
 READ_DEADLINE_SECONDS = 600.0
 INBOX = Path("/opt/replay/state/inbox")
@@ -68,8 +79,17 @@ STOPPED_CODE = 2
 HEALTH_MAX_AGE_SECONDS = 600.0
 
 
+# The fields that a log line may hold: closed outcomes and causes, type names and the fixed text of ``describe_error``. Any other field is dropped.
+LOG_FIELDS = frozenset({"outcome", "error", "reason", "message", "causes", "finished"})
+
+
+def event_line(event: str, **fields: Any) -> str:
+    return json.dumps({"event": event, **{name: value for name, value in fields.items() if name in LOG_FIELDS}}, sort_keys=True) + "\n"
+
+
 def log(event: str, **fields: Any) -> None:
-    sys.stderr.write(json.dumps({"event": event, **fields}, sort_keys=True) + "\n")
+    """An event of a run that goes on: held with the command's other output, shown after it succeeded (lead rule E7)."""
+    sys.stderr.write(event_line(event, **fields))
 
 
 class Frozen:
@@ -88,7 +108,7 @@ def freeze_run(record: RunRecord, inputs: VerifiedInputs) -> Frozen:
     saved = schedule_file.load()
     if saved is not None:
         if saved.plan != plan:
-            raise ScheduleError("the run record's plan differs from the frozen schedule on the volume; start a new run ID or restore the record")
+            raise FixedScheduleError("the run record's plan differs from the frozen schedule on the volume; start a new run ID or restore the record")
         return Frozen(saved, {})
     decoded = {}
     first_cases = {plan.cases[room % len(plan.cases)].case_id for room in range(plan.rooms)}
@@ -96,13 +116,7 @@ def freeze_run(record: RunRecord, inputs: VerifiedInputs) -> Frozen:
         decoded[case] = inputs.decode(times[case])
     schedule = freeze(plan, first_due_instant(plan, lambda case: earliest_due_offset_us(decoded[case])))
     schedule_file.freeze(schedule)
-    log(
-        "frozen",
-        schedule_sha256=schedule.sha256,
-        first_due_us=schedule.first_due_us,
-        window_end_us=schedule.window_end_us,
-        occurrences=len(admitted_occurrences(schedule)),
-    )
+    log("frozen")
     return Frozen(schedule, decoded)
 
 
@@ -159,9 +173,9 @@ def replay_record(record: RunRecord, flag: StopFlag, beat: Callable[[], None]) -
 
     settings = RunSettings(record.speed, record.checkpoint_every, round(record.idle_checkpoint_seconds * 1_000_000), record.input_topic)
     replayer = Replayer(frozen.schedule, settings, source, sink, StateFile(Path(record.state_dir)), SystemClock(flag, poll), stop_requested)
-    log("replay_start", run_id=record.run_id, speed=record.speed, schedule_sha256=frozen.schedule.sha256)
+    log("replay_start")
     result = replayer.run()
-    log("replay_end", sent=result.sent, finished=result.finished)
+    log("replay_end", finished=result.finished)
     sys.stdout.write(json.dumps({"sent": result.sent, "finished": result.finished}) + "\n")
     return 0 if result.finished else STOPPED_CODE
 
@@ -174,39 +188,47 @@ def command_run(record: RunRecord, _: argparse.Namespace) -> int:
 def command_manifest(record: RunRecord, arguments: argparse.Namespace) -> int:
     schedule = ScheduleFile(record.schedule_path).load()
     if schedule is None:
-        raise ScheduleError("no schedule is frozen on the volume: run freeze or run first")
+        raise FixedScheduleError("no schedule is frozen on the volume: run freeze or run first")
     inputs = verify_inputs(record)
     times = inputs.times()
     if schedule.plan != plan_of(record, times):
-        raise ScheduleError("the run record's plan differs from the frozen schedule on the volume")
-    recordings = {case: inputs.decode(times[case]) for case in sorted({item.occurrence.case_id for item in admitted_occurrences(schedule)})}
-    manifest = build_manifest(schedule, recordings)
-    write_new_file(Path(arguments.out), manifest.to_json(), mode=0o640)
-    sys.stdout.write(json.dumps({"events": len(manifest.events), "occurrences": len(manifest.occurrences), "schedule_sha256": manifest.schedule_sha256}) + "\n")
+        raise FixedScheduleError("the run record's plan differs from the frozen schedule on the volume")
+    with spooled_manifest(schedule, lambda case: inputs.decode(times[case])) as manifest:
+        write_new_file(Path(arguments.out), manifest.pieces, mode=0o640)
+        summary = {"events": manifest.events, "occurrences": manifest.occurrences, "schedule_sha256": schedule.sha256}
+    sys.stdout.write(json.dumps(summary) + "\n")
     return 0
 
 
 def command_observe(record: RunRecord, arguments: argparse.Namespace) -> int:
     reader = Reader(RegistryClient(record.registry_url))
-    received = read_all(record.kafka_bootstrap, reader, [record.input_topic], READ_DEADLINE_SECONDS)
-    write_new_file(Path(arguments.out), observed_document(received, record.run_id), mode=0o640)
-    sys.stdout.write(json.dumps({"messages_read": len(received)}) + "\n")
+    read = 0
+
+    def counted() -> Iterator[Received]:
+        nonlocal read
+        for message in read_messages(record.kafka_bootstrap, reader, [record.input_topic], READ_DEADLINE_SECONDS):
+            read += 1
+            yield message
+
+    write_new_file(Path(arguments.out), observed_chunks(counted(), record.run_id), mode=0o640)
+    sys.stdout.write(json.dumps({"messages_read": read}) + "\n")
     return 0
 
 
 def command_compare(record: RunRecord, arguments: argparse.Namespace) -> int:
-    manifest = Manifest.from_json(Path(arguments.manifest).read_text())
-    state = StateFile(Path(record.state_dir)).load()
-    report = compare(manifest, observed_from(Path(arguments.observed).read_text(), state), window_only=arguments.window_only)
-    sys.stdout.write(report_document(manifest, report, window_only=arguments.window_only))
-    return 0 if report.ok else 1
+    saved = StateFile(Path(record.state_dir)).path
+    report, ok = compare_files(Path(arguments.manifest), Path(arguments.observed), saved, window_only=arguments.window_only)
+    if ok:
+        sys.stdout.write(report)
+        return 0
+    return show("replay_compare_failed")
 
 
 def command_formats(record: RunRecord, _: argparse.Namespace) -> int:
     registry = RegistryClient(record.registry_url)
     held = registry.global_rule()
     if held != COMPATIBILITY_RULE:
-        raise RegistryError(f"the registry's global compatibility rule is {held}, not {COMPATIBILITY_RULE}: the stack's registry step sets it first")
+        raise FixedRegistryError(f"the registry's global compatibility rule is not {COMPATIBILITY_RULE}: the stack's registry step sets it first")
     registered = {key: registry.register(REGISTRY_GROUP, format_.subject, schema_text(key)) for key, format_ in FORMATS.items()}
     sys.stdout.write(
         json.dumps(
@@ -239,38 +261,67 @@ def inside_state(record: RunRecord, state: Path) -> RunRecord:
     return replace(record, state_dir=str(folder), object_store=replace(store, read_log=str(read_log)))
 
 
+# The row of each cause of a gate refusal (owner, Dec 8 2026): no position and no split between a requested key and a manifest entry.
+GATE_ROWS: dict[Cause, str] = {
+    Cause.MISSING: "replay_gate_missing",
+    Cause.DUPLICATE_PAIRING: "replay_gate_duplicate_pairing",
+    Cause.LANDED_OBJECT_MISSING: "replay_gate_landed_object_missing",
+    Cause.PAIRING_SIZE_DIFFERS: "replay_gate_pairing_size_differs",
+    Cause.CHECKSUM_DIFFERS: "replay_gate_checksum_differs",
+    Cause.NOT_IN_CHECKSUM_LIST: "replay_gate_not_in_checksum_list",
+    Cause.NULL_VERSION_ID: "replay_gate_null_version_id",
+    Cause.NOT_IN_MANIFEST: "replay_gate_not_in_manifest",
+    Cause.BUCKET_DIFFERS: "replay_gate_bucket_differs",
+    Cause.VERSION_SUBSTITUTED: "replay_gate_version_substituted",
+    Cause.SIZE_DIFFERS: "replay_gate_size_differs",
+    Cause.LANDED_SHARED: "replay_gate_landed_shared",
+}
+
+
+def gate_row(refusal: GateRefused) -> str:
+    """The row of a gate refusal: the row of its first problem's cause, or the row of a refusal that has no problem because the gate could not read the
+    manifest or the versions."""
+    return GATE_ROWS[refusal.problems[0].cause] if refusal.problems else "replay_gate_inputs_unread"
+
+
 def run_request(path: Path, beat: Callable[[], None], flag: StopFlag, state: Path) -> Outcome:
-    """One request of the inbox as an outcome: a stop before the end leaves it to run again, and every error that stops a run fails it with its text. A
-    request whose state folder is not ``state`` or a folder directly inside it fails before anything starts."""
-    log("request_start", request=path.stem)
+    """One request of the inbox as an outcome: a stop before the end leaves it to run again, and every error that stops a run fails it with its code. A
+    request whose state folder is not ``state`` or a folder directly inside it fails before anything starts. The request's standard output is held, as the
+    output of ``run`` is: it is shown only when the request finished."""
+    log("request_start")
     try:
-        code = replay_record(inside_state(queued_record(path), state), flag, beat)
+        with contextlib.redirect_stdout(io.StringIO()) as held:
+            code = replay_record(inside_state(queued_record(path), state), flag, beat)
+        if code == 0:
+            sys.stdout.write(held.getvalue())
         outcome = Outcome("finished", 0) if code == 0 else Outcome("stopped" if flag.is_set() else "failed", code)
-    except GateRefused as refused:
-        outcome = Outcome("failed", 3, describe_error(refused))
+    except GateRefused as refusal:
+        outcome = failed(gate_row(refusal))
     except STOPPING_ERRORS as error:
-        outcome = Outcome("failed", 2, describe_error(error))
-    log("request_end", request=path.stem, outcome=outcome.kind, exit_code=outcome.exit_code, error=outcome.error)
+        outcome = failed(stopped_row(describe(error)))
+    log("request_end", outcome=outcome.kind, error=outcome.error)
     return outcome
 
 
 def command_serve(arguments: argparse.Namespace) -> int:
     flag = StopFlag()
-    log("serve_start", inbox=str(arguments.inbox))
-    return serve(
-        arguments.inbox,
-        arguments.state,
-        lambda path, beat: run_request(path, beat, flag, arguments.state),
-        flag.is_set,
-        time.time,
-        flag.wait,
-        POLL_SECONDS,
-        log,
-    )
+    # The inbox is a configured path, so the log names no path: the service's settings say where it is.
+    # The always-on service's log is its output while it runs, so it is written at once, not held until the service stops.
+    with live():
+        return serve(
+            arguments.inbox,
+            arguments.state,
+            lambda path, beat: run_request(path, beat, flag, arguments.state),
+            flag.is_set,
+            time.time,
+            flag.wait,
+            POLL_SECONDS,
+            log,
+        )
 
 
 def command_submit(arguments: argparse.Namespace) -> int:
-    return submit_command(arguments.inbox, arguments.manifest_reference, sys.stdin.buffer, sys.stdout, log)
+    return submit_command(arguments.inbox, arguments.manifest_reference, sys.stdin.buffer)
 
 
 def command_health(arguments: argparse.Namespace) -> int:
@@ -306,11 +357,12 @@ STOPPING_ERRORS = (
 def read_run_record(path: Path) -> str:
     """The text of the run record file. A file that cannot be read is named by its role and never by its path."""
     try:
-        return path.read_text()
+        return path.read_bytes().decode("utf-8")
     except OSError, UnicodeDecodeError:
         raise ClosedInputError(Notice(Code.CANNOT_READ, subject=Subject.RUN_RECORD)) from None
 
 
+@operator_command
 def main(argv: list[str] | None = None) -> int:
     parser = QuietParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -348,22 +400,15 @@ def main(argv: list[str] | None = None) -> int:
         record = parse_run_record(read_run_record(arguments.run_record))
         if arguments.inbox is not None:
             if (refusal := path_refusal(record, arguments.inbox)) is not None:
-                log("refused", reason=refusal)
-                return STOPPED_CODE
+                return show(results.BY_ADVICE[refusal].code)
             record = anchor_record(record, arguments.inbox)
         if getattr(arguments, "out", None) is not None and record.object_store.kind == "folder" and record.object_store.root is not None:
             refuse_inside_store(Path(record.object_store.root), arguments.out)
         return COMMANDS[arguments.command](record, arguments)
-    except ClosedError as error:
-        sys.stderr.write("".join(f"{render(notice)}\n" for notice in error.notices))
-        return 2
-    except GateRefused as refused:
-        problems = [{"position": problem.position, "requested": problem.requested, "cause": problem.cause} for problem in refused.problems]
-        log("gate_refused", reason=describe_error(refused), problems=problems)
-        return 3
-    except STOPPING_ERRORS as error:
-        log("stopped", error=type(error).__name__, message=describe_error(error))
-        return 2
+    except GateRefused as refusal:
+        return show(gate_row(refusal))
+    except (ClosedError, *STOPPING_ERRORS) as error:
+        return show(stopped_row(describe(error)))
 
 
 if __name__ == "__main__":

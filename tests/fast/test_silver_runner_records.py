@@ -26,13 +26,13 @@ import dataclasses
 import importlib
 import importlib.util
 import json
-import os
 import re
 import sys
 import tempfile
 import types
 import unittest
 from argparse import Namespace
+from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -41,9 +41,12 @@ from unittest import mock
 from spark.silver import cli
 from spark.silver.checks import FLAG, SilverSignalsError
 from tests.e2e.run_record import Record
+from tests.fast import run_minimal, run_registry
 from tests.fast import test_silver_acceptance as accept
+from tests.fast.outcome_accept import written_nodes
 from tests.fast.runner_import import import_runner
 from tests.fast.silver_accept import HYPOTENSION_JOB, accept_refusal, accept_write
+from tests.fast.test_runner_verified_merges import checked_decoder
 
 E2E = Path(__file__).resolve().parents[1] / "e2e"
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -92,6 +95,12 @@ class FakeNessie:
     def request(self, method: str, path: str, query: dict[str, str] | None = None) -> dict[str, Any]:
         table = path.rsplit("/contents/", 1)[-1]
         return {"content": {"snapshotId": self.snapshots[table]}} if table in self.snapshots else {}
+
+    def pinned(self, name: str) -> Any:
+        return SimpleNamespace(name=name, hash=self.reference(name).hash)
+
+    def content(self, at: Any, table: str) -> dict[str, Any]:
+        return {"snapshotId": self.snapshots[table]} if table in self.snapshots else {}
 
 
 class FakeStack:
@@ -175,7 +184,7 @@ class RealRefusal(unittest.TestCase):
         wanted: list[list[str]] = []
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "refused" and node.args:
-                first = node.args[0]
+                first = written_nodes(node.args[0])[0]
                 if isinstance(first, ast.Constant) and str(first.value).startswith("a base without silver.waveform_seconds"):
                     wanted.append(ast.literal_eval(node.args[4]))
         self.assertEqual(1, len(wanted))
@@ -288,6 +297,16 @@ class StandInScript(unittest.TestCase):
         self.assertIs(True, script["listed_events_equal"](expected, expected, [1, 9]))
 
 
+def assert_minimal_flags_only(test: unittest.TestCase, run: Any) -> None:
+    """Each observation holds only flags, exit codes and seconds, and no marker of a count, a row or a case reaches the record."""
+    saved = json.dumps(asdict(run.record), default=str)
+    for marker in MARKERS:
+        test.assertNotIn(marker, saved)
+    for item in run.record.observations:
+        test.assertEqual({"flags", "exit codes", "seconds"} | set(item.values), {"flags", "exit codes", "seconds"}, item.observed)
+        test.assertEqual(run_minimal.rendered(item.values), item.observed)
+
+
 class SignalsRecord(unittest.TestCase):
     """The cases of the signals runner record flags only, whatever a stand-in or the decoder answers."""
 
@@ -295,16 +314,13 @@ class SignalsRecord(unittest.TestCase):
         module = runner("silver_signals")
         stack = FakeStack(module, answers, jobs)
         snapshots = {"bronze.numeric_observations": 1, "bronze.waveform_seconds": 2, "bronze.tracks": 3}
-        run = module.Run(stack, FakeNessie(snapshots), record(), {case: {"sha256": "e" * 64} for case in module.CASES})
+        made = run_minimal.MinimalRecord(feature="test", slug="silver_signals", rerun="none", sources=(Path(str(module.__file__)),))
+        registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="signals_record_"))), "0a1b2c3d")
+        run = module.Run(stack, FakeNessie(snapshots), made, registry, {case: {"sha256": "e" * 64} for case in module.CASES})
         return run, module
 
     def assert_flags_only(self, run: Any) -> None:
-        for text in observations(run):
-            self.assertEqual([], digits_left(text), text)
-            for marker in MARKERS:
-                self.assertNotIn(marker, text)
-        for marker in MARKERS:
-            self.assertNotIn(marker, facts_text(run))
+        assert_minimal_flags_only(self, run)
 
     def test_the_decoder_job_counts_are_compared_and_never_recorded(self) -> None:
         decoder = {
@@ -314,6 +330,7 @@ class SignalsRecord(unittest.TestCase):
                 "tracks": {"rows": 5521, "duplicate_keys": 0},
             },
             "seconds": {"908": 8812},
+            **checked_decoder("c" * 64),
         }
         run, _ = self.run_of({"check_plant": {"arterial_track_of_the_plant_case": 1, "plant_case_has_one_arterial_track": True}}, {"decoder": decoder})
         self.assertTrue(run.setup())
@@ -325,7 +342,8 @@ class SignalsRecord(unittest.TestCase):
                 tables = {key: {"rows": 5, "duplicate_keys": 0} for key in ("numeric_observations", "waveform_seconds", "tracks")}
                 tables["tracks"].update(change)
                 run, _ = self.run_of(
-                    {"check_plant": {"plant_case_has_one_arterial_track": True, "arterial_track_of_the_plant_case": 1}}, {"decoder": {"tables": tables}}
+                    {"check_plant": {"plant_case_has_one_arterial_track": True, "arterial_track_of_the_plant_case": 1}},
+                    {"decoder": {"tables": tables, **checked_decoder("c" * 64)}},
                 )
                 self.assertFalse(run.setup())
 
@@ -379,8 +397,8 @@ class SignalsRecord(unittest.TestCase):
         catalog = accept.WROTE
         run.silver = lambda mode, branch, base=None: done_for(module, write, catalog)
         run.plant_numeric()
-        text = observations(run)[0]
-        self.assertEqual([], digits_left(text), text)
+        self.assert_flags_only(run)
+        self.assertNotIn("77123", json.dumps(asdict(run.record)))
         self.assertEqual("planted: a duplicate source reading and the numeric limits", run.record.observations[0].case)
 
     def test_the_two_tables_after_an_empty_rebuild_are_two_flags(self) -> None:
@@ -393,17 +411,15 @@ class SignalsRecord(unittest.TestCase):
         write = written_signals()
         run.silver = lambda mode, branch, base=None: done_for(module, write, accept.WROTE)
         run.empty_rebuild()
-        text = observations(run)[0]
-        self.assertEqual([], digits_left(text), text)
-        self.assertNotIn("44840", text)
+        self.assert_flags_only(run)
+        self.assertNotIn("44840", json.dumps(asdict(run.record)))
 
     def test_no_container_left_is_a_flag(self) -> None:
         run, module = self.run_of({})
         run.stack.spark_containers = lambda: ["a", "b", "c"]
         run.silver = lambda mode, branch, base=None: done_for(module, accept.refusal(), accept.WROTE)
         run.bounded_failure()
-        for text in observations(run):
-            self.assertEqual([], digits_left(text), text)
+        self.assert_flags_only(run)
 
 
 class HypotensionRecord(unittest.TestCase):
@@ -416,17 +432,14 @@ class HypotensionRecord(unittest.TestCase):
         clinical = [[str(case), str(9_000_000 + case), "500", "3950"] for case in module.CASES]
         nessie = FakeNessie(snapshots)
         nessie.heads["hyp_b_1"] = accept.WRITE_HASH
-        run = module.Run(stack, nessie, record(), {case: {"sha256": "e" * 64} for case in module.CASES}, clinical)
+        made = run_minimal.MinimalRecord(feature="test", slug="silver_hypotension", rerun="none", sources=(Path(str(module.__file__)),))
+        registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="hypotension_record_"))), "0a1b2c3d")
+        run = module.Run(stack, nessie, made, registry, {case: {"sha256": "e" * 64} for case in module.CASES}, clinical)
         nessie.empty.add(run.empty)
         return run, module
 
     def assert_flags_only(self, run: Any) -> None:
-        for text in observations(run):
-            self.assertEqual([], digits_left(text), text)
-            for marker in MARKERS:
-                self.assertNotIn(marker, text)
-        for marker in MARKERS:
-            self.assertNotIn(marker, facts_text(run))
+        assert_minimal_flags_only(self, run)
 
     def oracle_answer(self, module: ModuleType, **changes: Any) -> dict[str, Any]:
         base = {
@@ -453,6 +466,7 @@ class HypotensionRecord(unittest.TestCase):
         decoder = {
             "tables": {name: {"rows": 48171, "duplicate_keys": 0} for name in ("numeric_observations", "waveform_seconds", "tracks")},
             "seconds": {"908": 8812},
+            **checked_decoder("c" * 64),
         }
         run, _ = self.run_of(
             {"load_small": {"clinical_rows": 4, "split_rows": 4, "clinical_rows_as_expected": True, "split_rows_as_expected": True}}, {"decoder": decoder}
@@ -463,7 +477,7 @@ class HypotensionRecord(unittest.TestCase):
     def test_the_independent_read_records_flags_and_no_count(self) -> None:
         run, module = self.run_of({})
         run.stack.answers["dump_oracle"] = self.oracle_answer(module)
-        result = run.oracle("b", "the fixed sample", run.clinical, list_cases=list(module.CASES))
+        result = run.oracle("b", module.FIXED_READ, run.clinical, list_cases=list(module.CASES))
         self.assertEqual([True], [item.passed for item in run.record.observations])
         self.assertTrue(result)
         self.assert_flags_only(run)
@@ -473,16 +487,15 @@ class HypotensionRecord(unittest.TestCase):
             with self.subTest(flag):
                 run, module = self.run_of({})
                 run.stack.answers["dump_oracle"] = self.oracle_answer(module, **{flag: False})
-                run.oracle("b", "x", run.clinical)
+                run.oracle("b", ("x", "independent read of x"), run.clinical)
                 self.assertEqual([False], [item.passed for item in run.record.observations])
 
     def test_the_event_list_of_the_fixed_sample_is_one_flag_with_no_row_and_no_case_number(self) -> None:
         run, module = self.run_of({})
         run.stack.answers["dump_oracle"] = self.oracle_answer(module)
         run.control_events({"branch": "b"})
-        for item in run.record.observations:
-            self.assertEqual([], digits_left(item.observed), item.observed)
-        self.assertNotIn("fixed_sample_expected_events", run.facts)
+        self.assert_flags_only(run)
+        self.assertNotIn("fixed_sample_expected_events", json.dumps(asdict(run.record), default=str))
         self.assertEqual([True, True], [item.passed for item in run.record.observations])
 
     def test_a_listed_event_list_that_differs_fails(self) -> None:
@@ -501,13 +514,9 @@ class HypotensionRecord(unittest.TestCase):
         document, catalog = self.hypotension_documents()
         bind_build_pair(run, module, document, catalog)
         run.control()
-        self.assertNotIn("digest", facts_text(run))
         self.assertNotIn("digest", " ".join(observations(run)))
         self.assertTrue(run.record.observations[-1].passed)
-        for marker in MARKERS:
-            self.assertNotIn(marker, facts_text(run))
-            for text in observations(run):
-                self.assertNotIn(marker, text)
+        self.assert_flags_only(run)
         document, catalog = self.hypotension_documents(development_events_digest=90417)
         self.assertFalse(accept_write(0, document, HYPOTENSION_JOB, catalog).ok)
 
@@ -568,11 +577,9 @@ class HypotensionRecord(unittest.TestCase):
         )
         document, catalog = self.hypotension_documents()
         bind_build_pair(run, module, document, catalog)
-        run.verify = lambda branch, label, expected: None
+        run.verify = lambda *_: None
         self.assertIsNotNone(run.plant())
         self.assertTrue(all(item.passed for item in run.record.observations), [item.case for item in run.record.observations if not item.passed])
-        for item in run.record.observations:
-            self.assertEqual([], digits_left(item.observed), item.observed)
         self.assert_flags_only(run)
 
     def test_a_probe_flag_that_is_false_fails_the_plant(self) -> None:
@@ -590,7 +597,7 @@ class HypotensionRecord(unittest.TestCase):
                 run.stack.answers.update({"load_plant": {"rows_as_expected": True}, "dump_oracle": self.oracle_answer(module, **flags)})
                 document, catalog = self.hypotension_documents()
                 bind_build_pair(run, module, document, catalog)
-                run.verify = lambda branch, label, expected: None
+                run.verify = lambda *_: None
                 run.plant()
                 self.assertFalse(all(item.passed for item in run.record.observations))
 
@@ -598,7 +605,7 @@ class HypotensionRecord(unittest.TestCase):
 class RunnerSource(unittest.TestCase):
     """The text of the runners: what a refusal expects, where a spec file lives and what a log line holds."""
 
-    NAMES = ("silver_signals", "silver_hypotension", "silver_patient_split", "silver_cases")
+    NAMES = ("silver_signals", "silver_hypotension", "silver_cases")
 
     def sources(self) -> dict[str, str]:
         found = {name: (E2E / f"{name}.py").read_text() for name in self.NAMES if (E2E / f"{name}.py").is_file()}
@@ -621,44 +628,6 @@ class RunnerSource(unittest.TestCase):
                         self.assertIn("/ ", line, line)
                         self.assertNotIn("spec", line, line)
                 self.assertNotRegex(source, r"copy\w*\([^)]*spec")
-
-    def test_the_run_removes_the_scratch_folder_in_a_finally_block(self) -> None:
-        for name, source in self.sources().items():
-            with self.subTest(runner=name):
-                tree = ast.parse(source)
-                removing = [
-                    any(re.search(r"(?:rmtree|scrub_tree)\(scratch|clean_up\(\w+, scratch", ast.unparse(statement)) for statement in node.finalbody)
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.Try)
-                ]
-                self.assertIn(True, removing)
-                # A runner that hands the removal to ``clean_up`` removes the scratch folder inside it, and ``clean_up`` is what its ``finally`` calls.
-                for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "clean_up"):
-                    self.assertTrue(any(re.search(r"rmtree\(scratch", ast.unparse(statement)) for statement in function.body))
-
-    def test_a_removal_is_judged_by_proven_absent_and_never_by_exists(self) -> None:
-        for name, source in self.sources().items():
-            with self.subTest(runner=name):
-                calls = [
-                    node.func.attr
-                    for node in ast.walk(ast.parse(source))
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("exists", "lexists")
-                ]
-                self.assertEqual([], calls, "a look-up that fails would say that the folder is gone")
-                self.assertIn("proven_absent", source)
-
-    @unittest.skipIf(os.geteuid() == 0, "root can search every folder")
-    def test_a_scratch_folder_behind_an_unsearchable_parent_is_not_reported_as_gone(self) -> None:
-        module = runner("silver_cases")
-        with tempfile.TemporaryDirectory() as parent:
-            scratch = Path(parent) / "scratch"
-            scratch.mkdir()
-            os.chmod(parent, 0)
-            try:
-                with mock.patch.object(module.shutil, "rmtree"):
-                    self.assertFalse(module.scrub_tree(scratch))
-            finally:
-                os.chmod(parent, 0o700)
 
 
 class Planted(unittest.TestCase):

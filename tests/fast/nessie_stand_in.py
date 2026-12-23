@@ -18,6 +18,9 @@ RUN_ID = "20261122t0925-4f2a9c"
 TABLE = "catalog_proof.numbers"
 METADATA = "file:/warehouse/catalog_proof/numbers_x/metadata/00002-y.metadata.json"
 PAGE = 2
+NO_ANCESTOR = "0" * 64
+# The page token of a continuation that leaves the pinned log.
+JUMP = "jump"
 
 
 def table_entry(key: Sequence[str], snapshot_id: int | None, location: str) -> dict[str, Any]:
@@ -58,9 +61,17 @@ class StandIn(NessieClient):
         }
         self.blank_history_pages = 0
         self.endless_history = False
-        self.ignore_filter = False
         self.default_branch: Any = "main"
         self.calls: list[tuple[str, str]] = []
+        # The reference that the pages of the entries of one name name as their effective reference, as a (type, name, hash) triple, in place of the true one.
+        self.listed_as: dict[str, tuple[str, str, str]] = {}
+        # The parent that the log names for a commit, in place of the next commit of its log; and the log that a continuation of any log answers with, as a
+        # server that takes the continuation's own hash in place of the pinned one would.
+        self.parents: dict[str, str] = {}
+        self.jump_log: list[str] | None = None
+        # Items added after the entries of every page of a log, and fields that replace those of every page of a log (``hasMore`` and ``token``).
+        self.log_tail: list[Any] = []
+        self.log_page_fields: dict[str, Any] = {}
 
     def answer(self, status: int, document: dict[str, Any]) -> tuple[int, bytes]:
         return status, json.dumps(document).encode()
@@ -72,15 +83,34 @@ class StandIn(NessieClient):
         return {name: items[start : start + size], "hasMore": more, "token": str(start + size) if more else None}
 
     def history_page(self, ref: str, query: dict[str, list[str]]) -> tuple[int, bytes]:
-        if ref not in self.logs:
+        ref, _, at_hash = ref.partition("@")
+        if ref not in self.logs or (at_hash and at_hash not in self.history):
             return self.answer(404, {"errorCode": "REFERENCE_NOT_FOUND", "message": f"{ref} not found"})
-        number = int(query.get("page-token", ["0"])[0])
+        page = query.get("page-token", ["0"])[0]
+        wanted = HISTORY_FILTER.fullmatch(query.get("filter", [""])[0])
+        if page == JUMP and self.jump_log is not None:
+            return self.answer(200, {"logEntries": self.log_entries(self.jump_log, wanted), "hasMore": False})
+        number = int(page)
         if self.endless_history or number < self.blank_history_pages:
             return self.answer(200, {"logEntries": [], "hasMore": True, "token": str(number + 1)})
-        wanted = None if self.ignore_filter else HISTORY_FILTER.fullmatch(query.get("filter", [""])[0])
-        commits = [item for item in self.logs[ref] if wanted is None or item == wanted.group(1)]
-        entries = [{"commitMeta": {"hash": item}, "parentCommitHash": None} for item in commits]
-        return self.answer(200, {"logEntries": entries, "hasMore": False})
+        if self.jump_log is not None:
+            return self.answer(200, {"logEntries": [], "hasMore": True, "token": JUMP})
+        log = self.logs[ref]
+        log = log[log.index(at_hash) :] if at_hash in log else ([] if at_hash else log)
+        entries = self.log_entries(log, wanted)
+        start = (number - self.blank_history_pages) * PAGE
+        more = start + PAGE < len(entries)
+        document = {"logEntries": entries[start : start + PAGE] + self.log_tail, "hasMore": more, **({"token": str(number + 1)} if more else {})}
+        return self.answer(200, {**document, **self.log_page_fields})
+
+    def log_entries(self, log: list[str], wanted: re.Match[str] | None) -> list[dict[str, Any]]:
+        """The entries of a log, newest first, each with its parent: the next commit of the log, the empty history's hash after the last, or ``parents``."""
+        chained = {item: (log[number + 1] if number + 1 < len(log) else NO_ANCESTOR) for number, item in enumerate(log)}
+        return [
+            {"commitMeta": {"hash": item, "message": f"commit {item[:4]}"}, "parentCommitHash": self.parents.get(item, chained[item])}
+            for item in log
+            if wanted is None or item == wanted.group(1)
+        ]
 
     def send(self, method: str, target: str, payload: bytes | None) -> tuple[int, bytes]:
         self.calls.append((method, target))
@@ -91,7 +121,7 @@ class StandIn(NessieClient):
         if method == "GET" and kind and not set(query) <= ALLOWED_QUERY[kind]:
             return self.answer(400, {"errorCode": "BAD_REQUEST", "message": f"unknown query parameters {sorted(set(query) - ALLOWED_QUERY[kind])}"})
         if method == "GET" and path == "/config":
-            return self.answer(200, {"defaultBranch": self.default_branch, "noAncestorHash": "0" * 64})
+            return self.answer(200, {"defaultBranch": self.default_branch, "noAncestorHash": NO_ANCESTOR})
         if method == "GET" and path == "/trees":
             refs = [{"type": kind, "name": name, "hash": value} for name, (kind, value) in sorted(self.references.items())]
             return self.answer(200, self.page(refs, query, "references"))
@@ -103,10 +133,11 @@ class StandIn(NessieClient):
                 reference, _, at_hash = name.partition("@")
                 if reference not in self.references or at_hash not in self.entries_at:
                     return self.answer(404, {"errorCode": "REFERENCE_NOT_FOUND", "message": f"{name} not found"})
-                return self.answer(200, self.page(self.entries_at[at_hash], query, "entries"))
+                return self.answer(200, {**self.page(self.entries_at[at_hash], query, "entries"), "effectiveReference": self.effective(reference, at_hash)})
             if name not in self.references:
                 return self.answer(404, {"errorCode": "REFERENCE_NOT_FOUND", "message": f"{name} not found"})
-            return self.answer(200, self.page(self.entries_at[self.references[name][1]], query, "entries"))
+            held = self.references[name][1]
+            return self.answer(200, {**self.page(self.entries_at[held], query, "entries"), "effectiveReference": self.effective(name, held)})
         if method == "GET" and path.startswith("/trees/"):
             name = path[len("/trees/") :]
             if name not in self.references:
@@ -123,6 +154,11 @@ class StandIn(NessieClient):
             self.references[name] = (query["type"][0], body["hash"])
             return self.answer(200, {"reference": {"type": query["type"][0], "name": name, "hash": body["hash"]}})
         return self.answer(500, {"errorCode": "UNKNOWN", "message": f"{method} {path} is not served by the stand-in"})
+
+    def effective(self, name: str, at_hash: str) -> dict[str, str]:
+        """The effective reference that a page of the entries of ``name`` at ``at_hash`` names: as the real server names it, or as ``listed_as`` says."""
+        kind, value, held = self.listed_as.get(name, (self.references[name][0], name, at_hash))
+        return {"type": kind, "name": value, "hash": held}
 
     def writes(self) -> list[tuple[str, str]]:
         return [call for call in self.calls if call[0] != "GET"]

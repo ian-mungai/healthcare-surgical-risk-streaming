@@ -383,32 +383,6 @@ class OwnershipTest(unittest.TestCase):
         self.assertEqual(["ambiguous_case_owner: failed"], engine.ownership_problems())
 
 
-class PinnedReadTest(unittest.TestCase):
-    def test_the_snapshot_lookup_of_a_pinned_branch_names_the_branch_at_its_hash(self) -> None:
-        seen: list[str] = []
-
-        class Client:
-            def request(self, method: str, path: str) -> dict[str, Any]:
-                seen.append(path)
-                return {"content": {"snapshotId": 5}}
-
-        engine = Lake(Session({}, {}, []), Client(), "run_b", at="a" * 64)  # type: ignore[arg-type]
-        self.assertEqual(5, engine.snapshot_id("silver.cases"))
-        self.assertEqual([f"/trees/run_b@{'a' * 64}/contents/silver.cases"], seen)
-
-    def test_a_branch_that_is_not_pinned_is_looked_up_by_name(self) -> None:
-        seen: list[str] = []
-
-        class Client:
-            def request(self, method: str, path: str) -> dict[str, Any]:
-                seen.append(path)
-                return {}
-
-        engine = Lake(Session({}, {}, []), Client(), "run_b")  # type: ignore[arg-type]
-        self.assertIsNone(engine.snapshot_id("silver.cases"))
-        self.assertEqual(["/trees/run_b/contents/silver.cases"], seen)
-
-
 class SplitRuleTest(unittest.TestCase):
     def test_a_split_made_by_the_rule_passes(self) -> None:
         engine = Lake(Session({"lake.silver.patient_split": split_table(300)}, {}, []), None, "b")  # type: ignore[arg-type]

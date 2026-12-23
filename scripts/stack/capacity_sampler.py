@@ -48,8 +48,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import show, show_error
 from scripts.ingestion.closed import ClosedInputError, QuietParser, reject_repeats
 from scripts.ingestion.output_file import check_new_output
+from scripts.operator_output import operator_command
 from scripts.process import ProcessGroupSurvived, TimeoutExpired, run_command
 from scripts.stack.host_figures import FiguresError, HostSources, parse_size_bytes, read_host
 from scripts.stack.limits import LIMITS_FILE, LimitsError, load_limits
@@ -374,11 +376,9 @@ def run_sampler(
         header = header_line(interval_seconds, max_seconds, sources, limits_path, wall_ns, staging)
         out = Output(output)
     except SamplerError as error:
-        say_error(str(error))
-        return 1
+        return show_error(error)
     except LimitsError:
-        say_error("the configured limits cannot be read")
-        return 1
+        return show("capacity_sampler_limits_unreadable")
     seq, reason = 0, ""
     try:
         out.write_line(header)
@@ -396,16 +396,11 @@ def run_sampler(
             flag.sleep(max(0.0, min(interval_seconds - (clock() - began), max_seconds - (clock() - started))), pause=pause, clock=clock)
         out.write_line({"kind": "end", "reason": reason, "samples": seq})
     except SamplerError as error:
-        say_error(str(error))
-        return 1
+        return show_error(error)
     finally:
         out.close()
     say(f"sampler: end line written after {seq} samples ({reason})")
     return 0
-
-
-def say_error(detail: str) -> None:
-    emit(f"capacity sampler: {detail}")
 
 
 def bounded_seconds(top: float) -> Callable[[str], float]:
@@ -447,6 +442,7 @@ def parser() -> argparse.ArgumentParser:
     return command
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
     stop = StopFlag()

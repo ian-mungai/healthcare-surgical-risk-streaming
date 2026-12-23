@@ -30,12 +30,14 @@ ALLOWED = {
     "ansible/roles/compose_stack/tasks/aistor_credentials.yml",
     "ansible/roles/compose_stack/tasks/verify_aistor_credentials.yml",
     "ansible/roles/compose_stack/library/aistor_project_user.py",
+    "ansible/roles/compose_stack/library/aistor_workload_users.py",
 }
 ROOT_NAMES = re.compile(r"aistor_root_|aistor/root_|MINIO_ROOT|\broot_user\b|\broot_password\b")
 # The name of the owner's approval of one root repair holds "aistor_root_" but names no root file and no root variable, so the scans below do not count it.
 APPROVAL_NAME = "compose_stack_aistor_root_repair"
 ROOT_VALUE = re.compile(r"MINIO_ROOT_(?:USER|PASSWORD)(?!_FILE)|MINIO_USER|MINIO_PASSWORD|MC_HOST_")
 TASKS = ROOT / "ansible" / "roles" / "compose_stack" / "tasks"
+ROOT_OWNER = {"secret_files_root_owner": "0:0"}
 
 
 def repository_files() -> dict[str, str]:
@@ -60,8 +62,9 @@ def root_use_problems(files: dict[str, str]) -> list[str]:
 
 
 MODULE_FILE = "ansible/roles/compose_stack/library/aistor_project_user.py"
+WORKLOAD_MODULE_FILE = "ansible/roles/compose_stack/library/aistor_workload_users.py"
 ROOT_SCRIPT_KINDS = {"read", "user_add", "policy_create"}
-ROOT_CALL_KINDS = {"read", "user_add", "policy_create", "sign_in", "audit", "audit_user"}
+ROOT_CALL_KINDS = {"read", "user_add", "policy_create", "sign_in", "audit", "audit_user", "sts", "location"}
 # Every call the module may make with the root pair, as the first three words that mc gets. A new one needs a new line here, and so a reviewer's eye.
 ROOT_READS = {
     ("admin", "policy", "info"),
@@ -69,7 +72,13 @@ ROOT_READS = {
     ("admin", "policy", "detach"),
     ("admin", "policy", "attach"),
     ("admin", "user", "enable"),
+    ("admin", "user", "disable"),
     ("admin", "group", "remove"),
+    # Read only: the check that a group the root step took the account out of no longer names it, before the account is enabled.
+    ("admin", "group", "info"),
+    # Read only: the whole lists that must agree with a fresh read that the Airbyte account's user or policy is absent before its create (lead rule C9 a).
+    ("admin", "user", "list"),
+    ("admin", "policy", "list"),
 }
 
 
@@ -155,6 +164,16 @@ def tasks_of(name: str) -> list[dict[str, Any]]:
     return [task for task in document if isinstance(task, dict)] if isinstance(document, list) else []
 
 
+def flat(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every task of a list, with the tasks of its blocks and rescues, in file order."""
+    found: list[dict[str, Any]] = []
+    for task in tasks:
+        found.append(task)
+        for section in ("block", "rescue", "always"):
+            found += flat([item for item in task.get(section) or [] if isinstance(item, dict)])
+    return found
+
+
 def roles_of(name: str) -> list[dict[str, Any]]:
     return [task["ansible.builtin.include_role"] for task in tasks_of(name) if "ansible.builtin.include_role" in task]
 
@@ -221,9 +240,19 @@ class ModuleRootUseTest(unittest.TestCase):
     def test_the_real_module_passes(self) -> None:
         self.assertEqual([], module_root_problems(self.text()))
 
+    def test_the_workload_users_module_uses_the_root_pair_in_the_same_three_scripts_and_the_same_named_reads(self) -> None:
+        text = (ROOT / WORKLOAD_MODULE_FILE).read_text()
+        self.assertEqual([], module_root_problems(text))
+        planted = text.replace(
+            'Call("read", ("admin", "policy", "attach", ALIAS, workload.policy, "--user", workload.user))', 'Call("read", ("admin", "config", "get", ALIAS))', 1
+        )
+        self.assertNotEqual(text, planted)
+        self.assertEqual(["a root read of ('admin', 'config', 'get')"], module_root_problems(planted))
+        self.assertIn("the script sts reads the root pair", module_root_problems(text.replace('"sts": (', '"sts": (ROOT_SIGN_IN + ', 1)))
+
     def test_an_extra_root_read_inside_the_module_is_found(self) -> None:
         planted = self.text().replace(
-            'write(runner, Call("read", ("admin", "user", "enable", ALIAS, user)), "enable the user")', 'read(runner, "admin", "config", "get", ALIAS)'
+            'call = Call("read", ("admin", "user", "enable", ALIAS, account.user))', 'call = read(runner, "admin", "config", "get", ALIAS)'
         )
         self.assertNotEqual(self.text(), planted)
         self.assertEqual(["a root read of ('admin', 'config', 'get')"], module_root_problems(planted))
@@ -310,7 +339,7 @@ class StatTasksTest(unittest.TestCase):
 
     def test_each_stat_task_of_a_credential_or_licence_file_sets_get_checksum_and_get_mime_to_false(self) -> None:
         found = 0
-        for name in ("verify_aistor_credentials.yml", "aistor_licence.yml"):
+        for name in ("verify_aistor_credentials.yml", "aistor_licence.yml", "aistor_airbyte_key.yml"):
             for task in tasks_of(name) + [inner for outer in tasks_of(name) for inner in outer.get("block", [])]:
                 if "ansible.builtin.stat" in task:
                     found += 1
@@ -319,7 +348,54 @@ class StatTasksTest(unittest.TestCase):
                         self.assertIs(False, options.get("get_checksum"))
                         self.assertIs(False, options.get("get_mime"))
                         self.assertIs(False, options.get("follow"))
-        self.assertEqual(2, found)
+        self.assertEqual(3, found)
+
+
+class AirbyteKeyFilesTest(unittest.TestCase):
+    """Airbyte's static key is made on the host: the user name is the key ID and a generated value is the secret, both root-only, never in Ansible's output."""
+
+    def test_the_secret_is_a_generated_root_file_with_the_rule_of_the_other_generated_files_and_the_id_is_the_users_name(self) -> None:
+        make, ident, *_ = tasks_of("aistor_airbyte_key.yml")
+        self.assertEqual("{{ compose_stack_aistor_airbyte_password_file }}", make["secret_file"]["path"])
+        self.assertEqual("{{ secret_files_root_owner }}", make["secret_file"]["owner"])
+        self.assertTrue(make["secret_file"]["refuse_edge_whitespace"])
+        self.assertIs(True, make["no_log"])
+        copy = ident["ansible.builtin.copy"]
+        self.assertEqual("{{ compose_stack_aistor_airbyte_id_file }}", copy["dest"])
+        self.assertEqual("{{ compose_stack_aistor_airbyte_user }}\n", copy["content"])
+        self.assertEqual("0400", copy["mode"])
+        self.assertEqual(("{{ secret_files_root_owner.split(':')[0] }}", "{{ secret_files_root_owner.split(':')[1] }}"), (copy["owner"], copy["group"]))
+
+    def test_the_two_files_are_under_the_airbyte_folder_of_the_secrets_under_the_names_the_connection_step_reads_and_are_checked(self) -> None:
+        variables = group_variables()
+        self.assertEqual("{{ compose_stack_secrets_directory }}/airbyte/secret_access_key", variables["compose_stack_aistor_airbyte_password_file"])
+        self.assertEqual("{{ compose_stack_secrets_directory }}/airbyte/access_key_id", variables["compose_stack_aistor_airbyte_id_file"])
+        self.assertIn("aistor_airbyte_key.yml", [task.get("ansible.builtin.include_tasks") for task in tasks_of("aistor_credentials.yml")])
+        stat_task = next(task for task in tasks_of("aistor_airbyte_key.yml") if "ansible.builtin.stat" in task)
+        self.assertEqual(["{{ compose_stack_aistor_airbyte_id_file }}", "{{ compose_stack_aistor_airbyte_password_file }}"], stat_task["loop"])
+        check = next(task for task in tasks_of("aistor_airbyte_key.yml") if "ansible.builtin.assert" in task)
+        self.assertTrue(evaluate_assertions(check, item={"stat": stat_facts(), "item": "x"}, **ROOT_OWNER))
+        for label, changes in (
+            ("another mode", {"mode": "0444"}),
+            ("another owner", {"uid": 1000}),
+            ("empty", {"size": 0}),
+            ("not a plain file", {"regular": False}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(evaluate_assertions(check, item={"stat": stat_facts(**changes), "item": "x"}, **ROOT_OWNER))
+
+    def test_the_account_is_not_the_root_user_or_a_built_in_policy_and_has_names_of_its_own_and_its_prefix_is_the_landing_prefix(self) -> None:
+        from scripts.ingestion.landing import LANDING_PREFIX
+
+        variables = group_variables()
+        users = [variables[f"compose_stack_aistor_{name}_user"] for name in ("project", "audit", "airbyte")]
+        policies = [variables[f"compose_stack_aistor_{name}_policy"] for name in ("project", "audit", "airbyte")]
+        self.assertEqual(3, len(set(users)))
+        self.assertEqual(3, len(set(policies)))
+        self.assertNotIn(str(variables["compose_stack_aistor_airbyte_user"]).lower(), {"minioadmin", "root", "admin"})
+        self.assertNotIn(variables["compose_stack_aistor_airbyte_policy"], {"consoleAdmin", "readwrite", "readonly", "writeonly", "diagnostics"})
+        self.assertEqual(LANDING_PREFIX.rstrip("/"), variables["compose_stack_aistor_airbyte_prefix"])
+        self.assertEqual("secret/data/services/airbyte/aistor", variables["compose_stack_aistor_airbyte_openbao_path"])
 
 
 class ProjectPasswordFileTest(unittest.TestCase):
@@ -354,7 +430,10 @@ class OrderTest(unittest.TestCase):
 
     def test_the_aistor_step_checks_the_licence_then_starts_aistor_then_makes_the_project_user_and_nothing_of_it_is_in_the_host_tasks(self) -> None:
         order = [task.get("ansible.builtin.include_tasks") for task in StoragePlaybookTest().tasks()]
-        self.assertEqual(["aistor_licence.yml", "start.yml", "aistor_project_user.yml"], [name for name in order if name])
+        self.assertEqual(
+            ["aistor_licence.yml", "start.yml", "aistor_project_user.yml", "aistor_workload_users.yml", "aistor_bucket_ready.yml"],
+            [name for name in order if name],
+        )
         starts = [task for task in StoragePlaybookTest().tasks() if task.get("ansible.builtin.include_tasks") == "start.yml"]
         self.assertEqual("{{ compose_stack_storage_services }}", starts[0]["vars"]["compose_stack_start_services"])
         for name in ("aistor_licence.yml", "aistor_project_user.yml"):
@@ -365,7 +444,7 @@ class OrderTest(unittest.TestCase):
         )
 
     def test_the_bootstrap_task_is_hidden_names_the_passwords_by_file_only_and_gives_the_bucket_from_the_launcher(self) -> None:
-        (task,) = [task for task in tasks_of("aistor_project_user.yml") if "aistor_project_user" in task]
+        (task,) = [task for task in flat(tasks_of("aistor_project_user.yml")) if "aistor_project_user" in task]
         self.assertIs(True, task["no_log"])
         self.assertEqual(
             {
@@ -384,6 +463,11 @@ class OrderTest(unittest.TestCase):
                 "openbao_path",
                 "audit_openbao_path",
                 "repair",
+                "airbyte_user",
+                "airbyte_policy",
+                "airbyte_prefix",
+                "airbyte_password_file",
+                "airbyte_openbao_path",
             },
             set(task["aistor_project_user"]),
         )
@@ -396,11 +480,29 @@ class OrderTest(unittest.TestCase):
         self.assertEqual("{{ compose_stack_secrets_directory }}/openbao/bootstrap.secret_id", params["openbao_secret_id_file"])
         self.assertEqual("{{ compose_stack_aistor_openbao_path }}", params["openbao_path"])
         self.assertEqual("{{ compose_stack_aistor_audit_openbao_path }}", params["audit_openbao_path"])
+        self.assertEqual("{{ compose_stack_aistor_airbyte_user }}", params["airbyte_user"])
+        self.assertEqual("{{ compose_stack_aistor_airbyte_policy }}", params["airbyte_policy"])
+        self.assertEqual("{{ compose_stack_aistor_airbyte_prefix }}", params["airbyte_prefix"])
+        self.assertEqual("{{ compose_stack_aistor_airbyte_password_file }}", params["airbyte_password_file"])
+        self.assertEqual("{{ compose_stack_aistor_airbyte_openbao_path }}", params["airbyte_openbao_path"])
         self.assertNotIn("password:", str(params).replace("password_file", "").replace("root_repair", ""))
+
+    def test_the_airbyte_account_notice_reaches_the_log_while_every_other_message_of_the_hidden_task_stays_hidden(self) -> None:
+        (block,) = [task for task in tasks_of("aistor_project_user.yml") if "block" in task]
+        (module,) = block["block"]
+        self.assertIn("aistor_project_user", module)
+        self.assertIs(True, module["no_log"])
+        result = module["register"]
+        notice, other = block["rescue"]
+        self.assertEqual(f"{{{{ {result}.notice }}}}", notice["ansible.builtin.fail"]["msg"])
+        self.assertEqual(f"{result}.notice is defined", notice["when"])
+        self.assertNotIn("no_log", notice)
+        self.assertNotIn("{{", other["ansible.builtin.fail"]["msg"], "any other failure shows fixed text only")
+        self.assertNotIn("when", other)
 
     def repair(self, **facts: Any) -> bool:
         """What the task gives the module's ``repair``, evaluated as Ansible evaluates the template."""
-        (task,) = [task for task in tasks_of("aistor_project_user.yml") if "aistor_project_user" in task]
+        (task,) = [task for task in flat(tasks_of("aistor_project_user.yml")) if "aistor_project_user" in task]
         environment = Environment(autoescape=True)
         environment.filters["bool"] = lambda value: str(value).lower() in ("true", "yes", "1")
         return environment.from_string(task["aistor_project_user"]["repair"]).render(**facts) == "True"
@@ -416,18 +518,31 @@ class OrderTest(unittest.TestCase):
         variables = group_variables()
         for name in ("compose_stack_aistor_root_repair", "aistor_repair_once"):
             self.assertNotIn(name, variables)
-        holders = [
-            str(path.relative_to(ROOT))
-            for path in (ROOT / "ansible").rglob("*")
-            if path.is_file() and path.suffix in (".yml", ".yaml", ".ini", ".cfg", ".json") and "aistor_repair_once" in path.read_text()
-        ]
-        self.assertEqual(["ansible/roles/compose_stack/tasks/aistor_project_user.yml"], holders, "only the task that gives it to the module names it")
+
+        def holders_of(name: str) -> list[str]:
+            return sorted(
+                str(path.relative_to(ROOT))
+                for path in (ROOT / "ansible").rglob("*")
+                if path.is_file() and path.suffix in (".yml", ".yaml", ".ini", ".cfg", ".json") and name in path.read_text()
+            )
+
+        self.assertNotIn("aistor_workload_repair_once", variables)
+        self.assertEqual(
+            ["ansible/roles/compose_stack/tasks/aistor_project_user.yml"],
+            holders_of("aistor_repair_once"),
+            "only the task that gives it to the module names it",
+        )
+        self.assertEqual(
+            ["ansible/roles/compose_stack/tasks/aistor_workload_users.yml"],
+            holders_of("aistor_workload_repair_once"),
+            "the repair of the workloads is a variable of its own that only the workload task names",
+        )
 
     def test_an_inventory_value_of_the_old_approval_is_refused_by_name_before_the_module_runs(self) -> None:
         tasks = tasks_of("aistor_project_user.yml")
         guard = tasks[0]
         self.assertIn("ansible.builtin.assert", guard)
-        self.assertLess(0, len([task for task in tasks if "aistor_project_user" in task]))
+        self.assertLess(0, len([task for task in flat(tasks) if "aistor_project_user" in task]))
         self.assertIs(True, evaluate_assertions(guard))
         for value in (True, False, "true"):
             with self.subTest(value=value):
@@ -494,9 +609,22 @@ class StoragePlaybookTest(unittest.TestCase):
         self.assertEqual({"name": "compose_stack", "tasks_from": "storage.yml"}, task["ansible.builtin.include_role"])
 
     def test_the_host_playbook_has_no_aistor_start_so_a_missing_licence_stops_nothing_before_it(self) -> None:
+        # The host playbook may name AIStor's variables (its first check reads where Airbyte lands), but it includes no task file or role of AIStor.
         text = (ROOT / "ansible" / "host.yml").read_text()
         self.assertNotIn("storage.yml", text)
-        self.assertNotIn("aistor", text)
+        document: Any = load_yaml(text)
+        (play,) = document
+
+        # Every task list of the play is read, with the tasks of its blocks, so an include in post_tasks, a handler or a rescue is found too.
+        def every_task(tasks: Any) -> list[dict[str, Any]]:
+            return [found for task in tasks or [] for found in [task, *(inner for key in ("block", "rescue", "always") for inner in every_task(task.get(key)))]]
+
+        lists = [play.get(key) for key in ("pre_tasks", "tasks", "post_tasks", "handlers")]
+        included = [str(role) for role in play.get("roles", [])] + [
+            str(task[key]) for tasks in lists for task in every_task(tasks) for key in task if "include" in key or "import" in key
+        ]
+        self.assertTrue(included)
+        self.assertEqual([], [name for name in included if "aistor" in name.lower() or "storage" in name.lower()])
 
     def test_every_step_after_the_licence_check_runs_only_when_the_licence_file_is_present_and_the_skip_runs_only_when_it_is_not(self) -> None:
         by_include = {task.get("ansible.builtin.include_tasks"): task for task in self.tasks() if task.get("ansible.builtin.include_tasks")}
@@ -507,16 +635,23 @@ class StoragePlaybookTest(unittest.TestCase):
         self.assertEqual("not compose_stack_aistor_licence_present", skip["when"])
 
     def test_the_state_file_records_skipped_or_started_in_a_file_that_anyone_may_read_and_only_root_writes_and_holds_no_secret(self) -> None:
-        records = [task for task in self.tasks() if "ansible.builtin.copy" in task]
-        self.assertEqual(2, len(records))
-        contents = {task["when"]: task["ansible.builtin.copy"] for task in records}
-        skipped, started = contents["not compose_stack_aistor_licence_present"], contents["compose_stack_aistor_licence_present"]
-        self.assertTrue(skipped["content"].startswith("skipped"))
-        self.assertTrue(started["content"].startswith("started"))
-        for record in (skipped, started):
-            self.assertEqual("{{ compose_stack_aistor_state_file }}", record["dest"])
-            self.assertEqual("0644", record["mode"])
-            self.assertEqual("{{ compose_stack_owner }}", record["owner"])
+        kept = {"{{ compose_stack_aistor_state_file }}", "{{ compose_stack_aistor_container_state_file }}"}
+        records = [task for task in self.tasks() if "ansible.builtin.copy" in task and task["ansible.builtin.copy"]["dest"] in kept]
+        self.assertEqual(4, len(records))
+        # Each record is written first to the authoritative file in the folder that the code location container mounts, which the raw copy reads, and
+        # then, by a task of its own, to the host's copy that make storage-up reads (class rule A12): a loop goes on to its next item after one fails, so a
+        # failed write of the record would still write the copy.
+        for when, text in (("not compose_stack_aistor_licence_present", "skipped"), ("compose_stack_aistor_licence_present", "started")):
+            pair = [task["ansible.builtin.copy"] for task in records if task["when"] == when]
+            self.assertEqual(
+                ["{{ compose_stack_aistor_container_state_file }}", "{{ compose_stack_aistor_state_file }}"], [record["dest"] for record in pair], when
+            )
+            for record in pair:
+                self.assertTrue(record["content"].startswith(text))
+                self.assertEqual("0644", record["mode"])
+                self.assertEqual("{{ compose_stack_owner }}", record["owner"])
+        writes = [task for task in [*self.tasks(), *self.rescue()] if "ansible.builtin.copy" in task or "ansible.builtin.file" in task]
+        self.assertFalse([task for task in writes if "loop" in task], "no write or removal of a record is a loop")
         self.assertEqual("{{ compose_stack_compose_directory }}/aistor.state", group_variables()["compose_stack_aistor_state_file"])
 
     def test_the_started_record_follows_the_project_user_so_a_failed_step_never_leaves_started_behind(self) -> None:
@@ -525,12 +660,66 @@ class StoragePlaybookTest(unittest.TestCase):
             for task in self.tasks()
             if task.get("ansible.builtin.include_tasks") or "ansible.builtin.copy" in task
         ]
-        self.assertEqual(["aistor_licence.yml", "copy skipped", "start.yml", "aistor_project_user.yml", "copy started"], [name.strip() for name in order])
+        self.assertEqual(
+            [
+                "aistor_licence.yml",
+                "copy skipped",
+                "copy skipped",
+                "start.yml",
+                "copy first_bootstrap_record_1",
+                "aistor_project_user.yml",
+                "aistor_workload_users.yml",
+                "aistor_bucket_ready.yml",
+                "copy started",
+                "copy started",
+            ],
+            [name.strip() for name in order],
+        )
+
+    def test_the_first_bootstrap_of_the_workload_users_is_recorded_before_the_project_user_writes_anything_and_only_on_a_new_host(self) -> None:
+        tasks = self.tasks()
+        names = [task.get("ansible.builtin.include_tasks") or ("record" if "ansible.builtin.copy" in task else None) for task in tasks]
+        stat = next(index for index, task in enumerate(tasks) if task.get("register") == "compose_stack_aistor_project_marker")
+        record = next(
+            index
+            for index, task in enumerate(tasks)
+            if "ansible.builtin.copy" in task and task["ansible.builtin.copy"]["dest"] == "{{ compose_stack_aistor_workloads_first_bootstrap_record }}"
+        )
+        self.assertLess(stat, record)
+        self.assertLess(record, names.index("aistor_project_user.yml"))
+        copy = tasks[record]["ansible.builtin.copy"]
+        self.assertEqual(("0", "0", "0400", False), (copy["owner"], copy["group"], copy["mode"], copy["force"]))
+        self.assertEqual("compose_stack_aistor_licence_present and not compose_stack_aistor_project_marker.stat.exists", tasks[record]["when"])
+        module = next(task for task in tasks_of("aistor_workload_users.yml") if "aistor_workload_users" in task)["aistor_workload_users"]
+        self.assertNotIn("first_bootstrap", module, "the record is the only authority to resume a bootstrap with root")
+
+    def test_the_host_copy_is_removed_before_either_record_changes_so_an_interrupted_step_leaves_no_claim_that_the_authority_does_not_make(self) -> None:
+        tasks = self.tasks()
+        records = {"{{ compose_stack_aistor_state_file }}", "{{ compose_stack_aistor_container_state_file }}"}
+        absent = {
+            index: task["ansible.builtin.file"]["path"] for index, task in enumerate(tasks) if task.get("ansible.builtin.file", {}).get("state") == "absent"
+        }
+        removals = [index for index, path in absent.items() if path in records]
+        self.assertEqual(1, len(removals), "one removal of the host copy in the block")
+        removal = tasks[removals[0]]
+        self.assertEqual("{{ compose_stack_aistor_state_file }}", removal["ansible.builtin.file"]["path"])
+        licence = next(index for index, task in enumerate(tasks) if task.get("ansible.builtin.include_tasks") == "aistor_licence.yml")
+        first_record = min(index for index, task in enumerate(tasks) if "ansible.builtin.copy" in task)
+        self.assertLess(licence, removals[0], "the removal knows which record the step writes")
+        self.assertLess(removals[0], first_record, "the host copy is gone before either record changes")
+        self.assertIn("when", removal, "the copy is removed only when a record would change, so a second run changes nothing")
 
     def test_a_step_that_fails_removes_its_record_and_stops_with_a_fixed_message_so_no_earlier_claim_stays(self) -> None:
-        remove, stop = self.rescue()
-        self.assertEqual("absent", remove["ansible.builtin.file"]["state"])
-        self.assertEqual("{{ compose_stack_aistor_state_file }}", remove["ansible.builtin.file"]["path"])
+        copy, record, stop = self.rescue()
+        for remove in (copy, record):
+            self.assertEqual("absent", remove["ansible.builtin.file"]["state"])
+            self.assertNotIn("loop", remove)
+        # Class rule A12: both records are removed, the host copy first and by a task of its own, so a failed removal of the copy stops the rescue before
+        # the authority changes, and no copy is left that claims what the authority does not.
+        self.assertEqual(
+            ["{{ compose_stack_aistor_state_file }}", "{{ compose_stack_aistor_container_state_file }}"],
+            [copy["ansible.builtin.file"]["path"], record["ansible.builtin.file"]["path"]],
+        )
         self.assertEqual("ansible.builtin.fail", next(key for key in stop if key.startswith("ansible.")))
         self.assertNotIn("{{", stop["ansible.builtin.fail"]["msg"], "no variable of the failure is in the message")
 

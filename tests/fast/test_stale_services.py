@@ -162,7 +162,7 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual([Path("/s/postgres/password")], looked)
 
     def test_a_missing_file_later_in_the_list_is_a_refusal_even_when_an_earlier_file_is_newer_than_the_container(self) -> None:
-        files = {"dagster_code_location": [Path("/s/configs/dagster_limits"), Path("/s/airbyte_api/aws_secret_access_key")]}
+        files = {"dagster_code_location": [Path("/s/configs/dagster_limits"), Path("/s/airbyte_api/client_secret")]}
 
         def modified(path: Path) -> float:
             if path.parts[2] == "airbyte_api":
@@ -171,7 +171,7 @@ class TargetsTest(unittest.TestCase):
 
         with self.assertRaises(stale.StaleError) as raised:
             stale.stale_services(files, {"dagster_code_location": 100.0}, modified, ["dagster_code_location"])
-        self.assertEqual("service dagster_code_location mounts a file that is not there: /s/airbyte_api/aws_secret_access_key", str(raised.exception))
+        self.assertEqual("service dagster_code_location mounts a file that is not there: /s/airbyte_api/client_secret", str(raised.exception))
 
 
 class StartTimeTest(unittest.TestCase):

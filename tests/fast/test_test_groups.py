@@ -1,6 +1,7 @@
-"""The commit hook and ``make test-fast`` run the quick group, ``tests/fast``, with stock ``unittest`` discovery; the slow group,
-``tests/slow`` (Ansible playbook runs, tests that bind a local server or start a stand-in program, and the planted workflow faults), runs
-with ``make test-slow`` and in its own CI job.
+"""The commit hook and ``make test-fast`` run the quick group, ``tests/fast``, in 4 processes (``scripts/quality/parallel_tests.py``); the slow group,
+``tests/slow`` (Ansible playbook runs, tests that bind a local server, drive a stand-in or take seconds with temporary repositories or child
+processes, and the planted workflow faults), runs with ``make test-slow`` and in its own CI job. A case of a Git-ignored runner skips in CI,
+so the cases of the runners that are in ``tests/slow`` run only through ``make test-slow`` where the runners are.
 
 The split is by folder. Accepted limit (owner, Nov 23 2026: "simplest redesign fix", after seven review rounds of an import blocker): no
 check stops a quick test from importing or running slow code; the guard is the run time itself, which the hosted hooks job and the guard
@@ -16,7 +17,7 @@ from typing import Any
 from scripts.stack.yaml_text import load_yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-QUICK_ARGUMENTS = "-m unittest discover --start-directory tests/fast --top-level-directory ."
+QUICK_ARGUMENTS = "-m scripts.quality.parallel_tests tests/fast --workers 4"
 
 
 class TestGroupsTest(unittest.TestCase):

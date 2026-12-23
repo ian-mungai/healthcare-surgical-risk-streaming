@@ -39,7 +39,7 @@ from unittest import mock
 
 from scripts.aws_cli import AwsError
 from scripts.ingestion import cli
-from scripts.ingestion.check import CHECKED_FILE_FIELDS, FINDING_FIELDS, RESULT_FIELDS, result_digest
+from scripts.ingestion.check import CHECKED_FILE_FIELDS, RESULT_FIELDS, result_digest
 from scripts.ingestion.landing import PAIRING_FIELDS
 from scripts.ingestion.manifest import MANIFEST_FIELDS, MANIFEST_LIST_FIELDS, MANIFEST_SELECTION_FIELDS, REFERENCE_FIELDS
 from scripts.ingestion.selection import CASE_FILES_FIELDS, LIST_PIN_FIELDS, SELECTION_FIELDS, SELECTION_OPTIONAL, keys_digest, selection_digest
@@ -262,7 +262,7 @@ class FakeS3:
             if item["by_command"]
         )
 
-    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 0) -> Any:
+    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = 0, pass_fds: tuple[int, ...] = ()) -> Any:
         if self.fail_call is not None:
             raise self.fail_call
         name = arguments[1]
@@ -655,6 +655,7 @@ class SampleCase:
     change: str
     pin: Callable[[str, Markers], str] | None = None
     tracked: Callable[[str, Markers], str] | None = None
+    verified: Callable[[str, Markers], str] | None = None
     download: str | None = None
     content: Callable[[str, Markers], str] | None = None
     repin: bool = False
@@ -715,9 +716,11 @@ def run_sample(case: SampleCase, markers: Markers) -> Run:
         tracked_path.write_text(baseline_tracked())
         if case.tracked:
             tracked_path.write_text(case.tracked(tracked_path.read_text(), markers))
+        verified_path = folder / "verified.tsv"
+        verified_path.write_text(case.verified(baseline_verified(), markers) if case.verified else baseline_verified())
         commands = {
-            "build": ["candidates", "build", "--release", str(pin_path), "--output", str(output_path)],
-            "check": ["candidates", "check", "--release", str(pin_path), "--candidates", str(tracked_path)],
+            "build": ["candidates", "build", "--release", str(pin_path), "--tracks", str(verified_path), "--output", str(output_path)],
+            "check": ["candidates", "check", "--release", str(pin_path), "--tracks", str(verified_path), "--candidates", str(tracked_path)],
         }
         with mock.patch.object(publisher, "run_command", FakePublisher(files, listing)):
             for command, arguments in commands.items():
@@ -738,14 +741,30 @@ def baseline_tracked() -> str:
     with tempfile.TemporaryDirectory(prefix="boundary_sample_") as root:
         pin_path, output_path = Path(root) / "release.json", Path(root) / "built.tsv"
         pin_path.write_text(json.dumps(sample_pin(contents)))
+        verified_path = Path(root) / "verified.tsv"
+        verified_path.write_text(baseline_verified())
         with (
             mock.patch.object(publisher, "run_command", FakePublisher(files, listing)),
-            mock.patch("sys.argv", ["candidates", "build", "--release", str(pin_path), "--output", str(output_path)]),
+            mock.patch("sys.argv", ["candidates", "build", "--release", str(pin_path), "--tracks", str(verified_path), "--output", str(output_path)]),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
             candidates.main()
         return output_path.read_text()
+
+
+@functools.cache
+def baseline_verified() -> str:
+    """The verified track file of the baseline release: each development candidate that the rules choose, at its checksum, with the flag of the track list."""
+    contents, listing = sample_baseline()
+    sizes = {entry["Key"]: entry["Size"] for entry in listing}
+    sums = {publisher.RELEASE_PREFIX + path: value for value, path in (line.split(" ") for line in contents["checksums"].splitlines())}
+    facts = [
+        candidates.CaseFacts(case, patient, duration, sizes[candidates.case_key(case)], sums[candidates.case_key(case)], arterial)
+        for case, patient, arterial, duration in sample_cases_table()
+    ]
+    chosen = candidates.development_candidates(candidates.select_candidates(facts, []))
+    return candidates.format_verified_tracks([candidates.VerifiedTracks(item.case, item.sha256, item.arterial_waveform) for item in chosen])
 
 
 def sample_cases() -> Iterator[SampleCase]:
@@ -756,6 +775,10 @@ def sample_cases() -> Iterator[SampleCase]:
     for name, change, edit in line_edits([line.split("\t") for line in tracked.splitlines()], "tracked", candidates.HEADER, "\t"):
         yield SampleCase(name, change, tracked=edit)
     yield SampleCase("tracked", "header replaced", tracked=lambda text, m: m.text() + "\n" + "\n".join(text.splitlines()[1:]) + "\n")
+    verified_lines = [line.split("\t") for line in baseline_verified().splitlines()]
+    for name, change, edit in line_edits(verified_lines, "verified", candidates.VERIFIED_HEADER, "\t"):
+        yield SampleCase(name, change, verified=edit)
+    yield SampleCase("verified", "header replaced", verified=lambda text, m: m.text() + "\n" + "\n".join(text.splitlines()[1:]) + "\n")
     columns = {"checksums": ("sha256", "path"), "clinical": ("caseid", "subjectid", "casestart", "caseend"), "tracks": ("caseid", "tname", "tid")}
     separators = {"checksums": " ", "clinical": ",", "tracks": ","}
     for download, names in columns.items():
@@ -775,6 +798,11 @@ def sample_cases() -> Iterator[SampleCase]:
         "paths",
         "absent tracked file",
         arguments=lambda command, arguments, m: [f"{value}.{m.text()}" if value.endswith("candidates.tsv") else value for value in arguments],
+    )
+    yield SampleCase(
+        "paths",
+        "absent verified file",
+        arguments=lambda command, arguments, m: [f"{value}.{m.text()}" if value.endswith("verified.tsv") else value for value in arguments],
     )
     yield SampleCase(
         "paths",
@@ -806,7 +834,7 @@ class OutputBoundaryTest(unittest.TestCase):
         sample = run_sample(SampleCase("baseline", "none"), Markers())
         self.assertIn("wrote 13 candidates", sample.outputs["stdout"])
         self.assertIn("13 tracked candidates equal the rebuild", sample.outputs["stdout"])
-        self.assertEqual("", sample.outputs["stderr"])
+        self.assertEqual("the command finished\nthe command finished\n", sample.outputs["stderr"])
 
     def test_the_baselines_hold_every_field_of_each_schema(self) -> None:
         selection, list_text, pairings = ingestion_baseline()
@@ -820,7 +848,6 @@ class OutputBoundaryTest(unittest.TestCase):
             "pairings[]": (set(pairings[0]), set(PAIRING_FIELDS)),
             "result": (set(result), set(RESULT_FIELDS)),
             "result.files[]": (set(result["files"][0]), set(CHECKED_FILE_FIELDS)),
-            "result.findings[]": (set(BASELINE_FINDING), set(FINDING_FIELDS)),
             "reference": (set(reference), set(REFERENCE_FIELDS)),
             "manifest": (set(manifest), set(MANIFEST_FIELDS)),
             "manifest.selection": (set(manifest["selection"]), set(MANIFEST_SELECTION_FIELDS)),
@@ -833,6 +860,7 @@ class OutputBoundaryTest(unittest.TestCase):
             "pin.track_list": (set(pin["track_list"]), set(candidates.TRACK_LIST_FIELDS)),
             "pin.credit": (set(pin["credit"]), set(candidates.CREDIT_FIELDS)),
             "tracked": (set(baseline_tracked().splitlines()[0].split("\t")), set(candidates.HEADER)),
+            "verified": (set(baseline_verified().splitlines()[0].split("\t")), set(candidates.VERIFIED_HEADER)),
             "tracks": (set(contents["tracks"].splitlines()[0].split(",")), set(publisher.TRACK_LIST_COLUMNS)),
             "clinical": (set(contents["clinical"].splitlines()[0].split(",")), set(publisher.CLINICAL_COLUMNS)),
             "listing[]": (set(listing[0]), {"Key", "Size"}),

@@ -1,4 +1,5 @@
-# Reads airbyte_flannel_subnet_file and airbyte_bridge_deadline_seconds and sets airbyte_bridge_address. When k3s starts, its flannel writes the file with the node's
+# Reads airbyte_flannel_subnet_file and airbyte_bridge_deadline_seconds and sets airbyte_bridge_address. The pod guard's bridge.yml includes it in the host
+# playbook; the stack playbook takes the address from the record that those tasks save. When k3s starts, its flannel writes the file with the node's
 # first pod address as FLANNEL_SUBNET. That address is the bridge that every pod's traffic to the host arrives on. The wait ends at its deadline and names the file.
 - name: Read the bridge address that k3s gave the node
   block:
@@ -21,4 +22,4 @@
       ansible.builtin.fail:
         msg: >-
           The file {{ airbyte_flannel_subnet_file }} did not hold a FLANNEL_SUBNET line within {{ airbyte_bridge_deadline_seconds }} seconds. k3s writes it when its
-          flannel starts, so the pods' route to PostgreSQL cannot be set up before k3s is running.
+          flannel starts, so neither the pod guard's bridge rules nor the pods' route to PostgreSQL can be set up before k3s is running.

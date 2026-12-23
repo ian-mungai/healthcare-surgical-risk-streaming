@@ -5,16 +5,14 @@ Run from the repository root: ``.venv/bin/python -m tests.e2e.deadline``. The ca
 that is ready in time must return its value. A wait on a program that never answers must raise ``HostError`` that names what
 it waited for and its deadline, soon after the deadline, and no process of the hung program may be left. A program that answers
 after the deadline must not count as ready. Every run, passing, failing or interrupted, writes one record in a new folder
-under ``runs/`` and stops every process it finds with its own marker. A cleanup that fails is recorded as a failed assertion, and one that
-is interrupted marks the run blocked; neither stops the record from being written.
+under ``runs/`` and lists the processes that hold its own marker. It signals none: a leftover is named in the record and fails the run. A cleanup that
+fails is recorded as a failed assertion, and one that is interrupted marks the run blocked; neither stops the record from being written.
 """
 
 from __future__ import annotations
 
-import os
 import platform
 import secrets
-import signal
 import sys
 import time
 from collections.abc import Sequence
@@ -23,15 +21,17 @@ from subprocess import CalledProcessError
 
 from scripts.infra.host import HostError, wait_for
 from scripts.process import ProcessGroupSurvived, TimeoutExpired, run_command
+from tests.e2e import run_record
 from tests.e2e.commit_guards import recorded_state
 from tests.e2e.run_record import ROOT, Record
+from tests.fast import data_cache
 
 RERUN = ".venv/bin/python -m tests.e2e.deadline"
 DEADLINE_SECONDS = 3
 SLACK_SECONDS = 15
 LATE_ANSWER_SECONDS = 5
 COMMAND_TIMEOUT_SECONDS = 60
-HUNG = "sleep {duration} & wait"
+HUNG = "exec sleep {duration}"
 
 
 def marked_processes(marker: str) -> list[int]:
@@ -41,7 +41,8 @@ def marked_processes(marker: str) -> list[int]:
 
 
 def hung_command(marker: str) -> list[str]:
-    """A shell that starts a background sleep and waits for it. The sleep's duration is the marker, so no other program matches it."""
+    """A shell that becomes a sleep: the same process, so it has no descendant (the cleanup engine signals only the program it started). The sleep's duration
+    is the marker, so no other program matches it."""
     return ["-c", HUNG.format(duration=marker)]
 
 
@@ -95,19 +96,18 @@ def run_cases(record: Record, log: list[str], marker: str) -> None:
 
 
 def stop_marked(marker: str, record: Record) -> None:
-    """Kill each process that still holds the marker and record the cleanup. A cleanup that cannot list or stop them is recorded as a failure."""
+    """List the processes that still hold the marker and record the cleanup. It signals none: a listed ID may be given to another process, and the launcher's
+    own stop (the engine's, by the program's ID and start time) is the only stop of these programs. A leftover is named in the record and fails the run, and
+    the owner ends it by hand. A cleanup that cannot list them is recorded as a failure."""
     try:
         left = marked_processes(marker)
-        for pid in left:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                continue
     except (OSError, CalledProcessError, TimeoutExpired, ProcessGroupSurvived) as error:
         record.cleanup = f"cleanup failed: {type(error).__name__}: {error}"
-        record.expect("cleanup", "stop", "the leftover processes are listed and stopped", record.cleanup, False)
+        record.expect("cleanup", "stop", "the leftover processes are listed", record.cleanup, False)
         return
-    record.cleanup = f"stopped {len(left)} leftover processes" if left else "no process was left"
+    record.cleanup = (
+        f"{len(left)} leftover processes were not signalled and may still run: {', '.join(str(pid) for pid in left)}" if left else "no process was left"
+    )
     if left:
         record.expect("cleanup", "stop", "no process of the run is left", record.cleanup, False)
 
@@ -117,10 +117,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv:
         sys.stderr.write(f"usage: python -m tests.e2e.deadline (no arguments, got {list(argv)!r})\n")
         return 2
+    # The one entry point: the placement check runs before the run writes anything, and a refusal is one fixed line and exit 1.
+    return data_cache.started(lambda _placement: deadline_run(), run_record.ROOT / "runs")
+
+
+def deadline_run() -> int:
+    """The deadline run of ``main``, after its placement check."""
     record = Record(feature="project wait deadline", slug="deadline_wait", rerun=RERUN)
     record.limits = ["the wait is the host commands' own function with a local program that hangs: no host, AWS or Tailscale call is made"]
     record.environment = {"platform": f"{platform.system()} {platform.machine()}", "python": platform.python_version()}
-    record.commands = ["scripts.infra.host.wait_for through scripts.process.run_command: sh -c 'sleep <marker> & wait'"]
+    record.commands = ["scripts.infra.host.wait_for through scripts.process.run_command: sh -c 'exec sleep <marker>'"]
     marker = f"{int(datetime.now(UTC).timestamp()) % 1000 + 3600}.{secrets.randbelow(10**6):06d}"
     log: list[str] = []
     blocked = ""

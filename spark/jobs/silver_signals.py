@@ -2,16 +2,20 @@
 
 ``python -m spark.jobs.silver_signals build --branch <name> --result <path> [--base <name>]``
 ``python -m spark.jobs.silver_signals verify --branch <name> --result <path>``
+``python -m spark.jobs.silver_signals publish --branch <name> --result <path> [--base <name>]``
 
 The result is one JSON file at ``--result`` (an absolute path that does not exist; it is written whole and linked in, see ``spark/silver/cli.py``), also a
 refusal, whose file holds the refusal codes. Standard output stays empty and standard error is for an operator: a caller reads the exit code and the file.
 
 ``build`` creates the branch from ``main`` (or from ``--base``), refuses a branch that exists and takes the base hash from the answer that created it.
 It reads ``bronze.numeric_observations``, ``bronze.waveform_seconds`` and ``bronze.tracks`` at that hash and writes the two Silver tables on the
-branch (the tables, their columns and the rules are in ``spark/silver/tables.py`` and ``features/signal_validity.py``). It never writes to the base:
-the merge is the caller's step after its checks. ``verify`` runs the checks on the tables that a branch holds and writes nothing. The order, the
-freeze of a rerun that changes nothing, the writes and the read-back are in ``spark/silver/run.py``. The command line, its codes and its exit codes
-are in ``spark/silver/cli.py``. The settings come from the environment, as the patient split's do: ``NESSIE_URI``, ``WAREHOUSE_LOCATION``,
+branch (the tables, their columns and the rules are in ``spark/silver/tables.py`` and ``features/signal_validity.py``). It never writes to the base.
+``verify`` runs the checks on the tables that a branch holds and writes nothing.
+``publish`` runs ``verify`` at the head of the branch, every read at that hash, and assigns ``--base`` to that commit only when every check passed, each table
+was read at the snapshot that the commit holds and the change from the base is within the job's tables; a declared table may be one that the base already holds
+(``spark/publication.py``). Every read at a hash is also pinned to the snapshot that the commit's inventory holds for the table.
+The order, the freeze of a rerun that changes nothing, the writes and the read-back are in ``spark/silver/run.py``. The command line, its codes and its
+exit codes are in ``spark/silver/cli.py``. The settings come from the environment, as the patient split's do: ``NESSIE_URI``, ``WAREHOUSE_LOCATION``,
 ``AWS_REGION`` for an s3 warehouse, ``NESSIE_TIMEOUT_SECONDS`` and ``JOB_DEADLINE_SECONDS``.
 
 No rule of the tables is estimated from data, so no patient set is read, and no outcome is read. The test set is sealed and Bronze holds the held-out cases'
@@ -23,23 +27,27 @@ from __future__ import annotations
 
 import importlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from scripts.held_output import run_held
 from scripts.stack.nessie import NessieClient
 from spark.bronze import tables as bronze
 from spark.jobs.patient_split import WRITE_CATALOG, Lake
+from spark.publication import Key, NessiePublisher, publish_checked, report_of, table_reads
 from spark.session import build_session
 from spark.silver import frames
 from spark.silver.checks import CHECK_NAMES as CHECK_NAMES
 from spark.silver.checks import SilverSignalsError
 from spark.silver.cli import JOB, run
-from spark.silver.run import BRANCH_MOVED, NUMERIC, WAVEFORM, InputRead, Operations, TableRead, run_build, run_verify
+from spark.silver.run import BRANCH_MOVED, NUMERIC, WAVEFORM, InputRead, Operations, Outcome, TableRead, run_build, run_verify
 from spark.silver.tables import NAMESPACE, SILVER_TABLES
 from spark.split_cli import open_client, read_settings, start_deadline
 from spark.split_table import PatientSplitError, flag, schema_problems
 
 SOURCES = (bronze.NUMERIC, bronze.WAVEFORM, bronze.TRACKS)
+INPUT_NAMES = tuple(f"{bronze.NAMESPACE}.{spec.name}" for spec in SOURCES)
+OUTPUT_NAMES = tuple(f"{NAMESPACE}.{table}" for table in SILVER_TABLES)
 
 
 class SignalsLake(Lake):
@@ -59,22 +67,23 @@ class SignalsLake(Lake):
     def fields_of(self, frame: Any) -> list[tuple[str, str]]:
         return [(field.name, field.dataType.simpleString()) for field in frame.schema.fields]
 
-    def source(self, at: str, spec: bronze.TableSpec) -> tuple[Any, str]:
-        table = f"{self.catalog(at)}.{bronze.NAMESPACE}.{spec.name}"
+    def source(self, at: str, spec: bronze.TableSpec) -> tuple[Any, int | None]:
+        """The rows of a Bronze source at ``at``, pinned, with the snapshot that they are read at, after its columns are checked."""
+        name = f"{bronze.NAMESPACE}.{spec.name}"
+        table = f"{self.catalog(at)}.{name}"
         if not self.session.catalog.tableExists(table):
             raise SilverSignalsError(flag("source_table"))
-        frame = self.session.table(table)
-        problems = schema_problems(self.fields_of(frame), spec.columns)
+        problems = schema_problems(self.fields_of(self.session.table(table)), spec.columns)
         if problems:
             raise SilverSignalsError(*problems)
-        return frame, table
+        return self.pinned_frame(at, name)
 
-    def sources(self, at: str) -> dict[str, tuple[Any, str]]:
+    def sources(self, at: str) -> dict[str, tuple[Any, int | None]]:
         return {spec.name: self.source(at, spec) for spec in SOURCES}
 
     def read_input(self, at: str) -> InputRead:
         held = self.sources(at)
-        snapshots = tuple(self.snapshot_id(held[spec.name][1]) for spec in SOURCES)
+        snapshots = tuple(held[spec.name][1] for spec in SOURCES)
         if any(snapshot is None for snapshot in snapshots):
             raise SilverSignalsError(flag("source_no_snapshot"))
         facts = frames.bronze_facts(*(held[spec.name][0] for spec in SOURCES))
@@ -95,11 +104,11 @@ class SignalsLake(Lake):
         name = f"{self.catalog(at)}.{NAMESPACE}.{table}"
         if not self.session.catalog.tableExists(name):
             return None
-        frame = self.session.table(name)
-        problems = schema_problems(self.fields_of(frame), SILVER_TABLES[table].columns)
+        problems = schema_problems(self.fields_of(self.session.table(name)), SILVER_TABLES[table].columns)
         if problems:
             raise SilverSignalsError(*problems)
-        fingerprint, snapshot = frames.fingerprint(frame), self.snapshot_id(name)
+        frame, snapshot = self.pinned_frame(at, f"{NAMESPACE}.{table}")
+        fingerprint = frames.fingerprint(frame)
         if not with_facts:
             return TableRead(fingerprint, snapshot)
         held = self.sources(at)
@@ -135,6 +144,11 @@ class SignalsLake(Lake):
         )
 
 
+def reads_of(outcome: Outcome) -> dict[str, int | None]:
+    """The snapshot of each table that a verify read, by its name."""
+    return table_reads(INPUT_NAMES, outcome.source.snapshots, NAMESPACE, outcome.tables)
+
+
 def execute(arguments: Any) -> dict[str, Any]:
     """Run one call. Every local step comes first: the settings, the Nessie client, the deadline and the Spark session. Then the first call to Nessie, which
     creates the branch (build) or finds it (verify), resolves its hash once and builds or checks the tables at that hash."""
@@ -146,6 +160,23 @@ def execute(arguments: Any) -> dict[str, Any]:
         session = build_session(JOB, arguments.branch)
         lake = SignalsLake(session, client, arguments.branch, {"nessie_uri": settings.nessie_uri, "warehouse": settings.warehouse, "region": settings.region})
         client.config()
+        if arguments.mode == "publish":
+
+            def check_at(at: str, pins: Mapping[Key, int | None]) -> tuple[dict[str, int | None], dict[str, Any]]:
+                lake.pin(at, pins)
+                return report_of(run_verify(lake.operations(), at), reads_of)
+
+            facts, publication = publish_checked(
+                NessiePublisher(client),
+                check_at,
+                arguments.branch,
+                arguments.base,
+                OUTPUT_NAMES,
+                INPUT_NAMES,
+                lake.field_ids,
+            )
+            identity = {"mode": arguments.mode, "branch": arguments.branch, "base_hash": None, "job": JOB, "tables": list(OUTPUT_NAMES)}
+            return {**identity, **facts, "publication": publication}
         building = arguments.mode == "build"
         base = client.create_branch(arguments.branch, arguments.base).hash if building else client.reference(arguments.branch).hash
         outcome = (run_build if building else run_verify)(lake.operations(), base)
@@ -154,7 +185,7 @@ def execute(arguments: Any) -> dict[str, Any]:
             "branch": arguments.branch,
             "base_hash": base if building else None,
             "job": JOB,
-            "tables": [f"{NAMESPACE}.{table}" for table in SILVER_TABLES],
+            "tables": list(OUTPUT_NAMES),
             **outcome.facts(),
         }
     finally:
@@ -163,7 +194,9 @@ def execute(arguments: Any) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run(argv, execute)
+    """The command inside the output boundary: a runner starts this module itself (``python -m spark.jobs.silver_signals``), so the reply ends with the
+    one row of the result table that its reader requires (lead rule E9.9), also with no launcher around it (a nested boundary keeps one row)."""
+    return run_held(lambda: run(argv, execute))
 
 
 if __name__ == "__main__":

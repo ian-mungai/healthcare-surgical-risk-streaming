@@ -169,14 +169,17 @@ class JobSteps(unittest.TestCase):
 
     def test_the_hash_of_the_drop_is_read_from_the_log_of_the_branch(self) -> None:
         job, _, client = lake({})
-        client.request.return_value = {"logEntries": [entry()]}
+        client.reference.return_value.hash = DROPPED
+        client.request.return_value = {"logEntries": [entry()], "hasMore": False}
         self.assertEqual(DROPPED, job.drop_hash_of(CHECKED, UNSCORED))
-        client.request.return_value = {"logEntries": [entry(parent="e" * 64)]}
+        self.assertEqual(("GET", f"/trees/branch@{DROPPED}/history"), client.request.call_args.args[:2])
+        client.request.return_value = {"logEntries": [entry(parent="e" * 64)], "hasMore": False}
         self.assertIsNone(job.drop_hash_of(CHECKED, UNSCORED))
 
     def test_the_drop_of_a_table_is_only_checked_against_that_table(self) -> None:
         job, _, client = lake({})
-        client.request.return_value = {"logEntries": [entry()]}
+        client.reference.return_value.hash = DROPPED
+        client.request.return_value = {"logEntries": [entry()], "hasMore": False}
         self.assertIsNone(job.drop_hash_of(CHECKED, PROFILE))
 
     def test_the_plan_gives_the_saved_row_to_the_grid_of_the_cases_and_to_the_unscored_frame(self) -> None:

@@ -3,7 +3,7 @@
 Each planted fault is its own case with the push of a clean commit as its control (``test_a_clean_commit_pushes``): the gate stops the push by the
 check's name and the remote keeps its commit. The faults are a planted secret (also one that only a merge's conflict resolution adds), a message that is
 not a Conventional Commit (also an earlier unpushed commit's), a tracked file with an uncommitted change, a private value in a file, a file that Ruff
-would reformat, a type error and a failing quick test of the changed file. The selection of the changed files' checks is in tests/fast/test_push_gate.py.
+would reformat, a type error and a failing quick test of the changed file. The selection of the changed files' checks is in tests/slow/test_push_gate.py.
 """
 
 from __future__ import annotations
@@ -13,17 +13,27 @@ import io
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import cleanup_engine
 from scripts.process import CompletedProcess, run_command
 from scripts.quality import push_gate, push_hook, repo_checks
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.git_fixture import ROOT, TIMEOUT_SECONDS, TemporaryRepository, clean_git_env, git_in
-from tests.fast.test_push_gate import GOOD_CODE, GOOD_TEST, PYPROJECT, planted_address, planted_token
+from tests.slow.test_push_gate import GOOD_CODE, GOOD_TEST, PYPROJECT, planted_address, planted_token
+
+# A quick test that names its process and then waits longer than an interrupted gate may take to end.
+WAITS = (
+    "import os\nimport time\nimport unittest\nfrom pathlib import Path\n\n\nclass WaitTest(unittest.TestCase):\n    def test_wait(self) -> None:\n"
+    '        Path("note").write_text(str(os.getpid()))\n        Path("note").rename("started")\n        time.sleep(120)\n'
+)
 
 
 class PushGateTest(TemporaryRepository):
@@ -171,7 +181,7 @@ class PushGateTest(TemporaryRepository):
     def test_a_deleted_file_selects_the_tests_that_name_it(self) -> None:
         self.git("rm", "--quiet", "--", "app/calc.py")
         self.git("commit", "--quiet", "-m", "refactor: remove the calculator")
-        self.assert_refused_by(push_gate.QUICK)
+        self.assert_refused_by(push_gate.QUICK, also="No module named 'app.calc'")
 
     def test_a_secret_that_only_a_merge_adds_stops_the_push(self) -> None:
         """Neither parent holds the token: the merge's conflict resolution does, and a log that shows no merge diff would miss it."""
@@ -448,7 +458,25 @@ class PushGateTest(TemporaryRepository):
     def test_a_failing_quick_test_of_the_changed_file_stops_the_push(self) -> None:
         self.write("app/calc.py", "def double(value: int) -> int:\n    return value * 3\n")
         self.commit("fix: triple the value")
-        self.assert_refused_by(push_gate.QUICK)
+        self.assert_refused_by(push_gate.QUICK, also="AssertionError: 6 != 4")
+
+    def test_an_interrupted_gate_leaves_no_quick_test_running(self) -> None:
+        """Dec 23 2026: a program between the gate and the workers of the whole group was killed alone, so the workers ran on after the gate had ended."""
+        self.write("tests/fast/test_calc.py", WAITS)
+        self.commit("test: wait")
+        command = [str(ROOT / ".venv/bin/python"), "-m", "scripts.quality.push_gate"]
+        gate = cleanup_engine.start(command, cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        note, end = self.repo / "started", time.monotonic() + TIMEOUT_SECONDS
+        with gate as process:
+            while not note.is_file() and process.poll() is None and time.monotonic() < end:
+                time.sleep(0.1)
+            self.assertTrue(note.is_file(), "the quick test did not start")
+            process.send_signal(signal.SIGINT)
+            output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
+        with self.assertRaises(ProcessLookupError, msg="the worker of the quick test still runs"):
+            os.kill(int(note.read_text()), 0)
+        self.assertNotEqual(0, process.returncode, output)
+        self.assertIn(f"push gate stopped by {push_gate.QUICK}", output)
 
     def test_a_push_that_sends_no_commit_runs_no_check(self) -> None:
         """The push of the commit that the remote already holds sends nothing: the gate says so and runs no check."""

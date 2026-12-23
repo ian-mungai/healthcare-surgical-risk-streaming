@@ -119,8 +119,8 @@ class FakeSpark:
         self.pinned: str | None = None
         self.numbering: Callable[[Sequence[tuple[str | None, str | None, str | None, str | None]]], list[tuple[Any, ...]]] = correct_numbers
         self.difference_counts = (0, 0)
-        self.duplicates = 0
-        self.null_counts = (0, 0)
+        self.unique_held = True
+        self.keys_held = True
         self.collect_nothing = False
         self.numbering_forbidden = False
         self.gaps = 0
@@ -154,13 +154,13 @@ class FakeSpark:
         self.calls.append(f"difference:{kind}")
         return self.difference_counts
 
-    def null_keys(self, kind: str, columns: list[str]) -> tuple[int, int]:
-        self.calls.append(f"null_keys:{kind}")
-        return self.null_counts
+    def keys_not_null(self, kind: str, columns: list[str]) -> bool:
+        self.calls.append(f"keys_not_null:{kind}")
+        return self.keys_held
 
-    def key_duplicates(self, kind: str) -> int:
-        self.calls.append(f"key_duplicates:{kind}")
-        return self.duplicates
+    def key_unique(self, kind: str) -> bool:
+        self.calls.append(f"key_unique:{kind}")
+        return self.unique_held
 
     def occurrence_gaps(self) -> int:
         self.calls.append("occurrence_gaps")
@@ -211,11 +211,11 @@ def verify_calls(kind: str, reference: str = BRANCH) -> list[str]:
         f"content:{TRUNK}@H:{source}",
         f"content:{reference}:{BRONZE[kind]}",
         f"bronze_columns:{kind}",
-        f"null_keys:{kind}",
+        f"keys_not_null:{kind}",
         f"source_count:{kind}",
         f"bronze_count:{kind}",
         f"difference:{kind}",
-        f"key_duplicates:{kind}",
+        f"key_unique:{kind}",
     ]
     if kind == "lab":
         calls += ["occurrence_gaps", "repeated_row_count", f"repeated_rows:{REPEATED_ROWS_LIMIT}"]
@@ -421,7 +421,7 @@ class TableCheckTest(unittest.TestCase):
 
     def test_a_key_that_repeats_fails_the_unique_check(self) -> None:
         harness = Harness()
-        harness.spark.duplicates = 2
+        harness.spark.unique_held = False
         self.assertEqual({"key unique"}, harness.failed(harness.run("verify")))
 
     def test_a_gap_in_the_occurrence_numbers_fails_the_gap_check(self) -> None:
@@ -439,35 +439,33 @@ class NullKeyTest(unittest.TestCase):
         return result, code, "".join(f"{JOB}: {line}\n" for line in lines)
 
     def test_a_null_key_in_bronze_or_in_the_loaded_table_fails_the_key_check_first_and_nothing_is_numbered_or_sorted(self) -> None:
-        for nulls in ((0, 1), (2, 0), (1, 1)):
-            harness = Harness()
-            harness.spark.null_counts = nulls
-            harness.spark.numbering_forbidden = True
-            with self.subTest(nulls):
-                result, code, _ = self.verified(harness)
-                self.assertEqual(1, code)
-                self.assertEqual({"key not null"}, harness.failed(result))
-                for later in ("occurrence_gaps", "repeated_row_count", "repeated_rows", "source_count", "difference", "digests", "key_duplicates"):
-                    self.assertFalse([call for call in harness.calls if call.startswith(later)], later)
+        harness = Harness()
+        harness.spark.keys_held = False
+        harness.spark.numbering_forbidden = True
+        result, code, _ = self.verified(harness)
+        self.assertEqual(1, code)
+        self.assertEqual({"key not null"}, harness.failed(result))
+        for later in ("occurrence_gaps", "repeated_row_count", "repeated_rows", "source_count", "difference", "digests", "key_unique"):
+            self.assertFalse([call for call in harness.calls if call.startswith(later)], later)
 
     def test_the_key_check_runs_before_every_check_that_reads_the_rows_and_after_the_column_check(self) -> None:
         harness = Harness()
         harness.run("verify")
         first = harness.calls.index("bronze_columns:clinical")
-        self.assertEqual("null_keys:clinical", harness.calls[first + 1])
+        self.assertEqual("keys_not_null:clinical", harness.calls[first + 1])
 
     def test_a_null_occurrence_in_a_repeated_group_gives_a_result_and_a_failed_exit_not_an_int_of_none(self) -> None:
         harness = Harness()
-        harness.spark.null_counts = (0, 1)
+        harness.spark.keys_held = False
         harness.spark.numbering = lambda rows: [(*row[:4], None) for row in rows]
         harness.spark.numbering_forbidden = True
         result, code, err = self.verified(harness)
         self.assertEqual((1, False), (code, result["passed"]))
-        self.assertEqual(f"{JOB}: checks_failed: failed\n{JOB}: clinical_cases: key not null: failed\n{JOB}: lab_results: key not null: failed\n", err)
+        self.assertEqual("bronze_clinical_lab: checks_failed: failed\n", err)
 
     def test_a_null_case_and_a_text_case_in_one_group_give_a_result_and_no_row_value_in_any_output(self) -> None:
         harness = Harness()
-        harness.spark.null_counts = (0, 1)
+        harness.spark.keys_held = False
         harness.spark.extra_repeated = [(None, "5", "k", "4.0", 1), (self.PLANTED_CASE, "5", "k", "4.1", 2)]
         harness.spark.numbering_forbidden = True
         result, code, err = self.verified(harness)

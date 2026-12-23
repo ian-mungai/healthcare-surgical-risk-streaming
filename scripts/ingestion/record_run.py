@@ -1,27 +1,16 @@
 """Run a record load from the settings of the code location container.
 
-The container sets the settings below and mounts the six files. A missing or blank setting stops the load before any call and is named. A file that is
-missing or empty is named by its setting, never by its path, and no message holds a secret value.
+A missing or blank setting stops the load before any call and is named. No message holds a value of a setting.
 
-Settings that the host settings file already carries: ``WAREHOUSE_LOCATION`` (``s3://<bucket>/<path>``: the project's bucket and the warehouse path) and
-``AWS_REGION``. ``NESSIE_URI`` is Nessie as this container reaches it. Others, all with defaults: ``RECORD_AWS_PROFILE`` (``default``, the profile whose
-``credential_process`` gives this workload its short-lived access), ``RECORD_LOAD_DIR`` (``/opt/dagster/runs/record_loads``), ``RECORD_SYNC_DEADLINE_SECONDS``
-(3600), ``RECORD_POLL_SECONDS`` (10) and ``RECORD_CANCEL_CONFIRM_SECONDS`` (120).
-
-Files that the deploy writes in ``<secrets folder>/airbyte_api/``, owned by the container's user with mode 0400, which the code location mounts as Compose
-secret files at ``/run/secrets/airbyte_<name>``. The Airbyte role (``record_client_files.yml``) writes the first four; the launcher's key script
-(``airbyte_key_install``) writes the last two, so that no Ansible task holds the key:
-
-- ``api_url``, named by ``AIRBYTE_API_URL_FILE``: the forwarder on the k3s bridge address, ``http://<bridge address>:<airbyte_api_route_port>``. The Airbyte
-  address is not taken from the environment. It is checked before any secret file is read, because both credentials go to it:
-  ``http://<private IPv4 literal>:<port>``, no host name, no user information, no path.
-- ``nessie_url``, named by ``AIRBYTE_NESSIE_URL_FILE``: the Nessie forwarder as the pods reach it,
-  ``http://<bridge address>:<airbyte_nessie_route_port>/api/v2``.
-- ``client_id`` and ``client_secret`` (``AIRBYTE_CLIENT_ID_FILE``, ``AIRBYTE_CLIENT_SECRET_FILE``): the instance's client credentials.
-- ``aws_access_key_id`` and ``aws_secret_access_key`` (``AIRBYTE_AWS_ACCESS_KEY_ID_FILE``, ``AIRBYTE_AWS_SECRET_ACCESS_KEY_FILE``): the access key that the S3
-  Data Lake destination needs for the Nessie catalog and that the two S3 sources of the CSV tables sign in with.
+Settings that the host settings file already carries: ``WAREHOUSE_LOCATION`` (``s3://<bucket>/<path>``: the project's bucket and the warehouse path, which
+the Spark job's service gets too) and ``AWS_REGION``. ``NESSIE_URI`` is Nessie as this container reaches it. Others, all with defaults:
+``RECORD_AWS_PROFILE`` (``default``, the profile whose ``credential_process`` gives this workload its short-lived access, which makes the copies),
+``RECORD_LOAD_DIR`` (``/opt/dagster/runs/record_loads``) and ``RECORD_JOB_DEADLINE_SECONDS`` (2400, how long the Spark job has before its container is
+stopped; the job's own deadline, ``JOB_DEADLINE_SECONDS`` of its service, ends it earlier). The job itself runs as the records workload
+(``scripts/ingestion/record_job.py``), so this container needs no key of its own for it.
 
 ``.venv/bin/python -m scripts.ingestion.record_run load --run-id RUN --reference reference.json`` runs the load by hand and prints its record.
+``... record_run retire-airbyte --run-id RUN`` retires an unfinished run of the Airbyte release (``retire_airbyte_load``) and prints ``retired``.
 """
 
 from __future__ import annotations
@@ -35,40 +24,43 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from scripts.aws_cli import Aws
-from scripts.ingestion.airbyte_api import AirbyteError, HttpAirbyteApi, check_api_origin
-from scripts.ingestion.closed import QuietParser
+from scripts.aws_cli import Aws, AwsError
+from scripts.held_output import show_error
+from scripts.ingestion.closed import APPROVED_STORAGE_ENDPOINT, QuietParser, is_approved_storage_endpoint
 from scripts.ingestion.manifest import ManifestRef
-from scripts.ingestion.notice import ClosedError, describe_error
+from scripts.ingestion.notice import ClosedError, FixedTextError
 from scripts.ingestion.record_catalog import NessieCatalog
 from scripts.ingestion.record_copy import CopyError, S3CopyStore
-from scripts.ingestion.record_definitions import DefinitionError, Environment, check_environment
-from scripts.ingestion.record_load import Deadlines, LoadError, LoadResult, load_records
+from scripts.ingestion.record_definitions import DefinitionError, check_warehouse
+from scripts.ingestion.record_job import ComposeRecordJob
+from scripts.ingestion.record_load import LoadError, LoadResult, RecordJob, load_records, retire_airbyte_load
 from scripts.ingestion.store import S3Store
+from scripts.operator_output import operator_command
+from scripts.sample.candidates import INPUT_FILE_LIMIT_BYTES, read_own_file
+from scripts.stack.groups import settings_from_environment as stack_settings
 from scripts.stack.nessie import NessieClient, NessieError
 
 DEFAULT_PROFILE = "default"
 DEFAULT_RECORD_DIR = "/opt/dagster/runs/record_loads"
-SECRET_FILES = ("AIRBYTE_CLIENT_ID_FILE", "AIRBYTE_CLIENT_SECRET_FILE", "AIRBYTE_AWS_ACCESS_KEY_ID_FILE", "AIRBYTE_AWS_SECRET_ACCESS_KEY_FILE")
+DEFAULT_JOB_DEADLINE_SECONDS = 2400.0
 WAREHOUSE_LOCATION = re.compile(r"s3://([a-z0-9][a-z0-9-]{1,61}[a-z0-9])/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)/?")
+REGION_NAME = re.compile(r"[a-z]{2}(?:-[a-z]+)+-[0-9]")
 
 
-class SettingsError(RuntimeError):
+class SettingsError(FixedTextError, RuntimeError):
     """A setting is missing, blank or not valid. The message names the setting and never its value."""
 
 
 @dataclass(frozen=True, slots=True)
 class RecordSettings:
-    environment: Environment
+    bucket: str
+    region: str
+    warehouse_path: str
     nessie_uri: str
-    airbyte_url: str
     aws_profile: str
     record_dir: Path
-    deadlines: Deadlines
-    client_id: str
-    client_secret: str
-    aws_access_key_id: str
-    aws_secret_access_key: str
+    job_deadline_seconds: float
+    endpoint: str
 
 
 def setting(environment: Mapping[str, str], name: str, default: str | None = None) -> str:
@@ -89,17 +81,6 @@ def seconds(environment: Mapping[str, str], name: str, default: float) -> float:
     return value
 
 
-def secret_file(environment: Mapping[str, str], name: str) -> str:
-    path = Path(setting(environment, name))
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-    except OSError, UnicodeDecodeError:
-        raise SettingsError(f"the file named by {name} cannot be read") from None
-    if not value:
-        raise SettingsError(f"the file named by {name} is empty")
-    return value
-
-
 def plain_http(name: str, value: str) -> str:
     try:
         parts = urlsplit(value)
@@ -110,31 +91,6 @@ def plain_http(name: str, value: str) -> str:
     return value
 
 
-def api_address(environment: Mapping[str, str]) -> str:
-    """The Airbyte address from the file that the deploy wrote, and nowhere else. ``SettingsError`` unless it is ``http://<private IPv4>:<port>``."""
-    try:
-        text = Path(setting(environment, "AIRBYTE_API_URL_FILE")).read_text(encoding="utf-8").strip()
-    except OSError, UnicodeDecodeError:
-        raise SettingsError("the file named by AIRBYTE_API_URL_FILE cannot be read") from None
-    try:
-        check_api_origin(text)
-    except AirbyteError:
-        raise SettingsError("the address in the file named by AIRBYTE_API_URL_FILE must be http://<a private IPv4 address>:<port>, with no host name") from None
-    return text
-
-
-def nessie_address(environment: Mapping[str, str]) -> str:
-    """The Nessie address as Airbyte's pods reach it, from the file that the deploy wrote beside the credentials. It carries no credential."""
-    try:
-        text = Path(setting(environment, "AIRBYTE_NESSIE_URL_FILE")).read_text(encoding="utf-8").strip()
-    except OSError, UnicodeDecodeError:
-        raise SettingsError("the file named by AIRBYTE_NESSIE_URL_FILE cannot be read") from None
-    try:
-        return plain_http("AIRBYTE_NESSIE_URL_FILE", text)
-    except SettingsError:
-        raise SettingsError("the address in the file named by AIRBYTE_NESSIE_URL_FILE must be a plain http URL with a host") from None
-
-
 def warehouse(environment: Mapping[str, str]) -> tuple[str, str]:
     """The project's bucket and the warehouse path in it, from ``WAREHOUSE_LOCATION`` (``s3://<bucket>/<path>``), which the host settings already carry."""
     found = WAREHOUSE_LOCATION.fullmatch(setting(environment, "WAREHOUSE_LOCATION"))
@@ -143,77 +99,94 @@ def warehouse(environment: Mapping[str, str]) -> tuple[str, str]:
     return found.group(1), found.group(2)
 
 
+def storage_endpoint(environment: Mapping[str, str]) -> str:
+    """The address of the AIStor service that the AWS command line is given: exactly the approved one. A container with none or another is refused."""
+    value = environment.get("AWS_ENDPOINT_URL_S3", "")
+    if not is_approved_storage_endpoint(value):
+        raise SettingsError(f"the setting AWS_ENDPOINT_URL_S3 must be exactly the address of the AIStor service, {APPROVED_STORAGE_ENDPOINT}")
+    return value
+
+
 def project_store(environment: Mapping[str, str]) -> S3Store:
     """The project's bucket as the code location reaches it, for a job that only reads the bucket: the bucket is the one of ``WAREHOUSE_LOCATION``, the
     region is ``AWS_REGION`` and the profile is ``RECORD_AWS_PROFILE`` (``default``, the workload's own). None of the three is a setting of the owner's
     ``.env``, which the container does not have."""
     bucket, _ = warehouse(environment)
-    return S3Store(Aws(setting(environment, "RECORD_AWS_PROFILE", DEFAULT_PROFILE), setting(environment, "AWS_REGION")), bucket)
-
-
-def settings_from_environment(environment: Mapping[str, str]) -> RecordSettings:
-    """The settings of a load from the container's environment. Raise ``SettingsError`` for the first setting that is missing, blank or not valid.
-
-    The Airbyte address is read and checked before any secret file is read, because both credentials go to it.
-    """
-    airbyte_url = api_address(environment)
-    nessie_for_airbyte = nessie_address(environment)
-    nessie_here = plain_http("NESSIE_URI", setting(environment, "NESSIE_URI"))
-    bucket, path = warehouse(environment)
-    record_environment = Environment(bucket, setting(environment, "AWS_REGION"), path, nessie_for_airbyte)
-    try:
-        check_environment(record_environment)
-    except DefinitionError:
-        raise SettingsError("the setting WAREHOUSE_LOCATION or AWS_REGION is not valid for the project's bucket") from None
-    secrets = {name: secret_file(environment, name) for name in SECRET_FILES}
-    return RecordSettings(
-        record_environment,
-        nessie_here,
-        airbyte_url,
-        setting(environment, "RECORD_AWS_PROFILE", DEFAULT_PROFILE),
-        Path(setting(environment, "RECORD_LOAD_DIR", DEFAULT_RECORD_DIR)),
-        Deadlines(
-            seconds(environment, "RECORD_SYNC_DEADLINE_SECONDS", 3600.0),
-            seconds(environment, "RECORD_POLL_SECONDS", 10.0),
-            seconds(environment, "RECORD_CANCEL_CONFIRM_SECONDS", 120.0),
-        ),
-        secrets["AIRBYTE_CLIENT_ID_FILE"],
-        secrets["AIRBYTE_CLIENT_SECRET_FILE"],
-        secrets["AIRBYTE_AWS_ACCESS_KEY_ID_FILE"],
-        secrets["AIRBYTE_AWS_SECRET_ACCESS_KEY_FILE"],
+    return S3Store(
+        Aws(setting(environment, "RECORD_AWS_PROFILE", DEFAULT_PROFILE), setting(environment, "AWS_REGION"), endpoint=storage_endpoint(environment)), bucket
     )
 
 
+def settings_from_environment(environment: Mapping[str, str]) -> RecordSettings:
+    """The settings of a load from the container's environment. Raise ``SettingsError`` for the first setting that is missing, blank or not valid."""
+    nessie_uri = plain_http("NESSIE_URI", setting(environment, "NESSIE_URI"))
+    bucket, path = warehouse(environment)
+    region = setting(environment, "AWS_REGION")
+    try:
+        check_warehouse(bucket, path)
+    except DefinitionError:
+        raise SettingsError("the setting WAREHOUSE_LOCATION is not valid for the project's bucket") from None
+    if REGION_NAME.fullmatch(region) is None:
+        raise SettingsError("the setting AWS_REGION is not an AWS region name")
+    return RecordSettings(
+        bucket,
+        region,
+        path,
+        nessie_uri,
+        setting(environment, "RECORD_AWS_PROFILE", DEFAULT_PROFILE),
+        Path(setting(environment, "RECORD_LOAD_DIR", DEFAULT_RECORD_DIR)),
+        seconds(environment, "RECORD_JOB_DEADLINE_SECONDS", DEFAULT_JOB_DEADLINE_SECONDS),
+        storage_endpoint(environment),
+    )
+
+
+def compose_job(deadline_seconds: float) -> RecordJob:
+    """The record job as the code location starts it, with the stack's own settings."""
+    return ComposeRecordJob(stack_settings(), deadline_seconds)
+
+
 def run_load(settings: RecordSettings, run_id: str, reference: ManifestRef) -> LoadResult:
-    """Build the store, the catalog and the Airbyte client from the settings and run the load for the run."""
+    """Build the store, the catalog and the job from the settings and run the load for the run."""
     return load_records(
-        store=S3CopyStore(Aws(settings.aws_profile, settings.environment.region), settings.environment.bucket),
+        store=S3CopyStore(Aws(settings.aws_profile, settings.region, endpoint=settings.endpoint), settings.bucket),
         reference=reference,
         run_id=run_id,
-        environment=settings.environment,
         catalog=NessieCatalog(NessieClient(settings.nessie_uri)),
-        airbyte=HttpAirbyteApi(settings.airbyte_url, settings.client_id, settings.client_secret, settings.aws_access_key_id, settings.aws_secret_access_key),
-        deadlines=settings.deadlines,
+        job=compose_job(settings.job_deadline_seconds),
         record_dir=settings.record_dir,
     )
 
 
+@operator_command
 def main(argv: list[str] | None = None, environment: Mapping[str, str] | None = None) -> int:
     parser = QuietParser(prog="scripts.ingestion.record_run", description="Run a record load by hand.")
     commands = parser.add_subparsers(dest="command", required=True)
     loader = commands.add_parser("load")
     loader.add_argument("--run-id", required=True)
     loader.add_argument("--reference", type=Path, required=True, help="the manifest reference file of the passed check")
+    retirement = commands.add_parser("retire-airbyte")
+    retirement.add_argument("--run-id", required=True, help="an unfinished run of the Airbyte release")
     arguments = parser.parse_args(argv)
     try:
-        reference = ManifestRef.from_json(arguments.reference.read_text(encoding="utf-8"))
-        result = run_load(settings_from_environment(os.environ if environment is None else environment), arguments.run_id, reference)
-    except (SettingsError, LoadError, CopyError, AirbyteError, NessieError, DefinitionError, ClosedError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
+        # A load reads its reference before any setting, so a file that it refuses is refused whatever the settings hold.
+        reference = None
+        if arguments.command == "load":
+            reference = ManifestRef.from_json(read_own_file(arguments.reference, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True).decode("utf-8"))
+        settings = settings_from_environment(os.environ if environment is None else environment)
+        if reference is None:
+            retire_airbyte_load(
+                store=S3CopyStore(Aws(settings.aws_profile, settings.region, endpoint=settings.endpoint), settings.bucket),
+                catalog=NessieCatalog(NessieClient(settings.nessie_uri)),
+                record_dir=settings.record_dir,
+                run_id=arguments.run_id,
+            )
+            sys.stdout.write("retired\n")
+            return 0
+        result = run_load(settings, arguments.run_id, reference)
+    except (SettingsError, LoadError, CopyError, NessieError, DefinitionError, ClosedError, AwsError) as error:
+        return show_error(error)
     except (OSError, ValueError) as error:
-        sys.stderr.write(f"{type(error).__name__}\n")
-        return 1
+        return show_error(error)
     sys.stdout.write(result.to_json())
     return 0
 

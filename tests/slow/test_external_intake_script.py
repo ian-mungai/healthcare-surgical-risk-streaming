@@ -27,6 +27,8 @@ from tests.fast.ansible_paths import SHARED_MODULE_UTILS
 from tests.fast.external_intake_constants import NAME, SCRIPT, VALUE
 from tests.slow.openbao_stand_in import Role, StandIn
 
+READY = "ready_for_intake\n"
+
 LIST = ROOT / "compose" / "external_secrets.txt"
 OTHER = "dckr_pat_" + "AnotherMarkerThatMustNotLeak2"
 ADMIN_MARKER = "admin-secret-id-marker"
@@ -48,7 +50,7 @@ class Case(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.folder, True)
         bin_folder = self.folder / "bin"
         bin_folder.mkdir()
-        for name in ("external_secrets.py",):
+        for name in ("external_secrets.py", "exact_framing.py"):
             shutil.copy(SHARED_MODULE_UTILS / name, bin_folder / name)
         self.script = bin_folder / "external_secret_intake"
         shutil.copy(SCRIPT, self.script)
@@ -77,7 +79,7 @@ class Case(unittest.TestCase):
         module = self.load()
         with mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(data))), redirect_stdout(out), redirect_stderr(error):
             code = module.main(arguments)
-        return code, out.getvalue(), error.getvalue()
+        return code, out.getvalue().removeprefix(READY), error.getvalue()
 
     def load(self) -> ModuleType:
         loader = importlib.machinery.SourceFileLoader("external_secret_intake", str(self.script))
@@ -122,12 +124,20 @@ class WriteTest(Case):
         self.assertEqual((0, "written\n", ""), self.run_script({"name": NAME, "value": VALUE}))
         self.assertEqual(VALUE, self.server.stored(f"external/{NAME}"))
 
-    def test_a_write_that_the_server_answers_with_a_status_other_than_200_is_a_code_and_stores_nothing(self) -> None:
-        for status in (500, 204):
-            with self.subTest(status=status):
-                self.server.fail_next("POST", "/v1/secret/data/", status, "answer")
-                self.assertEqual((3, "cannot_write\n", ""), self.run_script({"name": NAME, "value": VALUE}))
-                self.assertIsNone(self.server.stored(f"external/{NAME}"))
+    def test_a_write_that_the_server_refuses_with_an_error_is_a_code_and_stores_nothing(self) -> None:
+        self.server.fail_next("POST", "/v1/secret/data/", 500, "answer")
+        self.assertEqual((3, "cannot_write\n", ""), self.run_script({"name": NAME, "value": VALUE}))
+        self.assertIsNone(self.server.stored(f"external/{NAME}"))
+
+    def test_a_write_answered_by_an_empty_204_is_a_refused_write_and_stores_nothing(self) -> None:
+        self.server.fail_next("POST", "/v1/secret/data/", 204, "")
+        self.assertEqual((3, "cannot_write\n", ""), self.run_script({"name": NAME, "value": VALUE}))
+        self.assertIsNone(self.server.stored(f"external/{NAME}"))
+
+    def test_a_write_answered_by_a_204_that_declares_a_body_is_no_answer_and_stores_nothing(self) -> None:
+        self.server.declare_body_next("POST", "/v1/secret/data/", 204)
+        self.assertEqual((3, "no_answer\n", ""), self.run_script({"name": NAME, "value": VALUE}))
+        self.assertIsNone(self.server.stored(f"external/{NAME}"))
 
     def test_a_write_that_never_arrived_completes_on_the_next_run(self) -> None:
         self.server.drop_next("POST", "/v1/secret/data/")
@@ -191,7 +201,7 @@ class WriteTest(Case):
         out = io.StringIO()
         with mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(json.dumps({"name": NAME, "value": VALUE}).encode()))), redirect_stdout(out):
             code = self.load().main(arguments)
-        self.assertEqual((3, "no_answer\n"), (code, out.getvalue()))
+        self.assertEqual((3, READY + "no_answer\n"), (code, out.getvalue()))
 
 
 def digest(text: str) -> str:
@@ -249,7 +259,7 @@ class IsolatedRunTest(Case):
     def test_the_installed_script_runs_in_isolated_mode_reads_the_value_from_standard_input_only_and_prints_no_marker(self) -> None:
         arguments = [sys.executable, "-I", str(self.script), "--directory", str(self.folder / "secrets"), "--list", str(LIST), "--address", self.server.address]
         result = run_command(arguments[0], arguments[1:], input_text=json.dumps({"name": NAME, "value": VALUE}), timeout=30, env={})
-        self.assertEqual((0, "written\n", ""), (result.returncode, result.stdout, result.stderr))
+        self.assertEqual((0, READY + "written\n", ""), (result.returncode, result.stdout, result.stderr))
         for marker in (VALUE, ADMIN_MARKER):
             self.assertNotIn(marker, " ".join(arguments))
         self.assertEqual(VALUE, self.server.stored(f"external/{NAME}"))

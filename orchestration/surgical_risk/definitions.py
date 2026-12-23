@@ -6,6 +6,7 @@ from dagster import (
     DefaultScheduleStatus,
     DefaultSensorStatus,
     Definitions,
+    Failure,
     OpExecutionContext,
     RunRequest,
     ScheduleDefinition,
@@ -22,6 +23,7 @@ from scripts.ingestion.folder import list_files
 from . import housekeeping, lineage_sample, record_load, table_checks
 from .concurrency import HEAVY_TAG_KEY, HEAVY_TAG_VALUE, heavy_memory_mib
 from .groups import GroupResource, stop_service_group
+from .op_failure import fixed_failure
 from .run_records import run_folder_sensors
 
 # The figure above which a job is heavy is read when the code location loads: a missing or invalid one fails the load with its reason, not a later launch.
@@ -36,6 +38,7 @@ class PingConfig(Config):
 
 
 @op
+@fixed_failure(Failure)
 def ping(context: OpExecutionContext, config: PingConfig) -> None:
     if config.fail:
         raise RuntimeError("ping was asked to fail")
@@ -54,9 +57,18 @@ class GroupProbeConfig(Config):
     fail: bool = False
 
 
+GROUP_HEALTHY = "the group's services are running and healthy while the step runs"
+GROUP_NOT_READY = "the step failed: a service of the group is not running and healthy while the step runs"
+
+
 @op
+@fixed_failure(Failure)
 def group_probe(context: OpExecutionContext, config: GroupProbeConfig, group: GroupResource) -> None:
-    context.log.info(f"group {group.group} while the step runs: {group.services_text()}")
+    # The probe checks the group's services while the step runs, so a read that fails or a service that is not ready fails the step; the log names no
+    # group, service or state (lead rule E3).
+    if not group.services_ready():
+        raise Failure(description=GROUP_NOT_READY)
+    context.log.info(GROUP_HEALTHY)
     if config.fail:
         raise RuntimeError("group_probe was asked to fail")
 

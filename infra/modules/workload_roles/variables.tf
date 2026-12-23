@@ -35,9 +35,15 @@ variable "manifest_writer" {
 }
 
 variable "records_writer" {
-  description = "Name of the one workload that may write and delete the records_input prefix, which holds the record load's read copies."
+  description = "Name of the one workload that may write and delete the records_input prefix, which holds the record load's read copies. The raw_records_writer may also write it, never delete it."
   type        = string
   default     = "orchestrator"
+}
+
+variable "raw_records_writer" {
+  description = "Name of the one workload that may write the warehouse raw_records prefix, which holds the tables that the record job loads, and that may also write, never delete, the records_input prefix. No workload may delete in raw_records."
+  type        = string
+  default     = "records"
 }
 
 variable "layer_writers" {
@@ -60,10 +66,9 @@ variable "compaction_workload" {
 }
 
 variable "workloads" {
-  description = "Workloads that get their own role. Each names the prefixes it reaches, with the modes read, write and delete for each, and whether it reads the publisher's dataset. The variable file gives no bucket and no resource pattern."
+  description = "Workloads that get their own role. Each names the prefixes it reaches, with the modes read, write and delete for each. No workload reads the publisher's dataset: Airbyte's source reads it with no key. The variable file gives no bucket and no resource pattern."
   type = map(object({
-    access         = map(list(string))
-    publisher_read = optional(bool, false)
+    access = map(list(string))
   }))
 
   validation {
@@ -92,13 +97,18 @@ variable "workloads" {
   }
 
   validation {
-    condition     = alltrue([for workload in values(var.workloads) : length(setintersection(lookup(workload.access, "warehouse/raw_records", []), ["write", "delete"])) == 0])
-    error_message = "No workload may write or delete the warehouse raw_records prefix: the Airbyte load that owns it holds its own key."
+    condition     = alltrue([for name, workload in var.workloads : name == var.raw_records_writer || !contains(lookup(workload.access, "warehouse/raw_records", []), "write")])
+    error_message = "Only the workload named in raw_records_writer, which runs the record job, may write the warehouse raw_records prefix."
+  }
+
+  validation {
+    condition     = alltrue([for workload in values(var.workloads) : !contains(lookup(workload.access, "warehouse/raw_records", []), "delete")])
+    error_message = "No workload may delete in the warehouse raw_records prefix."
   }
 
   validation {
     condition     = alltrue([for workload in values(var.workloads) : !contains(lookup(workload.access, "warehouse", []), "write")])
-    error_message = "No workload may write the whole warehouse prefix: a role writes the layer prefixes it owns or compacts, so it can never write raw_records."
+    error_message = "No workload may write the whole warehouse prefix: a role writes the layer prefixes it owns or compacts, so a wide grant never reaches raw_records."
   }
 
   validation {
@@ -107,8 +117,13 @@ variable "workloads" {
   }
 
   validation {
-    condition     = alltrue([for name, workload in var.workloads : name == var.records_writer || length(setintersection(lookup(workload.access, "records_input", []), ["write", "delete"])) == 0])
-    error_message = "Only the workload named in records_writer may write or delete the records_input prefix."
+    condition     = alltrue([for name, workload in var.workloads : contains([var.records_writer, var.raw_records_writer], name) || !contains(lookup(workload.access, "records_input", []), "write")])
+    error_message = "Only the workloads named in records_writer and raw_records_writer may write the records_input prefix."
+  }
+
+  validation {
+    condition     = alltrue([for name, workload in var.workloads : name == var.records_writer || !contains(lookup(workload.access, "records_input", []), "delete")])
+    error_message = "Only the workload named in records_writer may delete in the records_input prefix."
   }
 
   validation {

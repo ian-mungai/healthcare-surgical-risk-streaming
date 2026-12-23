@@ -268,7 +268,7 @@ class RefusalTest(unittest.TestCase):
 
 class ArgumentTest(unittest.TestCase):
     def test_the_scan_reads_only_the_local_docker_image_with_the_pinned_databases_and_no_file_that_could_hide_a_finding(self) -> None:
-        arguments = trivy_scan.scan_arguments("repo:tag", Path("/w/report.json"), Path("/cache/pinned"), Path("/w/trivy"))
+        arguments = trivy_scan.scan_arguments("repo:tag", Path("/w/report.json"), Path("/cache/pinned"), Path("/w/trivy"), 2700)
         self.assertEqual(
             [
                 "image",
@@ -281,6 +281,7 @@ class ArgumentTest(unittest.TestCase):
                 "--offline-scan",
                 "--skip-version-check",
                 "--disable-telemetry",
+                "--timeout=2700s",
                 "--image-src=docker",
                 "--platform=linux/amd64",
                 "--scanners=vuln",
@@ -297,6 +298,25 @@ class ArgumentTest(unittest.TestCase):
             ],
             arguments,
         )
+
+    def test_trivy_stops_no_sooner_than_the_publishers_limit_on_the_scan(self) -> None:
+        """Trivy's own deadline (``--timeout``, 5 minutes when not given) ended a scan of the Spark image at 5 minutes, long before the publisher's limit."""
+        sent: list[tuple[list[str], int]] = []
+
+        def run(_trivy: str, arguments: list[str], _work: Path, seconds: int, _label: str) -> int:
+            sent.append((list(arguments), seconds))
+            return 1
+
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            mock.patch.object(trivy_scan, "intact", return_value=True),
+            mock.patch.object(trivy_scan, "run_trivy", side_effect=run),
+            self.assertRaises(publish.PublishError),
+        ):
+            publish.trivy_findings(mock.Mock(trivy="trivy"), "spark", "repo:tag", Path(scratch) / "db", Path(scratch))
+        ((arguments, seconds),) = sent
+        self.assertEqual(publish.SCAN_SECONDS, seconds)
+        self.assertEqual([f"--timeout={seconds}s"], [item for item in arguments if item.startswith("--timeout")])
 
     def test_no_trivy_setting_of_the_caller_s_environment_reaches_trivy(self) -> None:
         with mock.patch.dict("os.environ", {"TRIVY_IGNOREFILE": "x", "TRIVY_SEVERITY": "CRITICAL", "trivy_vex": "y", "HOME": "/h", "DOCKER_HOST": "u"}):

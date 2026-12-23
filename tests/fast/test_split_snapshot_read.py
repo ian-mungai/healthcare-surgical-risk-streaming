@@ -81,7 +81,7 @@ def clinical_rows(*changes: dict[str, Any]) -> list[dict[str, Any]]:
 def profile_problems(rows: list[dict[str, Any]], clinical: list[dict[str, Any]] | None = None) -> list[str]:
     """The problems that the profile finds in the split table when the clinical table holds exactly the patients of the rows that are in form."""
     clinical = clinical_rows() if clinical is None else clinical
-    held = {"patient_split": (Frame(rows), "s"), "clinical_cases": (Frame(clinical), "c")}
+    held = {"patient_split": (Frame(rows), 1), "clinical_cases": (Frame(clinical), SNAPSHOT)}
     snapshots = tuple(SNAPSHOT if name == "clinical_cases" else 1 for name in SOURCE_NAMES)
     return ProfileLake(MagicMock(), MagicMock(), "b", SETTINGS).development_problems(held, snapshots)
 

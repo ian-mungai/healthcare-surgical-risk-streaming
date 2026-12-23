@@ -31,11 +31,13 @@ from typing import Any
 
 from scripts.ingestion.closed import ClosedInputError, closed_object, parse_json
 from scripts.ingestion.notice import ClosedError, Code, Notice, Subject
-from scripts.sample.candidates import RELEASE_FILE, release_problems
+from scripts.sample.candidates import INPUT_FILE_LIMIT_BYTES, RELEASE_FILE, read_own_file, release_problems
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_]{0,63}")
 RELATIVE_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
 CASE_FORMAT = re.compile(r"([A-Za-z0-9._/-]*)\{:0([1-9])d\}([A-Za-z0-9._/-]*)")
+# The most that a selection file may hold: the whole release listed file by file is about 180 KB.
+SELECTION_LIMIT_BYTES = 512 * 1024
 FULL_RELEASE = "full_release"
 FULL_RELEASE_TABLES = ("clinical_data.csv", "lab_data.csv")
 FULL_RELEASE_CASES = 6388
@@ -115,7 +117,7 @@ def pinned_release() -> PinnedRelease:
 @functools.cache
 def pinned_values() -> tuple[str, str, str, str, str]:
     try:
-        pin = parse_json(RELEASE_FILE.read_text(encoding="utf-8"), Subject.TRACKED_PIN)
+        pin = parse_json(read_own_file(RELEASE_FILE, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True).decode("utf-8"), Subject.TRACKED_PIN)
     except ClosedInputError, OSError, UnicodeDecodeError:
         raise SelectionError(Notice(Code.PIN_UNREADABLE)) from None
     problems = release_problems(pin)

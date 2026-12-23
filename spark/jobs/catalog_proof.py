@@ -2,12 +2,17 @@
 
 ``python -m spark.jobs.catalog_proof --branch <name> [--base <name>] [--rows <n>] [--fail-after-write]``
 
-The job creates the branch from ``main`` (or from ``--base``) and refuses a branch that exists. It builds the rows itself in the JVM, the whole numbers 1 to n
-and their squares, replaces the table ``lake.catalog_proof.numbers`` on the branch and prints one line that starts with ``RESULT `` and holds the
-branch, its new hash, the table's snapshot ID and the facts of the run that the proof records: the memory limit, the heap the JVM got and the versions
-of Python and Spark. It never writes to the base: the merge is the caller's step after its checks. ``--fail-after-write`` stops the job after the
-write with an error, to show that a failed job leaves the base as it was. Settings come from the environment: ``NESSIE_URI``, ``WAREHOUSE_LOCATION``,
-``AWS_REGION`` for an s3 warehouse, ``NESSIE_TIMEOUT_SECONDS`` and ``JOB_DEADLINE_SECONDS``.
+The job creates the branch from ``main`` (or from ``--base``). A branch that exists is refused with Nessie's fixed conflict line on standard error and exit 1.
+Right after Nessie answers the creation with a branch of the name that was asked for, it writes one row of the closed result table on standard error at once,
+``catalog_proof_branch_created``. An answer that names another reference or another type fails the job before that row (``NessieClient.create_reference``).
+The row holds no value of the command line. It builds the rows itself in the JVM, the whole numbers 1 to n and their squares, replaces the table
+``lake.catalog_proof.numbers`` on the branch, stops Spark and gives one line on standard output that starts with ``RESULT `` and holds the branch, its new
+hash, the table's snapshot ID and the facts of the run that the proof records: the memory limit, the heap the JVM got and the versions of Python and Spark.
+That one whole line, with nothing after it, is the receipt of a write. Standard error holds rows of the closed result table only, and its last row is the
+job's one ending: ``exited_0``, the planned failure or a refusal (``scripts.held_output``; a line of Spark is no part of it). A caller credits the branch to
+the run only when exactly one such ending follows the created row. It never writes to the base: the merge is the caller's step after its checks.
+``--fail-after-write`` stops the job after the write with an error, to show that a failed job leaves the base as it was. Settings come from the environment:
+``NESSIE_URI``, ``WAREHOUSE_LOCATION``, ``AWS_REGION`` for an s3 warehouse, ``NESSIE_TIMEOUT_SECONDS`` and ``JOB_DEADLINE_SECONDS``.
 """
 
 from __future__ import annotations
@@ -20,12 +25,20 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+from scripts.held_output import show, show_now
 from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import describe_error
-from scripts.stack.nessie import CONFLICT_TEXT, NessieClient, NessieConflict, NessieError
+from scripts.stack.nessie import NessieClient, NessieConflict, NessieError
 from spark.catalog import required_environment
 from spark.session import build_session, start_deadline
-from spark.settings import BYTES_PER_MIB, MAX_DEADLINE_SECONDS, MAX_NESSIE_TIMEOUT_SECONDS, SettingsError, number_setting, read_memory_limit_mib
+from spark.settings import (
+    BYTES_PER_MIB,
+    MAX_DEADLINE_SECONDS,
+    MAX_NESSIE_TIMEOUT_SECONDS,
+    MemoryLimitError,
+    SettingsError,
+    number_setting,
+    read_memory_limit_mib,
+)
 
 JOB = "catalog_proof"
 NAMESPACE = "catalog_proof"
@@ -69,8 +82,7 @@ def write_table(branch: str, rows: int) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
     if arguments.rows < 1:
-        sys.stderr.write(f"{JOB}: --rows must be at least 1\n")
-        return 2
+        return show("catalog_proof_rows_must_be_at")
     try:
         start_deadline(number_setting("JOB_DEADLINE_SECONDS", DEFAULT_JOB_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS), JOB)
         client = NessieClient(
@@ -78,6 +90,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         client.config()
         client.create_branch(arguments.branch, arguments.base)
+        # Written at once, not held to the end: the runner takes this line as the proof that the job made the branch, also when the job then fails.
+        show_now("catalog_proof_branch_created")
         written = write_table(arguments.branch, arguments.rows)
         if arguments.fail_after_write:
             raise PlannedFailure("planned failure after the write")
@@ -92,14 +106,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             **written,
         }
     except NessieConflict:
-        sys.stderr.write(f"{JOB}: {CONFLICT_TEXT}\n")
-        return 1
-    except NessieError as error:
-        sys.stderr.write(f"{JOB}: cannot work with Nessie: {describe_error(error)}\n")
-        return 1
-    except SettingsError as error:
-        sys.stderr.write(f"{JOB}: {describe_error(error)}\n")
-        return 2
+        return show("catalog_proof_nessie_refused_the_branch")
+    except NessieError:
+        return show("catalog_proof_catalog_error")
+    except MemoryLimitError:
+        return show("catalog_proof_memory_limit")
+    except SettingsError:
+        return show("catalog_proof_settings")
     sys.stdout.write(RESULT_PREFIX + json.dumps(result, sort_keys=True) + "\n")
     return 0
 

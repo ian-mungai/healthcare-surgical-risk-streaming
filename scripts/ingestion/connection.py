@@ -1,19 +1,23 @@
 """The raw connection as data: the source, the destination and the connection that Airbyte copies the release with.
 
-``desired_state`` builds one document from a selection and the project's bucket. The source reads the publisher's bucket and selects exactly the keys
-of the selection, so the selection is the tracked release pin's two tables and 6,388 case files and nothing a wildcard could add. It copies raw files,
-with their folders, through the delivery method "Copy raw files". The destination writes the ``landing`` prefix of the project's bucket and the
-metadata record of each file as JSON lines. The connection has no schedule, so only the orchestrator starts it. It syncs incrementally, so a rerun
+``desired_state`` builds one document from a selection, the project's bucket, the endpoint of AIStor and the endpoint of the publisher proxy. The source reads
+the publisher's bucket through that proxy on the host, which asks the publisher's public mirror with no key: the pinned connector signs every request and has no
+unsigned mode, so the document names the key form (``iam_user``) and the apply module gives the source a fixed public key that opens nothing. The source selects
+exactly the keys of the selection, so the selection is the tracked release pin's two tables and
+6,388 case files and nothing a wildcard could add. It copies raw files, with their folders, through the delivery method "Copy raw files". The destination
+writes the ``landing`` prefix of the project's bucket on AIStor, at the endpoint that the host gives (the k3s bridge address, where the pods reach AIStor),
+and the metadata record of each file as JSON lines. The connection has no schedule, so only the orchestrator starts it. It syncs incrementally, so a rerun
 copies only a file that is new. Each connector is held as an image and an exact tag: the apply module takes Airbyte's one built-in definition of the image and
 refuses it when its tag is another. The document holds no key, no secret and no name of a field that takes one: the apply module holds one closed table of
-the two field paths of each pinned connector and fills them from two root-only files on the host. The document is built on the owner's computer, where
+the field paths of the two connectors and fills the destination's from two root-only files on the host. The document is built on the owner's computer, where
 no key is.
 
 ``render`` prints the document for the Ansible role, which hands it to the module that applies it to a running Airbyte.
 
 ``selection`` prints the selection file that the check and the manifest read, for the whole release or the fixed sample.
 
-``.venv/bin/python -m scripts.ingestion.connection render --bucket B --region R --source-tag T --destination-tag T [--selection S.json | --fixed-sample]``
+``.venv/bin/python -m scripts.ingestion.connection render --bucket B --region R --endpoint E --publisher-endpoint P --source-tag T --destination-tag T
+[--selection S.json | --fixed-sample]``
 
 ``.venv/bin/python -m scripts.ingestion.connection selection [--selection S.json | --fixed-sample]``
 """
@@ -27,11 +31,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import advise, show_notices
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.landing import LANDING_PREFIX
-from scripts.ingestion.notice import ClosedError, Code, Notice, render
-from scripts.ingestion.selection import FULL_RELEASE, FULL_RELEASE_TABLES, Selection, full_release_files, pinned_release
-from scripts.sample.candidates import CANDIDATES_FILE, development_candidates, read_candidates
+from scripts.ingestion.notice import ClosedError, Code, Notice
+from scripts.ingestion.selection import FULL_RELEASE, FULL_RELEASE_TABLES, SELECTION_LIMIT_BYTES, Selection, full_release_files, pinned_release
+from scripts.operator_output import operator_command
+from scripts.sample.candidates import CANDIDATES_FILE, development_candidates, read_candidates, read_own_file
 from scripts.sample.publisher import REGION as PUBLISHER_REGION
 
 SOURCE_REPOSITORY = "airbyte/source-s3"
@@ -44,6 +50,9 @@ MEASUREMENT_PERIOD = "2016-08 to 2017-06"
 FIXED_SAMPLE = "fixed_sample"
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 REGION_NAME = re.compile(r"[a-z]{2}(?:-[a-z]+)+-[0-9]")
+PRIVATE_OCTETS = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+PRIVATE_ADDRESS = rf"(?:10(?:\.{PRIVATE_OCTETS}){{3}}|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.{PRIVATE_OCTETS}){{2}}|192\.168(?:\.{PRIVATE_OCTETS}){{2}})"
+ENDPOINT_FORM = re.compile(rf"http://{PRIVATE_ADDRESS}:([1-9][0-9]{{0,4}})")
 FULL_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PROGRAM = "scripts.ingestion.connection"
 
@@ -99,18 +108,20 @@ def selection_document(selection: Selection) -> dict[str, Any]:
     }
 
 
-def source_configuration(selection: Selection) -> dict[str, Any]:
+def source_configuration(selection: Selection, publisher_endpoint: str) -> dict[str, Any]:
     return {
         "bucket": selection.source_bucket,
         "region_name": PUBLISHER_REGION,
+        "endpoint": publisher_endpoint,
         "credentials": {"auth_type": "iam_user"},
         "delivery_method": {"delivery_type": "use_file_transfer", "preserve_directory_structure": True},
         "streams": [{"name": STREAM_NAME, "globs": list(selection.source_keys), "format": {"filetype": "csv"}}],
     }
 
 
-def destination_configuration(bucket: str, region: str) -> dict[str, Any]:
+def destination_configuration(bucket: str, region: str, endpoint: str) -> dict[str, Any]:
     return {
+        "s3_endpoint": endpoint,
         "s3_bucket_name": bucket,
         "s3_bucket_path": LANDING_PREFIX.rstrip("/"),
         "s3_bucket_region": region,
@@ -145,13 +156,27 @@ def require_pinned_payloads(selection: Selection) -> Selection:
     return selection
 
 
-def desired_state(selection: Selection, *, bucket: str, region: str, source_tag: str, destination_tag: str) -> dict[str, Any]:
-    """The document that the module applies. Raise ``ConnectionDefinitionError`` for a selection, bucket, region or tag that is not valid."""
+def endpoint_is_valid(endpoint: str) -> bool:
+    """Whether the endpoint is plain http to a private IPv4 address (the k3s bridge) and a port from 1 to 65535, so the key stays on the host."""
+    found = ENDPOINT_FORM.fullmatch(endpoint)
+    return found is not None and int(found.group(1)) <= 65535
+
+
+def desired_state(
+    selection: Selection, *, bucket: str, region: str, endpoint: str, publisher_endpoint: str, source_tag: str, destination_tag: str
+) -> dict[str, Any]:
+    """The document that the module applies.
+
+    Raise ``ConnectionDefinitionError`` for a selection, bucket, region, endpoint, publisher endpoint or tag that is not valid."""
     require_pinned_payloads(selection)
     if BUCKET_NAME.fullmatch(bucket) is None or bucket == selection.source_bucket:
         raise ConnectionDefinitionError(Notice(Code.CONNECTION_BUCKET))
     if REGION_NAME.fullmatch(region) is None:
         raise ConnectionDefinitionError(Notice(Code.CONNECTION_REGION))
+    if not endpoint_is_valid(endpoint):
+        raise ConnectionDefinitionError(Notice(Code.CONNECTION_ENDPOINT))
+    if not endpoint_is_valid(publisher_endpoint):
+        raise ConnectionDefinitionError(Notice(Code.CONNECTION_PUBLISHER_ENDPOINT))
     tags = {"source_tag": source_tag, "destination_tag": destination_tag}
     wrong = tuple(name for name, tag in tags.items() if FULL_VERSION.fullmatch(tag) is None)
     if wrong:
@@ -161,12 +186,12 @@ def desired_state(selection: Selection, *, bucket: str, region: str, source_tag:
         "source": {
             "name": SOURCE_NAME,
             "definition": source_definition(source_tag),
-            "configuration": source_configuration(selection),
+            "configuration": source_configuration(selection, publisher_endpoint),
         },
         "destination": {
             "name": DESTINATION_NAME,
             "definition": destination_definition(destination_tag),
-            "configuration": destination_configuration(bucket, region),
+            "configuration": destination_configuration(bucket, region, endpoint),
         },
         "connection": {
             "name": CONNECTION_NAME,
@@ -182,7 +207,8 @@ def desired_state(selection: Selection, *, bucket: str, region: str, source_tag:
 
 def chosen_selection(arguments: argparse.Namespace) -> Selection:
     if arguments.selection:
-        return require_pinned_payloads(Selection.from_json(arguments.selection.read_text(encoding="utf-8")))
+        text = read_own_file(arguments.selection, limit_bytes=SELECTION_LIMIT_BYTES, text=True).decode("utf-8")
+        return require_pinned_payloads(Selection.from_json(text))
     return fixed_sample_selection() if arguments.fixed_sample else full_release_selection()
 
 
@@ -194,18 +220,29 @@ def command_selection(arguments: argparse.Namespace) -> int:
 def command_render(arguments: argparse.Namespace) -> int:
     selection = chosen_selection(arguments)
     document = desired_state(
-        selection, bucket=arguments.bucket, region=arguments.region, source_tag=arguments.source_tag, destination_tag=arguments.destination_tag
+        selection,
+        bucket=arguments.bucket,
+        region=arguments.region,
+        endpoint=arguments.endpoint,
+        publisher_endpoint=arguments.publisher_endpoint,
+        source_tag=arguments.source_tag,
+        destination_tag=arguments.destination_tag,
     )
     sys.stdout.write(json.dumps(document, sort_keys=True) + "\n")
     return 0
 
 
+@operator_command
 def main(argv: list[str] | None = None) -> int:
     parser = QuietParser(prog=PROGRAM, description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     renderer = commands.add_parser("render")
     renderer.add_argument("--bucket", required=True, help="the project's bucket")
-    renderer.add_argument("--region", required=True, help="the region of the project's bucket")
+    renderer.add_argument("--region", required=True, help="the region that the destination signs with")
+    renderer.add_argument("--endpoint", required=True, help="the address of AIStor that Airbyte's pods reach: http, the k3s bridge address and a port")
+    renderer.add_argument(
+        "--publisher-endpoint", required=True, help="the address of the publisher proxy that the source reads through: http, the k3s bridge address and a port"
+    )
     renderer.add_argument("--source-tag", required=True, help="the pinned version of the S3 source connector")
     renderer.add_argument("--destination-tag", required=True, help="the pinned version of the S3 destination connector")
     chooser = renderer.add_mutually_exclusive_group()
@@ -219,11 +256,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"render": command_render, "selection": command_selection}[arguments.command](arguments)
     except ClosedError as error:
-        for notice in error.notices:
-            sys.stderr.write(f"{render(notice)}\n")
-        return 1
+        return show_notices(error.notices)
     except OSError, UnicodeDecodeError:
-        sys.stderr.write("cannot read the selection file\n")
+        advise("cannot read the selection file\n")
         return 1
 
 

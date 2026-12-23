@@ -2,7 +2,7 @@
 
 The rules that the host's runs met are modelled, and no others: a branch made from a branch with no commit starts at the hash of an empty history, a commit
 moves a branch to a new hash and keeps the entries of its parent, a merge into a branch with no commit is refused with status 404 and "No common ancestor",
-and a call that names a branch at a hash it is not at is refused with status 409. It starts no server.
+and a call that names a branch at a hash it is not at, a deletion included, is refused with status 409. It starts no server.
 """
 
 from __future__ import annotations
@@ -61,10 +61,25 @@ class HostNessie(StandIn):
             return self.answer(409, {"errorCode": "REFERENCE_CONFLICT", "message": f"{name} is not at {expected}"})
         if self.references[name][1] == EMPTY:
             return self.answer(404, {"errorCode": "REFERENCE_NOT_FOUND", "message": f"No common ancestor in parents of {body['fromHash']} and {expected}"})
-        return self.move(name, list(self.entries_at[body["fromHash"]]), "unused")
+        self.move(name, list(self.entries_at[body["fromHash"]]), "unused")
+        new = self.references[name][1]
+        merged = {"targetBranch": name, "expectedHash": expected, "effectiveTargetHash": expected, "resultantTargetHash": new, "wasApplied": True}
+        return self.answer(200, merged)
+
+    def serve_delete(self, path: str) -> tuple[int, bytes]:
+        name, _, expected = path[len("/trees/") :].partition("@")
+        if name not in self.references:
+            return self.answer(404, {"errorCode": "REFERENCE_NOT_FOUND", "message": f"{name} not found"})
+        if self.references[name][1] != expected:
+            return self.answer(409, {"errorCode": "REFERENCE_CONFLICT", "message": f"{name} is not at {expected}"})
+        kind, _ = self.references.pop(name)
+        return self.answer(200, {"reference": {"type": kind, "name": name, "hash": expected}})
 
     def send(self, method: str, target: str, payload: bytes | None) -> tuple[int, bytes]:
         path = unquote(urlsplit(target).path).removeprefix("/api/v2")
+        if method == "DELETE" and path.startswith("/trees/"):
+            self.calls.append((method, target))
+            return self.serve_delete(path)
         if method == "POST" and path.endswith("/history/commit"):
             self.calls.append((method, target))
             return self.serve_commit(path, payload)

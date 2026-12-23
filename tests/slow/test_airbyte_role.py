@@ -6,32 +6,80 @@ the pinned downloads, the placed values and their idempotence, the web forwarder
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import grp
 import hashlib
+import ipaddress
 import json
 import os
 import pwd
 import re
+import secrets
+import socket
+import socketserver
 import stat
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any
 
+from scripts import results
 from scripts.process import run_command
-from scripts.stack.k3s_limits import CHART_WORKLOAD_KEYS
+from scripts.stack.k3s_limits import CHART_PROBLEMS_FILE, CHART_WORKLOAD_KEYS
 from scripts.stack.limits import load_limits
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.ansible_paths import GROUP_VARIABLES, group_variables
+from tests.fast.framing_wire import chunked, close_delimited, cut_headers, declared, head, length_and_chunked, two_lengths
+from tests.fast.test_host_budget import file_occurrences, module_name
+from tests.fast.test_namespace_policies import deny as deny_policy
+from tests.fast.test_namespace_policies import namespaces as namespace_list
+from tests.fast.test_namespace_policies import own as own_policy
+from tests.fast.test_namespace_policies import policies as policy_list
+from tests.fast.test_namespace_policies import policy as policy_of
 from tests.fast.test_postgres_accounts import TOOLS_FILE, accounts
-from tests.slow.ansible_support import ROLES, environment, included_roles, run_playbook
+from tests.slow.ansible_support import ROLES, environment, failed_command, included_roles, load_variable, run_playbook
+from tests.slow.test_pod_guard import bridge_variables, host_programs
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROLES / "airbyte"
 OWNER = pwd.getpwuid(os.getuid()).pw_name
 GROUP = grp.getgrgid(os.getgid()).gr_name
 BRIDGE = "10.42.0.1"
+# The deploy's allow list of namespaces as the group variables make it (the k3s system namespaces and Airbyte's); AdmissionPolicyTest reads the real one.
+ALLOWED = ["airbyte", "default", "kube-node-lease", "kube-public", "kube-system"]
+GOLDEN_ADMISSION = ROOT / "tests" / "fixtures" / "airbyte" / "admission_policy.yaml"
+# What kubectl prints for the read-back of the admission policy and its binding, and a line of a stand-in ``k3s`` that answers that read.
+ADMISSION_FOUND = tuple(
+    f"{kind}.admissionregistration.k8s.io/namespace-admission" for kind in ("validatingadmissionpolicy", "validatingadmissionpolicybinding")
+)
+ANSWERS_ADMISSION = f'[ "$*" = "kubectl get {ADMISSION_FOUND[0]} {ADMISSION_FOUND[1]} --output name" ] && {{ printf "%s\\n" "$3" "$4"; exit 0; }}\n'
+# The start of the stop message of the allow list's check, which runs before any task of the deploy uses the list.
+ALLOW_LIST_ADVICE = "The deploy's allow list of namespaces (airbyte_allowed_namespaces) must be a list of namespace names"
+# A name of 63 characters is the longest that Kubernetes takes for a namespace.
+BAD_ALLOW_LISTS: tuple[tuple[str, object], ...] = (
+    ("without Airbyte's namespace", ["default", "kube-system"]),
+    ("a capital letter", ["airbyte", "Default"]),
+    ("a dot", ["airbyte", "kube.system"]),
+    ("a quote", ["airbyte", 'de"fault']),
+    ("an empty name", ["airbyte", ""]),
+    ("a name of 64 characters", ["airbyte", "a" * 64]),
+    ("a name with a newline after it", ["airbyte", "default\n"]),
+    ("a text in place of a list", "airbyte"),
+)
+TAILNET = "100.64.0.1"
+# Texts of Tailscale's range that are no IPv4 address in its one plain form, for the guard of the policy file and for the reader that both file writes follow.
+NOT_ONE_ADDRESS = (
+    ("a last octet of 999", "100.64.0.999"),
+    ("a third octet of 256", "100.64.256.1"),
+    ("a last octet with a leading zero", "100.64.0.01"),
+    ("a third octet with a leading zero", "100.64.00.1"),
+    ("five octets", "100.64.0.1.1"),
+    ("three octets", "100.64.1"),
+    ("a second line", "100.64.0.1\n"),
+)
 HEX64 = re.compile(r"[0-9a-f]{64}")
 CHANGED_NONE = re.compile(r"changed=0\s")
 COMMAND_MODULES = ("ansible.builtin.command", "ansible.builtin.shell")
@@ -67,7 +115,10 @@ def values(folder: Path) -> dict[str, object]:
         "airbyte_owner": OWNER,
         "airbyte_group": GROUP,
         "airbyte_bridge_address": BRIDGE,
+        "compose_stack_tailscale_address": TAILNET,
         "airbyte_database_port": 5432,
+        "airbyte_aistor_port": 9000,
+        "airbyte_publisher_proxy_port": 9100,
         "compose_stack_postgres_port": 5432,
         "airbyte_postgres_unit_directory": str(folder / "units"),
         "airbyte_postgres_unit": "airbyte-postgres",
@@ -80,6 +131,7 @@ def values(folder: Path) -> dict[str, object]:
         "airbyte_server_service_port": 8001,
         "airbyte_public_url": "",
         "airbyte_namespace": "airbyte",
+        "airbyte_allowed_namespaces": list(ALLOWED),
         "airbyte_release": "airbyte",
         "airbyte_web_port": 8000,
         "airbyte_web_unit": str(folder / "airbyte-web.service"),
@@ -89,14 +141,26 @@ def values(folder: Path) -> dict[str, object]:
     }
 
 
-def run_tasks(task_files: list[str], variables: dict[str, object]) -> tuple[int, str]:
+def run_tasks_keeping(task_files: list[str], variables: dict[str, object], kept_name: str) -> tuple[int, str, str | None]:
+    """Run the task files and give the status, the output and the text of the file ``kept_name`` that a command of the tasks kept (the codes that it keeps
+    privately, ``scripts.operator_output.keep_codes``): the commands keep it in the case's own folder and nothing in the repository's."""
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         includes = "".join(f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: {name}\n" for name in task_files)
         playbook = work / "check.yml"
-        playbook.write_text(f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n{includes}")
+        local = json.dumps(str(work / "local"))
+        playbook.write_text(
+            f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  environment:\n    OPERATOR_LOCAL_FOLDER: {local}\n  tasks:\n{includes}"
+        )
         result = run_playbook(work, playbook, ["-v", "-i", "localhost,", "--extra-vars", json.dumps(variables)])
-    return result.returncode, result.stdout + result.stderr
+        kept = work / "local" / kept_name
+        kept_text = kept.read_text() if kept.exists() else None
+    return result.returncode, result.stdout + result.stderr, kept_text
+
+
+def run_tasks(task_files: list[str], variables: dict[str, object]) -> tuple[int, str]:
+    code, output, _ = run_tasks_keeping(task_files, variables, "none")
+    return code, output
 
 
 class PinsTest(unittest.TestCase):
@@ -1344,45 +1408,7 @@ def write_subnet(folder: Path, text: str) -> None:
 
 
 class BridgeAddressTest(unittest.TestCase):
-    """The pods reach PostgreSQL at the k3s bridge's address, which the role reads from k3s and never types."""
-
-    def read(self, text: str | None, **changes: object) -> tuple[int, str, str]:
-        with tempfile.TemporaryDirectory() as scratch:
-            folder = Path(scratch)
-            if text is not None:
-                write_subnet(folder, text)
-            variables = {key: value for key, value in values(folder).items() if key != "airbyte_bridge_address"} | changes
-            code, output = run_tasks(["bridge_address.yml", "postgres_route_units.yml"], variables)
-            socket = folder / "units" / "airbyte-postgres.socket"
-            return code, output, socket.read_text() if socket.exists() else ""
-
-    def test_the_address_is_the_first_address_of_the_nodes_subnet_in_flannels_file(self) -> None:
-        code, output, socket = self.read("FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.0.1/24\nFLANNEL_MTU=8951\nFLANNEL_IPMASQ=true\n")
-        self.assertEqual(0, code, output)
-        self.assertIn(f"ListenStream={BRIDGE}:5432", socket)
-
-    def test_another_subnet_gives_another_address(self) -> None:
-        _, _, socket = self.read("FLANNEL_NETWORK=10.42.0.0/16\nFLANNEL_SUBNET=10.42.7.1/24\n")
-        self.assertIn("ListenStream=10.42.7.1:5432", socket)
-
-    def test_a_missing_file_stops_the_deployment_at_the_deadline_and_names_the_file_and_the_deadline(self) -> None:
-        code, output, socket = self.read(None)
-        self.assertNotEqual(0, code)
-        self.assertIn("subnet.env", output)
-        self.assertIn("2 seconds", output)
-        self.assertEqual("", socket)
-
-    def test_a_file_with_no_subnet_line_or_a_malformed_one_stops_the_deployment_and_places_no_unit(self) -> None:
-        for text in (
-            "FLANNEL_NETWORK=10.42.0.0/16\n",
-            "FLANNEL_SUBNET=not-an-address/24\n",
-            "FLANNEL_SUBNET=10.42.0.1\n",
-            "FLANNEL_SUBNET=10.42.0.1/24 extra\n",
-        ):
-            with self.subTest(text=text):
-                code, output, socket = self.read(text)
-                self.assertNotEqual(0, code, output)
-                self.assertEqual("", socket)
+    """The pods reach PostgreSQL at the k3s bridge's address, which is read from k3s and never typed. test_pod_guard.py runs that read."""
 
     def test_no_file_of_the_role_types_the_bridge_address(self) -> None:
         for path in [*(ROLE / "tasks").glob("*.yml"), *(ROLE / "templates").glob("*"), ROLE / "files" / "values.yaml", GROUP_VARIABLES]:
@@ -1434,7 +1460,7 @@ class PostgresRouteTest(unittest.TestCase):
 
     def test_the_route_is_started_before_the_release_that_needs_it(self) -> None:
         main = (ROLE / "tasks" / "main.yml").read_text()
-        for earlier, later in (("bridge_address.yml", "postgres_route.yml"), ("postgres_route.yml", "release.yml"), ("cluster.yml", "network_policy.yml")):
+        for earlier, later in (("saved_bridge.yml", "postgres_route.yml"), ("postgres_route.yml", "release.yml"), ("cluster.yml", "network_policy.yml")):
             with self.subTest(earlier=earlier, later=later):
                 self.assertLess(main.index(earlier), main.index(later))
         self.assertLess(main.index("network_policy.yml"), main.index("release.yml"))
@@ -1491,16 +1517,26 @@ class GroupAccessCheckTest(unittest.TestCase):
         self.assertEqual([expected], [" ".join(text.split()) for text in conditions], "one condition, exactly this one: a second clause could pass a warned no")
 
 
+def main_includes() -> list[str]:
+    """The task files that the role's main.yml includes, in order."""
+    return [
+        str(task["ansible.builtin.include_tasks"])
+        for task in flatten(load_yaml((ROLE / "tasks" / "main.yml").read_text()))
+        if "ansible.builtin.include_tasks" in task
+    ]
+
+
 def policies(text: str) -> list[dict[str, Any]]:
     return [mapping(load_yaml(part)) for part in text.split("\n---\n") if part.strip()]
 
 
 class NetworkPolicyTest(unittest.TestCase):
-    def render(self, others: list[str] | None = None, **changes: object) -> tuple[int, str, list[dict[str, Any]]]:
+    def render(self, others: list[str] | None = None, without: tuple[str, ...] = (), **changes: object) -> tuple[int, str, list[dict[str, Any]]]:
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             (folder / "airbyte").mkdir()
-            variables = values(folder) | {"airbyte_other_namespaces": ["kube-system", "default"] if others is None else others} | changes
+            variables = values(folder) | {"airbyte_allowed_namespaces": ["airbyte", *(["kube-system", "default"] if others is None else others)]} | changes
+            variables = {name: value for name, value in variables.items() if name not in without}
             code, output = run_tasks(["network_policy_files.yml"], variables)
             written = folder / "airbyte" / "network_policies.yaml"
             return code, output, policies(written.read_text()) if written.exists() else []
@@ -1514,7 +1550,7 @@ class NetworkPolicyTest(unittest.TestCase):
                 found.append((block["cidr"], list(block.get("except", [])), ports))
         return found
 
-    def test_airbytes_pods_may_open_connections_to_the_bridge_address_on_the_database_port_and_nowhere_else_on_it(self) -> None:
+    def test_airbytes_pods_may_open_connections_to_the_bridge_address_on_the_database_port_and_the_object_store_port_and_nowhere_else_on_it(self) -> None:
         code, output, found = self.render()
         self.assertEqual(0, code, output)
         (own,) = [policy for policy in found if policy["metadata"]["namespace"] == "airbyte"]
@@ -1522,9 +1558,49 @@ class NetworkPolicyTest(unittest.TestCase):
             ("NetworkPolicy", "postgres-bridge", {}, ["Egress"]), (own["kind"], own["metadata"]["name"], own["spec"]["podSelector"], own["spec"]["policyTypes"])
         )
         self.assertEqual(
-            [(f"{BRIDGE}/32", [], [("TCP", 5432)]), ("0.0.0.0/0", [f"{BRIDGE}/32"], [])],
+            [(f"{BRIDGE}/32", [], [("TCP", 5432), ("TCP", 9000), ("TCP", 9100)]), ("0.0.0.0/0", [f"{BRIDGE}/32", f"{TAILNET}/32"], [])],
             self.rule_addresses(own),
         )
+
+    def test_no_rule_lets_airbytes_pods_reach_the_hosts_tailscale_address_on_any_port(self) -> None:
+        """The host's gateway listens there, and its Nessie port passes requests to Nessie with no sign-in."""
+        code, output, found = self.render()
+        self.assertEqual(0, code, output)
+        (own,) = [policy for policy in found if policy["metadata"]["namespace"] == "airbyte"]
+
+        def admitting(address: str) -> list[str]:
+            asked = ipaddress.ip_address(address)
+            return [
+                cidr
+                for cidr, excepted, _ in self.rule_addresses(own)
+                if asked in ipaddress.ip_network(cidr) and not any(asked in ipaddress.ip_network(part) for part in excepted)
+            ]
+
+        self.assertEqual([], admitting(TAILNET))
+        self.assertEqual(["0.0.0.0/0"], admitting("52.92.0.1"), "the control: an address outside, as S3's, stays reachable")
+
+    def test_the_policies_are_not_written_without_one_address_of_tailscales_range(self) -> None:
+        refusals: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("not defined", {"without": ("compose_stack_tailscale_address",)}),
+            ("empty", {"compose_stack_tailscale_address": ""}),
+            ("a private address", {"compose_stack_tailscale_address": "10.0.0.1"}),
+            ("below the range", {"compose_stack_tailscale_address": "100.63.0.1"}),
+            ("above the range", {"compose_stack_tailscale_address": "100.128.0.1"}),
+            ("an IPv6 address", {"compose_stack_tailscale_address": "fd7a:115c:a1e0::1"}),
+            ("a range in place of an address", {"compose_stack_tailscale_address": "100.64.0.1/10"}),
+            ("a space after it", {"compose_stack_tailscale_address": "100.64.0.1 "}),
+            *((label, {"compose_stack_tailscale_address": address}) for label, address in NOT_ONE_ADDRESS),
+        )
+        for label, changes in refusals:
+            with self.subTest(label):
+                code, output, found = self.render(**changes)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("The host's Tailscale address is not one address", output)
+                self.assertEqual([], found, "no policy file is written")
+        for address in ("100.64.0.0", "100.127.255.254", "100.99.9.10", "100.100.200.199", "100.119.249.250"):
+            with self.subTest(control=address):
+                code, output, _ = self.render(compose_stack_tailscale_address=address)
+                self.assertEqual(0, code, output)
 
     def test_every_other_namespace_may_reach_everything_except_the_bridge_address(self) -> None:
         _, _, found = self.render(["kube-system", "default"])
@@ -1548,19 +1624,898 @@ class NetworkPolicyTest(unittest.TestCase):
         self.assertEqual([("airbyte", "postgres-bridge"), ("other", "deny-postgres-bridge")], names)
 
     def test_the_policies_follow_the_address_and_the_port_they_are_given(self) -> None:
-        _, _, found = self.render(["other"], airbyte_bridge_address="10.42.9.1", airbyte_database_port=6543)
+        _, _, found = self.render(
+            ["other"],
+            airbyte_bridge_address="10.42.9.1",
+            airbyte_database_port=6543,
+            airbyte_aistor_port=9100,
+            airbyte_publisher_proxy_port=9200,
+            compose_stack_tailscale_address="100.101.0.7",
+        )
         (own,) = [policy for policy in found if policy["metadata"]["namespace"] == "airbyte"]
-        self.assertEqual(("10.42.9.1/32", [], [("TCP", 6543)]), self.rule_addresses(own)[0])
+        self.assertEqual(("10.42.9.1/32", [], [("TCP", 6543), ("TCP", 9100), ("TCP", 9200)]), self.rule_addresses(own)[0])
+        self.assertEqual(("0.0.0.0/0", ["10.42.9.1/32", "100.101.0.7/32"], []), self.rule_addresses(own)[1])
 
     def test_a_second_run_changes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             (folder / "airbyte").mkdir()
-            variables = values(folder) | {"airbyte_other_namespaces": ["kube-system"]}
+            variables = values(folder) | {"airbyte_allowed_namespaces": ["airbyte", "kube-system"]}
             run_tasks(["network_policy_files.yml"], variables)
             code, output = run_tasks(["network_policy_files.yml"], variables)
         self.assertEqual(0, code, output)
         self.assertRegex(output, CHANGED_NONE)
+
+
+class DeployAddressTest(unittest.TestCase):
+    """The host's Tailscale address through a deploy, as the playbooks pass it. The host playbook's run takes it for the pod guard's rule and then for the
+    gateway's settings, and the stack playbook, a run of its own, applies the network policy. ``tailscale`` and ``k3s`` are stand-ins. ``tailscale`` reports one
+    address to its first call and another to every later call, as a host whose address changes during a deploy would."""
+
+    NAME = "platform-dev.example.ts.net"
+    FIRST = "100.101.0.7"
+    LATER = "100.99.9.10"
+
+    @staticmethod
+    def k3s(folder: Path, apply: str) -> str:
+        """The body of a stand-in ``k3s``: ``kubectl get networkpolicies`` prints a whole JSON list (no policy yet), and ``kubectl apply`` runs ``apply``. The
+        answer of an apply that wrote the file is the List of Airbyte's own policy and the deny policy of each other namespace of ``ALLOWED``. Any other call
+        fails: the stack run reads no namespace of the cluster."""
+        (folder / "policies.json").write_text(policy_list())
+        (folder / "applied.json").write_text(DeployAddressTest.answer(ALLOWED))
+        reads = f'  "get networkpolicies") cat "{folder}/policies.json" ;;\n'
+        return f'case "$2 $3" in\n{reads}  "apply --filename") {apply} ;;\n  *) exit 3 ;;\nesac'
+
+    @staticmethod
+    def answer(allowed: list[str]) -> str:
+        """What ``kubectl apply --output json`` prints for the network policies that the deploy writes from the allow list ``allowed``."""
+        return policy_list(own_policy(), *(deny_policy(name) for name in allowed if name != "airbyte"))
+
+    def prepare(self, folder: Path, first: list[str]) -> dict[str, object]:
+        """The stand-ins and the variables of both playbooks. No variable holds the address."""
+        for name in ("airbyte", "bin", "units"):
+            (folder / name).mkdir()
+        for name, addresses in (("first", first), ("later", [self.LATER])):
+            status = {"Self": {"DNSName": f"{self.NAME}.", "TailscaleIPs": addresses}, "CertDomains": [self.NAME]}
+            (folder / f"{name}.json").write_text(json.dumps(status))
+        first_call_only = f'[ "$(grep -c . "{folder}/calls")" = 1 ] && exec cat "{folder}/first.json"'
+        programs = {
+            "tailscale": f'echo "$@" >> "{folder}/calls"\n{first_call_only}\nexec cat "{folder}/later.json"',
+            "k3s": self.k3s(folder, f'cp "$4" "{folder}/applied.yaml"; cat "{folder}/applied.json"'),
+        }
+        for name, body in programs.items():
+            (folder / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+            (folder / "bin" / name).chmod(0o755)
+        variables = values(folder) | {
+            "compose_stack_compose_directory": str(folder / "compose"),
+            "compose_stack_owner": OWNER,
+            "compose_stack_group": GROUP,
+            "pod_guard_directory": str(folder / "pod_guard_etc"),
+            "pod_guard_loader": str(folder / "pod_guard"),
+            "pod_guard_unit_directory": str(folder / "units"),
+            "k3s_cluster_cidr": group_variables()["k3s_cluster_cidr"],
+        }
+        del variables["compose_stack_tailscale_address"]
+        return variables
+
+    def play(self, folder: Path, variables: dict[str, object], includes: tuple[tuple[str, str], ...]) -> tuple[int, str]:
+        """One playbook run that includes each role's task file in order."""
+        playbook = folder / "play.yml"
+        playbook.write_text(
+            f'- hosts: localhost\n  connection: local\n  gather_facts: false\n  environment:\n    PATH: "{folder}/bin:/usr/bin:/bin"\n  tasks:\n'
+            + "".join(f"    - ansible.builtin.include_role:\n        name: {ROLES / role}\n        tasks_from: {name}\n" for role, name in includes)
+        )
+        result = run_playbook(folder, playbook, ["-v", "-i", "localhost,", "--extra-vars", json.dumps(variables)])
+        return result.returncode, result.stdout + result.stderr
+
+    def host_run(self, folder: Path, variables: dict[str, object]) -> tuple[int, str]:
+        return self.play(folder, variables, (("pod_guard", "rule.yml"), ("compose_stack", "caddy_host.yml")))
+
+    def stack_run(self, folder: Path, variables: dict[str, object]) -> tuple[int, str]:
+        return self.play(folder, variables, (("airbyte", "network_policy.yml"),))
+
+    def test_the_deny_policies_follow_the_allow_list_and_the_stack_run_reads_no_namespace_of_the_cluster(self) -> None:
+        """Owner decision, Dec 9 2026: one allow list makes both the admission policy's list and the namespaces that get a deny policy. A cluster that
+        lists another namespace changes neither: the admission policy refuses to make one, and the check after the apply stops on one made before it."""
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            variables = self.prepare(folder, [self.FIRST]) | {"airbyte_allowed_namespaces": ["airbyte", "default", "kube-system"]}
+            code, output = self.host_run(folder, variables)
+            self.assertEqual(0, code, output)
+            k3s = folder / "bin" / "k3s"
+            (folder / "applied.json").write_text(self.answer(["airbyte", "default", "kube-system"]))
+            (folder / "namespaces.json").write_text(namespace_list("airbyte", "kube-system", "scratch"))
+            k3s.write_text(
+                f'#!/bin/sh\necho "$@" >> "{folder}/k3s_calls"\n'
+                f'case "$2 $3" in\n  "get namespaces") cat "{folder}/namespaces.json" ;;\n  "get networkpolicies") cat "{folder}/policies.json" ;;\n'
+                f'  "apply --filename") cp "$4" "{folder}/applied.yaml"; cat "{folder}/applied.json" ;;\nesac\n'
+            )
+            code, output = self.stack_run(folder, variables)
+            self.assertEqual(0, code, output)
+            applied = policies((folder / "applied.yaml").read_text())
+            calls = (folder / "k3s_calls").read_text().splitlines()
+        denied = sorted(policy["metadata"]["namespace"] for policy in applied if policy["metadata"]["name"] == "deny-postgres-bridge")
+        self.assertEqual(["default", "kube-system"], denied)
+        expected = [
+            "kubectl get networkpolicies --all-namespaces --output json",
+            f"kubectl apply --filename {folder / 'airbyte' / 'network_policies.yaml'} --output json",
+        ]
+        self.assertEqual(expected, calls, "the only calls are the read of the policies before the apply and the apply")
+
+    def test_a_bad_allow_list_stops_the_deploy_with_the_allow_list_advice_before_any_policy_file_is_written(self) -> None:
+        """Review of round 2 (Low): the deny policies are written from the allow list before the admission policy, so the check of the list must stop the
+        deploy before the network policies are written. Checked only with the admission policy, a bad list was written into the network policies and
+        applied first, or stopped the deploy at their apply with advice about kubectl. Runs the two steps in the order of the role's main.yml on a host
+        whose saved rule and gateway settings pass, so the list is the only fault."""
+        steps = tuple(("airbyte", name) for name in main_includes() if name in ("network_policy.yml", "admission_policy.yml"))
+        cases: tuple[tuple[str, object], ...] = (*BAD_ALLOW_LISTS, ("control: a name of 63 characters", ["airbyte", "default", "a" * 63]))
+        for label, allowed in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, [self.FIRST])
+                code, output = self.host_run(folder, variables)
+                self.assertEqual(0, code, output)
+                calls = folder / "k3s_calls"
+                (folder / "applied.json").write_text(self.answer(["airbyte", "default", "a" * 63]))
+                (folder / "bin" / "k3s").write_text(
+                    f'#!/bin/sh\n{ANSWERS_ADMISSION}echo "$@" >> "{calls}"\ncase "$2 $4" in\n  get*) cat "{folder}/policies.json" ;;\n'
+                    f'  */network_policies.yaml) cat "{folder}/applied.json" ;;\n  *) echo created ;;\nesac\n'
+                )
+                code, output = self.play(folder, variables | {"airbyte_allowed_namespaces": allowed}, steps)
+                written = [name for name in ("network_policies.yaml", "admission_policy.yaml") if (folder / "airbyte" / name).exists()]
+                if label.startswith("control"):
+                    self.assertEqual(0, code, output)
+                    self.assertEqual(["network_policies.yaml", "admission_policy.yaml"], written)
+                    continue
+                self.assertNotEqual(0, code, output)
+                self.assertEqual([], written, "no policy file is written")
+                self.assertFalse(calls.exists(), "nothing is applied")
+                self.assertIn(ALLOW_LIST_ADVICE, output)
+                self.assertNotIn("run the apply on the host", output, "no advice about kubectl")
+
+    def test_with_the_binding_removed_by_hand_the_next_deploy_changes_a_deny_policy_and_applies_the_binding_again(self) -> None:
+        """The README's way to change a deny policy, through the two steps in the order of the role's main.yml. ``k3s`` stands in for the API server
+        with the admission policy: while the binding is there, it refuses an apply that changes the network policies, as the policy refuses the UPDATE of a
+        deny policy; an apply of the admission file puts the binding there."""
+        steps = tuple(("airbyte", name) for name in main_includes() if name in ("network_policy.yml", "admission_policy.yml"))
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            variables = self.prepare(folder, [self.FIRST])
+            code, output = self.host_run(folder, variables)
+            self.assertEqual(0, code, output)
+            binding, applied = folder / "binding", folder / "applied.yaml"
+            k3s = folder / "bin" / "k3s"
+            k3s.write_text(
+                f'#!/bin/sh\n{ANSWERS_ADMISSION}[ "$2 $3" = "get networkpolicies" ] && exec cat "{folder}/policies.json"\n'
+                f'case "$4" in\n  */admission_policy.yaml) touch "{binding}"; echo created ;;\n'
+                f'  */network_policies.yaml) if [ -e "{binding}" ] && [ -e "{applied}" ] && ! cmp -s "$4" "{applied}"; then echo denied >&2; exit 1; fi\n'
+                f'    cp "$4" "{applied}"; cat "{folder}/applied.json" ;;\n  *) exit 3 ;;\nesac\n'
+            )
+            code, output = self.play(folder, variables, steps)
+            self.assertEqual(0, code, output)
+            self.assertTrue(binding.exists(), "the first deploy applies the binding")
+            moved = variables | {"airbyte_bridge_address": "10.42.9.1"}
+            code, output = self.play(folder, moved, steps)
+            self.assertNotEqual(0, code, "control: while the binding is there, the deny policies do not change\n" + output)
+            self.assertIn("kubectl did not apply the network policies", output)
+            self.assert_names_the_three_steps(output)
+            binding.unlink()
+            code, output = self.play(folder, moved, steps)
+            self.assertEqual(0, code, output)
+            self.assertTrue(binding.exists(), "the deploy applies the binding again")
+            denied = [policy for policy in policies(applied.read_text()) if policy["metadata"]["name"] == "deny-postgres-bridge"]
+        self.assertEqual(["10.42.9.1/32"], sorted({item for policy in denied for item in policy["spec"]["egress"][0]["to"][0]["ipBlock"]["except"]}))
+
+    def assert_names_the_three_steps(self, output: str) -> None:
+        """Review of round 2 (Low): while the binding is there, a deploy that must change a deny policy stops at the apply of the network policies, so that
+        stop names the README's way out in its three steps and in order, with the README's command to remove the binding."""
+        (command,) = re.findall(r"^  1\. Remove the binding: `([^`]+)`\.$", (ROOT / "README.md").read_text(), re.MULTILINE)
+        steps = (f"1. remove the binding ({command})", "2. make the change by hand or leave it to the deploy", "3. run the deploy again")
+        for step in steps:
+            self.assertIn(step, output)
+        self.assertEqual(sorted(output.index(step) for step in steps), [output.index(step) for step in steps])
+
+    def test_a_failed_apply_of_the_policies_stops_the_stack_run_with_fixed_text_and_shows_none_of_kubectls_output(self) -> None:
+        """kubectl's output of an apply can hold text of the cluster, so the apply is no_log and a failed one stops the run with fixed text."""
+        marker = "planted-marker-9e1d"
+        for verbosity in ("-v", "-vvv"):
+            with self.subTest(verbosity=verbosity), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, [self.FIRST])
+                code, output = self.host_run(folder, variables)
+                self.assertEqual(0, code, output)
+                k3s = folder / "bin" / "k3s"
+                k3s.write_text(f"#!/bin/sh\n{self.k3s(folder, f'echo {marker}; echo {marker} >&2; exit 1')}\n")
+                result = run_playbook(folder, self.stack_playbook(folder), [verbosity, "-i", "localhost,", "--extra-vars", json.dumps(variables)])
+                output = result.stdout + result.stderr
+                self.assertNotEqual(0, result.returncode, output)
+                self.assertNotIn(marker, output)
+                self.assertIn("kubectl did not apply the network policies", output)
+                self.assert_names_the_three_steps(output)
+
+    def test_a_reply_that_is_not_whole_json_stops_the_stack_run_with_fixed_text_and_shows_none_of_it(self) -> None:
+        """Lead rule C11: a reply with an error beside it and the text that an apply prints without an output form are no whole answers, so the run stops with
+        the module's fixed text and no reply reaches the output. The namespaces are read after the apply only (``NamespacePolicyCheckTest``)."""
+        marker = "planted-marker-3b8f"
+        for label, name, text, wanted in (
+            ("the text of an apply", "applied.json", f"networkpolicy.networking.k8s.io/{marker} configured", "is not the whole list of the policies"),
+            ("an apply answer that leaves out a policy", "applied.json", policy_list(own_policy()), "is not the whole list of the policies"),
+            (
+                "errors beside the policies read before the apply",
+                "policies.json",
+                json.dumps(json.loads(policy_list()) | {"errors": [marker]}),
+                "before the apply is not a complete list, so no network policy is applied",
+            ),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, [self.FIRST])
+                code, output = self.host_run(folder, variables)
+                self.assertEqual(0, code, output)
+                (folder / name).write_text(text)
+                code, output = self.stack_run(folder, variables)
+                self.assertNotEqual(0, code, output)
+                self.assertIn(wanted, output)
+                self.assertNotIn(marker, output)
+                self.assertEqual(name == "applied.json", (folder / "applied.yaml").exists(), "a list read before the apply that is not whole applies no policy")
+
+    def stack_playbook(self, folder: Path) -> Path:
+        playbook = folder / "stack.yml"
+        include = f"    - ansible.builtin.include_role:\n        name: {ROLES / 'airbyte'}\n        tasks_from: network_policy.yml\n"
+        playbook.write_text(
+            f'- hosts: localhost\n  connection: local\n  gather_facts: false\n  environment:\n    PATH: "{folder}/bin:/usr/bin:/bin"\n  tasks:\n{include}'
+        )
+        return playbook
+
+    def written(self, folder: Path) -> tuple[str, str, str]:
+        """The pod guard's saved rule, the gateway's settings and the applied policies, each empty when it was never written."""
+        paths = (folder / "pod_guard_etc" / "rule", folder / "compose" / "caddy" / "host.env", folder / "applied.yaml")
+        rule, settings, applied = (path.read_text() if path.exists() else "" for path in paths)
+        return rule, settings, applied
+
+    def excepted(self, applied: str) -> list[str]:
+        (own,) = [policy for policy in policies(applied) if policy["metadata"]["namespace"] == "airbyte"]
+        return list(own["spec"]["egress"][1]["to"][0]["ipBlock"]["except"])
+
+    def test_one_read_gives_the_pod_guard_the_gateway_and_the_policy_one_address_though_a_later_read_would_differ(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            variables = self.prepare(folder, ["fd7a:115c:a1e0::1", self.FIRST])
+            code, output = self.host_run(folder, variables)
+            self.assertEqual(0, code, output)
+            code, output = self.stack_run(folder, variables)
+            self.assertEqual(0, code, output)
+            rule, settings, applied = self.written(folder)
+            calls = (folder / "calls").read_text().splitlines()
+        self.assertEqual(f"{group_variables()['k3s_cluster_cidr']} {self.FIRST}\n", rule)
+        self.assertIn(f"TS_ADDRESS={self.FIRST}\n", settings)
+        self.assertEqual([f"{BRIDGE}/32", f"{self.FIRST}/32"], self.excepted(applied))
+        self.assertEqual(["status --json"], calls, "one read in the whole deploy")
+
+    def test_a_host_with_no_tailscale_address_gets_no_rule_no_settings_and_no_policy(self) -> None:
+        for addresses in ([], ["fd7a:115c:a1e0::1"], ["192.168.1.10"]):
+            with self.subTest(addresses=addresses), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, addresses)
+                code, output = self.host_run(folder, variables)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("no address in the Tailscale range", output)
+                self.assertEqual(("", "", ""), self.written(folder))
+
+    def test_the_stack_run_applies_no_policy_unless_the_saved_rule_is_the_pod_network_and_one_address(self) -> None:
+        network = str(group_variables()["k3s_cluster_cidr"])
+        for label, saved in (
+            ("no saved rule", None),
+            ("an empty file", ""),
+            ("another network", f"10.43.0.0/16 {self.FIRST}\n"),
+            ("no network", f"{self.FIRST}\n"),
+            ("no end of line", f"{network} {self.FIRST}"),
+            ("no end of line after an address that is still one address when cut short", f"{network} {self.FIRST}7"),
+            ("a third word", f"{network} {self.FIRST} accept\n"),
+            ("a second line", f"{network} {self.FIRST}\n{network} {self.FIRST}\n"),
+            ("an address outside the range", f"{network} 192.168.1.10\n"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, [self.FIRST])
+                if saved is not None:
+                    (folder / "pod_guard_etc").mkdir()
+                    (folder / "pod_guard_etc" / "rule").write_text(saved)
+                code, output = self.stack_run(folder, variables)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("The host's Tailscale address is not one address", output)
+                self.assertNotIn(self.FIRST, output)
+                if saved:
+                    self.assertNotIn(base64.b64encode(saved.encode()).decode(), output, "the saved rule is not shown, also not encoded")
+                self.assertEqual(("", ""), self.written(folder)[1:], "no policy and no gateway setting")
+                self.assertFalse((folder / "calls").exists(), "the stack run reads no address of its own")
+
+    def test_the_stack_run_applies_no_policy_when_the_gateway_holds_another_address_than_the_saved_rule(self) -> None:
+        """A host playbook that stopped after the pod guard saved a changed address and before the gateway's settings leaves the two apart; the stack run then
+        refuses before it applies a policy, and names the fix. A missing gateway settings file is refused the same way. Neither address is shown."""
+        network = str(group_variables()["k3s_cluster_cidr"])
+        for label, settings in (
+            ("the gateway holds the earlier address", f"TS_HOST_NAME={self.NAME}\nTS_ADDRESS={self.FIRST}\n"),
+            ("no gateway settings", None),
+            # Compose takes the last assignment, so a later stale line wins although the saved address is there too.
+            ("the saved address first and a stale one last", f"TS_HOST_NAME={self.NAME}\nTS_ADDRESS={self.LATER}\nTS_ADDRESS={self.FIRST}\n"),
+            ("the saved address with an extra line", f"TS_HOST_NAME={self.NAME}\nTS_ADDRESS={self.LATER}\nOTHER=1\n"),
+            ("the saved address with no host name", f"TS_ADDRESS={self.LATER}\n"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, [self.FIRST])
+                (folder / "pod_guard_etc").mkdir()
+                (folder / "pod_guard_etc" / "rule").write_text(f"{network} {self.LATER}\n")
+                if settings is not None:
+                    (folder / "compose" / "caddy").mkdir(parents=True)
+                    (folder / "compose" / "caddy" / "host.env").write_text(settings)
+                code, output = self.stack_run(folder, variables)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("The gateway's settings do not hold the address that the pod guard saved: run make host-up", output)
+                self.assertNotIn(self.LATER, output)
+                self.assertNotIn(self.FIRST, output)
+                self.assertFalse((folder / "applied.yaml").exists(), "no policy applied")
+                self.assertFalse((folder / "calls").exists(), "the stack run reads no address of its own")
+
+    def test_the_shared_reader_refuses_a_text_that_is_no_ipv4_address_before_any_file_is_written(self) -> None:
+        """The reader's own refusal stops the host playbook before the pod guard's rule and before the gateway's settings."""
+        for label, address in NOT_ONE_ADDRESS:
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                code, output = self.host_run(folder, self.prepare(folder, [address]))
+                self.assertNotEqual(0, code, output)
+                self.assertIn("no address in the Tailscale range", output)
+                self.assertEqual(("", "", ""), self.written(folder))
+        for address in ("100.64.0.0", "100.127.255.255", "100.99.9.10"):
+            with self.subTest(control=address), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                variables = self.prepare(folder, [address])
+                code, output = self.host_run(folder, variables)
+                self.assertEqual(0, code, output)
+                code, output = self.stack_run(folder, variables)
+                self.assertEqual(0, code, output)
+                _, settings, applied = self.written(folder)
+                self.assertIn(f"{address}/32", applied)
+                self.assertIn(f"TS_ADDRESS={address}\n", settings)
+
+    def test_one_read_of_flannels_file_gives_the_guard_and_the_policy_one_bridge_address_and_port_though_both_change_later(self) -> None:
+        """The host playbook's run reads flannel's file in the pod guard's step after k3s. The stack run is given neither value: the file and PostgreSQL's
+        port setting say something else by then."""
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            variables = self.prepare(folder, [self.FIRST])
+            del (
+                variables["airbyte_bridge_address"],
+                variables["airbyte_database_port"],
+                variables["airbyte_aistor_port"],
+                variables["airbyte_publisher_proxy_port"],
+            )
+            host_programs(folder)
+            write_subnet(folder, f"FLANNEL_SUBNET={BRIDGE}/24\n")
+            includes = (("pod_guard", "rule.yml"), ("compose_stack", "caddy_host.yml"), ("pod_guard", "bridge.yml"))
+            code, output = self.play(folder, variables | bridge_variables(folder), includes)
+            self.assertEqual(0, code, output)
+            write_subnet(folder, "FLANNEL_SUBNET=10.42.5.1/24\n")
+            stack = variables | {"compose_stack_postgres_port": 6000}
+            code, output = self.play(folder, stack, (("airbyte", "saved_bridge.yml"), ("airbyte", "network_policy.yml")))
+            self.assertEqual(0, code, output)
+            applied = (folder / "applied.yaml").read_text()
+            record = (folder / "pod_guard_etc" / "bridge").read_text()
+        self.assertEqual(f"{BRIDGE} 5432 9000 9100\n", record)
+        (own,) = [policy for policy in policies(applied) if policy["metadata"]["namespace"] == "airbyte"]
+        database = own["spec"]["egress"][0]
+        self.assertEqual(
+            ([f"{BRIDGE}/32"], [5432, 9000, 9100]), ([peer["ipBlock"]["cidr"] for peer in database["to"]], [item["port"] for item in database["ports"]])
+        )
+        self.assertEqual([f"{BRIDGE}/32", f"{self.FIRST}/32"], self.excepted(applied))
+
+
+class NamespacePolicyCheckTest(unittest.TestCase):
+    """The host rule cannot tell namespaces apart, so the route to AIStor is kept from every other namespace by the deny policy that each deploy writes.
+    The deploy reads the cluster again after it applied the policies and stops when a namespace other than Airbyte's has none, so a namespace made
+    meanwhile is named at once and not left to the next deploy. ``k3s`` is a stand-in that answers from two files."""
+
+    def check(
+        self,
+        namespaces: str,
+        policies: str,
+        *,
+        extra: tuple[dict[str, Any], ...] = (),
+        raw_namespaces: str | None = None,
+        failing_read: str | None = None,
+        failing: str = "networkpolicies",
+        gone: str = "",
+        verbosity: str = "-v",
+    ) -> tuple[int, str]:
+        """Run the check against a stand-in ``k3s`` that answers JSON lists: ``namespaces`` and ``policies`` are space-separated names and
+        ``<namespace>/<policy>`` pairs (the deny and the Airbyte policy as the template writes them, any other name an ingress policy), ``extra`` more
+        policies and ``raw_namespaces`` a namespace answer of another form. ``failing_read`` is the text that the read of ``failing`` (the policies
+        or the namespaces) prints, on both streams, before it exits 1. Each listed policy answers a read by its name, except ``gone``
+        (``<namespace>/<policy>``), which is only in the list."""
+        items = []
+        for pair in policies.split():
+            namespace, name = pair.split("/")
+            items.append(
+                {"deny-postgres-bridge": deny_policy(namespace), "postgres-bridge": own_policy()}.get(
+                    name, policy_of(namespace, name, {"podSelector": {}, "policyTypes": ["Ingress"]})
+                )
+            )
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "bin").mkdir()
+            (folder / "namespaces").write_text(raw_namespaces if raw_namespaces is not None else namespace_list(*namespaces.split()))
+            (folder / "policies").write_text(policy_list(*items, *extra))
+            for item in (*items, *extra):
+                namespace, name = item["metadata"]["namespace"], item["metadata"]["name"]
+                if f"{namespace}/{name}" != gone:
+                    (folder / f"policy.{namespace}.{name}").write_text(json.dumps(item))
+            program = folder / "bin" / "k3s"
+            failed = f'printf "%s" "{failing_read}"; printf "%s" "{failing_read}" >&2; exit 1' if failing_read is not None else ""
+            reads = failed if failed and failing == "networkpolicies" else f'cat "{folder}/policies"'
+            names = failed if failed and failing == "namespaces" else f'cat "{folder}/namespaces"'
+            # ``kubectl get networkpolicy <name> --namespace <namespace>``: a policy that is gone answers as the cluster does for one.
+            one = f'cat "{folder}/policy.$6.$4" 2>/dev/null || {{ echo "Error from server (NotFound): {self.MARKER}" >&2; exit 1; }}'
+            answer = f'case "$3" in\n  namespaces) {names} ;;\n  networkpolicies) {reads} ;;\n  networkpolicy) {one} ;;\nesac\n'
+            program.write_text(f'#!/bin/sh\necho "$@" >> "{folder}/calls"\n{answer}')
+            program.chmod(0o755)
+            playbook = folder / "check.yml"
+            include = f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: verify_namespace_policies.yml\n"
+            playbook.write_text(
+                f'- hosts: localhost\n  connection: local\n  gather_facts: false\n  environment:\n    PATH: "{folder}/bin:/usr/bin:/bin"\n  tasks:\n{include}'
+            )
+            settings = {"airbyte_namespace": "airbyte", "airbyte_bridge_address": "10.42.0.1", "airbyte_database_port": 5432, "airbyte_aistor_port": 9000}
+            settings |= {"airbyte_publisher_proxy_port": 9100, "airbyte_allowed_namespaces": list(ALLOWED)}
+            result = run_playbook(folder, playbook, [verbosity, "-i", "localhost,", "--extra-vars", json.dumps(settings)])
+            return result.returncode, result.stdout + result.stderr
+
+    DENY = "deny-postgres-bridge"
+    MARKER = "planted-marker-0d1e"
+    PLANTED_NAMESPACE = f"ns-{secrets.token_hex(8)}"
+    PLANTED_POLICY = f"policy-{secrets.token_hex(8)}"
+
+    def marked(self, namespace: str, name: str) -> dict[str, Any]:
+        """An ingress policy whose annotation holds the marker, as any text that someone put in the cluster could."""
+        item = policy_of(namespace, name, {"podSelector": {}, "policyTypes": ["Ingress"]})
+        item["metadata"]["annotations"] = {"note": self.MARKER}
+        return item
+
+    def test_no_reply_of_the_cluster_reaches_the_output_at_any_verbosity_when_the_check_passes_or_fails(self) -> None:
+        for label, names, pairs in (
+            ("a pass", "airbyte default", f"default/{self.DENY} airbyte/postgres-bridge"),
+            ("a finding", f"airbyte default {self.PLANTED_NAMESPACE}", f"default/{self.DENY} airbyte/postgres-bridge"),
+        ):
+            for verbosity in ("-v", "-vvv"):
+                with self.subTest(label, verbosity=verbosity):
+                    code, output = self.check(names, pairs, extra=(self.marked("default", "noted"),), verbosity=verbosity)
+                    self.assertEqual(label == "a pass", code == 0, output)
+                    self.assertNotIn(self.MARKER, output)
+                    if label == "a finding":
+                        self.assertIn("1 namespace has no deny policy", output, "the module's fixed finding stays visible")
+                        self.assertNotIn(self.PLANTED_NAMESPACE, output, "no namespace name of the reply reaches the output")
+
+    def test_a_listed_deny_policy_that_a_read_by_its_name_does_not_find_stops_the_deploy(self) -> None:
+        """Failure mode: a list that is older than the cluster still shows the deny policy, and the check certifies a namespace that has none."""
+        for verbosity in ("-v", "-vvv"):
+            with self.subTest(verbosity=verbosity):
+                code, output = self.check("airbyte default", f"default/{self.DENY} airbyte/postgres-bridge", gone=f"default/{self.DENY}", verbosity=verbosity)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("1 listed policy was not confirmed by a read by name", output)
+                self.assertNotIn(self.MARKER, output)
+
+    def test_a_failed_read_stops_the_deploy_with_fixed_text_and_shows_none_of_the_reply(self) -> None:
+        for verbosity, failing in (("-v", "networkpolicies"), ("-vvv", "networkpolicies"), ("-v", "namespaces"), ("-vvv", "namespaces")):
+            with self.subTest(verbosity=verbosity, failing=failing):
+                reading = f"error: {self.MARKER}"
+                code, output = self.check("airbyte default", f"default/{self.DENY}", failing_read=reading, failing=failing, verbosity=verbosity)
+                self.assertNotEqual(0, code, output)
+                self.assertNotIn(self.MARKER, output)
+                self.assertIn("kubectl did not read the cluster's namespaces and network policies", output)
+
+    def test_every_other_namespace_with_its_deny_policy_passes_and_airbytes_own_namespace_needs_none(self) -> None:
+        code, output = self.check("airbyte kube-system default", f"kube-system/{self.DENY} default/{self.DENY} airbyte/postgres-bridge")
+        self.assertEqual(0, code, output)
+
+    def test_a_namespace_without_the_deny_policy_stops_the_deploy_and_is_counted_without_its_name(self) -> None:
+        code, output = self.check(f"airbyte kube-system {self.PLANTED_NAMESPACE}", f"kube-system/{self.DENY} airbyte/postgres-bridge")
+        self.assertNotEqual(0, code, output)
+        self.assertIn("1 namespace has no deny policy", output)
+        self.assertNotIn(self.PLANTED_NAMESPACE, output)
+
+    def test_a_policy_of_another_name_or_in_another_namespace_is_no_deny_policy(self) -> None:
+        for label, policies in (
+            ("another name", f"kube-system/other-policy default/{self.DENY}"),
+            ("the name in the wrong namespace", f"default/{self.DENY}"),
+            ("no policy at all", ""),
+            ("only the Airbyte policy", "airbyte/postgres-bridge"),
+        ):
+            with self.subTest(label):
+                code, output = self.check("airbyte kube-system default", policies)
+                self.assertNotEqual(0, code, output)
+
+    def test_an_empty_or_incomplete_namespace_answer_stops_the_deploy(self) -> None:
+        whole = json.loads(namespace_list("airbyte", "default"))
+        for label, raw in (
+            ("empty", ""),
+            ("an empty list", namespace_list()),
+            ("no Airbyte namespace", namespace_list("default")),
+            ("the names that jsonpath prints", f"airbyte default {self.MARKER}"),
+            ("errors beside the namespaces", json.dumps(whole | {"errors": [self.MARKER]})),
+        ):
+            with self.subTest(label):
+                code, output = self.check("", f"default/{self.DENY}", raw_namespaces=raw)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("not a complete list", output)
+                self.assertNotIn(self.MARKER, output)
+
+    def test_a_deny_policy_beside_an_allow_all_egress_policy_stops_the_deploy_and_counts_it_without_its_name(self) -> None:
+        allow_all = policy_of("default", self.PLANTED_POLICY, {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{}]})
+        code, output = self.check("airbyte default", f"default/{self.DENY} airbyte/postgres-bridge", extra=(allow_all,))
+        self.assertNotEqual(0, code, output)
+        self.assertIn("in 1 namespace, 1 policy admits the k3s bridge address", output)
+        self.assertNotIn(self.PLANTED_POLICY, output)
+
+    def test_a_namespace_outside_the_allow_list_stops_the_deploy_though_it_holds_the_deny_policy_and_is_not_named(self) -> None:
+        for verbosity in ("-v", "-vvv"):
+            with self.subTest(verbosity=verbosity):
+                pairs = f"default/{self.DENY} scratch/{self.DENY} airbyte/postgres-bridge"
+                code, output = self.check("airbyte default scratch", pairs, verbosity=verbosity)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("1 namespace is not on the deploy's allow list", output)
+                self.assertNotIn("scratch", output)
+
+    def test_the_namespace_that_airbyte_runs_in_needs_no_deny_policy_even_when_it_is_the_only_one(self) -> None:
+        code, output = self.check("airbyte", "airbyte/postgres-bridge")
+        self.assertEqual(0, code, output)
+
+    def test_the_check_runs_after_the_policies_are_applied_and_before_anything_that_starts_a_connector(self) -> None:
+        includes = [
+            str(task["ansible.builtin.include_tasks"])
+            for task in flatten(load_yaml((ROLE / "tasks" / "main.yml").read_text()))
+            if "ansible.builtin.include_tasks" in task
+        ]
+        self.assertLess(includes.index("network_policy.yml"), includes.index("verify_namespace_policies.yml"))
+        self.assertLess(includes.index("verify_namespace_policies.yml"), includes.index("release.yml"))
+
+    def test_every_command_of_the_check_has_a_deadline_and_the_task_files_name_no_address(self) -> None:
+        tasks = flatten(load_yaml((ROLE / "tasks" / "verify_namespace_policies.yml").read_text()))
+        for task in tasks:
+            if "ansible.builtin.command" in task:
+                self.assertIn("timeout", task)
+                self.assertIs(False, task["changed_when"])
+        self.assertNotIn("10.42.", (ROLE / "tasks" / "verify_namespace_policies.yml").read_text())
+
+    def test_the_policy_that_the_check_looks_for_is_the_one_that_the_template_writes_for_every_other_namespace(self) -> None:
+        self.assertIn(f"  name: {self.DENY}\n", (ROLE / "templates" / "network_policies.yaml.j2").read_text())
+        self.assertIn(f'DENY_POLICY = "{self.DENY}"', (ROLE / "library" / "namespace_policies.py").read_text())
+        self.assertIn(f'oldObject.metadata.name != "{self.DENY}"', (ROLE / "templates" / "admission_policy.yaml.j2").read_text())
+
+    def test_the_check_is_given_the_allow_list_that_the_policies_are_written_from(self) -> None:
+        (task,) = [task for task in flatten(load_yaml((ROLE / "tasks" / "verify_namespace_policies.yml").read_text())) if "namespace_policies" in task]
+        self.assertEqual("{{ airbyte_allowed_namespaces }}", task["namespace_policies"]["allowed_namespaces"])
+
+
+class ClusterObjectsTest(unittest.TestCase):
+    """cluster.yml creates the namespace and its default container memory limit. ``kubectl apply`` ending with 0 is no proof that both are there: without the
+    limit the chart's one pod that sets no memory limit would run without one, and nothing after it would show that. ``k3s`` is a stand-in."""
+
+    def play(self, reads: str) -> tuple[int, str]:
+        """One run of the task file where the read of the two objects by name does what ``reads`` says."""
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "bin").mkdir()
+            program = folder / "bin" / "k3s"
+            read = "kubectl get namespace/airbyte limitrange/memory-defaults --namespace airbyte --output name"
+            program.write_text(f'#!/bin/sh\n[ "$*" = "{read}" ] && {{ {reads}; }}\n[ "$2" = apply ] && {{ cat > /dev/null; echo created; exit 0; }}\nexit 3\n')
+            program.chmod(0o755)
+            playbook = folder / "play.yml"
+            playbook.write_text(
+                f'- hosts: localhost\n  connection: local\n  gather_facts: false\n  environment:\n    PATH: "{folder}/bin:/usr/bin:/bin"\n  tasks:\n'
+                f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: cluster.yml\n"
+            )
+            result = run_playbook(folder, playbook, ["-v", "-i", "localhost,", "--extra-vars", json.dumps(values(folder))])
+            return result.returncode, result.stdout + result.stderr
+
+    def test_the_step_ends_well_only_when_both_objects_are_read_back(self) -> None:
+        code, output = self.play("echo namespace/airbyte; echo limitrange/memory-defaults; exit 0")
+        self.assertEqual(0, code, output)
+        for name, reads in {
+            "the limit is missing": "echo namespace/airbyte; exit 1",
+            "the answer names only one": "echo namespace/airbyte; exit 0",
+            "the answer is empty": "exit 0",
+            "the read fails with a whole answer": "echo namespace/airbyte; echo limitrange/memory-defaults; exit 1",
+        }.items():
+            with self.subTest(name):
+                code, output = self.play(reads)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("The namespace airbyte or its default memory limit is not in the cluster", " ".join(output.split()))
+
+
+class AdmissionPolicyTest(unittest.TestCase):
+    """Owner decision, Dec 9 2026 ("Namespace admission policy"): a ValidatingAdmissionPolicy and its binding, which the Airbyte role applies at each deploy,
+    refuse to create a namespace outside the deploy's allow list and refuse to change or delete a deny policy (``deny-postgres-bridge``) in any namespace, so
+    no namespace is left outside the deploy's network policies. The allow list is one group variable, ``airbyte_allowed_namespaces``, from which the deny
+    policies and the check after them are made too. ``k3s`` is a stand-in that keeps the applied file; what the API server does with the policy is proven
+    on a live host (README, "Namespace admission").
+
+    Failure modes covered here: the policy's text differs from the reviewed golden text; the allow list is a second copy that can drift from the namespaces
+    that get a deny policy; the policy matches an object that Airbyte makes in its own namespace (its pods, jobs and their objects), so it could refuse one;
+    an allow list without Airbyte's namespace or with a name that Kubernetes refuses reaches the cluster; a failed apply shows kubectl's output or passes; an
+    apply that ends with 0 passes although the policy or its binding is not there; a second deploy changes something; the deploy applies the policy before the
+    network policies, so its own change of a deny policy is refused, or after their check or the release."""
+
+    def play(self, variables: dict[str, object], files: tuple[str, ...] = ("admission_policy.yml",), k3s: str = "") -> tuple[int, str, str, str]:
+        """One run of the role's task files with a stand-in ``k3s``; returns the exit code, the output, the written policy file and the applied one."""
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            for name in ("airbyte", "bin"):
+                (folder / name).mkdir()
+            program = folder / "bin" / "k3s"
+            program.write_text(
+                f"#!/bin/sh\n{ANSWERS_ADMISSION}" + (k3s or f'case "$2" in\n  apply) cp "$4" "{folder}/applied.yaml"; echo created ;;\n  *) exit 3 ;;\nesac\n')
+            )
+            program.chmod(0o755)
+            code, output = self.run_play(folder, values(folder) | variables, files)
+            written, applied = folder / "airbyte" / "admission_policy.yaml", folder / "applied.yaml"
+            return code, output, written.read_text() if written.exists() else "", applied.read_text() if applied.exists() else ""
+
+    def run_play(self, folder: Path, variables: dict[str, object], files: tuple[str, ...], verbosity: str = "-v") -> tuple[int, str]:
+        playbook = folder / "play.yml"
+        playbook.write_text(
+            f'- hosts: localhost\n  connection: local\n  gather_facts: false\n  environment:\n    PATH: "{folder}/bin:/usr/bin:/bin"\n  tasks:\n'
+            + "".join(f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: {name}\n" for name in files)
+        )
+        result = run_playbook(folder, playbook, [verbosity, "-i", "localhost,", "--extra-vars", json.dumps(variables)])
+        return result.returncode, result.stdout + result.stderr
+
+    def allowed(self) -> list[str]:
+        """The allow list as Ansible makes it from the group variables."""
+        found = load_variable(GROUP_VARIABLES, "airbyte_allowed_namespaces")
+        if not isinstance(found, list):
+            raise TypeError("airbyte_allowed_namespaces is not a list")
+        return [str(name) for name in found]
+
+    def documents(self, text: str) -> list[dict[str, Any]]:
+        return [mapping(item) for item in policies(text)]
+
+    def test_the_policy_and_its_binding_are_the_reviewed_golden_text_and_are_applied_as_written(self) -> None:
+        code, output, written, applied = self.play({"airbyte_allowed_namespaces": self.allowed()})
+        self.assertEqual(0, code, output)
+        self.assertEqual(GOLDEN_ADMISSION.read_text(), written)
+        self.assertEqual(written, applied)
+
+    def test_the_group_variables_give_one_allow_list_of_the_k3s_namespaces_and_airbytes(self) -> None:
+        self.assertEqual(["default", "kube-node-lease", "kube-public", "kube-system", "airbyte"], self.allowed())
+        # Bytecode caches and other binary files are no copy of the list: __pycache__ folders are skipped and a file holding a NUL byte is binary.
+        sources = [path for path in sorted((ROOT / "ansible").rglob("*")) if path.is_file() and "__pycache__" not in path.parts]
+        spelled = [str(path.relative_to(ROOT)) for path in sources if b"\0" not in (data := path.read_bytes()) and b"kube-node-lease" in data]
+        self.assertEqual(["ansible/group_vars/all.yml"], spelled, "no second copy of the list")
+
+    def test_the_admission_list_and_the_namespaces_that_get_a_deny_policy_come_from_the_one_variable(self) -> None:
+        for allowed, own in ((self.allowed(), "airbyte"), (["ingest", "default", "tool-a"], "ingest")):
+            with self.subTest(allowed=allowed):
+                code, output, written, _ = self.play({"airbyte_allowed_namespaces": allowed, "airbyte_namespace": own})
+                self.assertEqual(0, code, output)
+                (expression,) = [item["expression"] for item in self.documents(written)[0]["spec"]["validations"] if "namespaces" in item["expression"]]
+                listed = json.loads(expression[expression.index("[") :])
+                self.assertEqual(sorted(set(allowed)), listed)
+                with tempfile.TemporaryDirectory() as scratch:
+                    folder = Path(scratch)
+                    (folder / "airbyte").mkdir()
+                    code, output = run_tasks(["network_policy_files.yml"], values(folder) | {"airbyte_allowed_namespaces": allowed, "airbyte_namespace": own})
+                    self.assertEqual(0, code, output)
+                    denied = [item["metadata"]["namespace"] for item in policies((folder / "airbyte" / "network_policies.yaml").read_text())[1:]]
+                self.assertEqual(sorted(set(allowed) - {own}), denied)
+
+    def rule_matches(self, rules: list[dict[str, Any]], group: str, resource: str, operation: str) -> bool:
+        """Whether a request is in the policy's resource rules, as the API server matches them (a ``*`` in any field matches all)."""
+
+        def has(values: list[str], value: str) -> bool:
+            return "*" in values or value in values
+
+        return any(
+            has(rule["apiGroups"], group) and has(rule["resources"], resource) and has(rule["operations"], operation) and has(rule["apiVersions"], "v1")
+            for rule in rules
+        )
+
+    def test_the_policy_matches_only_namespace_creation_and_changes_to_network_policies_so_nothing_that_airbyte_makes_is_refused(self) -> None:
+        """Airbyte's chart and its workload launcher make pods, jobs and their objects in its own namespace; none of them is a namespace or a network
+        policy, so no request of theirs is in the rules, whatever namespace or name it has. The binding narrows nothing and widens nothing."""
+        code, output, written, _ = self.play({"airbyte_allowed_namespaces": self.allowed()})
+        self.assertEqual(0, code, output)
+        policy, binding = self.documents(written)
+        rules = policy["spec"]["matchConstraints"]["resourceRules"]
+        self.assertTrue(self.rule_matches(rules, "", "namespaces", "CREATE"))
+        for operation in ("UPDATE", "DELETE"):
+            self.assertTrue(self.rule_matches(rules, "networking.k8s.io", "networkpolicies", operation))
+        airbytes = (
+            ("", "pods"), ("", "pods/log"), ("", "pods/exec"), ("", "configmaps"), ("", "secrets"), ("", "services"), ("", "serviceaccounts"),
+            ("", "persistentvolumeclaims"), ("", "events"), ("", "limitranges"), ("batch", "jobs"), ("apps", "deployments"), ("apps", "statefulsets"),
+            ("apps", "replicasets"), ("rbac.authorization.k8s.io", "roles"), ("rbac.authorization.k8s.io", "rolebindings"),
+            ("policy", "poddisruptionbudgets"), ("coordination.k8s.io", "leases"),
+        )  # fmt: skip
+        for group, resource in airbytes:
+            for operation in ("CREATE", "UPDATE", "DELETE", "CONNECT"):
+                with self.subTest(group=group, resource=resource, operation=operation):
+                    self.assertFalse(self.rule_matches(rules, group, resource, operation))
+        for operation in ("UPDATE", "DELETE"):
+            self.assertFalse(self.rule_matches(rules, "", "namespaces", operation), "an existing namespace's changes are not in the rules")
+        self.assertFalse(self.rule_matches(rules, "networking.k8s.io", "networkpolicies", "CREATE"), "the deploy creates its policies")
+        self.assertNotIn("excludeResourceRules", policy["spec"]["matchConstraints"])
+        self.assertEqual({"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]}, binding["spec"])
+
+    def test_the_allow_list_is_checked_once_and_before_any_task_of_the_deploy_uses_it(self) -> None:
+        """Review of round 2 (Low): a check that runs after a task that uses the list lets a bad list reach that task first. Follows the role's main.yml
+        and every file it includes in order; a task uses the list when its text or the template it writes names the variable. DeployAddressTest runs a bad
+        list through the two steps that use it."""
+
+        def uses(task: dict[str, Any]) -> bool:
+            text = json.dumps(task)
+            if (key := module_name(task, ("template",))) is not None:
+                text += (ROLE / "templates" / str(task[key]["src"])).read_text()
+            return "airbyte_allowed_namespaces" in text
+
+        def checks(task: dict[str, Any]) -> bool:
+            key = module_name(task, ("assert",))
+            return key is not None and str(task[key].get("fail_msg", "")).startswith(ALLOW_LIST_ADVICE)
+
+        users = [(item.file, item.task) for item in file_occurrences("airbyte", "main.yml") if uses(item.task)]
+        self.assertGreater(len(users), 2, "control: the search finds the tasks that use the list")
+        self.assertTrue(checks(users[0][1]), f"the first task that uses the list is the check, not {users[0][1].get('name')!r} of {users[0][0]}")
+        self.assertEqual(1, sum(checks(task) for _, task in users), "one check of the list")
+
+    def test_a_failed_apply_stops_the_deploy_with_fixed_text_and_shows_none_of_kubectls_output(self) -> None:
+        marker = "planted-marker-4b2f"
+        for verbosity in ("-v", "-vvv"):
+            with self.subTest(verbosity=verbosity), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                (folder / "airbyte").mkdir()
+                (folder / "bin").mkdir()
+                program = folder / "bin" / "k3s"
+                program.write_text(f'#!/bin/sh\necho "{marker}"; echo "{marker}" >&2; exit 1\n')
+                program.chmod(0o755)
+                code, output = self.run_play(folder, values(folder) | {"airbyte_allowed_namespaces": ALLOWED}, ("admission_policy.yml",), verbosity)
+                self.assertNotEqual(0, code, output)
+                self.assertNotIn(marker, output)
+                self.assertIn("kubectl did not apply the namespace admission policy", output)
+
+    def test_a_policy_or_binding_that_is_not_there_after_the_apply_stops_the_deploy_with_fixed_text(self) -> None:
+        """An apply that ends with 0 is no proof: both objects are read back by name, and the text of the cluster is not shown."""
+        policy, binding = ADMISSION_FOUND
+        marker = "planted-marker-7c3e"
+        answers = {
+            "nothing": "exit 0",
+            "the policy alone": f'echo "{policy}"',
+            "the binding alone": f'echo "{binding}"',
+            "the policy twice": f'echo "{policy}"; echo "{policy}"',
+            "another object": f'echo "{policy}"; echo "{marker}"',
+            "both, but a failed read": f'echo "{policy}"; echo "{binding}"; echo "{marker}" >&2; exit 1',
+        }
+        for case, answer in answers.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                for name in ("airbyte", "bin"):
+                    (folder / name).mkdir()
+                program = folder / "bin" / "k3s"
+                program.write_text(f'#!/bin/sh\n[ "$2" = apply ] && {{ echo created; exit 0; }}\n{answer}\n')
+                program.chmod(0o755)
+                code, output = self.run_play(folder, values(folder) | {"airbyte_allowed_namespaces": ALLOWED}, ("admission_policy.yml",), "-vvv")
+                self.assertNotEqual(0, code, output)
+                self.assertNotIn(marker, output)
+                self.assertIn("The namespace admission policy or its binding is not in the cluster", output)
+
+    def test_a_second_run_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "airbyte").mkdir()
+            (folder / "bin").mkdir()
+            program = folder / "bin" / "k3s"
+            # kubectl apply says "unchanged" for an object that already holds what the file says.
+            program.write_text(
+                f'#!/bin/sh\n{ANSWERS_ADMISSION}cmp -s "$4" "{folder}/applied.yaml" && {{ echo unchanged; exit 0; }}\n'
+                f'cp "$4" "{folder}/applied.yaml"; echo created\n'
+            )
+            program.chmod(0o755)
+            variables = values(folder) | {"airbyte_allowed_namespaces": ALLOWED}
+            code, output = self.run_play(folder, variables, ("admission_policy.yml",))
+            self.assertEqual(0, code, output)
+            self.assertNotRegex(output, CHANGED_NONE, "the first run applies the policy")
+            code, output = self.run_play(folder, variables, ("admission_policy.yml",))
+        self.assertEqual(0, code, output)
+        self.assertRegex(output, CHANGED_NONE)
+
+    def test_the_deploy_applies_the_policy_after_the_network_policies_and_before_their_check_and_the_release(self) -> None:
+        """Review of round 1 (Medium): applied before the network policies, the binding that a deploy puts back refuses that deploy's own change of a deny
+        policy, so the documented way to change one could not work. Applied after them, a namespace made in between is still found by the check."""
+        includes = main_includes()
+        self.assertLess(includes.index("cluster.yml"), includes.index("network_policy.yml"))
+        self.assertLess(includes.index("network_policy.yml"), includes.index("admission_policy.yml"))
+        self.assertLess(includes.index("admission_policy.yml"), includes.index("verify_namespace_policies.yml"))
+        self.assertLess(includes.index("verify_namespace_policies.yml"), includes.index("release.yml"))
+
+    def test_every_command_of_the_step_has_a_deadline_and_shows_no_output(self) -> None:
+        commands = [task for task in flatten(load_yaml((ROLE / "tasks" / "admission_policy.yml").read_text())) if "ansible.builtin.command" in task]
+        self.assertEqual(2, len(commands), "the apply and the read-back")
+        for task in commands:
+            self.assertEqual((60, True, False), (task["timeout"], task["no_log"], task["failed_when"]))
+
+
+class SavedBridgeTest(unittest.TestCase):
+    """The stack playbook, a run of its own, takes the bridge address and the database port from the pod guard's saved record. It reads no flannel file."""
+
+    def stack(self, record: str | None) -> tuple[int, str, str, str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            for name in ("airbyte", "pod_guard_etc"):
+                (folder / name).mkdir()
+            if record is not None:
+                (folder / "pod_guard_etc" / "bridge").write_text(record)
+            write_subnet(folder, f"FLANNEL_SUBNET={BRIDGE}/24\n")
+            given = {
+                name: value
+                for name, value in values(folder).items()
+                if name not in ("airbyte_bridge_address", "airbyte_database_port", "airbyte_aistor_port", "airbyte_publisher_proxy_port")
+            }
+            variables = given | {"pod_guard_directory": str(folder / "pod_guard_etc"), "airbyte_allowed_namespaces": ["airbyte", "kube-system"]}
+            code, output = run_tasks(["saved_bridge.yml", "postgres_route_units.yml", "network_policy_files.yml"], variables)
+            paths = (folder / "units" / "airbyte-postgres.socket", folder / "airbyte" / "network_policies.yaml")
+            socket, policy = (path.read_text() if path.exists() else "" for path in paths)
+            return code, output, socket, policy
+
+    def test_the_route_and_the_policy_take_the_saved_address_and_port_though_flannel_and_the_port_setting_say_otherwise(self) -> None:
+        for address, port, storage, publisher in (("10.42.9.1", 6543, 9100, 9200), ("192.168.7.1", 1, 2, 3), ("10.0.0.1", 65535, 65534, 65533)):
+            with self.subTest(address=address, port=port):
+                code, output, socket, policy = self.stack(f"{address} {port} {storage} {publisher}\n")
+                self.assertEqual(0, code, output)
+                self.assertIn(f"ListenStream={address}:{port}\n", socket)
+                (own,) = [found for found in policies(policy) if found["metadata"]["namespace"] == "airbyte"]
+                self.assertEqual(
+                    [{"protocol": "TCP", "port": port}, {"protocol": "TCP", "port": storage}, {"protocol": "TCP", "port": publisher}],
+                    own["spec"]["egress"][0]["ports"],
+                )
+                self.assertEqual(f"{address}/32", own["spec"]["egress"][0]["to"][0]["ipBlock"]["cidr"])
+
+    def test_the_stack_run_stops_unless_the_saved_record_is_one_address_and_three_ports(self) -> None:
+        address = "10.42.9.1"
+        for label, record in (
+            ("no record", None),
+            ("an empty file", ""),
+            ("no port", f"{address}\n"),
+            ("one port, a record from before the route to AIStor", f"{address} 6543\n"),
+            ("two ports, a record from before the publisher route", f"{address} 6543 9100\n"),
+            ("no end of line", f"{address} 6543 9100 9200"),
+            ("a fifth word", f"{address} 6543 9100 9200 accept\n"),
+            ("a fourth word that is no port", f"{address} 6543 9100 accept\n"),
+            ("a second line", f"{address} 6543 9100 9200\n{address} 6543 9100 9200\n"),
+            ("two spaces", f"{address}  6543 9100 9200\n"),
+            ("an octet of 999", "10.42.9.999 6543 9100 9200\n"),
+            ("a name", "localhost 6543 9100 9200\n"),
+            ("port 0", f"{address} 0 9100 9200\n"),
+            ("a second port 0", f"{address} 6543 0 9200\n"),
+            ("a third port 0", f"{address} 6543 9100 0\n"),
+            ("a port of 65536", f"{address} 65536 9100 9200\n"),
+            ("a second port of 65536", f"{address} 6543 65536 9200\n"),
+            ("a third port of 65536", f"{address} 6543 9100 65536\n"),
+            ("a port with a leading zero", f"{address} 06543 9100 9200\n"),
+            ("a second port with a leading zero", f"{address} 6543 09100 9200\n"),
+            ("a third port with a leading zero", f"{address} 6543 9100 09200\n"),
+        ):
+            with self.subTest(label):
+                code, output, socket, policy = self.stack(record)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("The pod guard's saved bridge record is not one address and three ports", output)
+                self.assertNotIn(address, output)
+                if record:
+                    self.assertNotIn(base64.b64encode(record.encode()).decode(), output, "the record is not shown, also not encoded")
+                self.assertEqual(("", ""), (socket, policy))
+
+    def test_the_role_takes_the_saved_record_before_its_first_use_and_reads_no_flannel_file_itself(self) -> None:
+        tasks = flatten(load_yaml((ROLE / "tasks" / "main.yml").read_text()))
+        includes = [str(task["ansible.builtin.include_tasks"]) for task in tasks if "ansible.builtin.include_tasks" in task]
+        self.assertNotIn("bridge_address.yml", includes)
+        self.assertEqual(1, includes.count("saved_bridge.yml"))
+        for user in ("network_policy.yml", "place_files.yml", "record_routes.yml"):
+            self.assertLess(includes.index("saved_bridge.yml"), includes.index(user), user)
 
 
 class TemporalDatabasesTest(unittest.TestCase):
@@ -1598,14 +2553,95 @@ class ChartCheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             return run_tasks(["verify_chart.yml"], values(Path(scratch)) | {"airbyte_chart_defaults": {"stdout": text}})
 
+    def kept_problems(self, text: str) -> tuple[int, str, str | None]:
+        with tempfile.TemporaryDirectory() as scratch:
+            return run_tasks_keeping(["verify_chart.yml"], values(Path(scratch)) | {"airbyte_chart_defaults": {"stdout": text}}, CHART_PROBLEMS_FILE)
+
     def test_the_chart_that_matches_the_tracked_values_and_the_limits_passes(self) -> None:
         code, output = self.verdict(self.chart_defaults())
         self.assertEqual(0, code, output)
 
-    def test_a_workload_that_a_newer_chart_adds_stops_the_deployment_and_is_named(self) -> None:
-        code, output = self.verdict(self.chart_defaults({"telemetryCollector": {"enabled": True}}))
+    def test_a_workload_that_a_newer_chart_adds_stops_the_deployment_and_its_kind_is_kept_but_its_name_is_not_shown(self) -> None:
+        code, output, kept = self.kept_problems(self.chart_defaults({"telemetryCollector": {"enabled": True}}))
         self.assertNotEqual(0, code)
-        self.assertIn("telemetryCollector", output)
+        # The chart's workload names a key of its reply, so the check ends with its one row alone (its status, nothing on standard output and the row's line
+        # on standard error) and the kept file holds the code of the kind of problem.
+        row = results.TABLE["k3s_limits_chart_differs"]
+        failed = failed_command(output)
+        # The status is the card's fixed 1, written here and not read from the table, so a changed row fails the test.
+        self.assertEqual((1, "", row.advice), (failed["rc"], failed["stdout"], failed["stderr"]))
+        self.assertNotIn("telemetryCollector", output)
+        self.assertEqual("k3s_chart_workload_not_set\n", kept)
+
+
+class OneReply(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        self.request.recv(65536)
+        self.request.sendall(self.server.reply)  # type: ignore[attr-defined]
+
+
+class HealthReadTest(unittest.TestCase):
+    """The readiness read of the web path goes through the rule for a whole reply: the role's own module takes it, and the ``uri`` module did not, so an
+    unframed 200 or a 200 cut before its header end passed."""
+
+    def run_verify(self, reply: bytes) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as scratch, socketserver.TCPServer(("127.0.0.1", 0), OneReply) as server:
+            folder = Path(scratch)
+            server.reply = reply  # type: ignore[attr-defined]
+            (folder / "bin").mkdir()
+            (folder / "bin" / "k3s").write_text("#!/bin/sh\nexit 0\n")
+            (folder / "bin" / "k3s").chmod(0o755)
+            playbook = folder / "check.yml"
+            include = f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: verify.yml\n"
+            playbook.write_text(f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n{include}")
+            variables = values(folder) | {
+                "airbyte_web_port": server.server_address[1],
+                "airbyte_ready_deadline_seconds": 5,
+                "airbyte_health_deadline_seconds": 0,
+            }
+            server.timeout = 60
+            serving = threading.Thread(target=server.handle_request, daemon=True)
+            serving.start()
+            env = environment(folder) | {"PATH": f"{folder}/bin:/usr/bin:/bin"}
+            arguments = ["-i", "localhost,", "--extra-vars", json.dumps(variables), str(playbook)]
+            result = run_command(str(ROOT / ".venv" / "bin" / "ansible-playbook"), arguments, cwd=folder, env=env, timeout=120)
+            if serving.is_alive():
+                # No connection came: one made here lets the single wait of the stand-in end before the server closes.
+                with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5):
+                    pass
+            serving.join(timeout=10)
+            self.assertFalse(serving.is_alive(), "the stand-in server was left running")
+            return result.returncode, result.stdout + result.stderr
+
+    BODY = b'{"available": true, "note": "synthetic-body-marker"}'
+
+    def test_a_whole_answer_of_the_health_path_passes(self) -> None:
+        for name, reply in (("a length", declared(200, self.BODY)), ("chunks", chunked(200, self.BODY))):
+            with self.subTest(reply=name):
+                code, output = self.run_verify(reply)
+                self.assertEqual(0, code, output)
+
+    def test_an_answer_that_is_not_whole_or_not_a_200_stops_the_deployment(self) -> None:
+        body = self.BODY
+        replies = {
+            "an unframed 200": close_delimited(200, body),
+            "a 200 cut before the end of its headers": cut_headers(200),
+            "a body short of its length": head(200, f"Content-Length: {len(body) + 1}", "Connection: close") + body,
+            "two lengths": two_lengths(200, body),
+            "a length with chunks": length_and_chunked(200, body),
+            "a whole 503": declared(503, body),
+            "a whole 200 that is not a JSON object": declared(200, b"[]"),
+            "a whole 200 that says it is not available": declared(200, b'{"available": false}'),
+            "a whole 200 with no available": declared(200, b"{}"),
+            "a whole 200 that names available twice": declared(200, b'{"available": false, "available": true}'),
+            "a whole 200 with available as text": declared(200, b'{"available": "true"}'),
+            "a whole 200 with available as a number": declared(200, b'{"available": 1}'),
+        }
+        for name, reply in replies.items():
+            with self.subTest(reply=name):
+                code, output = self.run_verify(reply)
+                self.assertNotEqual(0, code, output)
+                self.assertNotIn("synthetic-body-marker", output, "the body of the answer is not printed")
 
 
 class PlaybookTest(unittest.TestCase):

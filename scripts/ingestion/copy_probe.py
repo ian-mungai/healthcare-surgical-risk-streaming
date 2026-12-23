@@ -40,7 +40,7 @@ from types import MappingProxyType
 
 from scripts.aws_cli import Aws, AwsError, AwsTimeout
 from scripts.ingestion.check import CheckedFile
-from scripts.ingestion.cli import KEPT_ERROR_TEXT, bucket_in_use, read_input, refuse, say
+from scripts.ingestion.cli import bucket_in_use, read_input, refuse, say
 from scripts.ingestion.closed import ClosedInputError, QuietParser, parse_json
 from scripts.ingestion.connection import MEASUREMENT_PERIOD, selection_document
 from scripts.ingestion.gate import verify_before_read
@@ -50,12 +50,27 @@ from scripts.ingestion.notice import ClosedError, Code, Notice, Subject
 from scripts.ingestion.output_file import check_new_output, write_new_file
 from scripts.ingestion.selection import FULL_RELEASE_TABLES, Selection, SelectionError, pinned_release
 from scripts.ingestion.store import NULL_VERSION_IDS, ObjectStore, ObjectVersion, S3Store
+from scripts.operator_output import operator_command
 from scripts.project_config import ConfigurationError, load_configuration
-from scripts.sample.candidates import FIXTURES, RELEASE_FILE, Candidate, is_development_candidate, read_candidates, release_problems
+from scripts.sample.candidates import (
+    FIXTURES,
+    INPUT_FILE_LIMIT_BYTES,
+    RELEASE_FILE,
+    VERIFIED_TRACKS_FILE,
+    Candidate,
+    VerifiedTracks,
+    is_development_candidate,
+    read_candidates,
+    read_own_file,
+    read_verified_tracks,
+    release_problems,
+    verified_entries,
+    verified_flag,
+)
 
 PROGRAM = "scripts.ingestion.copy_probe"
 PROBE_NAME = "copy_probe"
-PROBE_CASES = (908, 1147, 2466, 5145, 5754)
+PROBE_CASES = (908, 2466, 3323, 5145, 5754)
 SAMPLE_FILE = FIXTURES / "platform_sample.json"
 SAMPLE_FORMAT = "platform_sample_1"
 SHORT_SLOT = "short_development"
@@ -74,10 +89,12 @@ class ProbeRefused(ClosedError, RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class Pins:
-    """What the repository pins about the files of the probe: the candidate cases and the two tables, each with its size and SHA-256."""
+    """What the repository pins about the files of the probe: the candidate cases and the two tables, each with its size and SHA-256, and the verified entry of
+    each development case file."""
 
     candidates: tuple[Candidate, ...]
     tables: Mapping[str, tuple[int, str]]
+    verified: tuple[VerifiedTracks, ...]
 
     def candidate_of(self, key: str) -> Candidate | None:
         return next((item for item in self.candidates if item.key == key), None)
@@ -91,16 +108,17 @@ class Pins:
 
 
 def tracked_pins() -> Pins:
-    """The pins of the tracked files: the candidate file and the release pin's two tables. Raise ``ProbeRefused`` when the release pin is not valid."""
+    """The pins of the tracked files: the candidate file, the release pin's two tables and the verified track file. Raise ``ProbeRefused`` when the release pin
+    is not valid."""
     try:
-        release = parse_json(RELEASE_FILE.read_text(encoding="utf-8"), Subject.TRACKED_PIN)
+        release = parse_json(read_own_file(RELEASE_FILE, limit_bytes=INPUT_FILE_LIMIT_BYTES, text=True).decode("utf-8"), Subject.TRACKED_PIN)
     except ClosedInputError, OSError, UnicodeDecodeError:
         raise ProbeRefused(Notice(Code.PIN_UNREADABLE)) from None
     problems = release_problems(release)
     if problems:
         raise ProbeRefused(Notice(Code.PIN_INVALID), *problems)
     tables = MappingProxyType({table["key"]: (table["size_bytes"], table["sha256"]) for table in release["tables"]})
-    return Pins(tuple(read_candidates(FIXTURES / "candidates.tsv")), tables)
+    return Pins(tuple(read_candidates(FIXTURES / "candidates.tsv")), tables, tuple(read_verified_tracks(VERIFIED_TRACKS_FILE)))
 
 
 def probe_selection(cases: Sequence[int] = PROBE_CASES, pins: Pins | None = None) -> Selection:
@@ -239,9 +257,10 @@ def job_problems(job: JobFacts, log: str, file_count: int) -> list[Notice]:
 def sample_problems(entries: Sequence[CheckedFile], pins: Pins) -> list[Notice]:
     """Why the landed cases cannot be the Platform sample.
 
-    Each landed case file must be a candidate of the tracked file at its pinned size and SHA-256, in the development data. Then the cases must hold a patient
-    with two of them, a case with and a case without the arterial waveform and the short development case. A case is named by its place among the landed
-    case files in source key order. The tables are no cases.
+    Each landed case file must be a candidate of the tracked file at its pinned size and SHA-256, in the development data. Then each of those rows must have the
+    arterial flag of its hash-verified case file, as the verified track file holds it. Then the cases must hold a patient with two of them, a case with and a
+    case without the arterial waveform and the short development case. A case is named by its place among the landed case files in source key order. The tables
+    are no cases.
     """
     cases = sorted((entry for entry in entries if CASE_KEY.fullmatch(entry.source_key)), key=lambda entry: entry.source_key)
     problems: list[Notice] = []
@@ -256,6 +275,15 @@ def sample_problems(entries: Sequence[CheckedFile], pins: Pins) -> list[Notice]:
             problems.append(Notice(Code.SAMPLE_NOT_DEVELOPMENT, position=position))
         else:
             found.append(item)
+    if problems:
+        return problems
+    verified = verified_entries(pins.verified)
+    for position, item in enumerate(found, 1):
+        flag = verified_flag(item, verified)
+        if flag is None:
+            problems.append(Notice(Code.SAMPLE_UNVERIFIED, position=position))
+        elif flag != item.arterial_waveform:
+            problems.append(Notice(Code.SAMPLE_FLAG, position=position))
     if problems:
         return problems
     patients = [item.patient for item in found]
@@ -336,6 +364,7 @@ def command_sample(arguments: argparse.Namespace) -> int:
     return 0
 
 
+@operator_command
 def main(argv: list[str] | None = None) -> int:
     """Run one command and return 0 when it holds, 1 for a refusal or a failed call."""
     parser = QuietParser(prog=PROGRAM, description=(__doc__ or "").splitlines()[0])
@@ -361,8 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         return refuse(Notice(Code.CONFIGURATION_INVALID))
     except AwsTimeout:
         return refuse(Notice(Code.AWS_TIMED_OUT))
-    except AwsError as error:
-        return refuse(Notice(Code.AWS_FAILED if KEPT_ERROR_TEXT in str(error) else Code.AWS_FAILED_NOT_KEPT))
+    except AwsError:
+        return refuse(Notice(Code.AWS_FAILED))
 
 
 if __name__ == "__main__":

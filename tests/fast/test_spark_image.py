@@ -105,10 +105,13 @@ class ImageTest(unittest.TestCase):
         for job in sorted((ROOT / "spark").rglob("*.py")):
             for node in ast.walk(ast.parse(job.read_text())):
                 if isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] == "scripts":
-                    parts = (node.module or "").split(".")
-                    module = (ROOT / Path(*parts)).with_suffix(".py")
-                    for file in (module, *(ROOT / Path(*parts[:depth]) / "__init__.py" for depth in range(1, len(parts)))):
-                        needed.setdefault(str(file.relative_to(ROOT)), set()).add(job.name)
+                    base = (node.module or "").split(".")
+                    # ``from scripts import results`` names a module as an imported name of its package.
+                    named = [[*base, alias.name] for alias in node.names if (ROOT / Path(*base, alias.name)).with_suffix(".py").is_file()]
+                    for parts in named or [base]:
+                        module = (ROOT / Path(*parts)).with_suffix(".py")
+                        for file in (module, *(ROOT / Path(*parts[:depth]) / "__init__.py" for depth in range(1, len(parts)))):
+                            needed.setdefault(str(file.relative_to(ROOT)), set()).add(job.name)
         self.assertTrue(needed)
         for path, importers in sorted(needed.items()):
             with self.subTest(path=path):

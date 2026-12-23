@@ -14,6 +14,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from subprocess import CompletedProcess
 from typing import Any
+from unittest import mock
+
+from scripts.stack import spark_slot
 
 SLOT_NAME = "surgical-risk-spark-slot"
 OWNER_LABEL = "surgical-risk.spark_slot_owner"
@@ -117,3 +120,9 @@ class Engine:
             else:
                 box.state = "exited"
         return CompletedProcess(words, result.returncode, result.stdout, result.stderr)
+
+
+def separate_runs(test: Any) -> None:
+    """Give the test a run registry of its own (``spark_slot.RUNS``): a process runs one run, but the tests of a module run many under the runners' one
+    owner, with container IDs that repeat, so a run teardown that one test left would hold another test's containers and conflicts."""
+    test.enterContext(mock.patch.dict(spark_slot.RUNS, clear=True))

@@ -2,13 +2,20 @@
 
 Every secret file the code can name must have a line in the inventory, so no input is added without a harmless-marker case. The scanner finds a marker in
 the forms that a log, a rendered file or an API answer may hold: plain, percent-encoded, hexadecimal and Base64 at any byte offset.
+
+The search also reads what each JSON string of a text means. Failures listed after the third review, before the code: the decoding grows with the square of the
+text, so a short text with many escaped quotes takes seconds and far more memory than its size; and a text whose strings hold strings in strings makes the
+decoding pass any bound, or it stops part way and passes as searched.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import re
 import tempfile
+import time
+import tracemalloc
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +26,45 @@ from tests.fast.secret_inputs import FORMS, INPUTS, NOT_SECRET, Marker, derived_
 KEY_ID_FORM = re.compile(r"[A-Z0-9]{16,128}")
 KEY_VALUE_FORM = re.compile(r"[A-Za-z0-9/+=]{20,128}")
 UNLOCK_KEY_FORM = re.compile(r"[0-9a-f]{64}")
+
+
+def nested(levels: int) -> str:
+    """A JSON string that holds a JSON string that holds one, ``levels`` times, with each backslash written as ``\\u005c`` and each quote as ``\\u0022``, so
+    each level holds two quotes of its own and has to be decoded before the next one can be read."""
+    held = '"x\\u0026y"'
+    for _ in range(levels):
+        held = '"' + held.replace("\\", "\\u005c").replace('"', "\\u0022") + '"'
+    return held
+
+
+class DecodingIsBoundedTest(unittest.TestCase):
+    def test_a_short_text_full_of_escaped_quotes_is_searched_in_linear_time_and_memory_and_still_finds_each_value(self) -> None:
+        marker = Marker("canary", "synthetic-marker-with-&-in-value")
+        text = '{"v": "' + '\\"a' * 9600 + '"}'
+        self.assertTrue(28_000 < len(text) < 30_000, len(text))
+        tracemalloc.start()
+        try:
+            started = time.perf_counter()
+            hits = scan_text(text, [marker])
+            elapsed = time.perf_counter() - started
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([], hits)
+        self.assertLess(elapsed, 0.5, f"{elapsed:.2f} s")
+        self.assertLess(peak, 4 * 1024 * 1024, f"{peak / 1048576:.1f} MiB")
+        # Controls: a value after a stray quote, and one held three strings deep, are still found.
+        written = marker.value.replace("&", "\\u0026")
+        deep = json.dumps(json.dumps(json.dumps({"password": marker.value}).replace("&", "\\u0026")))
+        for hidden in (f'said "no {{"password": "{written}"}}', f'" {written}" and "{written}"', deep):
+            with self.subTest(hidden=hidden[:20]):
+                self.assertEqual(["canary"], [hit.label for hit in scan_text(hidden, [marker])], hidden)
+
+    def test_a_text_whose_decoding_would_pass_its_bound_fails_visibly_and_never_passes_unread(self) -> None:
+        text = nested(30)
+        self.assertEqual(nested(29), json.loads(text))
+        with self.assertRaisesRegex(Exception, "the search could not finish"):
+            scan_text(text, [Marker("canary", make_marker("urlsafe").value)])
 
 
 class MarkerTest(unittest.TestCase):
@@ -155,11 +201,10 @@ class InventoryTest(unittest.TestCase):
             "grafana/admin.password",
             "airbyte/admin.password",
             "airbyte/storage_secret_access_key",
-            "airbyte/aws_secret_access_key",
-            "airbyte_api/aws_secret_access_key",
+            "airbyte/secret_access_key",
             "airbyte_api/client_secret",
             "k3s/dagster.token",
-            "instance_metadata/host_role_credentials",
+            "workload_access/credentials.json",
         ):
             with self.subTest(file=expected):
                 self.assertIn(expected, files)

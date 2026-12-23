@@ -15,6 +15,7 @@ from spark.bronze.inputs import CaseFile, StoreSpec, fetch_case
 from spark.bronze.library import case_problem, case_rows, read_counts
 from spark.bronze.readers import open_store
 from spark.bronze.rows import Lineage
+from spark.bronze.structure import CaseProblem
 from spark.session import SCRATCH_FOLDER
 
 KIB_PER_MIB = 1024
@@ -56,7 +57,7 @@ def partition_rows(kind: str, spec: StoreSpec, peaks: Any, reads: Any, mode: str
 def partition_problems(spec: StoreSpec, caseends: dict[int, int], mode: str) -> Any:
     """The function that a Spark partition runs for the structural check: ``(case, problem)`` for each case, where ``problem`` is ``None`` for a whole file."""
 
-    def run(files: Iterator[CaseFile]) -> Iterator[tuple[int, str | None]]:
+    def run(files: Iterator[CaseFile]) -> Iterator[tuple[int, CaseProblem | None]]:
         store = open_store(spec)
         for file in files:
             with tempfile.TemporaryDirectory(prefix="bronze_check_", dir=scratch_folder()) as folder:

@@ -44,6 +44,7 @@ from typing import Any
 
 from spark.split_table import COLUMNS, RULE_VERSION, SplitRow, build_assignments
 from tests.e2e.run_record import Record
+from tests.fast import run_minimal
 from tests.fast.fake_spark import Functions, Session
 from tests.fast.runner_import import import_runner
 
@@ -66,6 +67,11 @@ ALLOWED_NAMES = {"STEPS"}
 
 def runner(name: str) -> ModuleType:
     return import_runner(name)
+
+
+def profile_record(module: ModuleType) -> run_minimal.MinimalRecord:
+    """The record of the profile runner, which is of the minimal form."""
+    return run_minimal.MinimalRecord(feature="test", slug="signal_profile", rerun="none", sources=(Path(str(module.__file__)),))
 
 
 def texts(record: Record) -> str:
@@ -110,7 +116,7 @@ class ProfileMismatch(unittest.TestCase):
     def run_of(self, stand: Any, outcome: Any = "unchanged", snapshots: tuple[Any, Any] = (31, 32), build_code: int = 0) -> tuple[Any, Record, list[str]]:
         """The mismatch case on stand-ins: the build prints ``outcome``, and Nessie holds ``snapshots`` (the base, the built branch) for ``source_counts``."""
         module = runner("signal_profile")
-        record = Record(feature="test", slug="test", rerun="none")
+        record = profile_record(module)
         run = module.Run.__new__(module.Run)
         modes: list[str] = []
         run.record, run.trunk = record, "trunk"
@@ -246,9 +252,9 @@ class ProfileLoads(unittest.TestCase):
 
     def run_setup(self, answers: list[tuple[int, dict[str, Any], str, float]]) -> Record:
         module = runner("signal_profile")
-        record = Record(feature="test", slug="test", rerun="none")
+        record = profile_record(module)
         run = module.Run.__new__(module.Run)
-        run.record, run.facts, run.made, run.trunk = record, {}, [], "trunk"
+        run.record, run.trunk = record, "trunk"
         run.nessie = SimpleNamespace(create_branch=lambda *_: None)
         run.stack = SimpleNamespace(silver=lambda *_, **__: (1, {}, "", 0.0))
         loaded = {"rows": {"numeric": 3, "waveform": 3, "tracks": 3}, "arterial_track_of_the_plant_case": 1}
@@ -521,16 +527,20 @@ class ReconcileLoads(unittest.TestCase):
             "write_split": {"split_written": True, "held_patient_in_test": True, "patients": TOTAL},
         }
 
-    def run_setup(self) -> tuple[Record, bool]:
+    def load_run(self, answers: dict[str, dict[str, Any]]) -> tuple[Any, Any]:
+        """A reconciliation run whose load steps answer ``answers`` and whose setup builds both fail, so that the setup ends after them."""
         module = runner("silver_reconcile")
-        record = Record(feature="test", slug="test", rerun="none")
+        record = run_minimal.MinimalRecord(feature="test", slug="silver_reconcile", rerun="none", sources=(Path(str(module.__file__)),))
         run = module.Run.__new__(module.Run)
-        answers = self.stand_answers()
-        run.record, run.facts, run.made, run.trunk, run.lab_case = record, {}, [], "trunk", 0
-        run.nessie = SimpleNamespace(create_branch=lambda *_: None)
+        run.record, run.trunk, run.lab_case = record, "trunk", 0
         run.stack = SimpleNamespace(silver_signals=lambda *_: (1, {}, "", 0.0), silver_cases=lambda *_: (1, {}, "", 0.0))
         run.publish = lambda label, modes: (True, [(0, answers[mode], "", 0.0) for mode in modes])
         run.name = lambda base: base
+        run.create = lambda branch, base: branch
+        return run, record
+
+    def run_setup(self) -> tuple[Any, bool]:
+        run, record = self.load_run(self.stand_answers())
         return record, run.setup()
 
     def test_the_setup_takes_flags_and_records_no_total(self) -> None:
@@ -546,13 +556,7 @@ class ReconcileLoads(unittest.TestCase):
                 self.assertIn(mode, module.STAND_IN)
                 answers = self.stand_answers()
                 answers[mode][key] = False if key != "loaded" else {"numeric": True, "waveform": False, "tracks": True}
-                record = Record(feature="test", slug="test", rerun="none")
-                run = module.Run.__new__(module.Run)
-                run.record, run.facts, run.made, run.trunk, run.lab_case = record, {}, [], "trunk", 0
-                run.nessie = SimpleNamespace(create_branch=lambda *_: None)
-                run.stack = SimpleNamespace(silver_signals=lambda *_: (1, {}, "", 0.0), silver_cases=lambda *_: (1, {}, "", 0.0))
-                run.publish = lambda label, modes, answers=answers: (True, [(0, answers[mode], "", 0.0) for mode in modes])
-                run.name = lambda base: base
+                run, record = self.load_run(answers)
                 run.setup()
                 self.assertFalse(all(item.passed for item in record.observations))
 

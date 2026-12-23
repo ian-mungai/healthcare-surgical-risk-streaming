@@ -1,9 +1,7 @@
 data "aws_caller_identity" "current" {}
 
 locals {
-  bucket_arn           = "arn:aws:s3:::${var.bucket_name}"
-  publisher_bucket_arn = "arn:aws:s3:::physionet-open"
-  publisher_prefix     = "vitaldb/1.0.0"
+  bucket_arn = "arn:aws:s3:::${var.bucket_name}"
 
   read_prefixes   = { for name, workload in var.workloads : name => sort([for prefix, modes in workload.access : prefix if contains(modes, "read")]) }
   delete_prefixes = { for name, workload in var.workloads : name => sort([for prefix, modes in workload.access : prefix if contains(modes, "delete")]) }
@@ -68,25 +66,6 @@ locals {
           Effect   = "Allow"
           Action   = ["s3:DeleteObjectVersion"]
           Resource = ["${local.bucket_arn}/${local.records_prefix}/*"]
-        }
-      },
-      {
-        present = workload.publisher_read
-        value = {
-          Sid       = "ListPublisherDataset"
-          Effect    = "Allow"
-          Action    = "s3:ListBucket"
-          Resource  = local.publisher_bucket_arn
-          Condition = { StringLike = { "s3:prefix" = ["${local.publisher_prefix}/*"] } }
-        }
-      },
-      {
-        present = workload.publisher_read
-        value = {
-          Sid      = "ReadPublisherDataset"
-          Effect   = "Allow"
-          Action   = "s3:GetObject"
-          Resource = "${local.publisher_bucket_arn}/${local.publisher_prefix}/*"
         }
       },
     ] : statement.value if statement.present

@@ -16,7 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from scripts.ingestion.notice import describe_error
+from scripts.held_output import advise, show_error
+from scripts.ingestion.notice import FixedTextError, Refusal, RefusalCoded
+from scripts.operator_output import operator_command
 from scripts.project_config import ROOT
 from scripts.stack.yaml_text import YamlError, load_yaml
 
@@ -28,8 +30,12 @@ Runtime = Literal["compose", "k3s"]
 RUNTIMES: tuple[Runtime, ...] = ("compose", "k3s")
 
 
-class LimitsError(ValueError):
-    """The limits file is missing or malformed."""
+class LimitsError(RefusalCoded, ValueError):
+    """The limits file is missing or malformed. Its text can hold the reader's own text of the file, so a command shows its type name and its code."""
+
+
+class FixedLimitsError(LimitsError, FixedTextError):
+    """A refusal of the limits file whose whole text is fixed advice: constants alone, never a name or a value of the file. A command shows it."""
 
 
 @dataclass(frozen=True)
@@ -54,18 +60,18 @@ def positive_whole_number(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def parse_service(name: str, entry: object) -> ServiceLimit:
+def parse_service(entry: object) -> ServiceLimit:
     if not isinstance(entry, dict):
-        raise LimitsError(f"service {name}: the entry must be a mapping")
+        raise FixedLimitsError("a service of the limits file: the entry must be a mapping")
     if set(entry) != SERVICE_KEYS:
-        raise LimitsError(f"service {name}: the entry must hold exactly {', '.join(sorted(SERVICE_KEYS))}; found {', '.join(sorted(map(str, entry)))}")
+        raise FixedLimitsError(f"a service of the limits file: the entry must hold exactly {', '.join(sorted(SERVICE_KEYS))}")
     runtime, group, memory = entry["runtime"], entry["group"], entry["memory_limit_mib"]
     if runtime not in RUNTIMES:
-        raise LimitsError(f"service {name}: runtime must be one of {', '.join(RUNTIMES)}")
+        raise FixedLimitsError(f"a service of the limits file: runtime must be one of {', '.join(RUNTIMES)}")
     if not isinstance(group, str) or not SERVICE_NAME.fullmatch(group):
-        raise LimitsError(f"service {name}: group must be a lower-case name")
+        raise FixedLimitsError("a service of the limits file: group must be a lower-case name")
     if not positive_whole_number(memory):
-        raise LimitsError(f"service {name}: memory_limit_mib must be a positive whole number")
+        raise FixedLimitsError("a service of the limits file: memory_limit_mib must be a positive whole number")
     return ServiceLimit(runtime, group, memory)
 
 
@@ -74,27 +80,27 @@ def parse_limits(text: str) -> Limits:
     try:
         document = load_yaml(text)
     except YamlError as error:
-        raise LimitsError(str(error)) from error
+        raise LimitsError(str(error)).coded(Refusal.LIMITS_NOT_YAML) from error
     if not isinstance(document, dict):
-        raise LimitsError("the limits file must be a mapping")
+        raise FixedLimitsError("the limits file must be a mapping")
     if set(document) != TOP_LEVEL_KEYS:
-        raise LimitsError(f"the limits file must hold exactly {', '.join(sorted(TOP_LEVEL_KEYS))}; found {', '.join(sorted(map(str, document)))}")
+        raise FixedLimitsError(f"the limits file must hold exactly {', '.join(sorted(TOP_LEVEL_KEYS))}")
     if not positive_whole_number(document["host_reserve_mib"]):
-        raise LimitsError("host_reserve_mib must be a positive whole number")
+        raise FixedLimitsError("host_reserve_mib must be a positive whole number")
     entries = document["services"]
     if not isinstance(entries, dict) or not entries:
-        raise LimitsError("services must be a mapping with at least one service")
+        raise FixedLimitsError("services must be a mapping with at least one service")
     for name in entries:
         if not isinstance(name, str) or not SERVICE_NAME.fullmatch(name):
-            raise LimitsError(f"service name {name!r} must be lower case letters, digits and underscores, starting with a letter")
-    return Limits(document["host_reserve_mib"], {name: parse_service(name, entry) for name, entry in entries.items()})
+            raise FixedLimitsError("a service name must be lower case letters, digits and underscores, starting with a letter")
+    return Limits(document["host_reserve_mib"], {name: parse_service(entry) for name, entry in entries.items()})
 
 
 def load_limits(path: Path = LIMITS_FILE) -> Limits:
     try:
         text = path.read_text()
     except OSError as error:
-        raise LimitsError(f"cannot read {path.name}: {error.strerror}") from error
+        raise FixedLimitsError("cannot read the limits file: it is missing or not readable") from error
     return parse_limits(text)
 
 
@@ -103,15 +109,15 @@ def render_environment(limits: Limits) -> str:
     return "".join(f"{variable_name(name)}={entry.memory_limit_mib}m\n" for name, entry in sorted(limits.services.items()) if entry.runtime == "compose")
 
 
+@operator_command
 def main() -> int:
     if sys.argv[1:] != ["render"]:
-        sys.stderr.write("usage: python -m scripts.stack.limits render\n")
+        advise("usage: python -m scripts.stack.limits render\n")
         return 2
     try:
         sys.stdout.write(render_environment(load_limits()))
     except LimitsError as error:
-        sys.stderr.write(f"limits: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     return 0
 
 

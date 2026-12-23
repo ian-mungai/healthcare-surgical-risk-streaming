@@ -12,3 +12,5 @@ deploy
 # the declared external paths and nothing else, and every deploy writes it, so a host whose OpenBao was made before external secrets existed has it too. It runs outside Compose, so root owns its secret ID file.
 external_intake
 aistor
+# The credential helper (the workload_access role): its policy reads each workload's AIStor key at secret/services/workload_access/<workload> and nothing else. It runs outside Compose, so root owns its secret ID file.
+workload_access

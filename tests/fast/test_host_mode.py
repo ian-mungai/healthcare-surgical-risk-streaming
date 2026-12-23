@@ -298,9 +298,13 @@ class MemoryTest(unittest.TestCase):
     NEEDED = 6 * GIB
     RESERVE = 4 * GIB
 
-    def test_a_local_run_needs_twice_the_needed_memory_in_the_daemon_and_no_free_figure(self) -> None:
-        self.assertIsNone(memory_problem(12 * GIB, None, self.NEEDED, False, self.RESERVE))
-        self.assertEqual("daemon_memory", memory_problem(12 * GIB - 1, None, self.NEEDED, False, self.RESERVE))
+    def test_a_local_run_needs_the_limits_and_the_reserve_in_the_daemon_and_no_free_figure(self) -> None:
+        self.assertIsNone(memory_problem(10 * GIB, None, self.NEEDED, False, self.RESERVE))
+        self.assertEqual("daemon_memory", memory_problem(10 * GIB - 1, None, self.NEEDED, False, self.RESERVE))
+
+    def test_the_daemon_check_needs_the_reserve_argument(self) -> None:
+        with self.assertRaises(TypeError):
+            memory_problem(10 * GIB, None, self.NEEDED, False)  # type: ignore[call-arg]
 
     def test_a_host_run_needs_the_daemon_memory_and_the_needed_memory_and_the_reserve_free(self) -> None:
         free = (self.NEEDED + self.RESERVE) // (1024 * 1024)
@@ -470,9 +474,22 @@ IMAGE_FILES = (
 )
 
 
+def tree_under_test() -> str:
+    """The tree of the commit under test: this checkout's index. It is the tree of HEAD in a clean checkout, and in a commit hook the tree that is about to
+    be committed. During a merge HEAD still names the first parent, whose files are not the merged ones that the checks run on."""
+    return run_command("git", ["-C", str(ROOT), "write-tree"], timeout=60, check=True).stdout.strip()
+
+
 def committed(*arguments: str) -> str:
-    """What git says of the commit under test (HEAD of this checkout)."""
-    return run_command("git", ["-C", str(ROOT), *arguments], timeout=60, check=True).stdout
+    """What git says of the commit under test: ``HEAD`` in an argument, alone or before a colon, is ``tree_under_test``."""
+    tree = tree_under_test()
+    named = [tree + word.removeprefix("HEAD") if word == "HEAD" or word.startswith("HEAD:") else word for word in arguments]
+    return run_command("git", ["-C", str(ROOT), *named], timeout=60, check=True).stdout
+
+
+def staged_tree() -> str:
+    """The tree of the index: HEAD's tree on a clean checkout, and what a commit, a merge commit too, will hold while its hooks run."""
+    return committed("write-tree").strip()
 
 
 class SourceProblemTest(unittest.TestCase):
@@ -575,15 +592,16 @@ class SourceProblemTest(unittest.TestCase):
         self.assertEqual("image_source_differs", source_problem(listing + f"{SHA_X} features/extra.py\n", tree, dockerfile, dockerignore))
 
     def test_the_real_ignore_file_keeps_the_command_line_module_out_of_the_image_and_an_image_that_holds_it_is_another_build(self) -> None:
-        tree = committed("ls-tree", "-r", "HEAD")
-        dockerfile = committed("show", "HEAD:spark/Dockerfile")
-        dockerignore = committed("show", "HEAD:spark/Dockerfile.dockerignore")
+        tree_id = staged_tree()
+        tree = committed("ls-tree", "-r", tree_id)
+        dockerfile = committed("show", f"{tree_id}:spark/Dockerfile")
+        dockerignore = committed("show", f"{tree_id}:spark/Dockerfile.dockerignore")
         self.assertIn("scripts/ingestion/cli.py", dockerignore.splitlines())
         committed_blobs = {path: blob for line in tree.splitlines() if (found := host_mode.TREE_LINE.fullmatch(line)) for blob, path in [found.groups()]}
         files = host_mode.image_source_files(dockerfile, tree, dockerignore) or {}
         self.assertNotIn("scripts/ingestion/cli.py", files)
         self.assertIn("scripts/ingestion/check.py", files)
-        self.assertEqual(174, len(files))
+        self.assertEqual(182, len(files))
         listing = "".join(f"{blob} {path}\n" for path, blob in sorted(files.items()))
         self.assertIsNone(source_problem(listing, tree, dockerfile, dockerignore))
         with_cli = listing + f"{committed_blobs['scripts/ingestion/cli.py']} scripts/ingestion/cli.py\n"
@@ -913,8 +931,9 @@ class ManifestSourceTest(unittest.TestCase):
         self.assertEqual("image_source_unreadable", source_problem(listing, *(found or ("", "", ""))))
 
     def test_the_listing_of_the_real_checkout_gives_the_same_files_as_the_listing_of_git(self) -> None:
+        tree_id = staged_tree()
         sources = ("spark", "scripts", "features", "casefile", "replay", "tests/fixtures/vitaldb")
-        done = run_command("git", ["-C", str(ROOT), "archive", "--format=tar", "HEAD", "--", *sources], timeout=120, check=True, keep_newlines=True)
+        done = run_command("git", ["-C", str(ROOT), "archive", "--format=tar", tree_id, "--", *sources], timeout=120, check=True, keep_newlines=True)
         archive = os.fsencode(done.stdout)
         files: dict[str, bytes] = {}
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -926,10 +945,10 @@ class ManifestSourceTest(unittest.TestCase):
         self.assertIsNotNone(found)
         tree, dockerfile, dockerignore = found or ("", "", "")
         by_git = host_mode.image_source_files(
-            committed("show", "HEAD:spark/Dockerfile"), committed("ls-tree", "-r", "HEAD"), committed("show", "HEAD:spark/Dockerfile.dockerignore")
+            committed("show", f"{tree_id}:spark/Dockerfile"), committed("ls-tree", "-r", tree_id), committed("show", f"{tree_id}:spark/Dockerfile.dockerignore")
         )
         by_manifest = host_mode.image_source_files(dockerfile, tree, dockerignore)
-        self.assertEqual(174, len(by_git or {}))
+        self.assertEqual(182, len(by_git or {}))
         self.assertEqual(by_git, by_manifest)
         listing = "".join(f"{blob} {path}\n" for path, blob in sorted((by_manifest or {}).items()))
         self.assertIsNone(source_problem(listing, tree, dockerfile, dockerignore))

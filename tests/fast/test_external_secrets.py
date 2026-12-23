@@ -10,6 +10,7 @@ from tests.fast.ansible_paths import shared_module
 
 LIST_FILE = ROOT / "compose" / "external_secrets.txt"
 TOKEN = "dckr_pat_" + "a1B2-c3D4_e5F6g7H8i9J0"
+AUTH_KEY = "tskey-auth-" + "k1B2c3D4e5CNTRL-a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
 
 
 def library() -> ModuleType:
@@ -23,6 +24,17 @@ class ListFileTest(unittest.TestCase):
             ("dockerhub_read", "deploy", "secret/data/external/dockerhub_read", "dockerhub_token"), (first.name, first.consumer, first.path, first.check)
         )
 
+    def test_the_tailscale_auth_key_is_declared_with_the_file_sink_for_machines_of_kind_existing(self) -> None:
+        found = library().parse_file_secrets(LIST_FILE.read_text())
+        self.assertEqual([("tailscale_auth_key", "existing", "tailscale_auth_key")], [(item.name, item.machine_kind, item.check) for item in found])
+
+    def test_the_openbao_programs_see_no_file_sink_secret(self) -> None:
+        self.assertEqual(["dockerhub_read"], [item.name for item in library().parse_external(LIST_FILE.read_text())])
+
+    def test_the_file_word_is_no_service_so_no_policy_can_be_made_for_it(self) -> None:
+        services = shared_module("secret_files").parse_names((ROOT / "compose" / "openbao_services.txt").read_text(), "service")
+        self.assertNotIn("file", services)
+
     def test_the_file_holds_no_value_of_a_declared_form(self) -> None:
         text = LIST_FILE.read_text()
         for word in text.split():
@@ -32,6 +44,38 @@ class ListFileTest(unittest.TestCase):
         services = shared_module("secret_files").parse_names((ROOT / "compose" / "openbao_services.txt").read_text(), "service")
         for item in library().parse_external(LIST_FILE.read_text()):
             self.assertIn(item.consumer, services)
+
+
+class TailscaleAuthKeyFormTest(unittest.TestCase):
+    def accepts(self, value: str) -> bool:
+        return bool(library().form_ok("tailscale_auth_key", value))
+
+    def test_a_synthetic_key_in_the_form_of_an_auth_key_is_accepted(self) -> None:
+        self.assertTrue(self.accepts(AUTH_KEY))
+
+    def test_another_prefix_a_short_body_and_any_other_character_are_refused(self) -> None:
+        for value in (
+            "",
+            "tskey-auth-",
+            "tskey-auth-" + "a" * 19,
+            "tskey-api-" + "a" * 40,
+            "tskey-client-" + "a" * 40,
+            "TSKEY-AUTH-" + "a" * 40,
+            AUTH_KEY + "\n",
+            AUTH_KEY + " ",
+            " " + AUTH_KEY,
+            AUTH_KEY[:20] + " " + AUTH_KEY[20:],
+            AUTH_KEY + "é",
+            AUTH_KEY + "!",
+            AUTH_KEY + "_",
+            TOKEN,
+        ):
+            with self.subTest(value=repr(value[:20])):
+                self.assertFalse(self.accepts(value))
+
+    def test_the_docker_hub_token_is_not_accepted_by_the_auth_key_check_and_the_reverse(self) -> None:
+        self.assertFalse(library().form_ok("tailscale_auth_key", TOKEN))
+        self.assertFalse(library().form_ok("dockerhub_token", AUTH_KEY))
 
 
 class ParseTest(unittest.TestCase):
@@ -59,6 +103,34 @@ class ParseTest(unittest.TestCase):
         self.assertIn("no external secret", self.refused("# nothing\n"))
 
 
+class FileSinkTest(unittest.TestCase):
+    OPENBAO = "alpha deploy secret/data/external/alpha dockerhub_token\n"
+
+    def refused(self, text: str) -> str:
+        with self.assertRaises(library().ExternalSecretError) as caught:
+            library().parse_declarations(text)
+        return str(caught.exception)
+
+    def test_a_file_line_names_a_machine_kind_where_the_path_would_be(self) -> None:
+        text = self.OPENBAO + "beta file existing tailscale_auth_key  # why\n"
+        self.assertEqual([("beta", "existing", "tailscale_auth_key")], [(i.name, i.machine_kind, i.check) for i in library().parse_file_secrets(text)])
+        self.assertEqual(["alpha"], [i.name for i in library().parse_external(text)])
+
+    def test_a_machine_kind_that_is_not_named_is_refused(self) -> None:
+        for kind in ("other", "EXISTING", "secret/data/external/beta", "file"):
+            with self.subTest(kind=kind):
+                self.assertIn("machine kind", self.refused(f"{self.OPENBAO}beta file {kind} tailscale_auth_key\n"))
+
+    def test_a_name_used_by_both_sinks_is_refused(self) -> None:
+        self.assertIn("more than once", self.refused(f"{self.OPENBAO}alpha file existing tailscale_auth_key\n"))
+
+    def test_a_file_line_with_an_unknown_check_is_refused(self) -> None:
+        self.assertIn("check", self.refused(f"{self.OPENBAO}beta file existing nothing\n"))
+
+    def test_a_list_of_only_file_lines_is_a_list_that_names_no_openbao_secret(self) -> None:
+        self.assertEqual([], library().parse_external("beta file existing tailscale_auth_key\n"))
+
+
 class MalformedRowTest(unittest.TestCase):
     """A row that cannot be used is reported by its line number alone: any word of it can be a secret that was pasted into the list by mistake."""
 
@@ -79,6 +151,8 @@ class MalformedRowTest(unittest.TestCase):
             "a consumer that is not in the form": f"alpha {marker.upper()} secret/data/external/alpha dockerhub_token\n",
             "a path that is not the name's path": f"alpha deploy {marker} dockerhub_token\n",
             "a check that is not named": f"alpha deploy secret/data/external/alpha {marker}\n",
+            "a file line with a machine kind that is not named": f"alpha file {marker} tailscale_auth_key\n",
+            "a file line with a check that is not named": f"alpha file existing {marker}\n",
         }
         for label, row in rows.items():
             with self.subTest(row=label):

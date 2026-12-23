@@ -22,10 +22,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from scripts import results
+from scripts.ingestion.notice import describe_error
 from scripts.stack import tags
-from scripts.stack.nessie import BODY_LIMIT_BYTES, NessieError
+from scripts.stack.nessie import BODY_LIMIT_BYTES, PAGE_SIZE, NessieError
 from tests.fast.nessie_stand_in import (
     HASH_ONE,
     HASH_SIDE,
@@ -180,6 +182,7 @@ class TagRunTest(unittest.TestCase):
             tags.tag_run(nessie, RUN_ID, HASH_ONE)
         self.assertIn(HASH_ONE, str(caught.exception))
         self.assertIn(f"run-{RUN_ID}", str(caught.exception))
+        self.assertNotIn(HASH_TWO, str(caught.exception))
 
 
 class TrunkTest(unittest.TestCase):
@@ -212,17 +215,15 @@ class TrunkTest(unittest.TestCase):
         self.assertEqual(5, len([call for call in nessie.calls if "/history" in call[1]]))
         self.assertEqual([], nessie.writes())
 
-    def test_the_log_is_asked_in_the_form_of_the_pinned_server_for_this_hash_in_pages_of_bounded_size(self) -> None:
+    def test_the_log_is_asked_at_the_head_that_was_read_whole_and_in_pages_of_bounded_size(self) -> None:
         nessie = StandIn()
         tags.tag_run(nessie, RUN_ID, HASH_ONE)
-        asked = [parse_qs(urlsplit(target).query) for _, target in nessie.calls if "/trees/main/history" in target]
-        self.assertEqual(1, len(asked))
-        self.assertEqual([f"commit.hash == '{HASH_ONE}'"], asked[0]["filter"])
-        self.assertEqual([str(tags.PAGE_SIZE)], asked[0]["max-records"])
+        asked = [urlsplit(target) for _, target in nessie.calls if unquote(urlsplit(target).path).endswith("/history")]
+        self.assertEqual([f"/api/v2/trees/main@{HASH_TWO}/history"], [unquote(parts.path) for parts in asked])
+        self.assertEqual({"max-records": [str(PAGE_SIZE)]}, parse_qs(asked[0].query))
 
-    def test_a_log_that_ignores_the_filter_is_read_for_the_hash_itself_and_other_commits_do_not_count(self) -> None:
+    def test_a_commit_that_the_chain_from_the_head_does_not_reach_does_not_count_and_one_that_it_reaches_does(self) -> None:
         nessie = StandIn()
-        nessie.ignore_filter = True
         with self.assertRaises(tags.NotOnTrunk):
             tags.tag_run(nessie, RUN_ID, HASH_SIDE)
         self.assertTrue(tags.tag_run(nessie, RUN_ID, HASH_ONE).created)
@@ -243,8 +244,9 @@ class DefaultBranchTest(unittest.TestCase):
         nessie = StandIn()
         with self.assertRaises(tags.NotOnTrunk) as caught:
             tags.tag_run(nessie, RUN_ID, HASH_SIDE, "side")
-        self.assertIn("default branch", str(caught.exception))
-        self.assertIn("main", str(caught.exception))
+        self.assertEqual(
+            "the trunk argument is not Nessie's default branch: a run's tag is made on a hash of the default branch", describe_error(caught.exception)
+        )
         self.assertEqual([], nessie.writes())
         self.assertEqual(["/api/v2/config"], [target for _, target in nessie.calls])
 
@@ -274,8 +276,7 @@ class DefaultBranchTest(unittest.TestCase):
             folder = str(Path(directory) / "run")
             code, out, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_SIDE, "--run-folder", folder, "--trunk", "side"], nessie)
             written = Path(folder).exists()
-        self.assertEqual(1, code)
-        self.assertIn("NotOnTrunk", err)
+        self.assertEqual((1, "", results.line("the_trunk_argument_is_not_nessie")), (code, out, err))
         self.assertEqual([], nessie.writes())
         self.assertNotIn(f"run-{RUN_ID}", nessie.references)
         self.assertFalse(written)
@@ -297,10 +298,9 @@ class EntriesTest(unittest.TestCase):
             tags.tag_run(nessie, RUN_ID, HASH_ONE)
         self.assertIn("catalog_proof.numbers", str(caught.exception))
         with tempfile.TemporaryDirectory() as directory:
-            code, _, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(Path(directory) / "run")], nessie)
+            code, out, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(Path(directory) / "run")], nessie)
             self.assertFalse((Path(directory) / "run").exists())
-        self.assertEqual(1, code)
-        self.assertIn("NessieError", err)
+        self.assertEqual((1, "", results.line("entry_refused")), (code, out, err))
 
     def test_content_with_no_metadata_location_or_an_empty_one_or_one_that_is_not_text_is_an_error(self) -> None:
         for location in (None, "", 5, ["x"]):
@@ -367,9 +367,8 @@ class RecordFirstTest(unittest.TestCase):
     def test_a_restored_record_at_one_hash_and_no_tag_refuses_a_request_for_another_hash_and_creates_no_tag(self) -> None:
         self.restore_record(HASH_ONE)
         nessie = StandIn()
-        code, _, err = run_command(self.arguments(HASH_TWO), nessie)
-        self.assertEqual(1, code)
-        self.assertIn("TagConflict", err)
+        code, out, err = run_command(self.arguments(HASH_TWO), nessie)
+        self.assertEqual((1, "", results.line("record_other_run")), (code, out, err))
         self.assertEqual([], nessie.writes())
         self.assertNotIn(f"run-{RUN_ID}", nessie.references)
         self.assertEqual(HASH_ONE, json.loads((self.folder / "data_version.json").read_text())["hash"])
@@ -398,8 +397,9 @@ class RecordFirstTest(unittest.TestCase):
                 self.folder.mkdir(exist_ok=True)
                 (self.folder / "data_version.json").write_text(text)
                 nessie = StandIn()
-                code, _, _ = run_command(self.arguments(HASH_ONE), nessie)
-                self.assertEqual(1, code)
+                # A text that is no JSON object is a tag conflict; an object that is not this run's record is another run's record.
+                row = "record_other_run" if isinstance(json_object(text), dict) else "tag_conflict"
+                self.assertEqual((1, "", results.line(row)), run_command(self.arguments(HASH_ONE), nessie))
                 self.assertEqual([], nessie.writes())
                 self.assertNotIn(f"run-{RUN_ID}", nessie.references)
 
@@ -438,8 +438,8 @@ class TagLastTest(unittest.TestCase):
         return json.dumps({**record, **changes}, indent=2) + "\n"
 
     def refuse_with_no_tag(self, nessie: StandIn, *, calls_allowed: bool) -> None:
-        code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code, err)
+        # The refusal is exactly the tag-conflict row: the status written here, nothing on standard output and the row's line alone on standard error.
+        self.assertEqual((1, "", results.line("tag_conflict")), self.run_it(nessie))
         self.assertEqual([], nessie.writes())
         self.assertNotIn(f"run-{RUN_ID}", nessie.references)
         if not calls_allowed:
@@ -485,9 +485,8 @@ class TagLastTest(unittest.TestCase):
     def test_a_fresh_run_whose_table_content_is_missing_in_nessie_makes_no_tag_and_writes_no_record(self) -> None:
         nessie = StandIn()
         nessie.entries_at[HASH_ONE] = [NAMESPACE_ENTRY, {"type": "ICEBERG_TABLE", "name": {"elements": ["catalog_proof", "numbers"]}}]
-        code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("NessieError", err)
+        code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("entry_refused")), (code, out, err))
         self.assertEqual([], nessie.writes())
         self.assertNotIn(f"run-{RUN_ID}", nessie.references)
         self.assertFalse(self.folder.exists())
@@ -497,7 +496,7 @@ class TagLastTest(unittest.TestCase):
         self.run_it(nessie)
         entries = [target for _, target in nessie.calls if target.split("?")[0].endswith("/entries")]
         self.assertTrue(entries)
-        self.assertIn(f"main%40{HASH_ONE}", entries[0])
+        self.assertTrue(unquote(urlsplit(entries[0]).path).endswith(f"/trees/main@{HASH_ONE}/entries"))
 
     def test_every_validating_read_comes_before_the_tag_is_created_and_the_record_is_published_after_it(self) -> None:
         nessie = StandIn()
@@ -523,10 +522,9 @@ class TagLastTest(unittest.TestCase):
             with self.subTest(step=step):
                 nessie = StandIn()
                 with mock.patch.object(tags, patch, side_effect=NessieError(f"{step} failed")):
-                    code, _, err = self.run_it(nessie)
-                self.assertEqual(1, code)
+                    code, out, err = self.run_it(nessie)
                 self.assertEqual([], nessie.writes())
-                self.assertIn("NessieError", err)
+                self.assertEqual((1, "", results.line("nessie_error")), (code, out, err))
 
     def test_an_identical_existing_record_with_its_tag_in_place_makes_no_write_to_nessie_and_no_new_record(self) -> None:
         nessie = StandIn()
@@ -538,16 +536,15 @@ class TagLastTest(unittest.TestCase):
         self.assertEqual(writes, len(nessie.writes()))
         self.assertEqual(before, self.record_path.read_bytes())
 
-    def test_a_record_that_cannot_be_published_after_the_tag_was_made_says_so_names_the_tag_and_leaves_it(self) -> None:
+    def test_a_record_that_cannot_be_published_after_the_tag_was_made_ends_with_the_not_published_row_and_leaves_the_tag(self) -> None:
         nessie = StandIn()
         with mock.patch("scripts.stack.tags.os.link", side_effect=OSError("disk full")):
-            code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("RecordNotPublished", err)
+            code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("record_not_published")), (code, out, err))
         self.assertEqual(("TAG", HASH_ONE), nessie.references[f"run-{RUN_ID}"])
         self.assertEqual([], [name for name in os.listdir(self.folder) if name != "."])
 
-    def test_a_record_that_a_racing_writer_published_with_another_content_is_named_after_the_tag_was_made(self) -> None:
+    def test_a_record_that_a_racing_writer_published_with_another_content_ends_with_the_not_published_row_after_the_tag_was_made(self) -> None:
         nessie = StandIn()
         other = tags.tag_run(StandIn(), RUN_ID, HASH_TWO)
         real_link = os.link
@@ -560,9 +557,8 @@ class TagLastTest(unittest.TestCase):
             real_link(source, target)
 
         with mock.patch("scripts.stack.tags.os.link", racing):
-            code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("RecordNotPublished", err)
+            code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("record_not_published")), (code, out, err))
         self.assertEqual(("TAG", HASH_ONE), nessie.references[f"run-{RUN_ID}"])
 
 
@@ -582,9 +578,8 @@ class StageFirstTest(unittest.TestCase):
         link = self.root / "link"
         os.symlink(self.root / "nowhere", link)
         nessie = StandIn()
-        code, _, err = self.run_it(nessie, link)
-        self.assertEqual(1, code)
-        self.assertIn("TagConflict", err)
+        code, out, err = self.run_it(nessie, link)
+        self.assertEqual((1, "", results.line("tag_conflict")), (code, out, err))
         self.assertEqual([], nessie.writes())
         self.assertNotIn(f"run-{RUN_ID}", nessie.references)
 
@@ -593,9 +588,8 @@ class StageFirstTest(unittest.TestCase):
         for folder in (self.root / "afile", self.root / "afile" / "deeper"):
             with self.subTest(folder=folder.name):
                 nessie = StandIn()
-                code, _, err = self.run_it(nessie, folder)
-                self.assertEqual(1, code)
-                self.assertIn("TagConflict", err)
+                code, out, err = self.run_it(nessie, folder)
+                self.assertEqual((1, "", results.line("tag_conflict")), (code, out, err))
                 self.assertEqual([], nessie.writes())
 
     def test_a_read_only_run_folder_exits_1_with_no_tag_made(self) -> None:
@@ -605,9 +599,8 @@ class StageFirstTest(unittest.TestCase):
         self.folder.chmod(0o500)
         self.addCleanup(self.folder.chmod, 0o700)
         nessie = StandIn()
-        code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("TagConflict", err)
+        code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("tag_conflict")), (code, out, err))
         self.assertEqual([], nessie.writes())
         self.assertNotIn(f"run-{RUN_ID}", nessie.references)
 
@@ -646,9 +639,8 @@ class StageFirstTest(unittest.TestCase):
     def test_a_failure_while_the_staging_file_is_written_leaves_no_file_and_no_tag(self) -> None:
         nessie = StandIn()
         with mock.patch("scripts.stack.tags.os.fsync", side_effect=OSError("disk error")):
-            code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("TagConflict", err)
+            code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("tag_conflict")), (code, out, err))
         self.assertEqual([], nessie.writes())
         self.assertEqual([], sorted(os.listdir(self.folder)))
 
@@ -689,7 +681,8 @@ class CleanupAfterTagTest(unittest.TestCase):
 
 
 class AfterTagTest(unittest.TestCase):
-    """Any failure after the tag may have been made names the tag and says it is left in place, a deadline included."""
+    """Any failure after the tag may have been made ends with the one row ``record_not_published`` and nothing else on the screen (the advice about the tag is
+    in the exception's own text, which the screen never shows), and the tag is kept, a deadline included."""
 
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -699,15 +692,14 @@ class AfterTagTest(unittest.TestCase):
     def run_it(self, nessie: StandIn) -> tuple[int, str, str]:
         return run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(self.folder)], nessie)
 
-    def test_a_deadline_that_ends_the_publish_names_the_tag_and_says_it_is_left_in_place(self) -> None:
+    def test_a_deadline_that_ends_the_publish_ends_with_the_not_published_row_and_the_tag_is_kept(self) -> None:
         nessie = StandIn()
         with mock.patch("scripts.stack.tags.os.link", side_effect=tags.DeadlineExceeded("the run passed its deadline")):
-            code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("RecordNotPublished", err)
+            code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("record_not_published")), (code, out, err))
         self.assertEqual(("TAG", HASH_ONE), nessie.references[f"run-{RUN_ID}"])
 
-    def test_a_deadline_during_the_create_call_says_that_the_tag_may_have_been_made_and_is_left_in_place_if_so(self) -> None:
+    def test_a_deadline_during_the_create_call_ends_with_the_same_row_and_the_tag_is_kept(self) -> None:
         nessie = StandIn()
         real_send = nessie.send
 
@@ -718,30 +710,24 @@ class AfterTagTest(unittest.TestCase):
             return answer
 
         with mock.patch.object(nessie, "send", late):
-            code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertIn("RecordNotPublished", err)
+            code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("record_not_published")), (code, out, err))
         self.assertEqual(("TAG", HASH_ONE), nessie.references[f"run-{RUN_ID}"])
 
-    def test_every_kind_of_failure_after_the_create_call_is_named_the_same_way(self) -> None:
+    def test_every_kind_of_failure_after_the_create_call_ends_with_the_same_row(self) -> None:
         for error in (OSError("disk full"), tags.TagConflict("a record"), NessieError("a late read"), PermissionError("read-only")):
             with self.subTest(error=type(error).__name__):
                 nessie = StandIn()
                 folder = Path(self.directory.name) / f"run_{type(error).__name__}"
                 with mock.patch("scripts.stack.tags.os.link", side_effect=error):
-                    code, _, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(folder)], nessie)
-                self.assertEqual(1, code)
-                self.assertIn("RecordNotPublished", err)
+                    code, out, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(folder)], nessie)
+                self.assertEqual((1, "", results.line("record_not_published")), (code, out, err))
 
     def test_a_failure_before_the_create_call_does_not_claim_a_tag(self) -> None:
         nessie = StandIn()
         nessie.references[f"run-{RUN_ID}"] = ("TAG", HASH_TWO)
-        code, _, err = self.run_it(nessie)
-        self.assertEqual(1, code)
-        self.assertNotIn("left in place", err)
-        self.assertNotIn("may have been made", err)
-        self.assertNotIn("could not be published", err)
-        self.assertIn("TagConflict", err)
+        code, out, err = self.run_it(nessie)
+        self.assertEqual((1, "", results.line("tag_conflict")), (code, out, err))
 
 
 class StrictRecordTest(unittest.TestCase):
@@ -788,9 +774,8 @@ class StrictRecordTest(unittest.TestCase):
                 record = self.good_record()
                 record["tables"][0]["snapshot_id"] = value
                 nessie = self.nessie_with_snapshot_one()
-                code, _, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(self.folder_with(directory, record))], nessie)
-                self.assertEqual(1, code)
-                self.assertIn("TagConflict", err)
+                code, out, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(self.folder_with(directory, record))], nessie)
+                self.assertEqual((1, "", results.line("tag_conflict")), (code, out, err))
                 self.assertEqual([], nessie.writes())
 
     def test_an_equal_record_of_the_same_types_is_unchanged(self) -> None:
@@ -820,9 +805,8 @@ class StrictRecordTest(unittest.TestCase):
                 real_link(source, target)
 
             with mock.patch("scripts.stack.tags.os.link", racing):
-                code, _, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(folder)], nessie)
-            self.assertEqual(1, code)
-            self.assertIn("RecordNotPublished", err)
+                code, out, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", str(folder)], nessie)
+            self.assertEqual((1, "", results.line("record_not_published")), (code, out, err))
 
 
 class ForgedPages(StandIn):
@@ -879,19 +863,21 @@ class PagingTest(unittest.TestCase):
         nessie = StandIn()
         tags.list_tags(nessie)
         tags.table_snapshots(nessie, "main")
-        for _, target in nessie.calls:
-            self.assertEqual([str(tags.PAGE_SIZE)], parse_qs(urlsplit(target).query)["max-records"])
+        listings = [target for _, target in nessie.calls if urlsplit(target).path.endswith(("/trees", "/entries"))]
+        self.assertEqual({"trees", "entries"}, {urlsplit(target).path.rpartition("/")[2] for target in listings})
+        for target in listings:
+            self.assertEqual([str(PAGE_SIZE)], parse_qs(urlsplit(target).query)["max-records"])
 
     def test_a_chain_of_pages_that_passes_the_page_limit_is_an_error(self) -> None:
         nessie = StandIn()
         nessie.references.update({f"run-{number}": ("TAG", HASH_ONE) for number in range(10)})
-        with mock.patch.object(tags, "MAX_PAGES", 3), self.assertRaises(NessieError) as caught:
+        with mock.patch("scripts.stack.nessie.MAX_PAGES", 3), self.assertRaises(NessieError) as caught:
             tags.list_tags(nessie)
         self.assertIn("pages", str(caught.exception))
 
 
 @contextmanager
-def serving(body: bytes, delay_seconds: float = 0.0) -> Iterator[tuple[str, list[str]]]:
+def serving(body: bytes, delay_seconds: float = 0.0, status: int = 200) -> Iterator[tuple[str, list[str]]]:
     seen: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -899,13 +885,19 @@ def serving(body: bytes, delay_seconds: float = 0.0) -> Iterator[tuple[str, list
             seen.append(self.path)
             time.sleep(delay_seconds)
             try:
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
             except OSError:
                 return
+
+        def do_POST(self) -> None:
+            seen.append(f"POST {self.path}")
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -927,7 +919,25 @@ class TagClientTest(unittest.TestCase):
         body = json.dumps({"references": [{"type": "TAG", "name": "run-a", "hash": HASH_ONE, "note": padding}], "hasMore": False}).encode()
         with serving(body) as (url, _), self.assertRaises(NessieError) as caught:
             tags.list_tags(tags.TagClient(url, 30))
-        self.assertIn("larger", str(caught.exception))
+        self.assertTrue(str(caught.exception).endswith("gave a reply that is not whole: over_cap"), str(caught.exception))
+
+    def test_a_404_over_the_byte_cap_is_no_proof_that_the_tag_is_absent_and_no_tag_is_made(self) -> None:
+        prepared = tags.TagResult(RUN_ID, f"run-{RUN_ID}", HASH_ONE, "main", False, ())
+        body = json.dumps({"errorCode": "REFERENCE_NOT_FOUND", "message": "x" * (BODY_LIMIT_BYTES + 100)}).encode()
+        with serving(body, status=404) as (url, seen):
+            for step in (tags.find_tag, tags.create_tag):
+                with self.subTest(step=step.__name__):
+                    with self.assertRaises(NessieError) as caught:
+                        step(tags.TagClient(url, 30), prepared)
+                    self.assertIn("larger", str(caught.exception))
+                    self.assertIsNone(caught.exception.status, "a refused body is no reply: its status is dropped with it")
+            self.assertEqual([f"/api/v2/trees/run-{RUN_ID}"] * 2, seen, "no create was sent")
+
+    def test_control_a_whole_404_is_the_absence_of_the_tag(self) -> None:
+        prepared = tags.TagResult(RUN_ID, f"run-{RUN_ID}", HASH_ONE, "main", False, ())
+        body = json.dumps({"errorCode": "REFERENCE_NOT_FOUND", "message": "no such reference"}).encode()
+        with serving(body, status=404) as (url, _):
+            self.assertIsNone(tags.find_tag(tags.TagClient(url, 30), prepared))
 
     def test_an_answer_just_inside_the_cap_is_read_whole(self) -> None:
         body = json.dumps({"references": [{"type": "TAG", "name": "run-a", "hash": HASH_ONE}], "hasMore": False}).encode()
@@ -937,7 +947,7 @@ class TagClientTest(unittest.TestCase):
     def test_a_deadline_that_has_passed_stops_a_call_before_it_is_sent(self) -> None:
         with serving(b"{}") as (url, seen):
             client = tags.TagClient(url, 0.5)
-            with mock.patch("scripts.stack.tags.time.monotonic", return_value=time.monotonic() + 10), self.assertRaises(NessieError) as caught:
+            with mock.patch("scripts.deadline.time.monotonic", return_value=time.monotonic() + 10), self.assertRaises(NessieError) as caught:
                 client.reference("main")
         self.assertIn("deadline", str(caught.exception))
         self.assertEqual([], seen)
@@ -949,6 +959,28 @@ class TagClientTest(unittest.TestCase):
                 tags.TagClient(url, 0.5).reference("main")
             elapsed = time.monotonic() - started
         self.assertLess(elapsed, 2.5)
+
+
+class FindTagTest(unittest.TestCase):
+    """Round 12: only Nessie's own word that the reference is not there (status 404 with the error code ``REFERENCE_NOT_FOUND``) makes the tag absent; any
+    other 404 is an error, never an absence on which a tag is made."""
+
+    def prepared(self) -> tags.TagResult:
+        return tags.TagResult(RUN_ID, tags.tag_name(RUN_ID), HASH_ONE, "main", False, ())
+
+    def test_a_404_that_is_not_nessies_reference_not_found_is_an_error_and_not_an_absent_tag(self) -> None:
+        for name, body in (
+            ("a page that is not JSON", b"<html>synthetic</html>"),
+            ("another error code", b'{"errorCode":"CONTENT_NOT_FOUND","message":"synthetic"}'),
+            ("no error code", b'{"message":"synthetic"}'),
+        ):
+            with self.subTest(name), serving(body, status=404) as (url, _), self.assertRaises(NessieError):
+                tags.find_tag(tags.TagClient(url, 30), self.prepared())
+
+    def test_control_nessies_reference_not_found_is_an_absent_tag(self) -> None:
+        body = b'{"errorCode":"REFERENCE_NOT_FOUND","message":"synthetic"}'
+        with serving(body, status=404) as (url, _):
+            self.assertIsNone(tags.find_tag(tags.TagClient(url, 30), self.prepared()))
 
 
 class SharedDeadlineTest(unittest.TestCase):
@@ -974,9 +1006,11 @@ class DeadlineCommandTest(unittest.TestCase):
         for value in ("inf", "-inf", "nan", "0", "-5", "1e999", "1e20", "86400.5", "86401"):
             nessie = StandIn()
             with self.subTest(value=value):
-                code, _, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", self.folder, f"--deadline-seconds={value}"], nessie)
-                self.assertEqual(2, code)
-                self.assertIn("TagError", err)
+                code, out, err = run_command(
+                    ["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", self.folder, f"--deadline-seconds={value}"], nessie
+                )
+                self.assertEqual((2, ""), (code, out))
+                self.assertEqual("the deadline must be a finite number of seconds above 0 and at most 86400\n", err)
                 self.assertEqual([], nessie.calls)
 
     def test_a_deadline_of_exactly_one_day_is_accepted_and_the_timer_is_cleared_afterwards(self) -> None:
@@ -995,9 +1029,9 @@ class DeadlineCommandTest(unittest.TestCase):
 
         started = time.monotonic()
         with mock.patch.object(nessie, "send", slow):
-            code, _, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", self.folder, "--deadline-seconds", "0.5"], nessie)
-        self.assertEqual(1, code)
-        self.assertIn("DeadlineExceeded", err)
+            code, out, err = run_command(["tag", "--run-id", RUN_ID, "--hash", HASH_ONE, "--run-folder", self.folder, "--deadline-seconds", "0.5"], nessie)
+        self.assertEqual((1, ""), (code, out))
+        self.assertEqual("the run passed its deadline and was stopped\n", err)
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual([], nessie.writes())
         self.assertFalse(Path(self.folder).exists())
@@ -1105,12 +1139,11 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(writes, len(nessie.writes()))
         self.assertEqual(HASH_ONE, json.loads((Path(self.folder) / "data_version.json").read_text())["hash"])
 
-    def test_the_same_run_on_another_hash_exits_1_names_the_tag_and_changes_nothing(self) -> None:
+    def test_the_same_run_on_another_hash_exits_1_with_the_other_run_row_and_changes_nothing(self) -> None:
         nessie = StandIn()
         run_command(self.arguments(), nessie)
         code, out, err = run_command(self.arguments(HASH_TWO), nessie)
-        self.assertEqual(1, code)
-        self.assertIn("TagConflict", err)
+        self.assertEqual((1, "", results.line("record_other_run")), (code, out, err))
         self.assertEqual(("TAG", HASH_ONE), nessie.references[f"run-{RUN_ID}"])
         self.assertEqual(HASH_ONE, json.loads((Path(self.folder) / "data_version.json").read_text())["hash"])
 
@@ -1119,10 +1152,19 @@ class CommandTest(unittest.TestCase):
         unset = run_command(self.arguments(), nessie, environment=False)
         bad_run = run_command(["tag", "--run-id", "a b", "--hash", HASH_ONE, "--run-folder", self.folder], nessie)
         bad_hash = run_command(self.arguments("main"), nessie)
-        self.assertEqual((2, 2, 2), (unset[0], bad_run[0], bad_hash[0]))
-        self.assertIn("NESSIE_URI", unset[2])
+        self.assertEqual((2, "", results.line("nessie_uri_is_not_set_it")), unset)
+        self.assertEqual((2, "", results.line("tags_usage_run_id")), bad_run)
+        self.assertEqual((2, "", results.line("tags_usage_hash")), bad_hash)
         self.assertEqual([], nessie.calls)
         self.assertFalse(Path(self.folder).exists())
+
+
+def json_object(text: str) -> object:
+    """The JSON value of ``text``, or None when it is no JSON."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 if __name__ == "__main__":

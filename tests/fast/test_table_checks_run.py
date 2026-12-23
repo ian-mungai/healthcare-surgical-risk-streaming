@@ -12,7 +12,9 @@ import contextlib
 import dataclasses
 import fcntl
 import hashlib
+import importlib
 import inspect
+import io
 import json
 import os
 import stat
@@ -25,18 +27,24 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from scripts import results
+from scripts.held_output import describe
 from scripts.ingestion import table_checks as run
 from scripts.ingestion.closed import ClosedInputError
 from scripts.ingestion.gate import GateRefused
 from scripts.ingestion.manifest import ManifestRef, publish_manifest
-from scripts.process import TimeoutExpired
+from scripts.process import CompletedProcess, TimeoutExpired
 from scripts.stack import spark_slot as slot
+from scripts.stack import tags
 from scripts.stack.groups import Settings
+from scripts.stack.job_workloads import JOB_WORKLOADS
 from scripts.stack.nessie import NessieClient, NessieError
+from spark import launcher
 from spark import table_checks as rules
 from tests.fast.ingestion_support import Landed, landed_set, pin_the_synthetic_list
 from tests.fast.spark_engine import SLOT_NAME, Engine, finishes
 
+job: Any = importlib.import_module("spark.jobs.table_checks")
 CLINICAL = b"caseid,age\r\n1,60\r\n2,\r\n"
 LAB = b"caseid,dt,name,result\r\n1,5,alb,2.9\r\n1,5,alb,2.9\r\n"
 SOURCE = {"vital_files/0001.vital": b"a recording", "clinical_data.csv": CLINICAL, "lab_data.csv": LAB}
@@ -48,9 +56,9 @@ MARKER = "MARKER_9d2"
 COUNT_MARKER = "4719238"
 
 
-def kept_output(code: str, exit_code: int, lines: int) -> str:
-    """The whole of ``job_output.txt``: a fixed refusal code and the exit code and the number of result lines, which the controller itself validated."""
-    return f"refusal: {code}\nexit code: {exit_code}\nresult lines: {lines}\n"
+def kept_output(*codes: str) -> str:
+    """The whole of ``job_output.txt``: one code of the result table for each problem kind found, and no number or text (owner, Dec 8 2026)."""
+    return "".join(f"{code}\n" for code in codes)
 
 
 def setUpModule() -> None:
@@ -133,6 +141,8 @@ class FakeNessie(NessieClient):
         self.reply_hash = ""
         self.lose_next_merge_reply = False
         self.on_branch_read: Callable[[], None] | None = None
+        self.entries_page_size = 100
+        self.entries_named: dict[tuple[str, int], str | None] = {}
         self.history_page_size = 100
         self.merge_requests: list[dict[str, Any]] = []
         self.pending_merge: dict[str, Any] | None = None
@@ -159,6 +169,17 @@ class FakeNessie(NessieClient):
         if self.hide_content:
             found = [{key: value for key, value in entry.items() if key != "content"} for entry in found]
         return found
+
+    def entries_page(self, name: str, at: str, query: dict[str, list[str]]) -> dict[str, Any]:
+        """A page of the contents of a commit, which names the commit that was asked for unless a test makes it name another one or none."""
+        found = self.entry_list(name, at)
+        start = int(query.get("page-token", ["0"])[0])
+        end = start + self.entries_page_size
+        document: dict[str, Any] = {"entries": found[start:end], "hasMore": end < len(found), **({"token": str(end)} if end < len(found) else {})}
+        named = self.entries_named.get((name, start // self.entries_page_size), at)
+        if named is not None:
+            document["effectiveReference"] = {"type": "BRANCH", "name": name, "hash": named}
+        return document
 
     def load_branch(self, name: str, snapshots: dict[str, int]) -> str:
         self.heads[name] = fake_hash(name, "load")
@@ -197,7 +218,7 @@ class FakeNessie(NessieClient):
         path = unquote(urlsplit(target).path).removeprefix("/api/v2")
         self.calls.append((method, path))
         if method == "GET" and path == "/config":
-            return 200, json.dumps({"defaultBranch": "main"}).encode()
+            return 200, json.dumps({"defaultBranch": "main", "noAncestorHash": BASE}).encode()
         parts = path.removeprefix("/trees/").split("/")
         name, _, pinned = parts[0].partition("@")
         if name not in self.heads:
@@ -224,17 +245,19 @@ class FakeNessie(NessieClient):
             document = {
                 "logEntries": [{"commitMeta": {"hash": hash_value, "message": message}, "parentCommitHash": parent} for hash_value, message, parent in entries],
                 "hasMore": more,
-                "token": str(start + len(entries)),
+                # As the pinned Nessie answers: a token only when more pages follow.
+                **({"token": str(start + len(entries))} if more else {}),
             }
             return 200, json.dumps(document).encode()
         if method == "GET" and parts[1] == "entries":
-            return 200, json.dumps({"entries": self.entry_list(name, pinned or self.heads[name]), "hasMore": False}).encode()
+            return 200, json.dumps(self.entries_page(name, pinned or self.heads[name], parse_qs(urlsplit(target).query))).encode()
         if method == "GET" and parts[1] == "contents":
             table = parts[2].removeprefix(f"{rules.NAMESPACE}.")
             held = self.tables.get((name, pinned or self.heads[name]), {})
             if table not in held:
                 return 404, json.dumps({"errorCode": "CONTENT_NOT_FOUND", "message": "no such table"}).encode()
-            return 200, json.dumps({"content": {"type": "ICEBERG_TABLE", "snapshotId": held[table]}}).encode()
+            named = {"type": "BRANCH", "name": name, "hash": pinned or self.heads[name]}
+            return 200, json.dumps({"content": {"type": "ICEBERG_TABLE", "snapshotId": held[table]}, "effectiveReference": named}).encode()
         if method == "POST" and parts[1:] == ["history", "merge"]:
             body = json.loads(payload or b"{}")
             if self.crash_before_merge:
@@ -248,9 +271,13 @@ class FakeNessie(NessieClient):
             if pinned != self.heads[name] and not self.accept_stale_expected:
                 return 409, json.dumps({"errorCode": "REFERENCE_CONFLICT", "message": "the target moved"}).encode()
             if self.noop_when_merged and any(message == body["message"] for _, message, _ in self.commits):
-                return 200, json.dumps({"wasApplied": True, "wasSuccessful": True, "resultantTargetHash": self.heads[name]}).encode()
+                return 200, json.dumps(
+                    {"targetBranch": name, "expectedHash": pinned, "wasApplied": True, "wasSuccessful": True, "resultantTargetHash": self.heads[name]}
+                ).encode()
             if self.reply_without_commit:
-                return 200, json.dumps({"wasApplied": True, "wasSuccessful": True, "resultantTargetHash": self.heads[name]}).encode()
+                return 200, json.dumps(
+                    {"targetBranch": name, "expectedHash": pinned, "wasApplied": True, "wasSuccessful": True, "resultantTargetHash": self.heads[name]}
+                ).encode()
             if self.defer_next_merge:
                 self.defer_next_merge = False
                 self.pending_merge = {"target": name, "body": body}
@@ -259,7 +286,15 @@ class FakeNessie(NessieClient):
             if self.lose_next_merge_reply:
                 self.lose_next_merge_reply = False
                 raise TimeoutError
-            return 200, json.dumps({"wasApplied": True, "wasSuccessful": True, "resultantTargetHash": self.reply_hash or self.heads[name]}).encode()
+            return 200, json.dumps(
+                {
+                    "targetBranch": name,
+                    "expectedHash": pinned,
+                    "wasApplied": True,
+                    "wasSuccessful": True,
+                    "resultantTargetHash": self.reply_hash or self.heads[name],
+                }
+            ).encode()
         raise AssertionError(f"the stand-in has no answer for {method} {path}")
 
 
@@ -361,7 +396,7 @@ class Case:
         pending: dict[str, Any] = json.loads(self.pending_path.read_text())
         return pending
 
-    def go(self, runner: Runner, *, record: run.LoadRecord | None = None, empty_form: str | None = None) -> run.Outcome:
+    def go(self, runner: Runner | run.Runner, *, record: run.LoadRecord | None = None, empty_form: str | None = None) -> run.Outcome:
         options = {} if empty_form is None else {"empty_form": empty_form}
         return run.run_table_checks(
             store=self.landed.store,
@@ -509,6 +544,26 @@ class OutputBindingTest(unittest.TestCase):
         case.nessie.other[("main", case.nessie.heads["main"])] = {("other_space.stray",): OTHER_TABLE}
         case.nessie.other[(BRANCH, case.branch_hash)] = {("other_space", "stray"): OTHER_TABLE}
         self.refused(case, "other_space")
+
+    def test_inventories_of_many_pages_that_name_the_asked_commit_are_merged(self) -> None:
+        case = Case(self)
+        case.nessie.entries_page_size = 1
+        case.go(Runner())
+        self.assertEqual(1, len(case.nessie.merges))
+
+    def test_a_page_of_either_inventory_that_names_another_commit_or_none_is_not_merged(self) -> None:
+        for name in ("main", BRANCH):
+            for page in (0, 3):
+                for named in ("e" * 64, None):
+                    if name == "main" and page:
+                        continue
+                    with self.subTest(inventory=name, page=page, named=named is not None):
+                        case = Case(self)
+                        case.nessie.entries_page_size = 1
+                        case.nessie.entries_named[(name, page)] = named
+                        with self.assertRaisesRegex(NessieError, "effective reference"):
+                            case.go(Runner())
+                        self.assertEqual([], case.nessie.merges)
 
     def test_a_base_hash_that_is_not_a_hash_is_refused(self) -> None:
         document = json.loads(Case(self).reference.to_json())
@@ -672,7 +727,7 @@ class OwnedWriteTest(unittest.TestCase):
         elsewhere.write_text("kept\n")
         (case.run_folder / run.JOB_OUTPUT_FILE).symlink_to(elsewhere)
         with self.assertRaises(ClosedInputError):
-            run.keep_output(case.run_folder, sorted(run.REFUSAL_CODES)[0], 1, 0)
+            run.keep_output(case.run_folder, ["job_no_result"])
         self.assertEqual("kept\n", elsewhere.read_text())
 
     def test_a_link_in_place_of_a_staged_file_or_the_plan_is_refused_and_not_followed(self) -> None:
@@ -941,7 +996,8 @@ class OneTargetHashTest(unittest.TestCase):
 
         def odd(method: str, target: str, payload: bytes | None) -> tuple[int, bytes]:
             if "/contents/" in target:
-                return 200, json.dumps({"content": {"type": "ICEBERG_TABLE", "snapshotId": "11"}}).encode()
+                named = {"type": "BRANCH", "name": BRANCH, "hash": case.branch_hash}
+                return 200, json.dumps({"content": {"type": "ICEBERG_TABLE", "snapshotId": "11"}, "effectiveReference": named}).encode()
             return original(method, target, payload)
 
         with mock.patch.object(case.nessie, "send", odd), self.assertRaises(run.TableChecksError):
@@ -1007,15 +1063,17 @@ class MergeOutcomeTest(unittest.TestCase):
         self.assertNotIn("time.time()", source)
         self.assertEqual(1, source.count("timing.wall()"))
 
-    def test_the_open_outcome_tells_the_operator_what_to_check_and_which_file_to_remove(self) -> None:
+    def test_the_open_outcome_tells_the_operator_what_to_check_and_which_file_to_remove_as_fixed_advice(self) -> None:
         case = Case(self)
         case.nessie.defer_next_merge = True
         with self.assertRaises(run.MergeOutcomeOpen) as raised:
             case.go(Runner())
         text = str(raised.exception)
-        self.assertIn(str(case.pending_path), text)
-        self.assertIn("history of main", text)
-        self.assertIn("remove", text)
+        self.assertIn("Check the history of main", text)
+        self.assertIn("remove the pending merge record <manifest SHA-256>.pending.json in the state folder", text)
+        self.assertNotIn(str(case.pending_path), text)
+        self.assertNotIn(case.pending_path.name, text)
+        self.assertTrue(case.pending_path.is_file())
 
     def test_every_later_run_with_the_pending_record_ends_open_and_sends_nothing_whatever_the_clock_does(self) -> None:
         case, runner = Case(self), Runner()
@@ -1514,7 +1572,7 @@ class StagingCleanupTest(unittest.TestCase):
             with self.subTest(label):
                 case = Case(self)
                 with contextlib.suppress(run.TableChecksError, RuntimeError):
-                    case.go(runner)  # type: ignore[arg-type]
+                    case.go(runner)
                 self.nothing_staged(case)
 
     def test_a_bytes_mismatch_a_gate_refusal_and_a_moved_branch_leave_nothing_staged(self) -> None:
@@ -1549,7 +1607,7 @@ class SingleResultTest(unittest.TestCase):
                 with self.assertRaisesRegex(run.TableChecksError, "more than one"):
                     case.go(Runner(two, exit_code=0))
                 self.assertTrue(case.main_untouched())
-                self.assertEqual(kept_output("several_results", 0, 2), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+                self.assertEqual(kept_output("job_several_results"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     @staticmethod
     def with_detail(detail: str) -> Callable[[rules.Plan], str]:
@@ -1686,6 +1744,15 @@ class RefusalTest(unittest.TestCase):
             case.go(runner, record=run.LoadRecord("load_other", case.branch_hash, case.reference, dict(SNAPSHOTS), BASE))
         self.assert_nothing_ran(case, runner)
 
+    def test_a_nessie_refusal_that_names_a_field_twice_carries_no_word_of_its_body(self) -> None:
+        case, runner = Case(self), Runner()
+        case.nessie.history_answer = (500, b'{"message": "outcome_marker_7q", "message": "outcome_marker_7q"}')
+        with self.assertRaises(NessieError) as raised:
+            case.go(runner)
+        self.assertNotIn("outcome_marker_7q", str(raised.exception))
+        self.assertIn("was refused with status 500", str(raised.exception))
+        self.assert_nothing_ran(case, runner)
+
     def test_a_snapshot_that_differs_from_the_load_record_is_refused(self) -> None:
         case, runner = Case(self), Runner()
         with self.assertRaisesRegex(run.TableChecksError, "snapshot"):
@@ -1755,10 +1822,11 @@ class FailedCheckTest(unittest.TestCase):
         with self.assertRaisesRegex(run.TableChecksError, "exit code"):
             Case(self).go(Runner(lying, exit_code=0))
 
-    def test_a_job_that_cannot_run_names_its_exit_code_and_merges_nothing(self) -> None:
+    def test_a_job_that_cannot_run_keeps_its_exit_code_in_the_run_folder_and_merges_nothing(self) -> None:
         case = Case(self)
-        with self.assertRaisesRegex(run.TableChecksError, "exit code 2"):
+        with self.assertRaisesRegex(run.TableChecksError, "^the table checks job printed no result; its refusal code is in job_output.txt"):
             case.go(Runner(lambda plan: "", exit_code=2))
+        self.assertEqual(kept_output("job_no_result"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
         self.assertTrue(case.main_untouched())
 
     def test_a_branch_that_moves_after_the_checks_is_not_merged(self) -> None:
@@ -1775,7 +1843,7 @@ class FailedCheckTest(unittest.TestCase):
 
 class FailureOutputTest(unittest.TestCase):
     """The tables hold per-patient rows and the clinical tables seal their counts: nothing of the job's output reaches a result, a message, an exception or a
-    file. A refused or failed run keeps a fixed refusal code and the numbers that the controller validated itself, and never the job's text."""
+    file. A refused or failed run keeps one fixed code for each problem kind, and never a number or the job's text."""
 
     def test_a_job_that_prints_no_result_gives_a_fixed_message_and_keeps_a_fixed_code_and_none_of_its_output(self) -> None:
         case = Case(self)
@@ -1783,9 +1851,10 @@ class FailureOutputTest(unittest.TestCase):
         with self.assertRaises(run.TableChecksError) as raised:
             case.go(runner)
         self.assertNotIn(MARKER, str(raised.exception))
-        self.assertRegex(str(raised.exception), "exit code 1")
+        self.assertIn("its refusal code is in job_output.txt", str(raised.exception))
+        self.assertNotRegex(str(raised.exception), r"\d")
         kept = case.run_folder / run.JOB_OUTPUT_FILE
-        self.assertEqual(kept_output("no_result", 1, 0), kept.read_text())
+        self.assertEqual(kept_output("job_no_result"), kept.read_text())
         self.assertEqual(0o600, kept.stat().st_mode & 0o777)
         self.assertTrue(case.main_untouched())
 
@@ -1801,7 +1870,7 @@ class FailureOutputTest(unittest.TestCase):
         with self.assertRaises(run.TableChecksError) as raised:
             case.go(bad)
         self.assertNotIn(MARKER, str(raised.exception))
-        self.assertEqual(kept_output("result_refused", 0, 1), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+        self.assertEqual(kept_output("job_result_refused"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     def test_a_result_with_a_sealed_count_is_refused_and_the_count_reaches_no_file(self) -> None:
         case = Case(self)
@@ -1817,7 +1886,7 @@ class FailureOutputTest(unittest.TestCase):
         for path in case.run_folder.rglob("*"):
             if path.is_file():
                 self.assertNotIn(COUNT_MARKER, path.read_text(), path)
-        self.assertEqual(kept_output("result_refused", 0, 1), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+        self.assertEqual(kept_output("job_result_refused"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     def test_an_exit_code_that_disagrees_with_the_result_keeps_a_fixed_code(self) -> None:
         for exit_code in (1, 2, -9):
@@ -1825,13 +1894,13 @@ class FailureOutputTest(unittest.TestCase):
                 case = Case(self)
                 with self.assertRaises(run.TableChecksError):
                     case.go(Runner(lambda plan: result_line(plan) + f"stderr {MARKER}\n", exit_code=exit_code))
-                self.assertEqual(kept_output("exit_code_disagrees", exit_code, 1), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+                self.assertEqual(kept_output("job_exit_disagrees"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     def test_a_failed_check_keeps_a_fixed_code_and_none_of_the_output(self) -> None:
         case = Case(self)
         outcome = case.go(Runner(lambda plan: result_line(plan, passed=False) + f"log {MARKER} {COUNT_MARKER}\nwarning {MARKER}\n", exit_code=1))
         self.assertFalse(outcome.passed)
-        self.assertEqual(kept_output("checks_failed", 1, 1), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+        self.assertEqual(kept_output("check_failed_row_count"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     def test_a_passing_run_keeps_no_output_file(self) -> None:
         case = Case(self)
@@ -1844,7 +1913,7 @@ class FailureOutputTest(unittest.TestCase):
             case.go(Runner(lambda plan: "", exit_code=3))
         with self.assertRaises(run.TableChecksError):
             case.go(Runner(lambda plan: "", exit_code=4))
-        self.assertEqual(kept_output("no_result", 4, 0), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+        self.assertEqual(kept_output("job_no_result"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     def test_no_marker_reaches_the_saved_result_of_a_failed_run(self) -> None:
         case = Case(self)
@@ -1858,16 +1927,19 @@ class LegacyJobOutputTest(unittest.TestCase):
     of the exact text the controller writes is left as it is."""
 
     def legacy(self) -> dict[str, bytes]:
-        form = kept_output("no_result", 1, 0)
+        form = kept_output("job_no_result")
         return {
             "the output of the job": f"exit code: 1\n--- stdout ---\nrows {COUNT_MARKER}\n--- stderr ---\nMalformed record [{MARKER}]\n".encode(),
-            "a count as the number of lines": kept_output("no_result", 1, int(COUNT_MARKER)).encode(),
-            "a count as the exit code": kept_output("no_result", int(COUNT_MARKER), 0).encode(),
-            "a code that is not in the table": b"refusal: values_of_a_patient\nexit code: 1\nresult lines: 0\n",
+            "the earlier form with its numbers": b"refusal: no_result\nexit code: 1\nresult lines: 0\n",
+            "a count": f"{COUNT_MARKER}\n".encode(),
+            "a code that is not of this file": b"exited_0\n",
+            "a word that is no code": b"values_of_a_patient\n",
             "a line after the form": (form + f"stderr {MARKER}\n").encode(),
             "text before the form": (f"{MARKER}\n" + form).encode(),
             "the form without its last newline": form.rstrip("\n").encode(),
-            "the form with a word after a number": (form.rstrip("\n") + f" {MARKER}\n").encode(),
+            "the form with a word after a code": (form.rstrip("\n") + f" {MARKER}\n").encode(),
+            "a code twice": (form + form).encode(),
+            "codes out of their order": b"job_no_result\ncheck_failed_columns\n",
             "an empty file": b"",
             "bytes that are not text": b"\xff\xfe" + MARKER.encode(),
             "a large file": b"x" * 100_000,
@@ -1940,16 +2012,6 @@ class LegacyJobOutputTest(unittest.TestCase):
             case.go(Runner())
         self.assertEqual(content, path.read_bytes())
 
-    def test_a_file_of_the_form_with_a_number_the_controller_never_writes_is_removed(self) -> None:
-        form = "refusal: no_result\nexit code: {}\nresult lines: {}\n"
-        for exit_code, lines in (("256", "0"), ("-256", "0"), ("999", "0"), ("001", "0"), ("01", "0"), ("-0", "0"), ("-00", "0"), ("1", "01"), ("1", "0001")):
-            with self.subTest(exit_code=exit_code, lines=lines):
-                case, runner = Case(self), Runner()
-                case.go(runner)
-                path = self.plant(case, form.format(exit_code, lines).encode())
-                case.go(runner)
-                self.assertFalse(path.exists())
-
     def test_a_retry_that_cannot_take_the_lock_leaves_the_file_for_the_run_that_holds_it(self) -> None:
         case = Case(self)
         path = self.plant(case, self.legacy()["the output of the job"])
@@ -1961,16 +2023,16 @@ class LegacyJobOutputTest(unittest.TestCase):
         self.assertTrue(path.exists())
 
     def test_a_file_of_the_current_form_stays_byte_for_byte_on_every_retry(self) -> None:
-        for code, exit_code, lines in (("no_result", 1, 0), ("result_refused", 0, 1), ("exit_code_disagrees", -9, 1), ("checks_failed", 1, 1)):
-            with self.subTest(code):
+        for codes in (("job_no_result",), ("job_result_refused",), ("job_exit_disagrees",), ("check_failed_columns", "check_failed_row_count")):
+            with self.subTest(codes):
                 case, runner = Case(self), Runner()
                 case.go(runner)
-                path = self.plant(case, kept_output(code, exit_code, lines).encode())
+                path = self.plant(case, kept_output(*codes).encode())
                 case.go(runner)
-                self.assertEqual(kept_output(code, exit_code, lines).encode(), path.read_bytes())
+                self.assertEqual(kept_output(*codes).encode(), path.read_bytes())
 
     def test_a_link_in_place_of_the_file_is_removed_and_the_file_it_points_to_is_not_touched_or_written_through(self) -> None:
-        for label, content in (("a file of another form", f"rows {COUNT_MARKER}\n"), ("a file of the fixed form", kept_output("no_result", 1, 0))):
+        for label, content in (("a file of another form", f"rows {COUNT_MARKER}\n"), ("a file of the fixed form", kept_output("job_no_result"))):
             with self.subTest(label):
                 case = Case(self)
                 outside = case.root / "outside.txt"
@@ -1982,7 +2044,7 @@ class LegacyJobOutputTest(unittest.TestCase):
                     case.go(Runner(lambda plan: "", exit_code=3))
                 self.assertEqual(content, outside.read_text())
                 self.assertFalse(link.is_symlink())
-                self.assertEqual(kept_output("no_result", 3, 0), link.read_text())
+                self.assertEqual(kept_output("job_no_result"), link.read_text())
 
     def test_a_refusal_after_a_legacy_file_keeps_the_fixed_form_only(self) -> None:
         for label, content in self.legacy().items():
@@ -1991,7 +2053,7 @@ class LegacyJobOutputTest(unittest.TestCase):
                 self.plant(case, content)
                 with self.assertRaises(run.TableChecksError):
                     case.go(Runner(lambda plan: "", exit_code=1))
-                self.assertEqual(kept_output("no_result", 1, 0), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
+                self.assertEqual(kept_output("job_no_result"), (case.run_folder / run.JOB_OUTPUT_FILE).read_text())
 
     def test_a_folder_in_place_of_the_file_stops_the_run_with_a_fixed_message_before_anything_runs(self) -> None:
         case, runner = Case(self), Runner()
@@ -2002,23 +2064,38 @@ class LegacyJobOutputTest(unittest.TestCase):
         self.assertTrue(case.main_untouched())
         self.assertTrue((case.run_folder / run.JOB_OUTPUT_FILE).is_dir())
 
-    def test_every_file_that_the_controller_writes_is_kept_and_a_number_out_of_bounds_is_refused_and_writes_nothing(self) -> None:
-        for exit_code, lines in ((0, 0), (-255, 9999), (255, 1), (-9, 2), (124, 0)):
-            for code in run.REFUSAL_CODES:
-                with self.subTest(code=code, exit_code=exit_code, lines=lines):
-                    case = Case(self)
-                    run.keep_output(case.run_folder, code, exit_code, lines)
-                    path = case.run_folder / run.JOB_OUTPUT_FILE
-                    before = path.read_bytes()
-                    self.assertEqual(kept_output(code, exit_code, lines).encode(), before)
-                    self.assertTrue(case.go(Runner()).merged)
-                    self.assertEqual(before, path.read_bytes())
-        for exit_code, lines in ((256, 0), (-256, 0), (0, 10_000), (0, -1), (int(COUNT_MARKER), 0), (0, int(COUNT_MARKER))):
-            with self.subTest(exit_code=exit_code, lines=lines):
+    def test_every_file_that_the_controller_writes_is_kept_and_anything_but_its_codes_is_refused_and_writes_nothing(self) -> None:
+        for code in run.KEPT_CODES:
+            with self.subTest(code=code):
+                case = Case(self)
+                run.keep_output(case.run_folder, [code, code])
+                path = case.run_folder / run.JOB_OUTPUT_FILE
+                before = path.read_bytes()
+                self.assertEqual(kept_output(code).encode(), before)
+                self.assertTrue(case.go(Runner()).merged)
+                self.assertEqual(before, path.read_bytes())
+        for codes in ([], ["exited_0"], [COUNT_MARKER], ["job_no_result", MARKER]):
+            with self.subTest(codes=codes):
                 case = Case(self)
                 with self.assertRaises(run.TableChecksError):
-                    run.keep_output(case.run_folder, "no_result", exit_code, lines)
+                    run.keep_output(case.run_folder, codes)
                 self.assertFalse((case.run_folder / run.JOB_OUTPUT_FILE).exists())
+
+    def test_each_check_kind_that_failed_is_kept_as_its_own_code_once_and_in_one_order(self) -> None:
+        kinds = ("staged file", "snapshot", "columns", "row count", "key multiset", "row payload", "rows digest")
+        self.assertEqual(set(kinds), {name for names in rules.REQUIRED_CHECKS.values() for name in names})
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                table = "track_list" if kind == "rows digest" else "clinical_data"
+                names = rules.REQUIRED_CHECKS[table]
+                checks = tuple(rules.Check(name, name != kind, MARKER) for name in names)
+                result = rules.JobResult("run", "branch", "a" * 64, "empty", (rules.TableOutcome(table, checks), rules.TableOutcome("lab_data", checks)))
+                self.assertEqual([f"check_failed_{kind.replace(' ', '_')}"], rules.failed_codes(result.tables))
+        stopped = rules.JobResult("run", "branch", "a" * 64, "empty", (rules.TableOutcome("lab_data", ()),))
+        self.assertEqual(["check_failed_missing"], rules.failed_codes(stopped.tables))
+        two = tuple(rules.Check(name, name not in ("row payload", "columns"), "") for name in rules.REQUIRED_CHECKS["clinical_data"])
+        result = rules.JobResult("run", "branch", "a" * 64, "empty", (rules.TableOutcome("clinical_data", two),))
+        self.assertEqual(["check_failed_columns", "check_failed_row_payload"], rules.failed_codes(result.tables))
 
     def test_a_folder_that_does_not_exist_yet_is_not_an_error(self) -> None:
         case = Case(self)
@@ -2077,7 +2154,7 @@ class ComposeRunnerTest(unittest.TestCase):
         return call
 
     def test_control_the_command_names_the_job_the_volume_and_the_folder_of_this_run(self) -> None:
-        self.engine.on_start = finishes(0, "RESULT {}\n")
+        self.engine.on_start = finishes(0, "RESULT {}\n", results.line("exited_0"))
         reply = self.runner()(Path("/opt/dagster/staging/run_one"))
         program, arguments = self.launch().args
         self.assertEqual("docker", program)
@@ -2090,7 +2167,7 @@ class ComposeRunnerTest(unittest.TestCase):
         self.assertIn(f"--name {SLOT_NAME}", text)
         self.assertTrue(text.endswith("spark_bronze table_checks --staging /staging/run_one"), text)
         self.assertNotIn("--entrypoint", text)
-        self.assertEqual((0, "RESULT {}\n"), (reply.exit_code, reply.stdout))
+        self.assertEqual((0, "RESULT {}\n"), (reply.exit_code, reply.product))
 
     def test_the_command_runs_the_job_as_the_spark_user_with_the_launchers_group_and_the_environment_carries_the_memory_limit(self) -> None:
         from scripts.stack.groups import rendered_environment
@@ -2100,15 +2177,15 @@ class ComposeRunnerTest(unittest.TestCase):
         arguments = self.launch().args[1]
         self.assertEqual(f"{run.SPARK_UID}:{run.STAGING_GID}", arguments[arguments.index("--user") + 1])
         environment = self.launch().kwargs["env"]
-        expected = rendered_environment(load_limits(ROOT / "compose" / "limits.yml"))["MEM_LIMIT_SPARK_BRONZE"]
+        expected = rendered_environment(self.settings(), load_limits(ROOT / "compose" / "limits.yml"))["MEM_LIMIT_SPARK_BRONZE"]
         self.assertRegex(expected, r"^[0-9]+m$")
         self.assertEqual(expected, environment["MEM_LIMIT_SPARK_BRONZE"])
-        every = {name for name in rendered_environment(load_limits(ROOT / "compose" / "limits.yml")) if name.startswith("MEM_LIMIT_")}
+        every = {name for name in rendered_environment(self.settings(), load_limits(ROOT / "compose" / "limits.yml")) if name.startswith("MEM_LIMIT_")}
         self.assertTrue(every <= set(environment))
 
     def test_the_figure_has_one_source_the_limits_file_that_the_group_commands_read(self) -> None:
         source = (ROOT / "scripts" / "ingestion" / "table_checks.py").read_text()
-        self.assertIn("rendered_environment(load_limits(settings.limits_file))", source)
+        self.assertIn("rendered_environment(settings, load_limits(settings.limits_file))", source)
         self.assertNotIn("MEM_LIMIT", source)
 
     def test_a_job_that_passes_its_deadline_is_a_reply_with_the_timeout_code_and_no_output_of_the_command(self) -> None:
@@ -2117,11 +2194,143 @@ class ComposeRunnerTest(unittest.TestCase):
         self.assertEqual(run.RunnerReply(124, ""), reply)
         self.assertEqual({}, self.engine.boxes)
 
-    def test_a_reply_holds_the_exit_code_and_the_standard_output_and_nothing_else(self) -> None:
-        self.assertEqual(["exit_code", "stdout"], [field.name for field in dataclasses.fields(run.RunnerReply)])
-        self.engine.on_start = finishes(0, "RESULT {}\n", "stderr text")
+    def test_a_reply_holds_the_exit_code_the_standard_output_and_the_kinds_of_the_failed_checks_and_nothing_else(self) -> None:
+        self.assertEqual(["exit_code", "product", "failed_checks"], [field.name for field in dataclasses.fields(run.RunnerReply)])
+        whole = results.line("check_failed_row_count") + results.line("check_failed_snapshot") + results.line("exited_1")
+        self.engine.on_start = finishes(1, "", whole)
         reply = self.runner()(Path("/opt/dagster/staging/run_one"))
-        self.assertEqual(run.RunnerReply(0, "RESULT {}\n"), reply)
+        self.assertEqual(run.RunnerReply(1, "", ("check_failed_row_count", "check_failed_snapshot")), reply)
+        error = "".join(
+            (
+                f"{MARKER} stderr text\n",
+                results.line("check_failed_row_count"),
+                f"{MARKER} {results.line('check_failed_snapshot')}",
+                results.line("check_failed_columns")[:-2] + "\n",
+                results.line("exited_1"),
+            )
+        )
+        self.engine.on_start = finishes(1, "RESULT {}\n", error)
+        self.assertEqual(run.RunnerReply(1, ""), self.runner()(Path("/opt/dagster/staging/run_one")))
+
+    def launched_job(self, plan: rules.Plan, failing: tuple[str, ...]) -> CompletedProcess[str]:
+        """The real job through the real launcher, with stand-ins for Spark and the tables: ``lab_data`` stops at its first failing check of ``failing``."""
+
+        def check_table(_session: object, _staging: object, _plan: object, entry: rules.PlanTable, _files: object) -> rules.TableResult:
+            table = rules.TableResult(entry.name, entry.snapshot_id, columns_source=3, columns_table=3)
+            sealed = rules.SPEC_BY_NAME[entry.name].sealed
+            if not sealed:
+                table.rows_source = table.rows_table = entry.rows
+            for name in rules.REQUIRED_CHECKS[entry.name]:
+                fails = entry.name == "lab_data" and name in failing
+                if name == "row count":
+                    text = rules.detail("table_compared", equal=int(not fails)) if sealed else rules.detail("row_count", source=entry.rows, table=entry.rows)
+                else:
+                    text = PASSING_DETAILS.get(name, "ok")
+                if not table.add(name, text):
+                    break
+            return table
+
+        def module(*_: object, **__: object) -> None:
+            raise SystemExit(job.main(["--staging", "synthetic_staging"]))
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(job, "start_deadline"),
+            mock.patch.object(job, "build_session"),
+            mock.patch.object(job, "read_own_file", return_value=b"synthetic"),
+            mock.patch.object(job.rules, "parse_plan", return_value=plan),
+            mock.patch.object(job, "check_table", side_effect=check_table),
+            mock.patch("runpy.run_module", side_effect=module),
+            mock.patch("sys.argv", ["launcher"]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            status = launcher.main(["table_checks"], {"SPARK_WORKLOAD": JOB_WORKLOADS["table_checks"]})
+        return CompletedProcess([], status, out.getvalue(), err.getvalue())
+
+    def plan(self) -> rules.Plan:
+        tables = tuple(rules.PlanTable(spec.name, index, rows=7 if spec.source == "pin" else 0) for index, spec in enumerate(rules.TABLES, start=1))
+        return rules.Plan("synthetic_run", "synthetic_branch", "a" * 64, "empty", tables)
+
+    def received(self, done: CompletedProcess[str], plan: rules.Plan) -> tuple[str, str]:
+        """The row of the refusal that the controller raises for the reply of ``done``, and what it keeps in the run folder."""
+        self.engine.on_start = finishes(done.returncode, done.stdout, done.stderr)
+        reply = self.runner()(Path("/opt/dagster/staging/run_one"))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="failed_checks_")))
+        with self.assertRaises(run.FixedTableChecksError) as raised:
+            run.read_result(reply, plan, folder)
+        return describe(raised.exception), (folder / run.JOB_OUTPUT_FILE).read_text()
+
+    def test_a_failed_check_through_the_launcher_reaches_the_controller_by_its_kind(self) -> None:
+        plan = self.plan()
+        done = self.launched_job(plan, ("row count",))
+        self.assertEqual((1, "", results.line("check_failed_row_count") + results.line("exited_1")), (done.returncode, done.stdout, done.stderr))
+        self.assertEqual(("table_checks_check_failed_kinds", kept_output("check_failed_row_count")), self.received(done, plan))
+
+    def test_a_job_that_passed_through_the_launcher_shows_no_check_kind(self) -> None:
+        done = self.launched_job(self.plan(), ())
+        self.assertEqual((0, results.line("exited_0")), (done.returncode, done.stderr))
+        self.assertTrue(done.stdout.startswith(run.RESULT_PREFIX))
+
+    def test_check_kinds_with_a_status_other_than_a_failed_check_are_no_result(self) -> None:
+        plan = self.plan()
+        for status in (2, 70, 124, 137):
+            with self.subTest(status=status):
+                done = CompletedProcess([], status, "", results.line("check_failed_row_count") + results.line("exited_1"))
+                self.assertEqual(("table_checks_error", kept_output("job_no_result")), self.received(done, plan))
+
+    def credited(self, status: int, error: str) -> tuple[bool, bool, str]:
+        """Whether the controller credits a passing result that a job with this exit status and standard error printed, whether it merged the branch and what
+        the run folder keeps as the job's output."""
+        case = Case(self)
+
+        def started(staging: Path) -> run.RunnerReply:
+            plan = rules.parse_plan((staging / "plan.json").read_text())
+            self.engine.on_start = finishes(status, result_line(plan), error)
+            return self.runner()(Path("/opt/dagster/staging/review"))
+
+        try:
+            outcome = case.go(started)
+        except run.FixedTableChecksError:
+            kept = case.run_folder / run.JOB_OUTPUT_FILE
+            return False, not case.main_untouched(), kept.read_text() if kept.exists() else ""
+        return outcome.passed, outcome.merged, ""
+
+    def test_a_job_s_result_is_credited_only_beside_its_one_terminal_row_of_its_own_exit_status(self) -> None:
+        self.assertEqual((True, True, ""), self.credited(0, results.line("exited_0")))
+        for label, error in (
+            ("a refusal of the launcher", results.line("spark_launcher_wrong_workload")),
+            ("a failure row", results.line("exited_1")),
+            ("two terminal rows", results.line("exited_0") * 2),
+            ("a refusal and the success row", results.line("spark_launcher_wrong_workload") + results.line("exited_0")),
+            ("no row", ""),
+            ("a row that was cut off", results.line("exited_0")[:-1]),
+        ):
+            with self.subTest(label):
+                self.assertEqual((False, False, kept_output("job_no_result")), self.credited(0, error))
+
+    def test_every_runner_of_the_job_reads_the_process_through_the_one_reply_of_the_controller(self) -> None:
+        kind = results.line("check_failed_row_count")
+        self.assertEqual(run.RunnerReply(0, "RESULT {}\n"), run.reply_of(0, "RESULT {}\n", results.line("exited_0")))
+        self.assertEqual(run.RunnerReply(1, "", ("check_failed_row_count",)), run.reply_of(1, "", kind + results.line("exited_1")))
+        for label, status, error in (
+            ("a refusal of the launcher beside the status 0", 0, results.line("spark_launcher_wrong_workload")),
+            ("a failure row beside the status 0", 0, kind + results.line("exited_1")),
+            ("no terminal row", 1, kind),
+            ("two terminal rows", 1, results.line("exited_1") * 2),
+        ):
+            with self.subTest(label):
+                self.assertEqual(run.RunnerReply(status, ""), run.reply_of(status, "RESULT {}\n", error))
+
+    def test_a_plan_that_names_another_number_of_tables_ends_with_its_own_row_and_the_status_of_a_refused_plan(self) -> None:
+        plan = {"format": rules.PLAN_FORMAT, "run_id": "a" * 32, "branch": "synthetic_branch", "branch_hash": "a" * 64, "empty_form": "empty", "tables": []}
+        with (
+            mock.patch.object(job, "start_deadline"),
+            mock.patch.object(job, "read_own_file", return_value=json.dumps(plan).encode()),
+            contextlib.redirect_stderr(io.StringIO()) as error,
+        ):
+            status = job.main(["--staging", "synthetic"])
+        self.assertEqual((2, results.line("table_checks_plan_table_count")), (status, error.getvalue()))
 
     def test_a_staging_folder_outside_the_volume_is_refused_before_anything_starts(self) -> None:
         with self.assertRaises(run.TableChecksError):
@@ -2236,6 +2445,64 @@ class TrackPinFileTest(unittest.TestCase):
         self.assertNotIn("release_file", fields)
         self.assertNotIn("track_pin", fields)
         self.assertIn("read_track_pin()", source)
+
+
+class AbsenceAnswerTest(unittest.TestCase):
+    """Round 11 (High 8): a missing table and the end of the log rest only on a whole answer that says so. A 404 that is not Nessie's whole refusal naming
+    the missing content, and a last page of the log that still names a token, prove nothing; nor does a last page of any paged listing that names one."""
+
+    class Refusing(NessieClient):
+        def __init__(self, error: NessieError) -> None:
+            super().__init__("http://nessie.example:19120/api/v2")
+            self.error = error
+
+        def request(self, method: str, path: str, body: dict[str, Any] | None = None, query: dict[str, str] | None = None) -> Any:
+            raise self.error
+
+    def test_a_404_that_is_not_nessies_whole_refusal_of_the_content_is_no_missing_table(self) -> None:
+        for name, code in (("no error code (a body that is not whole JSON)", None), ("another error code", "REFERENCE_NOT_FOUND")):
+            with self.subTest(name), self.assertRaises(NessieError):
+                run.table_snapshot(self.Refusing(NessieError("refused", status=404, error_code=code)), "load_x", "a" * 64, "clinical_data")
+
+    def test_control_nessies_own_refusal_of_missing_content_is_a_missing_table(self) -> None:
+        refusing = self.Refusing(NessieError("refused", status=404, error_code="CONTENT_NOT_FOUND"))
+        self.assertIsNone(run.table_snapshot(refusing, "load_x", "a" * 64, "clinical_data"))
+
+    def test_a_last_page_of_the_log_that_names_a_token_is_no_end_of_the_log(self) -> None:
+        empty = "0" * 64
+
+        class Log(NessieClient):
+            def __init__(self, page: dict[str, Any]) -> None:
+                super().__init__("http://nessie.example:19120/api/v2")
+                self.page = page
+
+            def request(self, method: str, path: str, body: dict[str, Any] | None = None, query: dict[str, str] | None = None) -> Any:
+                return {"defaultBranch": "main", "noAncestorHash": empty} if path == "/config" else self.page
+
+        manifest = ManifestRef("synthetic-bucket", "synthetic/manifest.json", "synthetic-version", "b" * 64)
+        record = run.LoadRecord("load_x", "c" * 64, manifest, {"cases": 5}, "d" * 64)
+        with self.assertRaises(run.TableChecksError):
+            run.merged_commit(Log({"logEntries": [], "hasMore": False, "token": "another-page"}), record, empty)
+        self.assertIsNone(run.merged_commit(Log({"logEntries": [], "hasMore": False}), record, empty))
+
+    def test_a_last_page_of_a_paged_listing_that_names_a_token_is_no_end_and_no_error_names_a_token(self) -> None:
+        marker = "synthetic_page_token_marker"
+
+        class Pages(NessieClient):
+            def __init__(self, pages: list[dict[str, Any]]) -> None:
+                super().__init__("http://nessie.example:19120/api/v2")
+                self.pages = pages
+
+            def request(self, method: str, path: str, body: dict[str, Any] | None = None, query: dict[str, str] | None = None) -> Any:
+                return self.pages.pop(0)
+
+        for name, pages in (
+            ("a last page with a token", [{"references": [], "hasMore": False, "token": marker}]),
+            ("a token given again", [{"references": [], "hasMore": True, "token": marker}, {"references": [], "hasMore": True, "token": marker}]),
+        ):
+            with self.subTest(name), self.assertRaises(NessieError) as raised:
+                tags.list_tags(Pages(pages))
+            self.assertNotIn(marker, str(raised.exception))
 
 
 if __name__ == "__main__":

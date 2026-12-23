@@ -19,14 +19,14 @@ import unittest
 from argparse import Namespace
 from typing import Any
 
-from scripts.stack.nessie import NessieError
+from scripts.stack.nessie import NessieError, Reference
 from spark.jobs.signal_profile import CLINICAL_COLUMNS, INPUTS, ProfileLake
 from spark.profile.checks import SignalProfileError
 from spark.profile.cli import JOB, run
 from spark.profile.grid_rule import GRID_ORIGIN, RULE_END
 from spark.settings import SettingsError
 from spark.split_cli import start_deadline
-from tests.fast.internal_line_support import assert_internal
+from tests.fast.internal_line_support import assert_row_only
 
 MARKER = "MARKER_8731"
 
@@ -107,7 +107,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((2, "", "signal_profile: settings\n"), (code, out, err))
         code, out, err = invoke(["verify", "--branch", "b"], raising(RuntimeError(MARKER)))
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, "signal_profile", "signal_profile: internal_error", (), MARKER)
+        assert_row_only(self, err, "signal_profile: internal_error", MARKER)
 
 
 class Watchdog(unittest.TestCase):
@@ -142,8 +142,12 @@ class NamespaceCommit(unittest.TestCase):
             def has_namespace(self, branch: str, hash_value: str, namespace: str) -> bool:
                 return False
 
-            def request(self, method: str, path: str, **_options: Any) -> dict[str, Any]:
-                return {"logEntries": []}
+            def reference(self, name: str) -> Reference:
+                return Reference("BRANCH", name, "c" * 64)
+
+            def request(self, method: str, path: str, *_arguments: Any) -> dict[str, Any]:
+                # The head is a commit on another parent than the checked hash: the branch moved before the namespace commit.
+                return {"logEntries": [{"commitMeta": {"hash": "c" * 64}, "parentCommitHash": "d" * 64, "operations": []}], "hasMore": False}
 
         class Session:
             def sql(self, text: str) -> None:

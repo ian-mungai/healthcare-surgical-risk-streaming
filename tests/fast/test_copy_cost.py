@@ -151,7 +151,7 @@ class CommandTest(unittest.TestCase):
             path = Path(folder) / "copy_cost.json"
             document = json.loads(path.read_text())
             mode = stat.S_IMODE(path.stat().st_mode)
-        self.assertEqual((0, ""), (code, err))
+        self.assertEqual((0, "the command finished\n"), (code, err))
         self.assertEqual(0o600, mode)
         self.assertEqual(estimate(result_for(), region="us-west-2", extra_objects=2, since=SINCE), document)
         self.assertIn(document["request_cost_usd"]["high"], out)
@@ -215,7 +215,7 @@ class RunWindowTest(unittest.TestCase):
 
     def test_a_run_that_wrote_nothing_estimates_zero_writes_though_every_object_is_verified(self) -> None:
         code, record, err = self.run_with(result_for(), "--since", "2026-11-23T11:00:00Z")
-        self.assertEqual((0, ""), (code, err))
+        self.assertEqual((0, "the command finished\n"), (code, err))
         self.assertEqual(
             {"payload_objects": 0, "payload_bytes": 0, "extra_objects": 0},
             {k: record["copy"][k] for k in ("payload_objects", "payload_bytes", "extra_objects")},
@@ -337,7 +337,7 @@ class RunWindowTest(unittest.TestCase):
     def test_a_result_whose_retrieval_time_is_not_a_time_is_refused_with_no_output(self) -> None:
         code, record, err = self.run_with(result_for(times=("not a time",) * len(SIZES)), "--since", "2026-11-23T09:00:00Z")
         self.assertEqual((1, {}), (code, record))
-        self.assertIn("CostError", err)
+        self.assertEqual("a time is not in the form YYYY-MM-DDTHH:MM:SS with Z or an offset\n", err)
         self.assertNotIn("not a time", err)
 
     def test_an_edited_label_of_the_result_is_not_copied_into_the_record(self) -> None:

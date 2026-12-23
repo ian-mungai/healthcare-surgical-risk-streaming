@@ -18,6 +18,7 @@ from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
+from scripts import results
 from scripts.stack.nessie import NessieError
 from spark.jobs import stream_features
 from spark.settings import SettingsError
@@ -26,6 +27,7 @@ from spark.streaming.checkpoint import EXIT_CODE, REFUSAL_CODE, STATE_FORMAT_FIL
 from spark.streaming.clinical import ClinicalFileError, load_clinical
 from spark.streaming.settings import StreamSettingsError
 from spark.streaming.state import STATE_FORMAT
+from spark.streaming.version import feature_version
 
 MARKER = "marker_value_x9"
 
@@ -59,23 +61,27 @@ class MainMessages(Folder):
             code = stream_features.main()
         return code, errors.getvalue()
 
-    def test_a_setting_or_clinical_error_shows_the_type_name_and_none_of_its_text(self) -> None:
+    def test_a_setting_or_clinical_error_shows_its_fixed_advice(self) -> None:
+        """These classes are built from fixed text only (``tests/fast/test_error_formatter.py`` scans every call), so the job shows it."""
+        stream = "the environment variable KAFKA_BOOTSTRAP is not set"
+        setting = "the Nessie reference is empty: a job names the branch it writes to"
+        clinical = "the clinical file cannot be read"
         for label, name, error in (
-            ("stream setting", "settings", StreamSettingsError(f"{MARKER} must be set")),
-            ("setting", "settings", SettingsError(f"{MARKER} is not a number")),
-            ("clinical file", "clinical", ClinicalFileError(f"cases.{MARKER} must be a case number")),
+            ("stream setting", "settings", StreamSettingsError(stream)),
+            ("setting", "settings", SettingsError(setting)),
+            ("clinical file", "clinical", ClinicalFileError(clinical)),
         ):
             with self.subTest(label=label):
                 code, err = self.run_main(**{name: error})
-                self.assertEqual((2, f"stream_features: {type(error).__name__}\n"), (code, err))
+                self.assertEqual((2, "stream_features: settings\n"), (code, err))
 
     def test_a_nessie_error_shows_the_type_name_and_none_of_its_text(self) -> None:
         code, err = self.run_main(nessie=NessieError(MARKER))
-        self.assertEqual((1, "stream_features: cannot work with Nessie: NessieError\n"), (code, err))
+        self.assertEqual((1, "stream_features: catalog_error\n"), (code, err))
 
     def test_an_address_that_nessie_refuses_to_build_is_a_setting_and_shows_no_text(self) -> None:
         code, err = self.run_main(constructor=NessieError(MARKER))
-        self.assertEqual((2, "stream_features: SettingsError\n"), (code, err))
+        self.assertEqual((2, "stream_features: settings\n"), (code, err))
 
     def test_a_failed_query_shows_the_type_name_and_none_of_its_text(self) -> None:
         session, writer = mock.Mock(), mock.Mock()
@@ -88,13 +94,13 @@ class MainMessages(Folder):
             mock.patch.object(stream_features, "build_session", return_value=session),
             mock.patch.object(stream_features, "LakeSinks"),
             mock.patch.object(stream_features, "start_query"),
-            mock.patch.object(stream_features, "run_query", return_value=({}, RuntimeError(f"{MARKER} stack text"))),
+            mock.patch.object(stream_features, "run_query", return_value=RuntimeError(f"{MARKER} stack text")),
             mock.patch.dict("sys.modules", {"replay.service.registry": mock.Mock(), "replay.service.wire_codec": mock.Mock(Writer=writer)}),
             mock.patch("signal.signal"),
             redirect_stderr(io.StringIO()) as errors,
         ):
             code = stream_features.main()
-        self.assertEqual((1, "stream_features: the query failed: RuntimeError\n"), (code, errors.getvalue()))
+        self.assertEqual((1, "stream_features: the query failed\n"), (code, errors.getvalue()))
 
 
 class CheckpointRefusals(Folder):
@@ -131,15 +137,13 @@ class CheckpointRefusals(Folder):
         ):
             code = stream_features.main()
         self.assertEqual(EXIT_CODE, code)
-        self.assertTrue(errors.getvalue().startswith(f"stream_features: {REFUSAL_CODE}"))
-        self.assertNotIn(MARKER, errors.getvalue())
-        self.assertIn(STATE_FORMAT, errors.getvalue())
+        self.assertEqual(results.line("stream_features_checkpoint_format"), errors.getvalue())
 
     def test_the_marker_is_a_new_file_that_is_whole_and_private_and_leaves_no_temporary_file(self) -> None:
         folder = self.root / "ck"
         check_checkpoint(folder)
         marker = folder / STATE_FORMAT_FILE
-        self.assertEqual(f"{STATE_FORMAT}\n", marker.read_text())
+        self.assertEqual(f"{STATE_FORMAT} {feature_version()}\n", marker.read_text())
         self.assertEqual(0o600, stat.S_IMODE(marker.stat().st_mode))
         self.assertEqual([STATE_FORMAT_FILE], sorted(path.name for path in folder.iterdir()))
 
@@ -150,7 +154,7 @@ class CheckpointRefusals(Folder):
         self.assertEqual([], list(folder.iterdir()))
         (folder / ".0a1b2c3d.part").write_text("partial")
         check_checkpoint(folder)
-        self.assertEqual(f"{STATE_FORMAT}\n", (folder / STATE_FORMAT_FILE).read_text())
+        self.assertEqual(f"{STATE_FORMAT} {feature_version()}\n", (folder / STATE_FORMAT_FILE).read_text())
 
     def test_a_marker_that_the_new_file_write_refuses_is_the_refusal_with_its_fixed_code(self) -> None:
         """A marker that cannot be written (the helper refuses: a file is there that no check saw) ends as the checkpoint's refusal and names no path."""

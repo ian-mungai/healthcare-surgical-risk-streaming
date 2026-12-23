@@ -137,7 +137,8 @@ class Blocks(unittest.TestCase):
 
     def test_a_valid_second_that_does_not_start_on_a_whole_second_is_refused(self) -> None:
         newest = window_seconds(20)[-1]
-        for offset in (1, 500_000, 990_001, 999_999, -1):
+        # The rate is 10 hertz: a first sample 100,000 microseconds or more after the boundary is a whole sample period late.
+        for offset in (100_000, 500_000, 990_001, 999_999, -1):
             with self.subTest(offset=offset), self.assertRaisesRegex(FeatureInputError, "whole second"):
                 values_of(ART, self.window_with(19, WaveformSecond(newest, (1.0,) * 10, True, offset)))
 

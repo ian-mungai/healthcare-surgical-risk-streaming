@@ -18,24 +18,30 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from scripts.aws_cli import AWS_TIMEOUT_SECONDS
 from scripts.infra import teardown, terraform_wrapper
 from scripts.infra.host import RELEASE_DEADLINE_SECONDS
 from scripts.infra.terraform_wrapper import APPLY_TIMEOUT_SECONDS, INIT_TIMEOUT_SECONDS, PLAN_TIMEOUT_SECONDS
 from scripts.process import TimeoutExpired
+from scripts.reply_reader import Invalid, process_reply
 from tests.e2e import run_record
 from tests.e2e.run_record import StepTimedOut, command_deadline, timed_command
+from tests.fast import data_cache, run_minimal
 from tests.fast.runner_import import import_runner, present
+from tests.fast.temporary_folders import private_tempdir
+from tests.fast.test_runner_tool_checks import listed_classes
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 MARGIN = 10 * AWS_TIMEOUT_SECONDS
@@ -46,7 +52,7 @@ TERRAFORM_CALLS = {
     ("scripts/infra/terraform_wrapper.py", "apply_plan"): 2,
     ("scripts/infra/terraform_wrapper.py", "record_created"): 1,
     ("scripts/infra/terraform_wrapper.py", "state_json"): 1,
-    ("scripts/infra/teardown.py", "state_identity"): 1,
+    ("scripts/infra/teardown.py", "state_identity"): 0,
     ("scripts/infra/teardown.py", "plan_teardown"): 0,
     ("scripts/infra/teardown.py", "guard_problems"): 1,
     ("scripts/infra/teardown.py", "apply_destroy"): 1,
@@ -93,12 +99,12 @@ class DeadlineTableTest(unittest.TestCase):
             ("scripts.infra.terraform_wrapper", "plan"): INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS,
             ("scripts.infra.terraform_wrapper", "apply"): 2 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS,
             ("scripts.infra.inventory", ""): INIT_TIMEOUT_SECONDS + 2 * PLAN_TIMEOUT_SECONDS,
-            ("scripts.infra.teardown", "plan"): INIT_TIMEOUT_SECONDS + 6 * PLAN_TIMEOUT_SECONDS,
-            ("scripts.infra.teardown", "destroy"): 2 * PLAN_TIMEOUT_SECONDS
+            ("scripts.infra.teardown", "plan"): INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS,
+            ("scripts.infra.teardown", "destroy"): PLAN_TIMEOUT_SECONDS
             + APPLY_TIMEOUT_SECONDS
             + RELEASE_DEADLINE_SECONDS
             + 2 * teardown.GONE_DEADLINE_SECONDS
-            + (run_record.S3_FIXED_CALLS + run_record.S3_CALLS_PER_VERSION * run_record.DESTROY_WRITTEN_VERSIONS) * AWS_TIMEOUT_SECONDS,
+            + run_record.S3_FIXED_CALLS * AWS_TIMEOUT_SECONDS,
         }
         for (module, command), steps in sums.items():
             with self.subTest(module=module, command=command):
@@ -119,17 +125,14 @@ class DeadlineTableTest(unittest.TestCase):
                 self.assertEqual(command_deadline(module, arguments, DEFAULT), command_deadline(module, arguments, DEFAULT, versions=5))
 
     def test_a_five_version_fixture_s_worst_case_destroy_fits_inside_its_deadline(self) -> None:
-        own_steps = 2 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS + RELEASE_DEADLINE_SECONDS + 2 * teardown.GONE_DEADLINE_SECONDS
-        calls = run_record.S3_FIXED_CALLS + run_record.S3_CALLS_PER_VERSION * (5 + run_record.DESTROY_WRITTEN_VERSIONS)
+        own_steps = PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS + RELEASE_DEADLINE_SECONDS + 2 * teardown.GONE_DEADLINE_SECONDS
+        calls = run_record.S3_FIXED_CALLS + run_record.S3_CALLS_PER_VERSION * 5
         self.assertGreater(command_deadline("scripts.infra.teardown", ["destroy"], DEFAULT, versions=5), own_steps + calls * AWS_TIMEOUT_SECONDS)
 
-    def test_the_destroy_counts_the_versions_that_it_writes_itself(self) -> None:
-        self.assertGreaterEqual(run_record.DESTROY_WRITTEN_VERSIONS, 3, "the state version, a lock version and the lock's delete marker")
-
     def test_the_counted_s3_calls_are_the_s3_calls_that_the_teardown_cleanup_holds(self) -> None:
-        names = {"delete_entry", "entry_content", "bucket_entries", "bucket_exists", "owned"}
+        names = {"delete_entry", "bucket_entries", "bucket_exists", "owned"}
         fixed = per_version = 0
-        for function, loops in (("purge", 1), ("clean_bucket", 2), ("hold_state_lock", 0), ("guard_problems", 0), ("owner_problem", 0)):
+        for function, loops in (("purge", 1), ("clean_bucket", 0), ("guard_problems", 0), ("owner_problem", 0)):
             outside, inside = request_sites("scripts/infra/teardown.py", function, names)
             fixed += outside
             self.assertEqual(loops, len(inside), function)
@@ -153,7 +156,7 @@ class DeadlineTableTest(unittest.TestCase):
         self.assertEqual(1, calls_of("scripts/infra/terraform_wrapper.py", "save_plan", "initialise"))
         self.assertEqual(1, calls_of("scripts/infra/teardown.py", "plan_teardown", "save_plan"))
         self.assertEqual(2, calls_of("scripts/infra/teardown.py", "plan_teardown", "state_identity"))
-        self.assertEqual(1, calls_of("scripts/infra/teardown.py", "guard_problems", "state_identity"))
+        self.assertEqual(0, calls_of("scripts/infra/teardown.py", "guard_problems", "state_identity"))
         self.assertEqual(1, calls_of("scripts/infra/inventory.py", "write_inventory", "state_json"))
         self.assertTrue(callable(terraform_wrapper.terraform))
 
@@ -170,7 +173,14 @@ class TimedCommandTest(unittest.TestCase):
         done = subprocess.CompletedProcess(["x"], 3, "out", "err")
         with mock.patch.object(run_record, "run_command", return_value=done) as launched:
             self.assertIs(done, timed_command("step", "python", ["-m", "x"], timeout=7, cwd=Path("here")))
-        launched.assert_called_once_with("python", ["-m", "x"], timeout=7, cwd=Path("here"))
+        launched.assert_called_once_with("python", ["-m", "x"], keep_newlines=True, timeout=7, cwd=Path("here"))
+
+    def test_the_captured_bytes_reach_the_reader_exactly_and_a_cr_lf_reply_is_invalid(self) -> None:
+        broken = results.line("exited_0").replace("\n", "\r\n").encode()
+        code = f"import sys; sys.stderr.buffer.write({broken!r})"
+        done = timed_command("synthetic transport", sys.executable, ["-c", code], timeout=10)
+        self.assertEqual(broken.decode(), done.stderr)
+        self.assertEqual(Invalid(0), process_reply(done.stdout, done.stderr, done.returncode))
 
 
 def runner(name: str) -> ModuleType | None:
@@ -194,13 +204,14 @@ class RunnerCase(unittest.TestCase):
     name = ""
 
     def setUp(self) -> None:
+        private_tempdir(self)
         module = runner(self.name)
         if module is None:
             self.skipTest(f"tests/e2e/{self.name}.py is untracked and not on this disk")
         self.module: Any = module
         scratch = tempfile.TemporaryDirectory(prefix="runner_")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         (self.root / "runs").mkdir()
         self.output = io.StringIO()
         self.aws = mock.MagicMock()
@@ -211,7 +222,7 @@ class RunnerCase(unittest.TestCase):
             mock.patch.object(self.module, "run_command", self.launch, create=True),
             mock.patch.object(self.module, "load_configuration", lambda: dict(CONFIGURATION)),
             mock.patch.object(self.module, "Aws", lambda profile, region: self.aws),
-            mock.patch.object(self.module.secrets, "token_hex", lambda size: "abcd"),
+            mock.patch.object(self.module, "secrets", SimpleNamespace(token_hex=lambda size: "abcd"), create=True),
             mock.patch.object(sys, "stdout", self.output),
         ):
             patcher.start()
@@ -230,8 +241,8 @@ class RunnerCase(unittest.TestCase):
             return code
 
     def saved(self) -> dict[str, Any]:
-        (folder,) = (path for path in (self.root / "runs").iterdir() if path.is_dir())
-        record: dict[str, Any] = json.loads((folder / "record.json").read_text())
+        (path,) = (self.root / "runs").glob("*/record.json")
+        record: dict[str, Any] = json.loads(path.read_text())
         return record
 
     def failed(self) -> list[str]:
@@ -242,82 +253,136 @@ def done(code: int = 0, text: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(["x"], code, text, "")
 
 
-class TeardownRunnerTest(RunnerCase):
+# The token of a stood-in run of the minimal form.
+RUN_HEX = "abcdef01"
+# A run record of the form that the state bootstrap writes: with the token in its name, the proof that the binding is the run's own
+# (``data_cache.remove_bound``).
+RUN_RECORD = "20260101t0000-abcdef"
+# The creation record of a bucket that the run's own create call answered for (``state_bootstrap.location_names``).
+CREATED_BY_REPLY = {"bucket_creation": "created", "bucket_location": "http://example-bucket-test-1.s3.amazonaws.com/"}
+TIMED_OUT = "it timed out: True"
+# The second flag of the teardown fixtures' live case, which names what the case does.
+LIVE_FLAG = "--run-teardown-destroy-on-the-live-run"
+
+
+class MinimalRunnerCase(RunnerCase):
+    """A runner of the minimal form, with its run's token and its output classes stood in."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(run_minimal, "secrets", SimpleNamespace(token_hex=lambda _: RUN_HEX)))
+        self.enterContext(listed_classes())
+
+    def minimal_run_of(self, slug: str) -> Any:
+        """A started run of the runner ``slug`` under the temporary root, for a case that calls a part of the runner."""
+        record = run_minimal.MinimalRecord(feature="f", slug=slug, rerun="r", sources=(Path(str(self.module.__file__)),))
+        run = run_minimal.MinimalRun(record, self.root / "runs", token=RUN_HEX)
+        run.start()
+        return run
+
+
+def observed(record: Any, expected: str) -> str:
+    """The observed text of the last observation whose expectation is ``expected``."""
+    return str([item.observed for item in record.observations if item.expected == expected][-1])
+
+
+class TeardownRunnerTest(MinimalRunnerCase):
     name = "teardown_fixtures"
 
     def binding(self) -> Path:
-        path = self.root / "runs" / "binding_teardown_local_abcd.json"
-        path.write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": "r"}))
+        path = self.root / "runs" / f"binding_teardown_local_{RUN_HEX}.json"
+        path.write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": RUN_RECORD}))
         return path
 
     def answer(self, program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        # The create step writes its binding before it creates anything, then passes its deadline.
+        if "scripts.infra.state_bootstrap" in args:
+            Path(args[args.index("--binding") + 1]).write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": RUN_RECORD}))
         raise TimeoutExpired(program, options["timeout"])
 
-    def test_a_timeout_saves_a_failure_record_that_names_the_step_and_keeps_the_binding_and_the_bucket(self) -> None:
-        binding = self.binding()
+    def fixture(self, backend: str = "local") -> Any:
+        return self.module.Fixture(backend, backend, self.minimal_run_of("teardown_fixtures"), dict(CONFIGURATION))
+
+    def test_a_timeout_saves_a_failure_record_that_names_the_command_and_keeps_the_binding_and_the_bucket(self) -> None:
+        binding = self.root / "runs" / f"binding_teardown_local_{RUN_HEX}.json"
         code = self.run_main("local")
         self.assertEqual(1, code)
-        (failure,) = self.failed()
-        self.assertIn("scripts.infra.state_bootstrap create timed out after", failure)
-        self.assertIn(binding.name, failure)
+        self.assertIn(f"the state bootstrap create command: {TIMED_OUT}", self.failed())
+        self.assertEqual("fail", self.saved()["outcome"])
+        self.assertEqual(run_minimal.LEFT, self.saved()["cleanup"])
         self.assertTrue(binding.is_file(), "the binding that names the bucket stays for the cleanup by hand")
         self.assertEqual([], self.aws.call.mock_calls, "no bucket is removed while a nested child may still run")
 
     def test_a_fixture_that_stopped_before_its_own_cleanup_keeps_its_binding_and_one_that_finished_it_removes_it(self) -> None:
         for settled in (False, True):
             with self.subTest(settled=settled):
+                run = self.minimal_run_of("teardown_fixtures")
+                fixture = self.module.Fixture("local", "local", run, dict(CONFIGURATION))
+                self.addCleanup(shutil.rmtree, fixture.scratch, ignore_errors=True)
                 binding = self.binding()
-                fixture_class = self.module.Fixture
-
-                def passing(fixture: Any, *, settled: bool = settled) -> None:
-                    fixture.settled = settled
-
-                with (
-                    mock.patch.object(fixture_class, "build", lambda fixture: None),
-                    mock.patch.object(self.module, "receipt_cases", lambda fixture: None),
-                    mock.patch.object(self.module, "inventory_cases", lambda fixture: None),
-                    mock.patch.object(fixture_class, "passing_control", passing),
-                ):
-                    self.module.run_fixture("local", "local", run_record.Record(feature="f", slug="s", rerun="r"), [], dict(CONFIGURATION))
+                fixture.claimed = True
+                fixture.settled = settled
+                self.assertEqual(settled, fixture.settle())
                 self.assertEqual(not settled, binding.is_file())
+                self.assertEqual(settled, fixture.clear())
                 binding.unlink(missing_ok=True)
+                shutil.rmtree(fixture.scratch, ignore_errors=True)
+                shutil.rmtree(self.root / "runs" / run.folder.name)
 
     def test_a_failed_step_that_is_not_a_timeout_keeps_the_binding_too(self) -> None:
-        binding = self.binding()
-        record = run_record.Record(feature="f", slug="s", rerun="r")
-        with mock.patch.object(self.module.Fixture, "build", mock.Mock(side_effect=RuntimeError("a step failed"))):
-            self.module.run_fixture("local", "local", record, [], dict(CONFIGURATION))
+        binding = self.root / "runs" / f"binding_teardown_local_{RUN_HEX}.json"
+        run = self.minimal_run_of("teardown_fixtures")
+        fixtures: list[Any] = []
+
+        def fails_after_its_create(fixture: Any) -> None:
+            fixture.claimed = True
+            self.binding()
+            raise RuntimeError("a step failed")
+
+        with mock.patch.object(self.module.Fixture, "build", fails_after_its_create):
+            self.module.run_fixture("local", run, fixtures, dict(CONFIGURATION))
+        self.addCleanup(shutil.rmtree, fixtures[0].scratch, ignore_errors=True)
+        self.assertFalse(fixtures[0].settle())
         self.assertTrue(binding.is_file())
-        self.assertIn(binding.name, record.observations[-1].observed)
+        self.assertIn("the binding is kept: resources may remain: True", observed(run.record, fixtures[0].settle_expected))
 
     def test_a_failed_build_settles_its_fixture_only_when_s3_reports_the_unused_bucket_gone(self) -> None:
         for reported_gone in (False, True):
             with self.subTest(reported_gone=reported_gone):
-                binding = self.root / "runs" / "binding_teardown_local_abcd.json"
-                binding.write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": "r", "state_keys": ["state", "state.tflock"]}))
+                run = self.minimal_run_of("teardown_fixtures")
+                fixture = self.module.Fixture("local", "local", run, dict(CONFIGURATION))
+                self.addCleanup(shutil.rmtree, fixture.scratch, ignore_errors=True)
+                binding = self.binding()
+                binding.write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": RUN_RECORD, "state_keys": ["state"], **CREATED_BY_REPLY}))
                 heads: Any = iter([{}, *([None] if reported_gone else [])])
 
                 def answered(*arguments: str, heads: Any = heads, **options: Any) -> Any:
-                    if arguments[1] == "list-object-versions":
-                        return {"Versions": [{"Key": "state.tflock", "VersionId": "1"}]}
                     return next(heads, {}) if arguments[1] == "head-bucket" else {}
 
                 self.aws.call.side_effect = answered
-                fixture = self.module.Fixture("local", "local", run_record.Record(feature="f", slug="s", rerun="r"), [], dict(CONFIGURATION))
-                self.addCleanup(shutil.rmtree, fixture.scratch, ignore_errors=True)
                 with mock.patch.object(self.module, "GONE_DEADLINE_SECONDS", 0.2), mock.patch.object(self.module.time, "sleep", lambda seconds: None):
                     fixture.remove_unused_bucket()
                 self.assertEqual(reported_gone, fixture.settled)
+                shutil.rmtree(fixture.scratch, ignore_errors=True)
+                shutil.rmtree(self.root / "runs" / run.folder.name)
 
     def unused_bucket_fixture(self, **binding: Any) -> Any:
-        path = self.root / "runs" / "binding_teardown_local_abcd.json"
-        path.write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": "r", "state_keys": ["state", "state.tflock"], **binding}))
-        self.aws.call.side_effect = lambda *arguments, **options: (
-            {"Versions": [{"Key": "state.tflock", "VersionId": "1"}]} if arguments[1] == "list-object-versions" else {}
-        )
-        fixture = self.module.Fixture("local", "local", run_record.Record(feature="f", slug="s", rerun="r"), [], dict(CONFIGURATION))
+        fixture = self.fixture()
         self.addCleanup(shutil.rmtree, fixture.scratch, ignore_errors=True)
+        path = self.binding()
+        path.write_text(json.dumps({"bucket": "example-bucket-test-1", "run_id": RUN_RECORD, "state_keys": ["state"], **binding}))
+        self.aws.call.side_effect = lambda *arguments, **options: {}
         return fixture
+
+    def test_a_bucket_whose_binding_holds_no_identity_from_its_create_reply_is_not_removed_and_the_fixture_is_not_settled(self) -> None:
+        for binding in ({"bucket_creation": "created"}, {"bucket_creation": "created", "bucket_location": "/other-bucket"}, {}):
+            with self.subTest(binding=binding):
+                fixture = self.unused_bucket_fixture(**binding)
+                self.aws.call.reset_mock()
+                fixture.remove_unused_bucket()
+                self.assertFalse(fixture.settled)
+                self.assertEqual([], [call for call in self.aws.call.mock_calls if "delete" in str(call)])
+                shutil.rmtree(fixture.scratch, ignore_errors=True)
 
     def test_a_binding_that_says_this_run_created_no_bucket_removes_no_object_and_no_bucket_and_settles_the_fixture(self) -> None:
         fixture = self.unused_bucket_fixture(bucket_creation="none")
@@ -326,27 +391,79 @@ class TeardownRunnerTest(RunnerCase):
         self.assertEqual([], [call for call in self.aws.call.mock_calls if "delete" in str(call)])
 
     def test_the_removal_of_an_unused_bucket_reads_the_binding_once(self) -> None:
-        fixture = self.unused_bucket_fixture(bucket_creation="created")
+        fixture = self.unused_bucket_fixture(**CREATED_BY_REPLY)
         with (
             mock.patch.object(self.module, "GONE_DEADLINE_SECONDS", 0.2),
             mock.patch.object(self.module.time, "sleep", lambda seconds: None),
             mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as reads,
         ):
             fixture.remove_unused_bucket()
-        self.assertEqual(1, reads.call_count)
+        self.assertEqual(1, len([call for call in reads.call_args_list if call.args[0] == fixture.binding_path]))
 
     def test_a_timeout_of_the_live_run_s_own_case_saves_a_failure_record_and_removes_no_binding(self) -> None:
         live = self.root / "runs" / "run_binding.json"
-        live.write_text("{}")
-        code = self.run_main("live")
+        live.write_text('{"run_id": "live_run"}')
+        code = self.run_main("live", LIVE_FLAG)
         self.assertEqual(1, code)
-        (failure,) = self.failed()
-        self.assertIn("scripts.infra.inventory timed out after", failure)
-        self.assertTrue(live.is_file())
+        self.assertIn(f"the inventory command: {TIMED_OUT}", self.failed())
+        self.assertEqual('{"run_id": "live_run"}', live.read_text())
+        self.assertEqual(run_minimal.LEFT, self.saved()["cleanup"], "a child of the command may still write into the case's copy, so it stays")
+        self.assertEqual(1, len(list((self.root / "runs").glob("live_run-live_*"))))
+        self.assertEqual([], self.aws.call.mock_calls)
+
+    def staged_live(self) -> Any:
+        """The live case's copy, staged by the runner itself (``stage_live``): its binding holds the run ID of the copy, ``<live run>-live_<token>``."""
+        (self.root / "runs" / self.module.LIVE_BINDING).write_text(json.dumps({"run_id": RUN_RECORD}))
+        (self.root / "runs" / RUN_RECORD).mkdir()
+        run = self.minimal_run_of("teardown_fixtures")
+        fixtures: list[Any] = []
+        self.addCleanup(lambda: [shutil.rmtree(each.scratch, ignore_errors=True) for each in fixtures])
+        fixture = self.module.stage_live(run, fixtures, dict(CONFIGURATION))
+        self.assertIsNotNone(fixture)
+        self.assertEqual(f"{RUN_RECORD}-live_{RUN_HEX}", json.loads(fixture.binding_path.read_text())["run_id"])
+        return fixture
+
+    def test_review_p2_the_live_cases_own_binding_is_removed_by_its_journaled_form(self) -> None:
+        """Sol, Dec 16, P2: the live case's binding holds the ``-live_<token>`` run ID, which the bound-file rule refused, so the cleanup left it and failed."""
+        fixture = self.staged_live()
+        self.assertTrue(fixture.settle_stage())
+        self.assertFalse(os.path.lexists(fixture.binding_path))
+
+    def test_review_p2_a_link_at_the_binding_that_the_cleanup_refused_fails_the_read_back(self) -> None:
+        """Sol, Dec 16, P2: a dangling link at the binding's name was refused, and the cleanup then read it as gone (``exists`` follows the link)."""
+        fixture = self.staged_live()
+        fixture.binding_path.unlink()
+        fixture.binding_path.symlink_to(self.root / "runs" / "nowhere.json")
+        self.assertFalse(fixture.settle_stage())
+        self.assertFalse(fixture.clear())
+        self.assertTrue(fixture.binding_path.is_symlink())
+        local = self.fixture()
+        self.addCleanup(shutil.rmtree, local.scratch, ignore_errors=True)
+        local.claimed = True
+        local.binding_path.symlink_to(self.root / "runs" / "nowhere.json")
+        self.assertFalse(local.settle())
+        self.assertFalse(local.clear())
+        self.assertTrue(local.binding_path.is_symlink())
+
+    def test_a_live_form_binding_of_another_token_or_not_journaled_is_kept(self) -> None:
+        fixture = self.staged_live()
+        for label, content in (("another token", f"{RUN_RECORD}-live_ffffffff"), ("not the live form", f"{RUN_RECORD}-other_{RUN_HEX}")):
+            with self.subTest(label):
+                text = json.dumps({"run_id": content})
+                with data_cache.open_file(fixture.binding_path, "w") as handle:
+                    handle.write(text)
+                self.assertFalse(fixture.settle_stage())
+                self.assertEqual(text, fixture.binding_path.read_text())
+        # The other binding is written beside the run's and then takes its name: made after an unlink it could get the freed inode number and birth time.
+        other = fixture.binding_path.with_name("other_binding.json")
+        other.write_text(json.dumps({"run_id": f"{RUN_RECORD}-live_{RUN_HEX}"}))
+        other.replace(fixture.binding_path)
+        self.assertFalse(fixture.settle_stage(), "a binding that the run's journal does not hold is not the run's")
+        self.assertTrue(fixture.binding_path.is_file())
 
     def test_the_outer_deadline_of_the_wrapper_and_teardown_commands_covers_their_own_steps(self) -> None:
         self.binding()
-        fixture = self.module.Fixture("local", "local", run_record.Record(feature="f", slug="s", rerun="r"), [], dict(CONFIGURATION))
+        fixture = self.fixture()
         self.addCleanup(shutil.rmtree, fixture.scratch, ignore_errors=True)
         with mock.patch.object(run_record, "run_command", self.launch), mock.patch.object(self, "answer", lambda *a, **k: done()):
             for module, command in (
@@ -364,11 +481,15 @@ class TeardownRunnerTest(RunnerCase):
 class IngestionRunnerTest(RunnerCase):
     name = "ingestion_check"
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(run_minimal, "secrets", SimpleNamespace(token_hex=lambda _: "abcd0123")))
+
     def answer(self, program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         if program == "aws" or ("scripts.ingestion.cli" in args and "publish" in args):
             raise TimeoutExpired(program, options["timeout"])
         if "scripts.infra.state_bootstrap" in args:
-            Path(args[args.index("--binding") + 1]).write_text(json.dumps({"bucket": "example-bucket-test-1", "status": "verified"}))
+            Path(args[args.index("--binding") + 1]).write_text(json.dumps({"bucket": "example-bucket-test-1", "status": "verified", **CREATED_BY_REPLY}))
         return done()
 
     def test_a_publish_timeout_is_a_failed_step_in_the_saved_record_and_the_cleanup_still_runs(self) -> None:
@@ -383,79 +504,69 @@ class IngestionRunnerTest(RunnerCase):
             code = self.run_main()
         self.assertEqual(1, code)
         (failure,) = self.failed()
-        self.assertIn("scripts.ingestion.cli publish timed out after", failure)
+        self.assertIn(self.module.PUBLISH_COMMAND, failure)
         cleanup.assert_called_once()
-        self.assertEqual("removed", self.saved()["cleanup"])
+        self.assertEqual(run_minimal.CLEAN, self.saved()["cleanup"])
 
     def test_a_timeout_of_the_read_of_the_sample_is_a_failed_step_and_no_bucket_is_touched(self) -> None:
         with mock.patch.object(self.module, "remove_test_bucket", mock.Mock(side_effect=AssertionError("no bucket was created"))):
             code = self.run_main()
         self.assertEqual(1, code)
         (failure,) = self.failed()
-        self.assertIn("aws s3 cp timed out after", failure)
-        self.assertEqual("no bucket was created", self.saved()["cleanup"])
+        self.assertIn(self.module.SAMPLE_COMMAND, failure)
+        self.assertEqual(run_minimal.CLEAN, self.saved()["cleanup"])
 
+    def test_no_case_key_or_case_number_of_the_sample_reaches_a_file_of_the_run_or_the_console(self) -> None:
+        # Synthetic case numbers: no real case is read.
+        paths = ("0007/0007.vital", "0011/0011.vital", "0013/0013.vital")
+        version = self.module.ObjectVersion("landing/k", "version-4242", 1, "2026-01-01T00:00:00Z", True, False)
+        named = "\n".join(f"{self.module.SOURCE_PREFIX}{path}: duplicate_pairing" for path in paths)
 
-class StateBootstrapRunnerTest(RunnerCase):
-    name = "state_bootstrap"
+        def answer(program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+            if "scripts.infra.state_bootstrap" in args:
+                bucket = f"{CONFIGURATION['S3_BUCKET']}-test-abcdef"
+                binding = {"bucket": bucket, "status": "verified", "bucket_creation": "created", "bucket_location": f"/{bucket}"}
+                Path(args[args.index("--binding") + 1]).write_text(json.dumps(binding))
+            return done(0, named)
 
-    def answer(self, program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
-        if "scripts.infra.state_bootstrap" in args:
-            state = f"state/{CONFIGURATION['ENVIRONMENT']}/terraform.tfstate"
-            binding = {
-                "bucket": "example-bucket-test-abcdef",
-                "run_id": "run_abcdef",
-                "status": "verified",
-                "backend": "s3",
-                "workspace": "default",
-                "state_keys": [state, f"{state}.tflock"],
-                "bucket_creation": "created",
-            }
-            Path(args[args.index("--binding") + 1]).write_text(json.dumps(binding))
-            return done()
-        raise TimeoutExpired(program, options["timeout"])
-
-    def run_to_the_init(self, pinned: Any) -> int:
-        first = {
-            "blocks": self.module.BLOCKS,
-            "versioning": "Enabled",
-            "tags": {"Project": CONFIGURATION["PROJECT_NAME"], "Environment": CONFIGURATION["ENVIRONMENT"]},
-            "entries": 0,
-        }
+        sample = ({paths[0]: b"x", paths[1]: b"y"}, {paths[2]: b"z"})
         with (
-            mock.patch.object(self.module, "readback", lambda aws, bucket: first),
-            mock.patch.object(self.module, "pinned_terraform", pinned),
-            mock.patch.object(self.module, "remove_test_bucket", lambda aws, bucket, record: ("removed", True)),
+            mock.patch.object(self, "answer", answer),
+            mock.patch.object(self.module, "read_sample", lambda scratch: sample),
+            mock.patch.object(self.module, "put_version", lambda *arguments: version),
+            mock.patch.object(self.module, "S3Store", mock.MagicMock()),
+            mock.patch.object(self.module, "remove_test_bucket", mock.Mock(return_value=("removed", True))),
         ):
-            return self.run_main()
+            self.assertEqual(1, self.run_main())
+        written = [path for path in (self.root / "runs").rglob("*") if path.is_file() and path.suffix != ".txt"]
+        written += list((self.root / "runs").rglob("log.txt"))
+        self.assertTrue(any(path.name == "record.json" for path in written))
+        texts = [self.output.getvalue(), *[path.read_text() for path in written]]
+        for secret in (*paths, "0007", "0013", "duplicate_pairing: ", "version-4242", "-test-abcdef"):
+            self.assertEqual([], [text[:200] for text in texts if secret in text], secret)
+        # The registry names the run's own temporary folder and nothing of the sample.
+        self.assertEqual(run_minimal.CLEAN, self.saved()["cleanup"])
 
-    def test_a_missing_pinned_terraform_is_a_failed_step_in_the_saved_record(self) -> None:
-        code = self.run_to_the_init(mock.Mock(side_effect=terraform_wrapper.WrapperError("the pinned Terraform is missing")))
-        self.assertEqual(1, code)
-        (failure,) = self.failed()
-        self.assertIn("pinned Terraform", failure)
-
-    def test_the_init_is_recorded_with_the_pinned_path_and_its_timeout_is_a_failed_step(self) -> None:
-        pinned = self.root / ".tools" / "bin" / "terraform"
-        code = self.run_to_the_init(lambda: pinned)
-        self.assertEqual(1, code)
-        commands = self.saved()["commands"]
-        self.assertTrue(any(command.startswith(".tools/bin/terraform ") for command in commands), commands)
-        self.assertFalse(any(command.startswith("terraform ") for command in commands), commands)
-        (failure,) = self.failed()
-        self.assertIn("terraform init timed out after", failure)
-        self.assertEqual(INIT_TIMEOUT_SECONDS, self.launched[-1][2])
+    def test_a_sample_file_that_is_not_as_pinned_is_refused_with_no_case_number(self) -> None:
+        with (
+            mock.patch.object(self.module, "timed_command", lambda *arguments, **options: done(1)),
+            tempfile.TemporaryDirectory(prefix="sample_") as scratch,
+            self.assertRaises(self.module.SampleError) as raised,
+        ):
+            self.module.read_sample(Path(scratch))
+        self.assertNotRegex(str(raised.exception), r"[0-9]")
 
 
-class EnvironmentPlanRunnerTest(RunnerCase):
+class EnvironmentPlanRunnerTest(MinimalRunnerCase):
     name = "environment_plan"
 
     def answer(self, program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         if "scripts.infra.state_bootstrap" in args:
             Path(args[args.index("--binding") + 1]).write_text(
-                json.dumps({"bucket": "example-bucket-test-1", "status": "verified", "run_id": "r", "state_keys": ["a", "b"]})
+                json.dumps({"bucket": "example-bucket-test-1", "status": "verified", "run_id": RUN_RECORD, "state_keys": ["a", "b"]})
             )
-            return done()
+            # The create's whole reply, as the command ends it: no product and its success row (rule E9.9 b).
+            return subprocess.CompletedProcess(["x"], 0, "", results.line("exited_0"))
         raise TimeoutExpired(program, options["timeout"])
 
     def test_a_plan_timeout_is_a_failed_step_that_keeps_the_binding_and_removes_no_bucket(self) -> None:
@@ -463,8 +574,8 @@ class EnvironmentPlanRunnerTest(RunnerCase):
         with mock.patch.object(self.module, "expected_creates", lambda environment: []), mock.patch.object(self.module, "remove_test_bucket", cleanup):
             code = self.run_main()
         self.assertEqual(1, code)
-        (failure,) = self.failed()
-        self.assertIn("scripts.infra.terraform_wrapper plan timed out after", failure)
+        self.assertIn(f"the saved plan command: {TIMED_OUT}", self.failed())
+        self.assertEqual(run_minimal.LEFT, self.saved()["cleanup"])
         cleanup.assert_not_called()
         self.assertEqual(1, len(list((self.root / "runs").glob("binding_environment_plan_*.json"))))
         self.assertGreater(self.launched[-1][2], INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS)

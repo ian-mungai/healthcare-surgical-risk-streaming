@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import _thread
 import contextlib
 import json
 import os
@@ -19,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -27,6 +29,8 @@ from replay.service import serve as serve_module
 from replay.service.output_guard import refuse_inside_store
 from replay.service.serve import Health, Outcome, SubmitError, serve, submit
 from replay.service.state_file import ScheduleFile, StateFile
+from scripts import results
+from scripts.held_output import describe
 from scripts.ingestion.closed import ClosedInputError
 from scripts.ingestion.manifest import ManifestRef
 from scripts.ingestion.notice import Code, Notice, Subject, render
@@ -38,7 +42,18 @@ REFUSED = render(Notice(Code.OWNED_REFUSED))
 EXISTS = render(Notice(Code.OUTPUT_EXISTS))
 IN_STORE = render(Notice(Code.OUTPUT_IN_STORE))
 CANNOT_WRITE = render(Notice(Code.CANNOT_WRITE, subject=Subject.OUTPUT))
-RUN_REFUSED = "the run's state folder is not the service's state folder or a folder directly inside it; the run was refused and nothing was written"
+RUN_REFUSED = "notice_run_state_folder"  # the code that a refused run's kept result holds (a row of the result table)
+# The replay's own row of that cause: other commands end with the notice's row at another status (owner, Dec 8 2026: the original status wins).
+CANNOT_WRITE_CODE = f"replay_stopped_{results.BY_ADVICE[CANNOT_WRITE].code}"
+# The exit status of a refused replay command, as it was before the result table.
+REFUSED_STATUS = 2
+
+
+def failed_row(code: str) -> tuple[str, int, str]:
+    """The outcome, the exit code and the error of a kept failed result: a code of the result table with its row's status."""
+    return ("failed", results.TABLE[code].status, code)
+
+
 NAME = str(RECORD["run_id"])
 
 
@@ -110,31 +125,84 @@ class HeartbeatTests(Fixture):
         self.assertFalse((self.root / "elsewhere").exists())
 
 
-def serve_until_stopped(harness: ReplayHarness, argv: list[str]) -> tuple[int, str]:
-    """Run the service command line and stop it with SIGTERM from a helper thread that repeats until the command returns, with a deadline."""
+# The longest wait for what a test waits for before it stops the service.
+SERVE_SECONDS = 120.0
+
+
+def waiting(health: Path) -> bool:
+    """Whether the service has written its health file and says that it waits. A file that holds anything else does not say so."""
+    try:
+        document = json.loads(health.read_text())
+    except OSError, ValueError:
+        return False
+    return isinstance(document, dict) and document.get("status") == "waiting"
+
+
+class ServiceStillRunning(BaseException):
+    """Raised in the thread of a service that did not return after its stops. It is no ``Exception``, so no handler of the service takes it."""
+
+
+def serve_until_stopped(harness: ReplayHarness, argv: list[str], written: Callable[[], bool]) -> tuple[int, str]:
+    """Run the service command line and stop it with SIGTERM once ``written`` says that what the test waits for is written, from a helper thread. A stop sent
+    on a timer could come before the run was written. What is first seen after ``SERVE_SECONDS`` does not count. The stop then has a time of its own: it is
+    sent at least once, however late the wait ended, and again until the command returns. A stop that cannot be sent is given to the service's handler with no
+    signal, and a service that has not returned ``SERVE_SECONDS`` after the first stop is ended. The test fails on each of these, and on an error of the helper
+    thread."""
+
+    def end_the_service(signum: int, frame: object) -> None:
+        raise ServiceStillRunning(f"the service did not stop within {SERVE_SECONDS:g} seconds")
+
     previous = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    previous_end = signal.signal(signal.SIGUSR1, end_the_service)
     finished = threading.Event()
+    failures: dict[str, BaseException | None] = {}
+
+    def wait_for_what_is_written() -> None:
+        ends = time.monotonic() + SERVE_SECONDS
+        while True:
+            seen = written()
+            if time.monotonic() > ends:
+                failures[f"the service did not write what the test waits for within {SERVE_SECONDS:g} seconds"] = None
+                return
+            if seen or finished.wait(0.05):
+                return
 
     def stopper() -> None:
-        deadline = 30.0
-        while not finished.wait(0.2) and (deadline := deadline - 0.2) > 0:
-            os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            wait_for_what_is_written()
+        except BaseException as error:
+            failures["the check for what the test waits for failed"] = error
+        ends = time.monotonic() + SERVE_SECONDS
+        while not finished.is_set():
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except BaseException as error:
+                failures["the stop could not be sent to the service"] = error
+                _thread.interrupt_main(signal.SIGTERM)
+            if not finished.wait(0.2) and time.monotonic() >= ends:
+                signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGUSR1)
+                return
 
     thread = threading.Thread(target=stopper)
     thread.start()
     try:
-        return harness.run_replay(argv)
+        found = harness.run_replay(argv)
     finally:
         finished.set()
         thread.join()
         signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGUSR1, previous_end)
+    if failures:
+        raise AssertionError("; ".join(failures)) from next((error for error in failures.values() if error), None)
+    return found
 
 
 class StateFolderCommandTests(ReplayHarness):
     """``serve`` and ``health`` take the state folder, never a file path: the health file is the fixed name ``health.json`` inside it."""
 
     def serve_until_stopped(self, argv: list[str]) -> tuple[int, str]:
-        return serve_until_stopped(self, argv)
+        health = Path(argv[argv.index("--state") + 1]) / "health.json"
+        return serve_until_stopped(self, argv, lambda: waiting(health))
 
     def test_serve_with_a_state_folder_writes_health_json_in_it_and_leaves_an_unrelated_file_alone(self) -> None:
         state = self.root / "state"
@@ -148,15 +216,15 @@ class StateFolderCommandTests(ReplayHarness):
     def test_the_old_health_argument_is_refused_by_both_commands_and_the_file_it_names_stays(self) -> None:
         existing = self.made("existing.json")
         for command in ("serve", "health"):
-            with self.subTest(command=command), self.assertRaises(SystemExit) as caught:
-                self.run_replay([command, "--health", str(existing)])
-            self.assertEqual(2, caught.exception.code)
+            with self.subTest(command=command):
+                code, error = self.run_replay([command, "--health", str(existing)])
+                self.assertEqual((2, results.line("notice_usage")), (code, error))
         self.assertEqual(ORIGINAL, existing.read_text())
 
     def test_a_state_argument_that_names_a_file_is_refused_with_fixed_text_and_the_file_stays(self) -> None:
         existing = self.made("existing.json")
         code, error = self.run_replay(["serve", "--state", str(existing), "--inbox", str(self.root / "inbox")])
-        self.assertEqual(2, code)
+        self.assertEqual(REFUSED_STATUS, code)
         self.assertIn(REFUSED + "\n", error)
         self.assertEqual(ORIGINAL, existing.read_text())
 
@@ -183,11 +251,14 @@ class QueuedStateFolderTests(ReplayHarness):
         self.inbox = self.root / "inbox"
         self.saved: list[Path] = []
         self.opens_store = False
+        self.run_seconds = 0.0
 
     def checkpoint_run(self, program: Any) -> Any:
         opens_store = self.opens_store
+        run_seconds = self.run_seconds
 
         def replay(record: Any, flag: object, beat: object) -> int:
+            time.sleep(run_seconds)
             folder = Path(record.state_dir)
             self.saved.append(folder)
             if opens_store:
@@ -205,9 +276,10 @@ class QueuedStateFolderTests(ReplayHarness):
         store = dict(RECORD["object_store"]) | ({"read_log": str(read_log)} if read_log is not None else {})  # type: ignore[call-overload]
         (self.inbox / "a.json").write_text(json.dumps({**RECORD, "state_dir": str(state_dir), "object_store": store}))
         (self.inbox / "a.reference").write_text(REFERENCE)
-        code, _ = serve_until_stopped(self, ["serve", "--state", str(self.state), "--inbox", str(self.inbox)])
+        written = self.inbox / "results" / "a.json"
+        code, _ = serve_until_stopped(self, ["serve", "--state", str(self.state), "--inbox", str(self.inbox)], written.exists)
         self.assertEqual(0, code)
-        result: dict[str, Any] = json.loads((self.inbox / "results" / "a.json").read_text())
+        result: dict[str, Any] = json.loads(written.read_text())
         return result
 
     def run_replay(self, argv: list[str], patch: Any = None) -> tuple[int, str]:
@@ -236,6 +308,15 @@ class QueuedStateFolderTests(ReplayHarness):
 
         return super().run_replay(["freeze", "--run-record", str(self.root / "run.json")], opened)
 
+    def test_a_run_that_is_still_going_when_the_stop_begins_is_saved_before_the_service_stops(self) -> None:
+        # A stop that comes while a run goes leaves its request queued and saves no result: the helper sends its first SIGTERM only once the result is saved.
+        named = self.state / "replay_0a1b2c3d"
+        named.mkdir()
+        self.run_seconds = 0.6
+        result = self.queue(named)
+        self.assertEqual(("finished", 0, ""), (result["outcome"], result["exit_code"], result["error"]))
+        self.assertEqual(["replay_0a1b2c3d"], [folder.name for folder in self.saved])
+
     def held_elsewhere(self, folder: Path) -> Path:
         folder.mkdir(parents=True, exist_ok=True)
         held = folder / "state.json"
@@ -245,7 +326,7 @@ class QueuedStateFolderTests(ReplayHarness):
     def test_a_run_that_names_a_folder_outside_the_state_folder_is_refused_and_the_state_file_there_is_unchanged(self) -> None:
         held = self.held_elsewhere(self.root / "other")
         result = self.queue(self.root / "other")
-        self.assertEqual(("failed", 2, RUN_REFUSED), (result["outcome"], result["exit_code"], result["error"]))
+        self.assertEqual(failed_row(RUN_REFUSED), (result["outcome"], result["exit_code"], result["error"]))
         self.assertEqual(ORIGINAL, held.read_text())
         self.assertEqual([], self.saved)
         self.assertEqual(["state.json"], [entry.name for entry in held.parent.iterdir()])
@@ -282,7 +363,7 @@ class QueuedStateFolderTests(ReplayHarness):
                 finally:
                     os.chdir(previous)
                 # The folder above holds the inbox, so the serve loop's own check refuses it first, with its fixed text (``serve.path_refusal``).
-                self.assertEqual(serve_module.STATE_DIR_MESSAGE if label == "the folder above" else RUN_REFUSED, result["error"])
+                self.assertEqual(results.BY_ADVICE[serve_module.STATE_DIR_MESSAGE].code if label == "the folder above" else RUN_REFUSED, result["error"])
                 self.assertEqual(ORIGINAL, held.read_text())
                 self.assertEqual([], self.saved)
 
@@ -340,7 +421,7 @@ class QueuedStateFolderTests(ReplayHarness):
                     mode = log.lstat().st_mode
                     held = log.read_bytes() if stat.S_ISREG(mode) else None
                     result = self.queue(named, read_log=log, opens_store=True)
-                    self.assertEqual(("failed", 2, CANNOT_WRITE), (result["outcome"], result["exit_code"], result["error"]))
+                    self.assertEqual(failed_row(CANNOT_WRITE_CODE), (result["outcome"], result["exit_code"], result["error"]))
                     self.assertEqual(mode, log.lstat().st_mode)
                     self.assertEqual(held, log.read_bytes() if stat.S_ISREG(mode) else None)
                     self.assertEqual(ORIGINAL, other.read_text())
@@ -360,7 +441,7 @@ class QueuedStateFolderTests(ReplayHarness):
                             log.write_text(ORIGINAL)
                         before = sorted((entry.name, entry.read_bytes()) for entry in named.iterdir() if entry.is_file())
                         result = self.queue(named, read_log=log, opens_store=True)
-                        self.assertEqual(("failed", 2, RUN_REFUSED), (result["outcome"], result["exit_code"], result["error"]))
+                        self.assertEqual(failed_row(RUN_REFUSED), (result["outcome"], result["exit_code"], result["error"]))
                         self.assertEqual([], self.saved)
                         after = sorted((entry.name, entry.read_bytes()) for entry in named.iterdir() if entry.is_file())
                         own = named == self.state
@@ -379,7 +460,7 @@ class QueuedStateFolderTests(ReplayHarness):
                     log = named / "reads.log"
                     log.symlink_to(named / target)
                     result = self.queue(named, read_log=log, opens_store=True)
-                    self.assertEqual(("failed", 2, CANNOT_WRITE), (result["outcome"], result["exit_code"], result["error"]))
+                    self.assertEqual(failed_row(CANNOT_WRITE_CODE), (result["outcome"], result["exit_code"], result["error"]))
                     self.assertTrue(log.is_symlink())
                     self.assertFalse((named / target).exists())
 
@@ -390,10 +471,11 @@ class QueuedStateFolderTests(ReplayHarness):
         record.write_text(text)
         (self.inbox / "a.reference").write_text(REFERENCE)
         self.opens_store = True
-        code, _ = serve_until_stopped(self, ["serve", "--state", str(self.state), "--inbox", str(self.inbox)])
+        written = self.inbox / "results" / "a.json"
+        code, _ = serve_until_stopped(self, ["serve", "--state", str(self.state), "--inbox", str(self.inbox)], written.exists)
         self.assertEqual(0, code)
-        result: dict[str, Any] = json.loads((self.inbox / "results" / "a.json").read_text())
-        self.assertEqual(("failed", 2, serve_module.STATE_DIR_MESSAGE), (result["outcome"], result["exit_code"], result["error"]))
+        result: dict[str, Any] = json.loads(written.read_text())
+        self.assertEqual(failed_row(results.BY_ADVICE[serve_module.STATE_DIR_MESSAGE].code), (result["outcome"], result["exit_code"], result["error"]))
         kept = [entry for entry in self.inbox.rglob("a.json") if entry.read_text() == text]
         self.assertTrue(kept, "the queued record's bytes were changed")
 
@@ -409,7 +491,7 @@ class QueuedStateFolderTests(ReplayHarness):
         for entry in [*self.inbox.glob("a.*"), *(self.inbox / "archive").glob("a.*")]:
             entry.unlink()
         second = self.queue(named, read_log=log, opens_store=True)
-        self.assertEqual(("failed", 2, CANNOT_WRITE), (second["outcome"], second["exit_code"], second["error"]))
+        self.assertEqual(failed_row(CANNOT_WRITE_CODE), (second["outcome"], second["exit_code"], second["error"]))
         self.assertEqual("a line that a read added\n", log.read_text())
 
     def test_the_standalone_freeze_whose_read_log_names_a_valid_schedule_leaves_the_schedule_unchanged(self) -> None:
@@ -417,7 +499,7 @@ class QueuedStateFolderTests(ReplayHarness):
         (self.root / "state").mkdir(exist_ok=True)
         schedule.write_text(ORIGINAL)
         code, error = self.standalone_freeze(schedule)
-        self.assertEqual(2, code)
+        self.assertEqual(REFUSED_STATUS, code)
         self.assertIn(CANNOT_WRITE + "\n", error)
         self.assertEqual(ORIGINAL, schedule.read_text())
 
@@ -428,7 +510,7 @@ class QueuedStateFolderTests(ReplayHarness):
         self.assertEqual((0, b""), (code, log.read_bytes()), error)
         log.write_text("kept\n")
         code, error = self.standalone_freeze(log)
-        self.assertEqual(2, code)
+        self.assertEqual(REFUSED_STATUS, code)
         self.assertIn(CANNOT_WRITE + "\n", error)
         self.assertEqual("kept\n", log.read_text())
 
@@ -479,7 +561,7 @@ class QueuedStateFolderTests(ReplayHarness):
                         named.mkdir(parents=True, exist_ok=True)
                         before = sorted(path.relative_to(self.root) for path in self.root.rglob("*"))
                         code, error, reached = self.standalone(command, named / name)
-                        self.assertEqual(2, code)
+                        self.assertEqual(REFUSED_STATUS, code)
                         self.assertIn(CANNOT_WRITE + "\n", error)
                         self.assertEqual([], reached, "the refusal comes before the first read")
                         after = sorted(path.relative_to(self.root) for path in self.root.rglob("*"))
@@ -493,7 +575,7 @@ class QueuedStateFolderTests(ReplayHarness):
                 log = self.root / "state" / "reads.log"
                 (self.root / "state").mkdir(exist_ok=True)
                 code, _, reached = self.standalone(command, log)
-                self.assertEqual(2, code)
+                self.assertEqual(REFUSED_STATUS, code)
                 self.assertEqual([command], reached)
                 self.assertEqual(b"", log.read_bytes())
 
@@ -506,7 +588,7 @@ class QueuedStateFolderTests(ReplayHarness):
                     log = self.root / "state" / "reads.log"
                     log.symlink_to(self.root / "state" / target)
                     code, error, reached = self.standalone(command, log)
-                    self.assertEqual((2, []), (code, reached))
+                    self.assertEqual((REFUSED_STATUS, []), (code, reached))
                     self.assertIn(CANNOT_WRITE + "\n", error)
                     self.assertTrue(log.is_symlink())
                     self.assertFalse((self.root / "state" / target).exists())
@@ -521,6 +603,7 @@ class QueuedStateFolderTests(ReplayHarness):
             with self.subTest(read_log=str(text)):
                 created: list[Path] = []
                 code, _, reached = self.standalone("freeze", text, created)
+                # The stand-in manifest read ends the command with an input error, which a replay command exits with 2.
                 self.assertEqual((2, ["freeze"], [expected]), (code, reached, created))
                 expected.unlink()
 
@@ -624,7 +707,7 @@ class ErrorTextTests(Fixture):
         stored: dict[str, object] = json.loads((inbox / "results" / "a.json").read_text())
         return stored | {"health": json.loads(health.read_text())}
 
-    def test_an_error_that_ends_a_replay_is_stored_as_its_type_name_and_names_no_path_or_value(self) -> None:
+    def test_an_error_that_ends_a_replay_is_stored_as_the_code_of_its_class_and_names_no_path_or_value(self) -> None:
         for error in (ValueError("/secret/path marker_one"), OverflowError("marker_two"), ZeroDivisionError("marker_three")):
             with self.subTest(error=type(error).__name__):
                 self.setUp()
@@ -633,11 +716,11 @@ class ErrorTextTests(Fixture):
                     raise error
 
                 stored = self.serve_one(run)
-                self.assertEqual(type(error).__name__, stored["error"])
+                self.assertEqual(f"replay_stopped_{describe(error)}", stored["error"])
                 self.assertNotIn("marker", json.dumps(stored))
                 self.assertNotIn("/secret", json.dumps(stored))
 
-    def test_a_record_that_cannot_be_read_is_stored_as_its_type_name(self) -> None:
+    def test_a_record_that_cannot_be_read_is_stored_as_the_code_of_its_fixed_advice_and_nothing_of_the_record(self) -> None:
         inbox = self.root / "inbox"
         inbox.mkdir()
         (inbox / "a.json").write_text("not json marker_four")
@@ -646,7 +729,7 @@ class ErrorTextTests(Fixture):
         health = self.root / "health.json"
         serve(inbox, self.root, lambda path, beat: Outcome("finished", 0), lambda: stop[0], Clock(), lambda seconds: stop.__setitem__(0, True), 1.0)
         stored = json.loads((inbox / "results" / "a.json").read_text())
-        self.assertEqual("RunRecordError", stored["error"])
+        self.assertEqual(results.BY_ADVICE["the run record is not valid JSON"].code, stored["error"])
         self.assertNotIn("marker_four", json.dumps(stored) + health.read_text())
 
     def test_the_reason_that_reaches_the_health_file_is_the_stored_one(self) -> None:
@@ -655,7 +738,7 @@ class ErrorTextTests(Fixture):
 
         stored = self.serve_one(run)
         self.assertNotIn("marker_five", json.dumps(stored["health"]))
-        self.assertEqual("ValueError", stored["health"]["last"]["error"])  # type: ignore[index]
+        self.assertEqual("replay_stopped_value_error", stored["health"]["last"]["error"])  # type: ignore[index]
 
 
 class OutputGuardTests(Fixture):
@@ -740,7 +823,7 @@ class CommandGuardTests(ReplayHarness):
             }.items():
                 with self.subTest(command=command, out=label):
                     code, err = self.run_replay([command, "--run-record", str(self.root / "run.json"), "--out", str(out)])
-                    self.assertEqual(2, code)
+                    self.assertEqual(REFUSED_STATUS, code)
                     self.assertIn(IN_STORE, err)
         self.assertEqual(["cases"], [path.name for path in (self.root / "store").iterdir()])
         self.assertEqual([], list((self.root / "store" / "cases").iterdir()))

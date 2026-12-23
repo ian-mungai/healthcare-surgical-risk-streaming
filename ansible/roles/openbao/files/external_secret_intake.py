@@ -3,7 +3,8 @@
 
 The launcher sends one JSON document on standard input: ``{"name": <a name of compose/external_secrets.txt>, "value": <text or null>}``. A null value
 asks whether the path is empty. A text value is written when the path is empty. The script takes no secret in an argument or the environment, and no
-Ansible task or module ever holds the value. It prints one code and nothing else. It exits 0 for the codes ``empty``, ``present``, ``written`` and
+Ansible task or module ever holds the value. It first prints its ready line (``ready_for_intake``) before it reads standard input, so the launcher writes
+the document only after that line, and then one code and nothing else. It exits 0 for the codes ``empty``, ``present``, ``written`` and
 ``unchanged`` and 3 for the others: ``oversized`` (input over 4 KiB), ``not_json``, ``bad_keys`` (not exactly ``name`` and ``value``),
 ``unknown_name``, ``bad_form`` (a value that is not text or fails the check of its name), ``stored_bad_form`` (the stored value fails the check),
 ``no_login`` (the login of the intake role was refused or its secret ID file cannot be read), ``not_allowed`` (the policy of the intake role
@@ -45,10 +46,12 @@ def load_helper(name: str) -> ModuleType:
 
 
 external = load_helper("external_secrets")
+framing = load_helper("exact_framing")
 
 DEFAULT_DIRECTORY = "/opt/platform/secrets"
 DEFAULT_LIST = "/opt/platform/compose/external_secrets.txt"
 DEFAULT_ADDRESS = "http://127.0.0.1:8200"
+READY = "ready_for_intake"
 ROLE = external.INTAKE_ROLE
 ROLE_FILE = Path("openbao") / f"{ROLE}.secret_id"
 MAX_INPUT_BYTES = 4096
@@ -74,10 +77,12 @@ class Server:
 
     def call(self, method: str, path: str, token: str | None = None, body: dict[str, object] | None = None) -> tuple[int, dict[str, object]]:
         connection = http.client.HTTPConnection(self.host, self.port, timeout=HTTP_SECONDS)
+        connection.response_class = framing.WholeResponse
         try:
             connection.request(method, f"/v1/{path}", json.dumps(body) if body is not None else None, {"X-Vault-Token": token} if token else {})
-            response = connection.getresponse()
-            raw = response.read().decode(errors="replace")
+            with connection.getresponse() as response:
+                status, answer = framing.whole_reply(response)
+            raw = answer.decode(errors="replace")
         except (OSError, http.client.HTTPException):
             raise Refusal("no_answer") from None
         finally:
@@ -86,7 +91,7 @@ class Server:
             document = json.loads(raw) if raw else {}
         except ValueError:
             document = {}
-        return response.status, document if isinstance(document, dict) else {}
+        return status, document if isinstance(document, dict) else {}
 
 
 def parse_document(data: bytes) -> tuple[str, str | None]:
@@ -213,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list", default=DEFAULT_LIST, help="the list of external secrets")
     parser.add_argument("--address", default=DEFAULT_ADDRESS, help="the address of OpenBao")
     arguments = parser.parse_args(argv)
+    sys.stdout.write(f"{READY}\n")
+    sys.stdout.flush()
     try:
         name, value = parse_document(sys.stdin.buffer.read(MAX_INPUT_BYTES + 1))
         code = run(name, value, Path(arguments.directory), Path(arguments.list), arguments.address)

@@ -2,8 +2,9 @@
 
 ``python -m spark.jobs.silver_reconcile verify --branch <name> --result <path>``
 
-The job resolves the branch to one hash, opens its Spark session pinned to that hash and reads Bronze and Silver there, so a branch that moves changes
-nothing that it reads. It writes nothing and creates no table. For each of ``silver.numeric_observations``, ``silver.waveform_seconds``,
+The job resolves the branch to one hash, opens its Spark session pinned to that hash and reads Bronze and Silver there, each table through a pin: the snapshot
+that the inventory of that hash holds for it, which the result's snapshot IDs name. So a branch that moves changes nothing that it reads. It writes nothing and
+creates no table. For each of ``silver.numeric_observations``, ``silver.waveform_seconds``,
 ``silver.cases`` and ``silver.lab_results`` it proves that every Bronze key is in Silver or has a recorded disposition (a duplicate in the ledger of a
 reading, a cause of invalidity, a collapsed copy of a laboratory row), that no Silver key is without a Bronze key and that no key is claimed twice,
 and it checks that each join that the Silver build makes gives every row exactly one partner of its kind (``spark/reconcile/checks.py``,
@@ -28,6 +29,7 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+from scripts.held_output import run_held
 from spark.jobs.silver_cases import Lake
 from spark.reconcile.checks import JOINS, OWNER_REFUSAL, SOURCE_TABLES, SPLIT_REFUSAL, JoinFacts, KeyFacts, schema_problems
 from spark.reconcile.cli import JOB, run
@@ -53,17 +55,17 @@ class ReconcileLake(Lake):
         return [*([SPLIT_REFUSAL] if self.split_problems() else []), *([OWNER_REFUSAL] if self.ownership_problems() else [])]
 
     def key_facts(self, name: str) -> KeyFacts:
-        return decode_key_facts(self.session.sql(key_facts_query(name)).collect()[0].asDict())
+        return decode_key_facts(self.query(key_facts_query(name)).collect()[0].asDict())
 
     def held_out_problem(self, name: str) -> bool:
         queries = [held_out_query(name), *(join_held_out_query(join.name) for join in JOINS if join.table == name)]
         return any(self.count(query) for query in queries)
 
     def join_facts(self, name: str) -> JoinFacts:
-        return decode_join_facts(self.session.sql(join_query(name)).collect()[0].asDict())
+        return decode_join_facts(self.query(join_query(name)).collect()[0].asDict())
 
     def snapshot_ids(self) -> dict[str, int | None]:
-        return {table: self.snapshot_id(table) for table in SOURCE_TABLES}
+        return {table: self.reads.get(table) for table in SOURCE_TABLES}
 
     def operations(self) -> Operations:
         return Operations(self.head, self.source_problems, self.refusals, self.key_facts, self.held_out_problem, self.join_facts, self.snapshot_ids)
@@ -89,7 +91,9 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run(argv, execute)
+    """The command inside the output boundary: a runner starts this module itself (``python -m spark.jobs.silver_reconcile``), so the reply ends with the
+    one row of the result table that its reader requires (lead rule E9.9), also with no launcher around it (a nested boundary keeps one row)."""
+    return run_held(lambda: run(argv, execute))
 
 
 if __name__ == "__main__":

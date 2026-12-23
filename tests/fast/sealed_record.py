@@ -16,7 +16,8 @@ constants in capitals) or the output of ``sealed_observed``, and the verdict is 
 and the seconds only through ``words``, ``exit_code`` and ``seconds``.
 
 A ``Sealed`` copies as itself and reduces to plain text, so ``dataclasses.asdict`` of a ``Record`` copies it wherever it sits in a saved field and the record
-is written.
+is written. ``Written`` is the other proven text of a record: text of a runner's source, made by ``tests.fast.run_data`` only; the names and the values of
+the facts of a sealed value are written text.
 """
 
 from __future__ import annotations
@@ -66,8 +67,39 @@ CASES_CODES = frozenset(
         "key_null",
     }
 )
+# The fixed refusals of the Bronze host runner's stages, which write no value of the host or the data.
+HOST_CODES = frozenset(
+    {
+        "base_hash",
+        "branch_hash",
+        "branch_not_made",
+        "case_set",
+        "case_sha256",
+        "checks_not_passed",
+        "checks_plan",
+        "checks_summary",
+        "clinical_table",
+        "containers_in_use",
+        "containers_unknown",
+        "exit_code",
+        "folder_exists",
+        "folder_not_made",
+        "folder_not_ready",
+        "folder_unknown",
+        "gate_refused",
+        "main_moved",
+        "manifest_not_passed",
+        "no_answer",
+        "no_case_files",
+        "not_passed",
+        "published_hash",
+        "references_in_use",
+        "source_hash",
+        "tables_missing",
+    }
+)
 GENERIC_CODES = frozenset({"settings", "usage", "branch_missing", "catalog_error", "internal_error", "checks_failed", "branch_conflict"})
-FIXED_CODES = frozenset(SPLIT_CODES) | SIGNALS_CODES | HYPOTENSION_CODES | frozenset(BRONZE_CODES) | CASES_CODES | GENERIC_CODES
+FIXED_CODES = frozenset(SPLIT_CODES) | SIGNALS_CODES | HYPOTENSION_CODES | frozenset(BRONZE_CODES) | CASES_CODES | GENERIC_CODES | HOST_CODES
 FIXED_REASONS = frozenset(REASONS) | frozenset(REFUSAL_REASONS) | frozenset(USAGE_REASONS)
 FLAG_NAME = re.compile(r"[A-Za-z][A-Za-z0-9 ,'()/:+_-]{0,150}")
 COMMAND_WORD = re.compile(r"(?:--?|/)?[A-Za-z][A-Za-z0-9_.:/=@-]{0,99}")
@@ -80,6 +112,30 @@ REFERENCE_NAME = re.compile(r"[A-Za-z0-9]+(?:[_.-][A-Za-z0-9]+)+")
 MAX_REFERENCE_NAME = 100
 LAST_EXIT = 255
 _MINT = object()
+
+
+class Written(str):
+    """Text that a run wrote in its source, or that the shared code made from proven parts (``tests.fast.run_data``). A copy of it stays written text, and
+    any other operation on it gives a plain text."""
+
+    def __copy__(self) -> Written:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Written:
+        return self
+
+    def __reduce__(self) -> tuple[type[str], tuple[str]]:
+        return (str, (str(self),))
+
+    def __new__(cls, text: str, token: object) -> Written:
+        if token is not _MINT:
+            raise TypeError("a written text is made by tests.fast.run_data only")
+        return super().__new__(cls, text)
+
+
+def mint_written(text: str) -> Written:
+    """``text`` as written text. Only ``tests.fast.run_data`` calls it, and it proves each text first."""
+    return Written(text, _MINT)
 
 
 class ConfirmedId:
@@ -246,7 +302,7 @@ def sealed_observed(
         if value is not True and value is not False:
             raise ValueError(f"the flag {phrase} is not exactly True or False")
         parts.append(f"{phrase.replace('_', ' ')} {value}")
-        facts[phrase] = str(value)
+        facts[mint_written(phrase)] = mint_written(str(value))
     if codes is not None:
         for text in codes:
             if type(text) is not str or text not in FIXED_CODES:
@@ -257,5 +313,5 @@ def sealed_observed(
         if not isinstance(item, ConfirmedId):
             raise ValueError(f"the ID {phrase} was not confirmed by Nessie")
         parts.append(f"{phrase.replace('_', ' ')} {item.value}")
-        facts[phrase] = str(item.value)
+        facts[mint_written(phrase)] = mint_written(str(item.value))
     return Sealed(", ".join(parts), facts, _MINT)

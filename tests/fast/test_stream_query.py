@@ -281,11 +281,6 @@ class Logged:
     def isActive(self) -> bool:  # noqa: N802
         return True
 
-    @property
-    def lastProgress(self) -> dict[str, int]:  # noqa: N802
-        self.step("progress")
-        return {"batchId": 3}
-
     def awaitTermination(self, timeout: float) -> bool:  # noqa: N802
         self.step("wait")
         return False
@@ -303,26 +298,29 @@ class RunQuery(unittest.TestCase):
         log: list[str] = []
         query, session = Logged(log), Logged(log)
         query.stop, session.stop = lambda: log.append("query stop"), lambda: log.append("session stop")  # type: ignore[method-assign]
-        progress, failure = run_query(query, session, 0.0, lambda: False, 5.0)
-        self.assertIsNone(failure)
-        self.assertEqual({"batchId": 3}, progress)
+        self.assertIsNone(run_query(query, session, 0.0, lambda: False, 5.0))
         self.assertEqual(["query stop", "session stop"], [entry for entry in log if entry.endswith("stop")])
 
-    def test_the_wait_error_stays_first_when_the_progress_lookup_the_stop_and_the_session_all_fail_too(self) -> None:
+    def test_the_end_of_the_wait_is_called_after_the_wait_and_before_the_stops(self) -> None:
+        log: list[str] = []
+        run_query(Logged(log), Logged(log), 0.0, lambda: False, 5.0, on_end=lambda: log.append("end"))
+        self.assertEqual(["end", "stop", "exception", "stop"], log[log.index("end") :])
+
+    def test_the_wait_error_stays_first_when_the_end_of_the_wait_the_stop_and_the_session_all_fail_too(self) -> None:
         log: list[str] = []
         wait_error = RuntimeError("the wait failed")
-        query = Logged(log, {"wait": wait_error, "progress": OSError("progress"), "stop": TimeoutError("stop")})
+        query = Logged(log, {"wait": wait_error, "stop": TimeoutError("stop")})
         session = Logged(log, {"stop": ValueError("session")})
         session.stop = lambda: (_ for _ in ()).throw(ValueError("session"))  # type: ignore[method-assign]
-        progress, failure = run_query(query, session, None, lambda: False, 5.0)
+        failure = run_query(query, session, None, lambda: False, 5.0, on_end=mock.Mock(side_effect=OSError("end")))
         self.assertIs(wait_error, failure)
-        self.assertIsNone(progress)
 
-    def test_a_progress_lookup_that_fails_is_a_failure_when_nothing_failed_before(self) -> None:
+    def test_a_failure_of_the_end_of_the_wait_comes_before_a_stop_error_and_the_stops_still_run(self) -> None:
         log: list[str] = []
-        error = OSError("progress")
-        _, failure = run_query(Logged(log, {"progress": error}), Logged(log), 0.0, lambda: False, 5.0)
-        self.assertIs(error, failure)
+        error = OSError("end")
+        query = Logged(log, {"stop": TimeoutError("stop")})
+        self.assertIs(error, run_query(query, Logged(log), 0.0, lambda: False, 5.0, on_end=mock.Mock(side_effect=error)))
+        self.assertEqual(2, log.count("stop"))
 
 
 class FlakyActive(Logged):
@@ -345,16 +343,14 @@ class AfterTheLoop(unittest.TestCase):
         log: list[str] = []
         query, session = FlakyActive(log), Logged(log)
         query.stop, session.stop = lambda: log.append("query stop"), lambda: log.append("session stop")  # type: ignore[method-assign]
-        progress, failure = run_query(query, session, None, lambda: False, 5.0)
-        self.assertIsInstance(failure, ConnectionError)
+        self.assertIsInstance(run_query(query, session, None, lambda: False, 5.0), ConnectionError)
         self.assertEqual(["query stop", "session stop"], [entry for entry in log if entry.endswith("stop")])
 
     def test_the_first_error_is_kept_when_the_state_read_and_the_stop_both_fail(self) -> None:
         log: list[str] = []
         query, session = FlakyActive(log), Logged(log)
         query.stop = lambda: (_ for _ in ()).throw(TimeoutError("stop"))  # type: ignore[method-assign]
-        _, failure = run_query(query, session, None, lambda: False, 5.0)
-        self.assertIsInstance(failure, ConnectionError)
+        self.assertIsInstance(run_query(query, session, None, lambda: False, 5.0), ConnectionError)
 
 
 class TestInput(unittest.TestCase):
@@ -371,10 +367,15 @@ class TestInput(unittest.TestCase):
 
         batch = mock.MagicMock()
         batch.collect.return_value = []
-        with mock.patch("spark.streaming.query.commit_batch") as commit, mock.patch("os._exit") as leave, mock.patch("os.write"):
+        with mock.patch("spark.streaming.query.commit_batch") as commit, mock.patch("os._exit") as leave, mock.patch("os.write") as write:
             commit.side_effect = lambda records, sinks, hook: [hook(index) for index in indexes]
             batch_handler(Sinks(), settings)(batch, 1)
+        self.messages = [call.args[1] for call in write.call_args_list]
         return [call.args[0] for call in leave.call_args_list]
+
+    def test_the_test_input_s_line_is_fixed_text_with_no_count(self) -> None:
+        self.run_handler(2, [3, 1])
+        self.assertEqual([b"stream_features: test input: stopping after a sink commit\n"], self.messages)
 
     def test_the_process_stops_after_the_numbered_sink_commit_and_not_when_the_input_is_off(self) -> None:
         self.assertEqual([TEST_EXIT_CODE], self.run_handler(1, [0, 1, 2, 3]))

@@ -23,7 +23,7 @@ TABLE_NAME = re.compile(r"\w+(\.\w+)+", re.ASCII)
 OPEN_TABLES = frozenset({"bronze.numeric_observations", "bronze.waveform_seconds", "bronze.tracks", "bronze.string_events", "catalog_proof.numbers"})
 SEALED_FIELDS = ("rows", "checksum")
 # The namespaces whose files the maintenance workload may write (``infra/environments/dev.tfvars``): every layer and the catalog proof's own namespace. The
-# ``raw_records`` namespace is Airbyte's, so no role writes it: maintenance reads it for the tag checks and never rewrites it.
+# ``raw_records`` namespace is the record load's, so only its workload writes it: maintenance reads it for the tag checks and never rewrites it.
 COMPACTED_NAMESPACES = ("bronze", "silver", "gold", "feature", "stream", "catalog_proof")
 # The checks that every run makes, in order, named in the result: the trunk is Nessie's default branch, no other branch exists, the tables asked for are on it,
 # no table could lose a file that a tag needs, every tag is as it was and every tagged read is as it was.

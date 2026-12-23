@@ -5,10 +5,13 @@ Run from the repository root under the project profile in ``.env``:
 ``.venv/bin/python -m scripts.infra.terraform_wrapper plan``
 ``.venv/bin/python -m scripts.infra.terraform_wrapper apply --confirm <CODE>``
 
-``plan`` selects the backend from the run binding and the environment's variable file, saves the plan under
-``runs/<RUN_ID>/plans/`` with its readable text and its JSON form and binds the plan file's hash to the run's state location. It prints
-the resource changes and a confirmation code. ``apply`` refuses a changed plan file, a wrong code and a plan saved for
-another state location, then applies the exact bytes it checked. Each run has its own copy of the configuration, and
+``plan`` initialises Terraform on the run's local state file, saves the plan under ``runs/<RUN_ID>/plans/`` with its readable text and its JSON form and
+binds the plan file's hash to the run's state location and to the state file's hash. It prints the resource changes and a confirmation code. ``apply``
+refuses a changed plan file, a wrong code, a plan saved for another state location and a plan saved before the state file changed, then applies the exact
+bytes it checked. An environment's state file lies in the private folder of ``scripts.infra.local_state``. Every command that reads or changes it holds the
+project lock for its whole run (it waits up to ``LOCK_DEADLINE_SECONDS`` and then fails naming the holder), and refuses before Terraform starts when the seal
+does not accept the file: missing, older, edited or of another lineage. An apply, also a failed one, seals the state it left and keeps one backup of it.
+Each run has its own copy of the configuration, and
 no Terraform variable of the caller reaches Terraform. The three heavy-job inputs come from the limits loader and are staged in the copy of a call that
 makes a plan, and of no other call, so a limits file that the loader refuses stops a plan and never a read of the state. The wrapper reads no
 variable file. Before it applies a plan it reads that plan's own JSON, and a plan whose three heavy inputs are not the whole numbers that
@@ -21,6 +24,7 @@ A change of a root output counts as a change of the plan. ``plan --destroy`` sav
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -28,15 +32,20 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import show_error
+from scripts.infra import local_state
 from scripts.infra.created import created_entries, merge_created
-from scripts.infra.state_bootstrap import DEFAULT_BINDING, RunBinding, bucket_problem, run_suffix
+from scripts.infra.local_state import LOCK_DEADLINE_SECONDS, LocalStateError, StateLock
+from scripts.infra.state_bootstrap import BINDING_UNREADABLE, DEFAULT_BINDING, BindingError, RunBinding, bucket_problem, read_binding, run_suffix
+from scripts.infra.strict_reply import decode_json, read_json, strict_text
 from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import FixedTextError, describe_error
-from scripts.process import TimeoutExpired, partial_text, run_command, timeout_text
+from scripts.ingestion.notice import FixedTextError, Problem, Refusal, RefusalCoded, describe_error
+from scripts.operator_output import operator_command
+from scripts.process import TimeoutExpired, partial_text, run_bytes, timeout_text
 from scripts.project_config import ROOT, ConfigurationError, load_configuration
 from scripts.stack.heavy_inputs import heavy_inputs_text
 from scripts.stack.limits import LimitsError, load_limits
@@ -77,14 +86,23 @@ def kept_note(run_id: str, name: str, text: str, what: str) -> str:
     return f"its {what} is in the run's raw folder as {name}"
 
 
-class WrapperError(RuntimeError):
+class WrapperError(RefusalCoded, RuntimeError):
     """The wrapper refused to continue or a Terraform call failed. Its text can hold a value of a file, a plan or the limits, so a command shows only its type
     name."""
 
 
 class FixedWrapperError(WrapperError, FixedTextError):
-    """A refusal whose whole text is fixed advice: constants, the run's names and counts, and never a value of a file, a plan, the limits or Terraform's
-    output. A command shows it."""
+    """A refusal whose whole text is fixed advice: constants, the run's names and counts, the fixed name of a run file that holds the figures, and never a
+    value of a file, a plan, the limits or Terraform's output. A command shows it, with its closed codes when it holds them."""
+
+
+STALE_LIMITS = "the limits changed after this plan was saved; save a new plan"
+# The run file of the action that a refused saved plan was saved for.
+PLAN_ACTION_FILE = "plan_action.txt"
+STALE_PIN = "the Ubuntu pin changed after this plan was saved; save a new plan"
+OTHER_REGION = "the plan was made for another region than the run is bound to; save a new plan"
+OVERRIDDEN = "a variable file, a TF_VAR variable or a -var overrode a heavy input; the plan is refused"
+OTHER_LOCATION = "Terraform's backend or workspace is not this run's binding; bind the run again"
 
 
 PINNED_TERRAFORM = ".tools/bin/terraform"
@@ -102,14 +120,6 @@ CONFIGURATION_PARTS = ("modules", "environments")
 UBUNTU_BUILD_FILE = "ubuntu_build.json"
 HEAVY_INPUTS_FILE = "heavy_inputs.tfvars.json"
 HEAVY_INPUT_NAMES = ("host_reserve_mib", "always_on_limits_mib", "spark_limit_mib")
-BOUND_BACKEND_KEYS = {"s3": ("bucket", "key", "region"), "local": ("path",)}
-
-
-def backend_override(run: RunBinding) -> str | None:
-    """The Terraform override that selects the local backend, or None for the S3 backend that the configuration names."""
-    if run.backend != "local":
-        return None
-    return f'terraform {{\n  backend "local" {{\n    path = "{run.state_keys[0]}"\n  }}\n}}\n'
 
 
 def run_variables(run: RunBinding, configuration: dict[str, str]) -> dict[str, str]:
@@ -132,15 +142,77 @@ def region_problem(run: RunBinding, configuration: dict[str, str]) -> str | None
     return None
 
 
-def backend_arguments(run: RunBinding, profile: str) -> list[str]:
-    if run.backend == "local":
-        return []
-    backend = {"bucket": run.bucket, "key": run.state_keys[0], "region": run.region, "profile": profile, "use_lockfile": "true"}
-    return [f"-backend-config={key}={value}" for key, value in backend.items()]
+def backend_arguments(run: RunBinding) -> list[str]:
+    """The one backend setting that ``infra/versions.tf`` leaves open: the path of the run's local state file."""
+    return [f"-backend-config=path={run.state_keys[0]}"]
 
 
 def state_location(run: RunBinding) -> dict[str, Any]:
     return {"backend": run.backend, "bucket": run.bucket, "workspace": run.workspace, "keys": run.state_keys, "region": run.region}
+
+
+def state_folder_of(run: RunBinding) -> Path:
+    return Path(run.state_keys[0]).parent
+
+
+@contextlib.contextmanager
+def state_session(run: RunBinding, holder: str) -> Iterator[Path]:
+    """Hold the project lock on the environment's state folder and refuse a state file that the seal does not accept, before Terraform starts.
+
+    A run bound to ``local`` keeps a state file of its own that no other run reads, so it takes neither the lock nor the seal.
+    """
+    folder = state_folder_of(run)
+    if run.backend != "environment":
+        preserve_errored(run)
+        problem = local_state.errored_problem(folder)
+        if problem:
+            raise LocalStateError(f"refused before Terraform starts: {problem}")
+        try:
+            yield folder
+        finally:
+            preserve_errored(run)
+        return
+    local_state.ensure_folder(folder)
+    with StateLock(folder, deadline_seconds=LOCK_DEADLINE_SECONDS, holder=holder):
+        preserve_errored(run)
+        problem = local_state.state_problem(folder)
+        if problem:
+            raise LocalStateError(f"refused before Terraform starts: {problem}")
+        try:
+            yield folder
+        finally:
+            preserve_errored(run)
+
+
+def preserve_errored(run: RunBinding) -> None:
+    """Keep the ``errored.tfstate`` that Terraform left in the run's configuration folder in the recovery folder of the state folder, before anything else
+    can refresh the folder."""
+    local_state.keep_errored(configuration_folder(run), state_folder_of(run))
+
+
+def seal_applied_state(run: RunBinding) -> None:
+    """Seal the state that an apply left and keep one backup of it. A state file that is not there leaves nothing to seal, and neither does a run whose
+    Terraform could not save its state: its newer state is kept for the owner and the older file is not sealed again."""
+    folder = state_folder_of(run)
+    preserve_errored(run)
+    if local_state.errored_problem(folder) is not None:
+        return
+    if run.backend == "environment" and (folder / local_state.STATE_NAME).exists():
+        local_state.seal(folder)
+        local_state.back_up(folder)
+
+
+def state_sha256(run: RunBinding) -> str:
+    """The SHA-256 of the run's state file, or an empty string when it does not exist."""
+    path = Path(run.state_keys[0])
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+
+
+def state_moved_problem(run: RunBinding, saved: dict[str, Any]) -> str | None:
+    """The refusal for a plan saved before the state file changed, or None. A run with a state file of its own is not checked."""
+    if run.backend == "environment" and saved.get("state_sha256") != state_sha256(run):
+        return "the state changed after this plan was saved; save a new plan"
+    return None
 
 
 def clean_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -152,12 +224,9 @@ def effective_location_problems(run: RunBinding, backend_record: dict[str, Any],
     """Each difference between the backend and workspace Terraform initialised and this run's binding."""
     backend = backend_record.get("backend", {})
     kind = backend.get("type", "missing")
-    if kind != run.backend:
-        return [f"Terraform's backend type is {kind}, not {run.backend}"]
-    bound = {"bucket": run.bucket, "key": run.state_keys[0], "region": run.region, "path": run.state_keys[0]}
-    problems = [
-        f"Terraform's backend {name} differs from this run's binding" for name in BOUND_BACKEND_KEYS[kind] if backend.get("config", {}).get(name) != bound[name]
-    ]
+    if kind != "local":
+        return [f"Terraform's backend type is {kind}, not local"]
+    problems = ["Terraform's backend path differs from this run's binding"] if backend.get("config", {}).get("path") != run.state_keys[0] else []
     if workspace != run.workspace:
         problems.append(f"Terraform selected the workspace {workspace}, not {run.workspace}")
     return problems
@@ -172,12 +241,17 @@ def configuration_files(source: Path) -> list[Path]:
     return [*sorted(item for item in source.glob("*.tf") if item.name != "backend_override.tf"), source / UBUNTU_BUILD_FILE, source / ".terraform.lock.hcl"]
 
 
+def not_strict(what: str) -> Callable[[], Exception]:
+    """The refusal of ``what`` when it is not strict UTF-8 JSON of its form: a fixed text that names the document and holds no value of it."""
+    return lambda: FixedWrapperError(f"{what} is not strict UTF-8 JSON of its expected form, so it was not used")
+
+
 def heavy_inputs() -> str:
     """The three numbers of the heavy-job figure, from the limits loader, the one validated reader of the limits file. A refused file stops the run."""
     try:
         return heavy_inputs_text(load_limits(ROOT / "compose" / "limits.yml"))
     except LimitsError as error:
-        raise WrapperError(f"refused before Terraform starts: the limits file cannot give the heavy-job inputs: limits: {error}") from error
+        raise FixedWrapperError(f"refused before Terraform starts: the limits file cannot give the heavy-job inputs: {describe_error(error)}") from error
 
 
 def inputs_difference(plan: object) -> tuple[dict[str, object], dict[str, Any]] | None:
@@ -188,7 +262,7 @@ def inputs_difference(plan: object) -> tuple[dict[str, object], dict[str, Any]] 
     variables = plan.get("variables") if isinstance(plan, dict) else None
     recorded = variables if isinstance(variables, dict) else {}
     planned = {name: recorded[name].get("value") if isinstance(recorded.get(name), dict) else None for name in HEAVY_INPUT_NAMES}
-    current = json.loads(heavy_inputs())
+    current = decode_json(heavy_inputs(), not_strict("the heavy-job inputs of the limits loader"), dict)
     exact = all(isinstance(value, int) and not isinstance(value, bool) for value in planned.values())
     return None if exact and planned == current else (planned, current)
 
@@ -199,13 +273,13 @@ def stale_inputs_problem(plan: object) -> str | None:
     if difference is None:
         return None
     planned, current = difference
-    return f"the limits changed after this plan was saved; save a new plan: the plan was made with {planned} and the limits now give {current}"
+    return f"{STALE_LIMITS}: the plan was made with {planned} and the limits now give {current}"
 
 
 def pinned_ami(region: object) -> str | None:
     """The AMI that the Ubuntu pin file names now for ``region``, or None when the file, the region or the AMI is missing or not text."""
     try:
-        amis = json.loads((ROOT / "infra" / UBUNTU_BUILD_FILE).read_text()).get("amis")
+        amis = read_json(ROOT / "infra" / UBUNTU_BUILD_FILE, lambda: ValueError("not strict UTF-8 JSON"), dict).get("amis")
         ami = amis.get(region) if isinstance(amis, dict) and isinstance(region, str) else None
     except OSError, ValueError, AttributeError:
         return None
@@ -243,7 +317,7 @@ def stale_pin_problem(plan: object) -> str | None:
     current = pinned_ami(region)
     if isinstance(planned, str) and planned == current:
         return None
-    return f"the Ubuntu pin changed after this plan was saved; save a new plan: the plan creates the host from {planned!r} and the pin now gives {current!r}"
+    return f"{STALE_PIN}: the plan creates the host from {planned!r} and the pin now gives {current!r}"
 
 
 def plan_region_problem(run: RunBinding, plan: object) -> str | None:
@@ -283,6 +357,7 @@ def prepare_configuration(run: RunBinding, inputs: str | None = None) -> Path:
     """
     target = configuration_folder(run)
     target.mkdir(parents=True, exist_ok=True)
+    preserve_errored(run)
     for stale in target.iterdir():
         if stale.name != ".terraform":
             shutil.rmtree(stale) if stale.is_dir() else stale.unlink()
@@ -293,9 +368,6 @@ def prepare_configuration(run: RunBinding, inputs: str | None = None) -> Path:
         shutil.copytree(source / part, target / part, ignore=shutil.ignore_patterns("*.auto.tfvars", "*.auto.tfvars.json"))
     if inputs is not None:
         (target / HEAVY_INPUTS_FILE).write_text(inputs)
-    override = backend_override(run)
-    if override is not None:
-        (target / "backend_override.tf").write_text(override)
     return target
 
 
@@ -304,19 +376,19 @@ def plan_binding(run: RunBinding, plan: bytes, action: str) -> dict[str, Any]:
     return {"plan_sha256": hashlib.sha256(plan).hexdigest(), "action": action, "run_id": run.run_id, "state_location": state_location(run)}
 
 
-def binding_problems(run: RunBinding, saved: dict[str, Any], plan: bytes, code: str, action: str) -> list[str]:
-    """Each reason to refuse the saved plan, checked before Terraform runs."""
+def binding_problems(run: RunBinding, saved: dict[str, Any], plan: bytes, code: str, action: str) -> list[Problem]:
+    """Each reason to refuse the saved plan, checked before Terraform runs. Each text is fixed advice."""
     problems = []
     if run.status != "verified":
-        problems.append("the run's state location is not verified")
+        problems.append(Problem(Refusal.RUN_NOT_VERIFIED, "the run's state location is not verified"))
     if saved["action"] != action:
-        problems.append(f"the plan was saved as {saved['action']}, not {action}")
+        problems.append(Problem(Refusal.PLAN_OTHER_ACTION, "the plan was saved for another action; save a plan for this one"))
     if saved["state_location"] != state_location(run) or saved["run_id"] != run.run_id:
-        problems.append("the plan was saved for a different state location than this run's")
+        problems.append(Problem(Refusal.PLAN_OTHER_LOCATION, "the plan was saved for a different state location than this run's"))
     if hashlib.sha256(plan).hexdigest() != saved["plan_sha256"]:
-        problems.append("the saved plan file differs from the plan that was reviewed")
+        problems.append(Problem(Refusal.PLAN_FILE_CHANGED, "the saved plan file differs from the plan that was reviewed"))
     elif code != saved["plan_sha256"][:12]:
-        problems.append("the confirmation code does not equal the reviewed plan")
+        problems.append(Problem(Refusal.PLAN_CODE_DIFFERS, "the confirmation code does not equal the reviewed plan"))
     return problems
 
 
@@ -325,38 +397,57 @@ def terraform(run: RunBinding, arguments: list[str], timeout: float) -> str:
     name = f"terraform_{arguments[0]}_failure.txt"
     program = pinned_terraform()
     try:
-        result = run_command(str(program), command, cwd=ROOT, env=clean_environment(os.environ), timeout=timeout)
+        # The child inherits the project lock, so a Terraform that outlives a killed wrapper keeps the state locked until it has stopped writing.
+        # Read as the bytes Terraform wrote: no locale decoder sits between them and the strict UTF-8 check.
+        result = run_bytes(
+            str(program), command, cwd=ROOT, env=clean_environment(os.environ), timeout=timeout, pass_fds=local_state.held_descriptors(state_folder_of(run))
+        )
     except TimeoutExpired as error:
         partial = partial_text(error.stdout) + partial_text(error.stderr)
         note = f"; {kept_note(run.run_id, name, partial, 'partial output')}" if partial else ""
         raise FixedWrapperError(timeout_text(f"terraform {arguments[0]}", timeout) + note) from None
+    stdout, whole = strict_text(result.stdout), strict_text(result.stdout + result.stderr)
     if result.returncode != 0:
-        kept = kept_note(run.run_id, name, result.stdout + result.stderr, "full output")
-        raise FixedWrapperError(f"terraform {arguments[0]} failed with exit status {result.returncode}; {kept}")
-    return result.stdout
+        kept = kept_note(run.run_id, name, whole, "full output") if whole is not None else "its full output is not UTF-8 text and was not kept"
+        raise FixedWrapperError(f"terraform {arguments[0]} failed; {kept}")
+    if stdout is None:
+        raise FixedWrapperError(f"terraform {arguments[0]} wrote output that is not UTF-8 text")
+    return stdout
 
 
 def load_run(path: Path) -> RunBinding:
     if not path.is_file():
         raise FixedWrapperError("no run binding: run the state bootstrap step first")
-    return RunBinding(**json.loads(path.read_text()))
+    try:
+        return read_binding(path)
+    except BindingError:
+        raise FixedWrapperError(BINDING_UNREADABLE) from None
 
 
-def initialise(run: RunBinding, configuration: dict[str, str], inputs: str | None = None) -> None:
-    """Initialise the run's own configuration copy and refuse when Terraform's backend or workspace is not the bound one. ``inputs`` is for a plan only."""
+def preflight(run: RunBinding, configuration: dict[str, str]) -> None:
+    """Refuse a binding that does not fit ``.env`` before the lock is taken or Terraform starts."""
     mode_problem = bucket_problem(run, configuration)
     if mode_problem:
         raise FixedWrapperError(f"refused before any plan or change: {mode_problem}")
     mismatch = region_problem(run, configuration)
     if mismatch:
         raise FixedWrapperError(f"refused before any plan or change: {mismatch}")
+
+
+def initialise(run: RunBinding, configuration: dict[str, str], inputs: str | None = None) -> None:
+    """Initialise the run's own configuration copy and refuse when Terraform's backend or workspace is not the bound one. ``inputs`` is for a plan only."""
+    preflight(run, configuration)
     folder = prepare_configuration(run, inputs)
-    terraform(run, ["init", "-input=false", "-reconfigure", *backend_arguments(run, configuration["AWS_PROFILE"])], INIT_TIMEOUT_SECONDS)
+    problem = local_state.errored_problem(state_folder_of(run))
+    if problem:
+        raise LocalStateError(f"refused before Terraform starts: {problem}")
+    terraform(run, ["init", "-input=false", "-reconfigure", *backend_arguments(run)], INIT_TIMEOUT_SECONDS)
     record_file = folder / ".terraform" / "terraform.tfstate"
-    record = json.loads(record_file.read_text()) if record_file.is_file() else {}
+    record = read_json(record_file, not_strict("Terraform's record of the run's backend"), dict) if record_file.is_file() else {}
     problems = effective_location_problems(run, record, terraform(run, ["workspace", "show"], PLAN_TIMEOUT_SECONDS).strip())
     if problems:
-        raise WrapperError("refused before any plan or change: " + "; ".join(problems))
+        kept = kept_note(run.run_id, "terraform_location.txt", "; ".join(problems), "record of the figures")
+        raise FixedWrapperError(f"refused before any plan or change: {OTHER_LOCATION}; {kept}")
 
 
 def approved_plan_copy(run: RunBinding, plan: bytes) -> Path:
@@ -376,9 +467,11 @@ def write_private(path: Path, content: str | bytes) -> None:
 
 
 def state_json(run: RunBinding, configuration: dict[str, str]) -> dict[str, Any]:
-    """The run's current Terraform state, read from its bound backend."""
-    initialise(run, configuration)
-    state: dict[str, Any] = json.loads(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS))
+    """The run's current Terraform state, read from its local state file."""
+    preflight(run, configuration)
+    with state_session(run, "state read"):
+        initialise(run, configuration)
+        state: dict[str, Any] = decode_json(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS), not_strict("the run's state JSON"), dict)
     return state
 
 
@@ -406,47 +499,52 @@ def save_plan(run: RunBinding, configuration: dict[str, str], action: str) -> in
     overrides = environment_override_problems(os.environ)
     if overrides:
         raise FixedWrapperError("refused before Terraform starts: " + "; ".join(overrides))
-    folder = ROOT / "runs" / run.run_id / "plans"
-    folder.mkdir(parents=True, exist_ok=True)
-    folder.chmod(0o700)
-    candidate = folder / f"{action}_candidate.tfplan"
-    initialise(run, configuration, inputs)
-    missing = sorted(key for key in TAILSCALE_KEYS if not configuration.get(key))
-    if missing:
-        raise FixedWrapperError(f".env: missing values for: {', '.join(missing)}")
-    values = run_variables(run, configuration) | {key.lower(): configuration[key] for key in TAILSCALE_KEYS}
-    # The limits loader's file is the last variable file, so no other source of a heavy input can win over it.
-    variables = [
-        f"-var-file=environments/{configuration['ENVIRONMENT']}.tfvars",
-        *[f"-var={name}={value}" for name, value in values.items()],
-        f"-var-file={HEAVY_INPUTS_FILE}",
-    ]
-    terraform(run, ["plan", "-input=false", "-no-color", *(["-destroy"] if action == "destroy" else []), *variables, f"-out={candidate}"], PLAN_TIMEOUT_SECONDS)
-    plan_json = terraform(run, ["show", "-json", str(candidate)], PLAN_TIMEOUT_SECONDS)
-    plan_document = json.loads(plan_json)
-    # The figure has no effect when the host is destroyed, so a destroy plan is not checked. For an up plan this notice only spares a confirmation code that
-    # apply_plan would refuse. It writes no state: the check that matters runs on the plan that is applied.
-    overridden = overridden_inputs_problem(plan_document) if action == "apply" else None
-    if overridden:
-        raise WrapperError(f"no confirmation code: {overridden}")
-    counts: dict[str, int] = {}
-    for actions, address in plan_changes(plan_document):
-        counts[actions] = counts.get(actions, 0) + 1
-        sys.stdout.write(f"{actions}: {address}\n")
-    label = plan_label(action, changes=sum(counts.values()), reviewed_exists=(folder / f"{action}.tfplan").is_file())
-    plan_file = folder / f"{label}.tfplan"
-    plan = candidate.read_bytes()
-    candidate.unlink()
-    write_private(plan_file, plan)
-    write_private(folder / f"{label}.txt", terraform(run, ["show", "-no-color", str(plan_file)], PLAN_TIMEOUT_SECONDS))
-    write_private(folder / f"{label}.json", plan_json)
-    saved = plan_binding(run, plan, action)
-    (folder / f"{label}_binding.json").write_text(json.dumps(saved, indent=2) + "\n")
-    summary = ", ".join(f"{count} to {name}" for name, count in sorted(counts.items())) or "no change"
-    sys.stdout.write(f"run {run.run_id}, {action} plan: {summary}\nfull plan text: {(folder / f'{label}.txt').relative_to(ROOT)}\n")
-    if counts and action == "apply":
-        sys.stdout.write(f"to apply exactly this plan after review: apply --confirm {saved['plan_sha256'][:12]}\n")
-    return sum(counts.values())
+    preflight(run, configuration)
+    with state_session(run, "plan"):
+        folder = ROOT / "runs" / run.run_id / "plans"
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+        candidate = folder / f"{action}_candidate.tfplan"
+        initialise(run, configuration, inputs)
+        missing = sorted(key for key in TAILSCALE_KEYS if not configuration.get(key))
+        if missing:
+            raise FixedWrapperError(f".env: missing values for: {', '.join(missing)}")
+        values = run_variables(run, configuration) | {key.lower(): configuration[key] for key in TAILSCALE_KEYS}
+        # The limits loader's file is the last variable file, so no other source of a heavy input can win over it.
+        variables = [
+            f"-var-file=environments/{configuration['ENVIRONMENT']}.tfvars",
+            *[f"-var={name}={value}" for name, value in values.items()],
+            f"-var-file={HEAVY_INPUTS_FILE}",
+        ]
+        terraform(
+            run, ["plan", "-input=false", "-no-color", *(["-destroy"] if action == "destroy" else []), *variables, f"-out={candidate}"], PLAN_TIMEOUT_SECONDS
+        )
+        plan_json = terraform(run, ["show", "-json", str(candidate)], PLAN_TIMEOUT_SECONDS)
+        plan_document = decode_json(plan_json, not_strict("the JSON of the saved plan"), dict)
+        # The figure has no effect when the host is destroyed, so a destroy plan is not checked. For an up plan this notice only spares a confirmation code that
+        # apply_plan would refuse. It writes no state: the check that matters runs on the plan that is applied.
+        overridden = overridden_inputs_problem(plan_document) if action == "apply" else None
+        if overridden:
+            kept = kept_note(run.run_id, "overridden_inputs.txt", overridden, "record of the figures")
+            raise FixedWrapperError(f"no confirmation code: {OVERRIDDEN}; {kept}")
+        counts: dict[str, int] = {}
+        for actions, address in plan_changes(plan_document):
+            counts[actions] = counts.get(actions, 0) + 1
+            sys.stdout.write(f"{actions}: {address}\n")
+        label = plan_label(action, changes=sum(counts.values()), reviewed_exists=(folder / f"{action}.tfplan").is_file())
+        plan_file = folder / f"{label}.tfplan"
+        plan = candidate.read_bytes()
+        candidate.unlink()
+        write_private(plan_file, plan)
+        write_private(folder / f"{label}.txt", terraform(run, ["show", "-no-color", str(plan_file)], PLAN_TIMEOUT_SECONDS))
+        write_private(folder / f"{label}.json", plan_json)
+        saved = plan_binding(run, plan, action) | {"state_sha256": state_sha256(run)}
+        (folder / f"{label}_binding.json").write_text(json.dumps(saved, indent=2) + "\n")
+        summary = ", ".join(f"{count} to {name}" for name, count in sorted(counts.items())) or "no change"
+        sys.stdout.write(f"run {run.run_id}, {action} plan: {summary}\nfull plan text: {(folder / f'{label}.txt').relative_to(ROOT)}\n")
+        if counts and action == "apply":
+            sys.stdout.write(f"to apply exactly this plan after review: apply --confirm {saved['plan_sha256'][:12]}\n")
+        return sum(counts.values())
 
 
 def apply_plan(run: RunBinding, code: str, configuration: dict[str, str] | None = None) -> int:
@@ -457,50 +555,67 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str] | None 
     mismatch = region_problem(run, configuration)
     if mismatch:
         raise FixedWrapperError(f"refused before any change: {mismatch}; then save a new plan")
-    folder = ROOT / "runs" / run.run_id / "plans"
-    plan_file = folder / "apply.tfplan"
-    binding_file = folder / "apply_binding.json"
-    if not plan_file.is_file() or not binding_file.is_file():
-        raise FixedWrapperError("no saved apply plan for this run: run plan first")
-    plan = plan_file.read_bytes()
-    problems = binding_problems(run, json.loads(binding_file.read_text()), plan, code, "apply")
-    if problems:
-        raise WrapperError("refused before any change: " + "; ".join(problems))
-    approved = approved_plan_copy(run, plan)
-    try:
-        # The checks on the plan that is applied read its own JSON, from the exact bytes that were checked: the three numbers the loader gives now, the
-        # pinned image of a created host and the region of the run's binding.
+    with state_session(run, "apply"):
+        folder = ROOT / "runs" / run.run_id / "plans"
+        plan_file = folder / "apply.tfplan"
+        binding_file = folder / "apply_binding.json"
+        if not plan_file.is_file() or not binding_file.is_file():
+            raise FixedWrapperError("no saved apply plan for this run: run plan first")
+        plan = plan_file.read_bytes()
+        saved = read_json(binding_file, not_strict("the saved apply binding"), dict)
+        problems = binding_problems(run, saved, plan, code, "apply")
+        if problems:
+            note = ""
+            if any(problem.code == Refusal.PLAN_OTHER_ACTION for problem in problems):
+                action = f"the saved plan is for the action {saved['action']!r}, and this command applies\n"
+                note = "; " + kept_note(run.run_id, PLAN_ACTION_FILE, action, "record of the plan's action")
+            raise FixedWrapperError("refused before any change: " + "; ".join(problems) + note).coded(*(problem.code for problem in problems))
+        changed = state_moved_problem(run, saved)
+        if changed:
+            raise FixedWrapperError(f"refused before any change: {changed}")
+        approved = approved_plan_copy(run, plan)
         try:
-            applied_plan = json.loads(terraform(run, ["show", "-json", str(approved)], PLAN_TIMEOUT_SECONDS))
-        except ValueError as error:
-            raise FixedWrapperError("refused before any change: the JSON of the saved plan cannot be read, so its heavy inputs are unknown") from error
-        stale = stale_inputs_problem(applied_plan)
-        if stale:
-            raise WrapperError(f"refused before any change: {stale}")
-        # The region comes before the pinned image: a plan made for another region names that cause, even where the pin has no image for that region.
-        elsewhere = plan_region_problem(run, applied_plan)
-        if elsewhere:
-            raise WrapperError(f"refused before any change: {elsewhere}")
-        moved = stale_pin_problem(applied_plan)
-        if moved:
-            raise WrapperError(f"refused before any change: {moved}")
-        output = terraform(run, ["apply", "-input=false", "-no-color", str(approved)], APPLY_TIMEOUT_SECONDS)
-        kept = kept_note(run.run_id, "apply_output.txt", output, "raw output")
-        sys.stdout.write(next((line for line in output.splitlines() if line.startswith("Apply complete")), "the apply finished") + f"; {kept}\n")
-    finally:
-        approved.unlink(missing_ok=True)
-    record_created(run, applied_plan)
-    return 0
+            # The checks on the plan that is applied read its own JSON, from the exact bytes that were checked: the three numbers the loader gives now, the
+            # pinned image of a created host and the region of the run's binding.
+            applied_plan = decode_json(
+                terraform(run, ["show", "-json", str(approved)], PLAN_TIMEOUT_SECONDS),
+                lambda: FixedWrapperError("refused before any change: the JSON of the saved plan cannot be read, so its heavy inputs are unknown"),
+                dict,
+            )
+            stale = stale_inputs_problem(applied_plan)
+            if stale:
+                kept = kept_note(run.run_id, "stale_limits.txt", stale, "record of the figures")
+                raise FixedWrapperError(f"refused before any change: {STALE_LIMITS}; {kept}")
+            # The region comes before the pinned image: a plan made for another region names that cause, even where the pin has no image for that region.
+            elsewhere = plan_region_problem(run, applied_plan)
+            if elsewhere:
+                kept = kept_note(run.run_id, "plan_region.txt", elsewhere, "record of the figures")
+                raise FixedWrapperError(f"refused before any change: {OTHER_REGION}; {kept}")
+            moved = stale_pin_problem(applied_plan)
+            if moved:
+                kept = kept_note(run.run_id, "stale_pin.txt", moved, "record of the figures")
+                raise FixedWrapperError(f"refused before any change: {STALE_PIN}; {kept}")
+            try:
+                output = terraform(run, ["apply", "-input=false", "-no-color", str(approved)], APPLY_TIMEOUT_SECONDS)
+            finally:
+                seal_applied_state(run)
+            kept = kept_note(run.run_id, "apply_output.txt", output, "raw output")
+            sys.stdout.write(next((line for line in output.splitlines() if line.startswith("Apply complete")), "the apply finished") + f"; {kept}\n")
+        finally:
+            approved.unlink(missing_ok=True)
+        record_created(run, applied_plan)
+        return 0
 
 
 def record_created(run: RunBinding, applied_plan: dict[str, Any]) -> None:
     """Add what the applied plan created to the run's creation record, read from the state the apply left."""
     target = ROOT / "runs" / run.run_id / "created.json"
-    recorded = json.loads(target.read_text()) if target.is_file() else []
-    state: dict[str, Any] = json.loads(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS))
+    recorded = read_json(target, not_strict("the run's creation record"), list) if target.is_file() else []
+    state: dict[str, Any] = decode_json(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS), not_strict("the run's state JSON"), dict)
     target.write_text(json.dumps(merge_created(recorded, created_entries(applied_plan, state)), indent=2) + "\n")
 
 
+@operator_command
 def main() -> int:
     """Save a plan or apply the reviewed plan and return a non-zero code on a refusal or a failure."""
     parser = QuietParser(description=(__doc__ or "").splitlines()[0])
@@ -516,9 +631,8 @@ def main() -> int:
             save_plan(run, configuration, "destroy" if arguments.destroy else "apply")
             return 0
         return apply_plan(run, arguments.confirm, configuration)
-    except (ConfigurationError, WrapperError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
+    except (ConfigurationError, WrapperError, LocalStateError) as error:
+        return show_error(error)
 
 
 if __name__ == "__main__":

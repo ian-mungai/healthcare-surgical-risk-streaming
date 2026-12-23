@@ -12,6 +12,7 @@ from dagster import (
     DagsterInstance,
     DefaultScheduleStatus,
     Definitions,
+    Failure,
     OpExecutionContext,
     RunsFilter,
     ScheduleDefinition,
@@ -21,6 +22,7 @@ from dagster import (
 
 from scripts.ingestion.folder import list_folder
 
+from .op_failure import fixed_failure
 from .retention import PRUNE_JOB, RUN_RETENTION_DAYS, SECONDS_PER_DAY, EndedRun, prune, removal_message
 from .run_records import ENDED, RUNS_DIR, write_run_folder
 
@@ -54,25 +56,27 @@ class DagsterRunStore:
 
 
 @op
+@fixed_failure(Failure)
 def prune_old_runs(context: OpExecutionContext, config: PruneConfig) -> None:
     now = config.now if config.now is not None else time.time()
     cutoff = datetime.fromtimestamp(now - RUN_RETENTION_DAYS * SECONDS_PER_DAY, UTC)
-    removed = 0
     for _ in range(MAX_BATCHES):
         records = context.instance.get_run_records(
             RunsFilter(statuses=ENDED, updated_before=cutoff), limit=BATCH_LIMIT, order_by="update_timestamp", ascending=True
         )
         runs = [
             EndedRun(
-                record.dagster_run.run_id, record.dagster_run.status.value, record.dagster_run.job_name, record.end_time or record.update_timestamp.timestamp()
+                record.dagster_run.run_id,
+                record.dagster_run.status.value,
+                record.dagster_run.job_name,
+                record.end_time or record.update_timestamp.timestamp(),
             )
             for record in records
         ]
-        done = prune(runs, now, DagsterRunStore(context.instance, context, runs))
-        removed += len(done)
-        if not done:
+        if not prune(runs, now, DagsterRunStore(context.instance, context, runs)):
             break
-    context.log.info(f"pruned {removed} runs that ended more than {RUN_RETENTION_DAYS} days before {datetime.fromtimestamp(now, UTC):%Y-%m-%dT%H:%M:%SZ}")
+    # Each removal is its own log line (removal_message), which run_records.py reads back; the summary is fixed text.
+    context.log.info(f"the runs that ended more than {RUN_RETENTION_DAYS} days ago are removed, each on its own line above")
 
 
 @job(name=PRUNE_JOB)

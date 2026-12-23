@@ -8,6 +8,7 @@ Failure modes covered here:
 - A verify whose Spark session is not pinned to the hash that the job resolved first.
 - A verify that reports success although the branch moved while it ran.
 - A build that is pinned, although it writes on a branch that only it moves.
+- A build that reports a branch hash that is not the commit whose snapshots its output checks read.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
+from spark import publication
 from spark.jobs import silver_cases
 from spark.silver_cases import SilverCasesError
 from spark.split_table import BRANCH_MOVED
@@ -62,7 +64,7 @@ class Outcome:
         return {"passed": {"cases": True}}
 
 
-def call(mode: str, client: Client, sessions: list[Session]) -> tuple[dict[str, Any], list[tuple[Any, ...]]]:
+def call(mode: str, client: Client, sessions: list[Session], run_build: Any = None) -> tuple[dict[str, Any], list[tuple[Any, ...]]]:
     calls: list[tuple[Any, ...]] = []
 
     def build_session(name: str, ref: str, ref_hash: str | None = None) -> Session:
@@ -79,7 +81,7 @@ def call(mode: str, client: Client, sessions: list[Session]) -> tuple[dict[str, 
             start_deadline=mock.Mock(),
             build_session=build_session,
             run_verify=mock.Mock(return_value=Outcome()),
-            run_build=mock.Mock(return_value=Outcome()),
+            run_build=run_build or mock.Mock(return_value=Outcome()),
         ),
         mock.patch.object(silver_cases.Lake, "check_sources"),
     ):
@@ -103,7 +105,21 @@ class PinnedVerifyTest(unittest.TestCase):
         self.assertTrue(sessions[0].stopped)
 
 
+def pinning_build(lake: Any, **_options: Any) -> Outcome:
+    """A build whose output checks were pinned after its writes."""
+    getattr(lake, "pin_written", lambda: None)()
+    return Outcome()
+
+
 class BuildTest(unittest.TestCase):
+    def test_a_build_whose_branch_moved_after_its_checks_were_pinned_is_refused_as_branch_moved(self) -> None:
+        sessions: list[Session] = []
+        inventory = mock.Mock(return_value=mock.Mock(entries=mock.Mock(return_value={})))
+        with mock.patch.object(publication, "NessiePublisher", inventory), self.assertRaises(SilverCasesError) as raised:
+            call("build", Client([FIRST, SECOND]), sessions, run_build=pinning_build)
+        self.assertEqual([BRANCH_MOVED], raised.exception.problems)
+        self.assertTrue(sessions[0].stopped)
+
     def test_a_build_is_not_pinned_and_reports_the_hash_that_the_branch_has_at_the_end(self) -> None:
         result, calls = call("build", Client([SECOND]), [])
         self.assertEqual([("silver_cases", "run_b", None)], calls)

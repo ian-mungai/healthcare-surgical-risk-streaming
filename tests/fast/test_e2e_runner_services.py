@@ -13,6 +13,7 @@ import contextlib
 import io
 import re
 import tempfile
+import threading
 import types
 import unittest
 from collections.abc import Callable, Sequence
@@ -21,11 +22,17 @@ from subprocess import CompletedProcess
 from typing import Any
 from unittest import mock
 
+from scripts import cleanup_engine, process
 from scripts.process import TimeoutExpired
+from scripts.stack import spark_slot
 from scripts.stack.job_workloads import JOB_WORKLOADS, SERVICE_WORKLOADS, SPARK_SERVICES
-from scripts.stack.spark_slot import OWNER_LABEL, SLOT_NAME, SlotBusy, SlotError
-from tests.fast.runner_import import import_runner
-from tests.fast.spark_engine import Box, Engine, finishes
+from scripts.stack.spark_slot import CLEANUP_ATTEMPTS, OWNER_LABEL, SLOT_NAME, UNPROVEN_LINE, SlotBusy, SlotError
+from tests.fast import run_minimal, run_registry, slot_teardown
+from tests.fast.compose_run import starts_no_dependency
+from tests.fast.launch_stand_in import launched_in_launch
+from tests.fast.runner_import import import_runner, present
+from tests.fast.spark_engine import Box, Engine, finishes, separate_runs
+from tests.fast.tool_reply import passed_deadline, timed_out_reply
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNERS = sorted((ROOT / "tests" / "e2e").glob("*.py")) + sorted((ROOT / "tests" / "e2e").glob("*/*.py"))
@@ -44,9 +51,10 @@ STALE = {
 PATHS = re.compile(r"""ROOT / ["']spark["']|ROOT / 'spark'|\{ROOT / 'spark'\}""")
 # The pin file names the project's images, and the Spark image is still "spark" there: a call that reads that image's pin names no service.
 IMAGE_NAMES = re.compile(r"""\b(?:pinned_reference|committed_reference)\("spark"\)""")
-# The two Silver host runners keep their own removal, after a timeout, of every Spark container that a listing returned, which test_silver_host_runner holds
-# (the owner's last round of that runner). Their launches still take the slot through the shared path, and every other check holds for them.
-OWN_REMOVAL = frozenset({"silver_hypotension.py", "silver_signals.py"})
+# The table checks keep their own removal after a timeout, which waits for a listing that shows each container gone (``tests.fast.owned_removal``), because
+# their containers are not one-offs of a Spark service (test_owned_removal). Their launches still go through the shared path, and every other check holds for
+# them.
+OWN_REMOVAL = frozenset({"table_checks.py"})
 
 
 def stale_names(text: str) -> list[str]:
@@ -96,6 +104,7 @@ class RunnerScanTest(unittest.TestCase):
 @unittest.skipUnless((ROOT / "tests" / "e2e" / "spark_launch.py").is_file(), "the untracked runner helper is not here")
 class LaunchHelperTest(unittest.TestCase):
     def setUp(self) -> None:
+        separate_runs(self)
         self.launch: Any = import_runner("spark_launch")
 
     def test_a_launch_keeps_the_python_entry_point_and_names_the_service_of_the_job_that_its_arguments_run(self) -> None:
@@ -115,6 +124,30 @@ class LaunchHelperTest(unittest.TestCase):
                 self.assertEqual(f"batch_{workload}", self.launch.profile_for(arguments, "catalog_proof"))
                 self.assertEqual([ROOT / "a" / workload], self.launch.access_folders(ROOT / "a", [job]))
                 self.assertEqual([f"{workload.upper()}_ACCESS_DIR={ROOT / 'a' / workload}"], self.launch.access_settings(ROOT / "a", [job]))
+
+    def test_a_conflict_that_the_stall_watch_recorded_blocks_the_launchs_own_cleanup(self) -> None:
+        """The stall watch ends the launch's container while ``docker compose run`` still waits (``end_own_job``): its removal fails and the next listing
+        names the container with another launch's owner. The launch then ends, and its own cleanup takes the same teardown: it sends nothing more, the other
+        launch's container is left as it is and the launch fails with that container named in its ``SlotError``."""
+        container = "a" * 64
+        owners = iter(["", self.launch.RUN_OWNER, "2" * 32, self.launch.RUN_OWNER, ""])
+        sent: list[str] = []
+        command = ["docker", "compose", "run", "--no-deps", "stand-in"]
+
+        def run(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            if words == command:
+                self.launch.end_own_job(run, threading.Event())
+                return 1, "", "stand-in launch stopped"
+            sent.append(words[2])
+            if words[2] == "ls":
+                owner = next(owners, "")
+                return 0, f"{container}|exited|{owner}\n" if owner else "", ""
+            return int(sent.count("rm") == 1), "", ""
+
+        with contextlib.redirect_stderr(io.StringIO()) as warned, self.assertRaisesRegex(SlotError, f"another launch's: container {container} was not removed"):
+            self.launch.launch_in_slot(run, command, 40)
+        self.assertEqual(["ls", "ls", "rm", "ls"], sent, "the slot check, then the watch's listing, its failed removal and the listing that saw the conflict")
+        self.assertEqual(UNPROVEN_LINE, warned.getvalue(), "the stall watch's own fixed report, which raises nothing")
 
     LABEL = "com.docker.compose"
 
@@ -180,10 +213,24 @@ def problems_of(path: Path) -> list[str]:
     return found
 
 
+def service_word(word: ast.expr) -> bool:
+    """Whether ``word`` is the service of the one-off: a call of a job helper that names it, also unpacked."""
+    return called_name(word.value if isinstance(word, ast.Starred) else word) in SERVICE_NAMES
+
+
+def option_words(words: Sequence[ast.expr]) -> list[str | None]:
+    """The words after ``run`` as Compose reads them: a constant text is itself, the options that a slot helper gives are no word, any other is unknown."""
+    return [
+        word.value if isinstance(word, ast.Constant) and isinstance(word.value, str) else None
+        for word in words
+        if not (isinstance(word, ast.Starred) and called_name(word.value) in SLOT_OPTIONS)
+    ]
+
+
 def spark_launch_problems(text: str) -> list[str]:
-    """What is wrong with the Spark one-offs of a runner: the words of a ``docker compose run`` (a list or a call that holds ``run``, ``--no-deps`` and a name
-    of the job helper or the slot's options) must take the slot, must not use ``--rm``, and the function that holds them must start them through
-    ``launch_in_slot``, the one launch and cleanup path. A removal of listed containers by hand is a second cleanup path."""
+    """What is wrong with the Spark one-offs of a runner: the words of a ``docker compose run`` (a list or a call that holds ``run`` and a name of the job
+    helper or the slot's options) must take the slot, must not use ``--rm``, must start no dependency (``--no-deps``), and the function that holds them must
+    start them through ``launch_in_slot``, the one launch and cleanup path. A removal of listed containers by hand is a second cleanup path."""
     tree = ast.parse(text)
     outers: list[ast.Module | ast.ClassDef] = [tree, *(node for node in tree.body if isinstance(node, ast.ClassDef))]
     functions = [node for outer in outers for node in outer.body if isinstance(node, ast.FunctionDef)]
@@ -195,16 +242,332 @@ def spark_launch_problems(text: str) -> list[str]:
                 continue
             words = node.elts if isinstance(node, ast.List) else node.args
             constants = {word.value for word in words if isinstance(word, ast.Constant)}
-            if not {"run", "--no-deps"} <= constants:
+            if "run" not in constants:
                 continue
-            takes = any(isinstance(word, ast.Starred) and called_name(word.value) in SLOT_OPTIONS for word in words)
-            if not takes and not any(called_name(inner) in SERVICE_NAMES for word in words for inner in ast.walk(word)):
+            slot_at = next((index for index, word in enumerate(words) if isinstance(word, ast.Starred) and called_name(word.value) in SLOT_OPTIONS), None)
+            if slot_at is None and not any(called_name(inner) in SERVICE_NAMES for word in words for inner in ast.walk(word)):
                 continue
+            # The service is the first word after ``run`` that is a call of the job helper; the slot options and ``--no-deps`` count only before it.
+            run_at = next(index for index, word in enumerate(words) if isinstance(word, ast.Constant) and word.value == "run")
+            service_at = next((index for index, word in enumerate(words) if index > run_at and service_word(word)), None)
+            takes = slot_at is not None and (service_at is None or slot_at < service_at)
             wrong = [] if takes else ["no slot"]
             wrong += ["--rm"] if "--rm" in constants else []
+            wrong += [] if starts_no_dependency(option_words(words[run_at + 1 :]), 0) else ["starts dependencies"]
             wrong += [] if shared else ["outside the shared path"]
             found += [f"{what}: line {node.lineno}" for what in wrong]
     return found
+
+
+def recorder(sent: list[list[str]]) -> Callable[[list[str], float], tuple[int, str, str]]:
+    """A client that keeps each command it is sent and answers each with exit 0 and no output."""
+
+    def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+        sent.append(words)
+        return 0, "", ""
+
+    return client
+
+
+class RunTeardownTest(unittest.TestCase):
+    """One teardown for the whole run (``spark_slot.run_teardown``): what the launch's cleanup or its stall watch learned stays in it until the final
+    settlement and the read-back of the journal. Failure modes covered:
+
+    - A stop of a cleanup command's own processes that was not confirmed is dropped when the launch ends: the launch returns success and the final
+      settlement, a fresh teardown, is clean and proves the one-off.
+    - A conflict that the stall watch recorded is dropped when the launch ends: the final settlement removes the container that another launch now holds,
+      is clean and writes a proof.
+    - The second cleanup of a run over SSH that ended with a host error opens a phase of its own: its failed listings are counted again from zero.
+    - The read-back looks at the journal only: a stop that a later cleanup of the run did not confirm leaves it clean.
+    - A container that an earlier launch's cleanup found proves a later launch whose owner check cannot be read.
+    - The stall watch's read of the running containers answers after its launch is done, and the watch still stops the launch's container.
+    - A stall watch whose launch is done cleans up inside a later launch's phase, or cleans up outside any phase; or it finds the launch running and sends
+      its commands after the launch's own cleanup ended it.
+    """
+
+    def setUp(self) -> None:
+        self.launch: Any = import_runner("spark_launch")
+        # The Silver runners bind the launcher's owner when they are first imported, so they are imported before the test's own owner is set.
+        self.silver = {name: import_runner(name) for name in ("silver_labels", "silver_cases") if present(name)}
+        # Each test is a run of its own, with an owner of its own.
+        self.enterContext(mock.patch.object(self.launch, "RUN_OWNER", spark_slot.new_owner()))
+        folder = tempfile.TemporaryDirectory(prefix="run_teardown_")
+        self.addCleanup(folder.cleanup)
+        self.journal = run_registry.Journal(Path(folder.name), slot_teardown.JOURNAL_STEPS)
+        self.slots = slot_teardown.SlotLaunches(self.launch.RUN_OWNER, lambda: self.journal)
+        self.command = ["docker", "compose", "run", "--no-deps", "stand-in"]
+        self.sent: list[str] = []
+
+    def settle(self, client: Callable[[list[str], float], tuple[int, str, str]]) -> bool:
+        def docker(words: list[str], seconds: float) -> tuple[int, str]:
+            code, out, _ = client(["docker", *words], seconds)
+            return code, out
+
+        return slot_teardown.end_own_slot(docker, self.slots)
+
+    def test_a_stop_of_a_cleanup_command_that_was_not_confirmed_fails_the_launch_and_the_final_settlement(self) -> None:
+        container = "a" * 64
+        present = False
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            nonlocal present
+            if words == self.command:
+                present = True
+                return 0, "", ""
+            self.sent.append(words[2])
+            if words[2] == "ls":
+                return 0, f"{container}|exited|{self.launch.RUN_OWNER}\n" if present else "", ""
+            present = False
+            raise process.ProcessGroupSurvived("a stand-in client whose stop was not confirmed")
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SlotError):
+            self.launch.launch_in_slot(self.slots.watched(client), self.command, 10, on_start=lambda: self.slots.sending(lambda: None))
+        self.assertEqual(["ls", "ls", "rm", "ls"], self.sent, "the slot check, then the launch's cleanup")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(self.settle(client))
+        self.assertFalse(self.slots.proved())
+
+    def test_a_conflict_that_the_stall_watch_recorded_fails_the_final_settlement_and_sends_nothing_more(self) -> None:
+        container = "a" * 64
+        owners = iter(["", self.launch.RUN_OWNER, "2" * 32, self.launch.RUN_OWNER, ""])
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            if words == self.command:
+                self.launch.end_own_job(self.slots.watched(client), threading.Event())
+                return 1, "", "stand-in launch stopped"
+            self.sent.append(words[2])
+            if words[2] == "ls":
+                owner = next(owners, "")
+                return 0, f"{container}|exited|{owner}\n" if owner else "", ""
+            return int(self.sent.count("rm") == 1), "", ""
+
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(SlotError):
+            self.launch.launch_in_slot(self.slots.watched(client), self.command, 10, on_start=lambda: self.slots.sending(lambda: None))
+        launched = list(self.sent)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(self.settle(client))
+        self.assertEqual(["ls", "ls", "rm", "ls"], launched)
+        self.assertEqual([], self.sent[len(launched) :], "the conflict blocks the settlement: nothing more is sent")
+        self.assertFalse(self.slots.proved())
+        self.assertNotIn(slot_teardown.PROVED_STEP, [step for step, _, _ in self.journal.read()])
+
+    def test_the_second_cleanup_of_a_run_over_ssh_takes_the_failed_listings_that_the_launchs_own_cleanup_left(self) -> None:
+        """The launch over SSH ends with 255 and a host error after its own cleanup needed three listings, two of them failed. The second cleanup is in
+        the same phase: it has one failed listing left, not a fresh count."""
+        replies = iter([0, 255, 255, 0])
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            if words == self.command:
+                return 255, "", "HostError"
+            self.sent.append(words[2])
+            return next(replies, 255), "", ""
+
+        with self.assertRaisesRegex(SlotError, "cannot be read"):
+            self.launch.launch_in_slot(client, self.command, 10)
+        self.assertEqual(["ls"] * (1 + 3 + 1), self.sent, "the slot check, the launch's cleanup, then the second cleanup's one listing that was left")
+
+    def test_a_container_of_an_earlier_launch_proves_nothing_for_a_later_launch_whose_owner_check_cannot_be_read(self) -> None:
+        """The run's second launch prints the engine's refusal of the slot's name, its owner check cannot be read and its cleanup finds no container: the
+        container that the first launch's cleanup found and removed is not this launch's, so the check's error is raised."""
+        container = "a" * 64
+        refusal = (
+            f'Error response from daemon: Conflict. The container name "/{SLOT_NAME}" is already in use by container "{container}". '
+            "You have to remove (or rename) that container to be able to reuse that name."
+        )
+        launched, present, unreadable = 0, False, False
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            nonlocal launched, present, unreadable
+            if words == self.command:
+                launched += 1
+                if launched == 2:
+                    return 1, "", refusal
+                present = True
+                return 0, "", ""
+            if words[2] == "rm":
+                present = False
+                return 0, "", ""
+            if launched == 2 and not unreadable:
+                unreadable = True
+                return 8, "", ""
+            return 0, f"{container}|exited|{self.launch.RUN_OWNER}\n" if present else "", ""
+
+        self.assertEqual(0, self.launch.launch_in_slot(client, self.command, 10)[0])
+        with self.assertRaisesRegex(SlotError, "cannot be read") as raised:
+            self.launch.launch_in_slot(client, self.command, 10)
+        self.assertNotIn(container, str(raised.exception), "the report names no container of an earlier launch")
+
+    def test_the_report_of_a_launch_whose_listings_fail_names_no_container_of_an_earlier_launch(self) -> None:
+        """The run's first launch ends clean; every listing of the second launch's cleanup fails: its report says that the slot cannot be read and names
+        no container of the first launch."""
+        container = "a" * 64
+        launched, present = 0, False
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            nonlocal launched, present
+            if words == self.command:
+                launched += 1
+                present = launched == 1
+                return 0, "", ""
+            if words[2] == "rm":
+                present = False
+                return 0, "", ""
+            if launched == 2:
+                return 8, "", ""
+            return 0, f"{container}|exited|{self.launch.RUN_OWNER}\n" if present else "", ""
+
+        self.assertEqual(0, self.launch.launch_in_slot(client, self.command, 10)[0])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(SlotError, "cannot be read") as raised:
+            self.launch.launch_in_slot(client, self.command, 10)
+        self.assertNotIn(container, str(raised.exception))
+
+    def test_a_stall_watch_whose_launch_is_done_sends_nothing_while_a_later_launch_runs(self) -> None:
+        sent: list[list[str]] = []
+        done = threading.Event()
+        done.set()
+        with spark_slot.run_teardown(self.launch.RUN_OWNER).phase():
+            self.launch.end_own_job(recorder(sent), done)
+        self.assertEqual([], sent)
+
+    def test_a_stall_watch_sends_nothing_once_its_launchs_phase_ended(self) -> None:
+        sent: list[list[str]] = []
+        self.launch.end_own_job(recorder(sent), threading.Event())
+        self.assertEqual([], sent)
+
+    def test_the_launchs_own_cleanup_waits_for_a_stall_watch_that_found_the_launch_running(self) -> None:
+        """The watch finds the launch's phase open and is held there until the launch could end: the launch's own cleanup waits for the watch's, so no
+        command of the watch is sent after the launch ended."""
+        job_running, watch_checked, launch_ended = threading.Event(), threading.Event(), threading.Event()
+        watch_sends: list[bool] = []
+        failures: list[BaseException] = []
+
+        class Held(cleanup_engine.Teardown):
+            """The run's teardown, whose phase count holds the watch's first read until the launch ends or half a second passes."""
+
+            @property
+            def phases(self) -> int:
+                if threading.current_thread().name == "stall-watch" and not watch_checked.is_set():
+                    watch_checked.set()
+                    launch_ended.wait(0.5)
+                return self.count_of_phases
+
+            @phases.setter
+            def phases(self, value: int) -> None:
+                self.count_of_phases = value
+
+        self.enterContext(mock.patch.dict(spark_slot.RUNS, {self.launch.RUN_OWNER: Held(spark_slot.CLEANUP_SECONDS)}))
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            if words == self.command:
+                job_running.set()
+                self.assertTrue(watch_checked.wait(5))
+                return 0, "", ""
+            if threading.current_thread().name == "stall-watch":
+                watch_sends.append(launch_ended.is_set())
+            return 0, "", ""
+
+        def launch() -> None:
+            try:
+                self.launch.launch_in_slot(client, self.command, 10)
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                launch_ended.set()
+
+        def watch() -> None:
+            try:
+                self.assertTrue(job_running.wait(5))
+                self.launch.end_own_job(client, threading.Event())
+            except BaseException as error:
+                failures.append(error)
+
+        threads = [threading.Thread(target=launch, name="launch"), threading.Thread(target=watch, name="stall-watch")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual([], [thread.name for thread in threads if thread.is_alive()])
+        self.assertEqual([], failures)
+        self.assertTrue(watch_sends, "the watch found the launch running and cleaned up")
+        self.assertNotIn(True, watch_sends, "a command of the watch was sent after its launch ended")
+
+    def test_the_stall_watch_of_a_launch_that_is_done_sends_nothing(self) -> None:
+        """The watch reads the running Spark containers while the launch ends; its read answers only after the launch is done: the watch sends nothing."""
+        self.assertTrue(self.silver, "the Silver runners are on this machine")
+        for name, runner in self.silver.items():
+            entered, release, done, stalled = (threading.Event() for _ in range(4))
+            sent: list[str] = []
+            failures: list[BaseException] = []
+
+            def running(entered: threading.Event = entered, release: threading.Event = release) -> list[str]:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return ["a" * 64]
+
+            def client(words: list[str], _seconds: float, sent: list[str] = sent) -> tuple[int, str, str]:
+                sent.append(threading.current_thread().name)
+                return 0, "", ""
+
+            stack = types.SimpleNamespace(cpu_percentages=lambda: [], running_spark=running, run=client, slots=self.slots)
+
+            def watch(
+                runner: Any = runner,
+                stack: Any = stack,
+                done: threading.Event = done,
+                stalled: threading.Event = stalled,
+                failures: list[BaseException] = failures,
+            ) -> None:
+                try:
+                    runner.Stack.watch(stack, done, stalled)
+                except BaseException as error:
+                    failures.append(error)
+
+            worker = threading.Thread(target=watch, name="stall-watch")
+            with (
+                self.subTest(runner=name),
+                mock.patch.object(runner, "StallWatch", return_value=types.SimpleNamespace(stalled=lambda: True)),
+                mock.patch.object(runner, "POLL_SECONDS", 0),
+            ):
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(5))
+                    self.assertEqual(0, self.launch.launch_in_slot(client, self.command, 10)[0])
+                    done.set()
+                finally:
+                    release.set()
+                    worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual([], failures)
+                self.assertNotIn("stall-watch", sent, "the watch sent a command after its launch was done")
+
+    def test_a_stop_that_a_later_cleanup_of_the_run_did_not_confirm_fails_the_read_back_after_a_settlement_that_held(self) -> None:
+        """A teardown step after the settlement (a runner's final cleanup of the slot) takes the run's teardown, and the stop of its listing's own processes
+        is not confirmed: the journal holds the proof, but the read-back fails."""
+        container = "a" * 64
+        present = False
+        survives = False
+
+        def client(words: list[str], _seconds: float) -> tuple[int, str, str]:
+            nonlocal present
+            if words == self.command:
+                launched_in_launch()
+                present = True
+                return 0, "", ""
+            if survives:
+                raise process.ProcessGroupSurvived("a stand-in client whose stop was not confirmed")
+            if words[2] == "ls":
+                return 0, f"{container}|exited|{self.launch.RUN_OWNER}\n" if present else "", ""
+            present = False
+            return 0, "", ""
+
+        self.assertEqual(0, self.launch.launch_in_slot(self.slots.watched(client), self.command, 10, on_start=lambda: self.slots.sending(lambda: None))[0])
+        self.assertTrue(self.settle(client))
+        self.assertTrue(self.slots.proved())
+        survives = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNotNone(spark_slot.settle_owned(self.launch.docker_of(client), self.launch.RUN_OWNER))
+        self.assertIn(slot_teardown.PROVED_STEP, [step for step, _, _ in self.journal.read()])
+        self.assertFalse(self.slots.proved())
 
 
 class FakeTarget:
@@ -224,7 +587,7 @@ class FakeTarget:
         except TimeoutExpired as error:
             if not self.over_ssh:
                 raise
-            return 255, "", type(error).__name__
+            return timed_out_reply(error, 255)
         return reply.returncode, reply.stdout, reply.stderr
 
 
@@ -233,6 +596,7 @@ class CatalogProofLaunchTest(unittest.TestCase):
     """The catalog proof starts its Spark job in the one slot: the same container name that ``spark_run`` and the table checks use."""
 
     def setUp(self) -> None:
+        separate_runs(self)
         self.proof: Any = import_runner("catalog_proof")
         self.launch: Any = import_runner("spark_launch")
         self.engine = Engine()
@@ -277,47 +641,43 @@ class CatalogProofLaunchTest(unittest.TestCase):
     def test_a_job_that_passes_its_deadline_has_its_own_container_stopped_and_removed_on_a_local_run_and_over_ssh(self) -> None:
         for over_ssh in (False, True):
             engine = Engine()
-            engine.on_start = lambda _engine, _box: (_ for _ in ()).throw(TimeoutExpired("docker", 5))
+            # What the job wrote before the deadline is in its error output: the deadline is read from the status and never from that text.
+            engine.on_start = lambda _engine, _box: (_ for _ in ()).throw(TimeoutExpired("docker", 5, stderr=b"synthetic partial\n"))
             self.engine = engine
             with self.subTest(over_ssh=over_ssh):
                 if over_ssh:
                     code, _, err, _ = self.stack(over_ssh=True).job(["--branch", "b"])
-                    self.assertEqual((255, "TimeoutExpired"), (code, err))
+                    self.assertEqual((255, "synthetic partial\n"), (code, err))
+                    self.assertTrue(passed_deadline(code))
                 else:
                     with self.assertRaises(TimeoutExpired):
                         self.stack().job(["--branch", "b"])
                 self.assertEqual({}, engine.boxes)
 
-    def test_an_interrupt_in_the_second_cleanup_over_ssh_removes_the_container_or_names_it_with_its_state(self) -> None:
-        """The probe: the launch times out, the first cleanup listing fails, and one SIGINT lands in the stop of the second cleanup."""
-        for removal_fails in (False, True):
-            engine = Engine(on_start=lambda _engine, _box: (_ for _ in ()).throw(TimeoutExpired("docker", 5)), removal_fails=removal_fails)
-            failed: list[bool] = []
-            pressed: list[bool] = []
+    def test_a_second_cleanup_over_ssh_after_the_first_used_up_its_listings_sends_nothing_and_fails(self) -> None:
+        """The launch over SSH ends with 255 and a host error, and every listing of its cleanup fails. The second cleanup of the SSH failure takes the
+        teardown's one cleanup state, whose failed listings are used up: it sends no command, and the launch fails with a ``SlotError``."""
+        engine = Engine(on_start=lambda _engine, _box: (_ for _ in ()).throw(TimeoutExpired("docker", 5)))
+        sent: list[str] = []
 
-            def flaky(
-                arguments: Sequence[str],
-                timeout: float,
-                engine: Engine = engine,
-                real: Callable[[Sequence[str], float], CompletedProcess[str]] = engine.docker,
-                failed: list[bool] = failed,
-                pressed: list[bool] = pressed,
-            ) -> CompletedProcess[str]:
-                if list(arguments[:2]) == ["container", "ls"] and engine.launches() and not failed:
-                    failed.append(True)
+        def flaky(
+            arguments: Sequence[str], timeout: float, real: Callable[[Sequence[str], float], CompletedProcess[str]] = engine.docker
+        ) -> CompletedProcess[str]:
+            if engine.launches():
+                sent.append(arguments[1] if arguments[0] == "container" else arguments[0])
+                if list(arguments[:2]) == ["container", "ls"]:
                     return CompletedProcess(list(arguments), 255, "", "HostError")
-                if list(arguments[:2]) == ["container", "stop"] and not pressed:
-                    pressed.append(True)
-                    raise KeyboardInterrupt
-                return real(arguments, timeout)
+            return real(arguments, timeout)
 
-            self.engine = engine
-            with self.subTest(removal_fails=removal_fails):
-                with mock.patch.object(engine, "docker", flaky), contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(KeyboardInterrupt):
-                    self.stack(over_ssh=True).job(["--branch", "b"])
-                self.assertEqual(([True], [True], 1), (failed, pressed, len(engine.launches())))
-                self.assertEqual(1 if removal_fails else 0, len(engine.boxes))
-                self.assertEqual(removal_fails, f"container {1:064x} (exited)" in error.getvalue())
+        self.engine = engine
+        with (
+            mock.patch.object(engine, "docker", flaky),
+            contextlib.redirect_stderr(io.StringIO()) as error,
+            self.assertRaisesRegex(SlotError, "cannot be read"),
+        ):
+            self.stack(over_ssh=True).job(["--branch", "b"])
+        self.assertEqual((["ls"] * CLEANUP_ATTEMPTS, 1, 1), (sent, len(engine.launches()), len(engine.boxes)))
+        self.assertEqual("", error.getvalue())
 
     def test_a_container_that_cannot_be_removed_after_the_deadline_is_a_slot_error(self) -> None:
         self.engine.on_start = lambda _engine, _box: (_ for _ in ()).throw(TimeoutExpired("docker", 5))
@@ -339,22 +699,27 @@ def interrupted(engine: Engine, box: Box) -> CompletedProcess[str]:
 class RunnerInterruptTest(unittest.TestCase):
     """An interrupt during a runner's Spark job stops and removes the runner's own container, or names the one that survives, and starts nothing again."""
 
+    def setUp(self) -> None:
+        separate_runs(self)
+
     def catalog_proof_on_the_host(self, engine: Engine) -> Callable[[], object]:
         proof: Any = import_runner("catalog_proof")
-        stack = proof.Stack(FakeTarget(engine, over_ssh=True), types.SimpleNamespace(commands=[]), [])
+        stack = proof.Stack(FakeTarget(engine, over_ssh=True), types.SimpleNamespace())
         return lambda: stack.job(["--branch", "b"])
 
     def bronze_decode(self, engine: Engine) -> Callable[[], object]:
         module: Any = import_runner("bronze_decode")
         run = module.Run.__new__(module.Run)
-        run.compose_dir, run.record, run.log = Path("/c"), types.SimpleNamespace(commands=[]), []
+        # What the job marks as able to be made is the ownership tests' to prove (``test_runner_minimal_runners``): these cases are about the slot.
+        run.compose_dir, run.project, run.sending = Path("/c"), "p", lambda *_, **__: None
         self.enterContext(mock.patch.object(module, "run_command", engine.run_command))
         return lambda: run.job(["--branch", "b"])
 
     def retention(self, engine: Engine) -> Any:
         module: Any = import_runner("snapshot_retention")
         retention = module.Retention.__new__(module.Retention)
-        retention.stack = types.SimpleNamespace(compose=["docker", "compose"], target=FakeTarget(engine), log=[])
+        # The catalog proof's stack, which holds no registry: its marks are the ownership tests' to prove (``test_runner_minimal_runners``).
+        retention.stack = import_runner("catalog_proof").Stack(FakeTarget(engine), types.SimpleNamespace())
         retention.record = types.SimpleNamespace(commands=[])
         return retention
 
@@ -369,18 +734,25 @@ class RunnerInterruptTest(unittest.TestCase):
     def joined_stack(self, engine: Engine) -> Callable[[], object]:
         module: Any = import_runner("stack_joined")
         run = module.Run.__new__(module.Run)
-        run.docker_command, run.project, run.environment = ["docker", "compose"], "p", {}
-        run.record, run.log, run.ports = types.SimpleNamespace(commands=[], expect=mock.Mock()), [], {"nessie": 1}
+        run.docker_command, run.project, run.environment = ["docker", "compose"], "p-0a1b2c3d", {}
+        registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="joined_proof_"))), "0a1b2c3d")
+        minimal = types.SimpleNamespace(**{"registry": registry, "token": "0a1b2c3d"})
+        run.record, run.run, run.ports = mock.Mock(), minimal, {"nessie": 1}
+        run.compose_entries, run.cleaner = [], mock.Mock()
+        # Each name of the proof's own volumes reads free: the inspect finds nothing, and the exact-name listing is whole, clean and empty.
+        run.reader = lambda: lambda words: (1, "", "Error response from daemon: no such volume\n") if words[1:2] == ["inspect"] else (0, "", "")
         self.enterContext(mock.patch.object(module, "run_command", engine.run_command))
         nessie = mock.Mock()
-        nessie.return_value.reference.return_value.hash = "h"
+        nessie.return_value.reference.return_value.hash = "1" * 64
         self.enterContext(mock.patch.object(module, "NessieClient", nessie))
         return lambda: module.spark_proof(run)
 
     def labels_stack(self, engine: Engine) -> Any:
         module: Any = import_runner("silver_labels")
         stack = module.Stack.__new__(module.Stack)
-        stack.record, stack.log, stack.stalls, stack.project = types.SimpleNamespace(commands=[]), [], [], "p"
+        stack.record = run_minimal.MinimalRecord(feature="test", slug="silver_labels", rerun="none", sources=(Path(module.__file__),))
+        stack.stalled, stack.registry, stack.project = False, None, "p"
+        stack.compose_directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="labels_stack_")))
         stack.watch = lambda done, stalled: None
         stack.run = lambda args, timeout=60, stdin=None: FakeTarget(engine).run(args, timeout=timeout)
         self.enterContext(mock.patch.object(module.Stack, "compose", new_callable=mock.PropertyMock, return_value=["docker", "compose"]))
@@ -403,14 +775,14 @@ class RunnerInterruptTest(unittest.TestCase):
                 self.assertEqual({}, engine.boxes)
                 self.assertEqual(1, len(engine.launches()))
 
-    def test_an_interrupt_whose_removal_fails_names_the_surviving_container_and_its_state(self) -> None:
+    def test_an_interrupt_whose_removal_fails_says_that_the_container_may_be_there_in_fixed_text(self) -> None:
         for runner in self.runners():
             engine = Engine(on_start=interrupted, removal_fails=True)
             start = runner(engine)
             with self.subTest(runner=runner.__name__):
                 with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(KeyboardInterrupt):
                     start()
-                self.assertIn(f"container {1:064x} (exited)", error.getvalue())
+                self.assertEqual(UNPROVEN_LINE, error.getvalue())
                 self.assertEqual(1, len(engine.launches()))
 
     def test_a_finished_job_of_each_runner_leaves_no_container(self) -> None:
@@ -423,12 +795,17 @@ class RunnerInterruptTest(unittest.TestCase):
                 self.assertEqual(({}, 1), (engine.boxes, len(engine.launches())))
 
     def test_a_stalled_step_whose_container_survives_is_not_undone_or_tried_again(self) -> None:
-        """The launch returns after a stall, and the removal fails: the step is not undone while its own container may still run, and nothing starts again."""
+        """The launch ends after a stall, and the removal fails: the launch fails with its container named, the step is not undone while that container may
+        still run, and nothing starts again."""
         for name in ("silver_labels", "silver_cases"):
             engine = Engine(on_start=finishes(137), removal_fails=True)
             module: Any = import_runner(name)
             stack = module.Stack.__new__(module.Stack)
             stack.record, stack.log, stack.stalls, stack.project = types.SimpleNamespace(commands=[]), [], [], "p"
+            stack.stalled, stack.registry = False, None
+            if name == "silver_cases":
+                stack.slots = slot_teardown.SlotLaunches(import_runner("spark_launch").RUN_OWNER)
+            stack.compose_directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="stalled_stack_")))
             stack.watch = lambda done, stalled: stalled.set()
             stack.run = lambda args, timeout=60, stdin=None, engine=engine: FakeTarget(engine).run(args, timeout=timeout)
             reset: list[bool] = []
@@ -436,9 +813,10 @@ class RunnerInterruptTest(unittest.TestCase):
                 self.subTest(name=name),
                 mock.patch.object(module.Stack, "compose", new_callable=mock.PropertyMock, return_value=["docker", "compose"]),
                 contextlib.redirect_stderr(io.StringIO()),
-                self.assertRaisesRegex(SlotBusy, f"{1:064x} \\(exited\\)"),
+                self.assertRaisesRegex(SlotError, f"{1:064x} \\(exited\\)"),
             ):
-                stack.job(["-m", f"spark.jobs.{name}", "build"], reset=lambda reset=reset: reset.append(True))
+                # Both Silver runners are of the minimal form: a stalled step runs again on a new branch (``retry``).
+                stack.job(["-m", f"spark.jobs.{name}", "build"], retry=lambda reset=reset: reset.append(True))
             self.assertEqual((1, []), (len(engine.launches()), reset))
 
     def test_a_labels_step_that_passes_its_limit_is_not_tried_again_while_its_own_container_survives(self) -> None:
@@ -449,7 +827,7 @@ class RunnerInterruptTest(unittest.TestCase):
         reset: list[bool] = []
         stack = self.labels_stack(engine)
         with self.assertRaisesRegex(SlotError, f"container {1:064x} \\(exited\\)"):
-            stack.job(["-m", "spark.jobs.silver_labels", "build"], reset=lambda: reset.append(True))
+            stack.job(["-m", "spark.jobs.silver_labels", "build"], retry=lambda: reset.append(True))
         self.assertEqual((1, []), (len(engine.launches()), reset))
 
     def test_a_labels_step_that_passes_its_limit_is_tried_again_only_after_its_container_is_gone(self) -> None:
@@ -475,8 +853,8 @@ class RunnerSlotScanTest(unittest.TestCase):
         found = {path.relative_to(ROOT).as_posix(): problems_of(path) for path in RUNNERS if path.name != "spark_launch.py"}
         self.assertEqual({}, {name: hits for name, hits in found.items() if hits})
 
-    def test_only_the_two_silver_runners_may_remove_listed_containers_by_hand_and_every_other_check_still_holds_for_them(self) -> None:
-        self.assertEqual({"silver_hypotension.py", "silver_signals.py"}, OWN_REMOVAL)
+    def test_only_the_named_runners_may_remove_listed_containers_by_hand_and_every_other_check_still_holds_for_them(self) -> None:
+        self.assertEqual({"table_checks.py"}, OWN_REMOVAL)
         planted = (
             "def remove_timed_out(self):\n"
             '    self.docker("rm", "-f", *self.spark_containers())\n'
@@ -488,12 +866,12 @@ class RunnerSlotScanTest(unittest.TestCase):
         self.assertEqual([*by_hand, *wrong], spark_launch_problems(planted))
         with tempfile.TemporaryDirectory() as scratch:
             for folder, name, expected in (
-                (ROOT / "tests" / "e2e", "silver_signals.py", wrong),
-                (ROOT / "tests" / "e2e", "silver_hypotension.py", wrong),
+                (ROOT / "tests" / "e2e", "table_checks.py", wrong),
+                (ROOT / "tests" / "e2e", "silver_signals.py", [*by_hand, *wrong]),
                 (ROOT / "tests" / "e2e", "silver_cases.py", [*by_hand, *wrong]),
                 (ROOT / "tests" / "e2e", "gold_dimensions.py", [*by_hand, *wrong]),
-                (ROOT / "tests" / "e2e" / "stream_stack", "silver_signals.py", [*by_hand, *wrong]),
-                (Path(scratch), "silver_signals.py", [*by_hand, *wrong]),
+                (ROOT / "tests" / "e2e" / "stream_stack", "table_checks.py", [*by_hand, *wrong]),
+                (Path(scratch), "table_checks.py", [*by_hand, *wrong]),
             ):
                 path: Any = types.SimpleNamespace(read_text=lambda: planted, parent=folder, name=name)
                 with self.subTest(folder=folder.name, name=name):
@@ -513,6 +891,11 @@ class RunnerSlotScanTest(unittest.TestCase):
         planted = {
             "no slot: line 2": good.replace("*slot_words(), ", ""),
             "--rm: line 2": good.replace('"run", ', '"run", "--rm", '),
+            "starts dependencies: line 2": good.replace('"--no-deps", ', ""),
+            "starts dependencies: line 2 (the option after the service)": good.replace('"--no-deps", ', "").replace(
+                "service_of(job)]", 'service_of(job), "--no-deps"]'
+            ),
+            "no slot: line 2 (the options after the service)": good.replace("*slot_words(), service_of(job)", "service_of(job), *slot_words()"),
             "outside the shared path: line 2": good.replace("launch_in_slot(self.run, command, 9)", "self.run(command, 9)"),
             "a removal by hand: line 3": good.replace("    return", '    self.docker("rm", "-f", *self.spark_containers())\n    return').replace(
                 "    command", "    command", 1
@@ -520,7 +903,7 @@ class RunnerSlotScanTest(unittest.TestCase):
         }
         for expected, text in planted.items():
             with self.subTest(expected=expected):
-                self.assertEqual([expected], spark_launch_problems(text))
+                self.assertEqual([expected.split(" (")[0]], spark_launch_problems(text))
 
 
 @unittest.skipUnless(RUNNERS, "the untracked runners are not here")

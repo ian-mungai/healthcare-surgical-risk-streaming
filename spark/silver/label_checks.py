@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from features.icu_label import REASONS as ICU_REASONS
 from features.kidney_label import REASONS as KIDNEY_REASONS
 from features.label_values import LABEL_VALUES
-from spark.bronze.checks import GUARD_KEY, GUARD_STRUCTURE, Check
+from spark.bronze.checks import GUARD_STRUCTURE, Check, key_checks
 from spark.silver.checks import FLAG, flagged
 from spark.silver.label_measure import UNITS
 from spark.split_table import CODES as SPLIT_CODES
@@ -46,7 +46,7 @@ COLUMN_FLAGS = {
     ICU: ("icu_not_every_case", "icu_duplicate_key", "icu_label_value"),
     KIDNEY: ("kidney_not_every_case", "kidney_duplicate_key", "kidney_label_value"),
 }
-NOT_NULL, UNIQUE, IN_SET = "ExpectColumnValuesToNotBeNull", "ExpectCompoundColumnsToBeUnique", "ExpectColumnValuesToBeInSet"
+NOT_NULL, IN_SET = "ExpectColumnValuesToNotBeNull", "ExpectColumnValuesToBeInSet"
 ROW_COUNT = "ExpectTableRowCountToBeBetween"
 INPUT_CHECKS = ("ambiguous_case_owner", "case_without_split", "input_empty", "development_empty")
 CHECK_NAMES = (*INPUT_CHECKS, *(name for table in TABLES for name in TABLE_CHECKS[table]))
@@ -129,12 +129,8 @@ def input_problems(facts: InputFacts) -> list[str]:
     return []
 
 
-def not_null(table: str, column: str, guard: str = GUARD_STRUCTURE) -> Check:
-    return Check(table, guard, f"{column} not null", NOT_NULL, {"column": column})
-
-
-def key_group(table: str, column: str) -> list[Check]:
-    return [not_null(table, column, GUARD_KEY), Check(table, GUARD_KEY, "key unique", UNIQUE, {"column_list": [column]})]
+def not_null(table: str, column: str) -> Check:
+    return Check(table, GUARD_STRUCTURE, f"{column} not null", NOT_NULL, {"column": column})
 
 
 def in_set(table: str, column: str, values: tuple[str, ...]) -> Check:
@@ -151,12 +147,12 @@ def column_plan(table: str, cases: int) -> dict[str, list[Check]]:
     the number of cases of the input, which the row count of a label table must equal."""
     if table == MEASURE:
         columns = [not_null(table, name) for name in ("unit", "value")]
-        return {"icu_measure_columns": [*key_group(table, "statistic"), *columns, in_set(table, "unit", UNITS)]}
+        return {"icu_measure_columns": [*key_checks(table, ("statistic",)), *columns, in_set(table, "unit", UNITS)]}
     prefix, reasons = ("icu", ICU_REASONS) if table == ICU else ("kidney", KIDNEY_REASONS)
     values = [not_null(table, name) for name in ("label", "eligible", "eligibility_reason")]
     return {
         ROW_CHECKS[table]: [row_count(table, cases)],
-        f"{prefix}_duplicate_key": key_group(table, "case_id"),
+        f"{prefix}_duplicate_key": key_checks(table, ("case_id",)),
         f"{prefix}_label_value": [*values, in_set(table, "label", LABEL_VALUES), in_set(table, "eligibility_reason", reasons)],
     }
 

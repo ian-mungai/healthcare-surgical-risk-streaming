@@ -1,6 +1,7 @@
 """Opening Nessie catalogs from the environment of a job: the settings that the Compose service sets, and a catalog added to a running session.
 
-``NESSIE_URI``, ``WAREHOUSE_LOCATION`` and, for an s3 warehouse, ``AWS_REGION`` come from the environment, so a job never types an address or a bucket.
+``NESSIE_URI``, ``WAREHOUSE_LOCATION`` and, for an s3 warehouse, ``AWS_REGION`` and ``AWS_ENDPOINT_URL_S3`` (the address of the AIStor service) come from the
+environment, so a job never types an address or a bucket.
 This module imports nothing from Spark, so the settings are proved without a Spark install.
 """
 

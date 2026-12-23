@@ -59,9 +59,16 @@ ANSIBLE_MANIFEST_REASON = (
     "temporary file (mkstemp creates it exclusively, mode 0600) in the checkout's folder and moves it over runner_manifest.json with "
     "AnsibleModule.atomic_move, then sets its owner and mode"
 )
+BUCKET_MARKER_REASON = (
+    "The marker holds one fixed sentence and no secret. It goes to a temporary sibling that takes its place whole, after a link at its path is refused"
+)
 ANSIBLE_CREDENTIALS_REASON = (
     "A script that Ansible copies to the managed host, where scripts/ingestion/output_file.py is not shipped: it creates the partial file exclusively "
     "with its final mode (os.open with O_EXCL, 0o640), writes it through that descriptor and renames it over the credentials file"
+)
+GUARD_REASON = (
+    "A script that Ansible copies to the managed host, where scripts/ingestion/output_file.py is not shipped: it writes the cutover's state through a partial "
+    "file beside it and renames it into place, and renames a verified state, in the root-only folder that the role keeps"
 )
 PIN_FILE_REASON = "The pin file is a tracked file of the repository that make images-push replaces once, through a synced temporary file in its own folder"
 TF_REASON = "A Terraform file in a run folder or work folder that the wrapper itself created; phase 13 reviews the wrapper with the teardown"
@@ -78,9 +85,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("ansible/roles/secret_files/module_utils/secret_files.py", "write_private_file", "os.link"): (1, ANSIBLE_PRIVATE_FILE_REASON),
     ("ansible/roles/runner_checkout/library/runner_manifest.py", "write_manifest", "tempfile.mkstemp"): (1, ANSIBLE_MANIFEST_REASON),
     ("ansible/roles/runner_checkout/library/runner_manifest.py", "write_manifest", "os.fdopen"): (1, ANSIBLE_MANIFEST_REASON),
-    ("ansible/roles/workload_access/files/workload_credentials.py", "write_credentials", "os.open"): (1, ANSIBLE_CREDENTIALS_REASON),
-    ("ansible/roles/workload_access/files/workload_credentials.py", "write_credentials", "os.fdopen"): (1, ANSIBLE_CREDENTIALS_REASON),
-    ("ansible/roles/workload_access/files/workload_credentials.py", "write_credentials", "partial.replace"): (1, ANSIBLE_CREDENTIALS_REASON),
+    ("ansible/roles/workload_access/files/workload_credentials.py", "write_group_file", "os.open"): (1, ANSIBLE_CREDENTIALS_REASON),
+    ("ansible/roles/workload_access/files/workload_credentials.py", "write_group_file", "os.fdopen"): (1, ANSIBLE_CREDENTIALS_REASON),
+    ("ansible/roles/workload_access/files/workload_credentials.py", "write_group_file", "partial.replace"): (1, ANSIBLE_CREDENTIALS_REASON),
+    ("ansible/roles/compose_stack/library/aistor_bucket_ready.py", "settle_marker", "partial.write_text"): (1, BUCKET_MARKER_REASON),
+    ("ansible/roles/compose_stack/library/aistor_bucket_ready.py", "settle_marker", "partial.replace"): (1, BUCKET_MARKER_REASON),
     ("scripts/evidence/export.py", "main", "tarfile.open"): (
         1,
         "The evidence archive is streamed into the export folder that the command made; it is too large to hold in memory for the helper",
@@ -101,8 +110,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "Extracts the archive of the image's tracked sources into a staging folder that the command made empty, with the data filter on",
     ),
     ("scripts/infra/teardown.py", "plan_teardown", "(folder / 'teardown' / 'approved_inventory.json').write_text"): (1, TD_REASON),
-    ("scripts/infra/teardown.py", "hold_state_lock", "body.write_text"): (1, TD_REASON),
-    ("scripts/infra/teardown.py", "clean_bucket", "(removal / 'destroy_written_state_entries.json').write_text"): (1, TD_REASON),
     ("scripts/infra/teardown.py", "write_progress", "pending.write_text"): (1, TD_REASON),
     ("scripts/infra/teardown.py", "write_progress", "os.replace"): (1, TD_REASON),
     ("scripts/infra/teardown.py", "destroy", "(removal / 'retained.json').write_text"): (1, TD_REASON),
@@ -112,17 +119,31 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "A copy of the storage root's Terraform files and provider lock into the run's own work folder under .tools, as the wrapper does",
     ),
     ("scripts/infra/terraform_wrapper.py", "save_raw", "os.open"): (1, TF_REASON),
+    ("scripts/infra/local_state.py", "StateLock.__enter__", "os.open"): (
+        1,
+        "The state folder's lock file: held with flock for one command; it holds the holder's name, rewritten in place and never replaced",
+    ),
     ("scripts/infra/terraform_wrapper.py", "save_raw", "os.fdopen"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "prepare_configuration", "shutil.copy2"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "prepare_configuration", "shutil.copytree"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "prepare_configuration", "(target / HEAVY_INPUTS_FILE).write_text"): (1, TF_REASON),
-    ("scripts/infra/terraform_wrapper.py", "prepare_configuration", "(target / 'backend_override.tf').write_text"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "approved_plan_copy", "tempfile.mkstemp"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "approved_plan_copy", "os.fdopen"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "write_private", "os.open"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "write_private", "os.fdopen"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "save_plan", "(folder / f'{label}_binding.json').write_text"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "record_created", "target.write_text"): (1, TF_REASON),
+    ("scripts/ingestion/record_load.py", "run_lock", "(record_dir / f'{run_id}.lock').open"): (
+        1,
+        "The lock file of a run is opened to take a lock and holds no data; it is never replaced and is created in the run's record folder",
+    ),
+    ("scripts/ingestion/record_load.py", "retire_airbyte_load", "state.path.rename"): (
+        1,
+        "Keeps the run's own state file aside under its fixed name <run ID>.retired in the same record folder, after the retirement deleted what it names",
+    ),
+    ("ansible/roles/airbyte/files/nessie_main_guard.py", "save", "partial.write_text"): (1, GUARD_REASON),
+    ("ansible/roles/airbyte/files/nessie_main_guard.py", "save", "partial.replace"): (1, GUARD_REASON),
+    ("ansible/roles/airbyte/files/nessie_main_guard.py", "verify", "state.replace"): (1, GUARD_REASON),
     ("scripts/ingestion/table_checks.py", "load_lock", "lock_path(manifest_sha256, directory).open"): (
         1,
         "The lock file of a load is opened to take a lock and holds no data; it is never replaced and is created in the state folder",
@@ -135,9 +156,21 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "Renames the download that curl wrote into a partial file of the tools folder, after its SHA-256 matched the pinned value",
     ),
+    ("scripts/quality/parallel_tests.py", "Run.program", "tempfile.TemporaryFile"): (
+        1,
+        "Hold the output and the results of the program and of each worker: nameless files in the temporary folder, which end when they are closed",
+    ),
+    ("scripts/quality/parallel_tests.py", "run_group", "copy.write_text"): (
+        1,
+        "Writes the run's own copy of the saved times into the temporary folder that the run made a moment before and removes at its end",
+    ),
     ("scripts/quality/push_hook.py", "install", "orphan.rename"): (
         1,
         "Moves the owner's hook that a guard kept to the kept name; install refuses first when that name exists (a link too) or another move needs it",
+    ),
+    ("scripts/quality/worktree.py", "link", "target.symlink_to"): (
+        1,
+        "Links the main checkout's .venv or .tools into a new worktree, only when nothing is at that name; it replaces nothing and writes no content",
     ),
     ("scripts/quality/worktree_scan_hook.py", "install", "os.rename"): (
         1,
@@ -199,10 +232,26 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "Renames the private staging folder of a run record, which holds a file made by write_new_file, to its final run folder name",
     ),
+    ("spark/launcher.py", "native_output_dropped", "os.open"): (
+        1,
+        "Opens /dev/null for writing and puts it on descriptor 2 while a Spark job runs, so no native output of the JVM reaches the error stream",
+    ),
+    ("spark/launcher.py", "native_output_dropped", "os.fdopen"): (
+        1,
+        "Gives the launcher's fixed advice a copy of the launcher's error stream, a descriptor and no file, while descriptor 2 is /dev/null",
+    ),
 }
 
 
 OWNED_ROOTS: dict[tuple[str, str, str], tuple[int, str]] = {
+    ("scripts/infra/local_state.py", "seal", "folder"): (
+        1,
+        "The state folder of the environment (state_folder, made by ensure_folder before any command); the name is the fixed SEAL_NAME",
+    ),
+    ("spark/streaming/health.py", "beat", "checkpoint"): (
+        1,
+        "The service's state-folder setting STREAM_CHECKPOINT_DIR, the checkpoint folder that the job resolved and locked; the name is the fixed HEALTH_NAME",
+    ),
     ("replay/service/serve.py", "Health.beat", "self.state"): (
         1,
         "The service's state folder: --state, default STATE_FOLDER; serve makes it before the first beat",
@@ -235,6 +284,10 @@ OWNED_ROOTS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "The ledger's state folder (RAW_COPY_STATE_DIR or the fixed LEDGER_FOLDER_DEFAULT), made in this call; the name is the fixed LEDGER_FILE",
     ),
+    ("scripts/ingestion/raw_copy.py", "JobLedger.resolve", "self.directory"): (
+        1,
+        "The ledger's state folder (RAW_COPY_STATE_DIR or the fixed LEDGER_FOLDER_DEFAULT), made by the save before it; the name is the fixed PENDING_FILE",
+    ),
     ("scripts/ingestion/table_checks.py", "keep_output", "run_folder"): (1, "The run folder that keep_output makes; the name is the fixed JOB_OUTPUT_FILE"),
     ("scripts/ingestion/table_checks.py", "write_pending", "state_directory"): (
         1,
@@ -243,6 +296,7 @@ OWNED_ROOTS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("scripts/ingestion/table_checks.py", "write_result", "run_folder"): (1, "The run folder of the load; the name is the fixed RESULT_FILE"),
     ("scripts/infra/inventory.py", "write_inventory", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed inventory.json"),
     ("scripts/infra/host.py", "record_tailscale_device", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed DEVICE_FILE"),
+    ("scripts/infra/host.py", "record_cutover", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed CUTOVER_MARKER"),
     ("scripts/infra/runner_place.py", "record_files", "folder"): (
         1,
         "RUNS / run ID, made by host_runners_place before the call; the name is the fixed RECORD_FILE",
@@ -260,13 +314,25 @@ OWNED_ROOTS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "The export folder of the run, which the export command made and export_problem checks; the name is the fixed receipt.json",
     ),
-    ("scripts/quality/internal_inventory.py", "write", "folder"): (
+    ("scripts/evidence/manifest.py", "kept_reasons", "folder"): (
         1,
-        "The folder of the generated inventory: the root of the checkout joined with the fixed FOLDER. The file name is the fixed MODULE",
+        "ROOT / runs / run ID of the loaded run (verify and export); the name is the caller's fixed PROBLEMS_FILE",
+    ),
+    ("scripts/operator_output.py", "keep_codes", "LOCAL_FOLDER"): (
+        1,
+        "The fixed runs/local folder of the repository, made in this call; the name is the caller's fixed file name",
+    ),
+    ("scripts/quality/documentation_review.py", "prepare", "root"): (
+        1,
+        "The repository root, which run() requires to be the current folder; the name is the fixed RECORD",
     ),
     ("scripts/quality/install_tools.py", "settle", "tool.folder"): (
         1,
         "The folder of a pinned tool: the module constant TOOLS plus the folder part of the tool's pinned target",
+    ),
+    ("scripts/quality/parallel_tests.py", "keep_times", "RUNS"): (
+        1,
+        "The module constant RUNS, the ignored runs folder of the current folder; the name is fixed for each test group",
     ),
     ("scripts/quality/push_hook.py", "install", "hooks"): (
         1,

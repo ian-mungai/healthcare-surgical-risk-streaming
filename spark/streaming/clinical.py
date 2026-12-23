@@ -13,20 +13,31 @@ from typing import Any
 
 from features.document import load
 from features.model import ClinicalValue, FeatureInputError
+from scripts.ingestion.notice import FixedTextError
 from spark.streaming.model import ClinicalLookup
 
+MAX_DIGITS = 18
 
-class ClinicalFileError(ValueError):
+
+class ClinicalFileError(FixedTextError, ValueError):
     """The clinical file cannot be read or does not follow its form."""
 
 
-def entry(value: object, path: str) -> ClinicalValue:
+def entry(value: object) -> ClinicalValue:
+    """One fact. Every refusal has fixed text: it names no case key, field key or value of the file."""
     if not isinstance(value, dict) or set(value) != {"value", "available_us"}:
-        raise ClinicalFileError(f"{path} must be an object with exactly value and available_us")
+        raise ClinicalFileError("each fact must be an object with exactly value and available_us")
     available = value["available_us"]
     if available is not None and (isinstance(available, bool) or not isinstance(available, int)):
-        raise ClinicalFileError(f"{path}: available_us must be a whole number or null")
+        raise ClinicalFileError("available_us of each fact must be a whole number or null")
     return ClinicalValue(value["value"], available)
+
+
+def case_number(name: str) -> int | None:
+    """The case number of a key of ASCII digits, or ``None``. ``str.isdigit`` also takes ``²``, which ``int`` refuses, and other scripts' digits."""
+    if not (name.isascii() and name.isdigit() and len(name) <= MAX_DIGITS):
+        return None
+    return int(name)
 
 
 def load_clinical(path: str) -> ClinicalLookup:
@@ -41,9 +52,10 @@ def load_clinical(path: str) -> ClinicalLookup:
         raise ClinicalFileError("the clinical file must be an object with the one key cases")
     cases: dict[int, dict[str, ClinicalValue]] = {}
     for name, facts in document["cases"].items():
-        if not name.isdigit() or not isinstance(facts, dict):
-            raise ClinicalFileError(f"cases.{name} must be a case number with an object of facts")
-        cases[int(name)] = {field: entry(fact, f"cases.{name}.{field}") for field, fact in facts.items()}
+        case_id = case_number(name)
+        if case_id is None or case_id in cases or not isinstance(facts, dict):
+            raise ClinicalFileError("each key of cases must be a different case number (ASCII digits) with an object of facts")
+        cases[case_id] = {field: entry(fact) for field, fact in facts.items()}
 
     def lookup(case_id: int) -> Mapping[str, ClinicalValue]:
         return cases.get(case_id, {})

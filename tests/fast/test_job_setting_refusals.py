@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from spark.jobs import bronze_clinical_lab, catalog_proof
 from spark.settings import SettingsError
 from tests.fast.fake_vitaldb import installed
@@ -59,13 +60,48 @@ def number_setting_calls(source: str, name: str) -> list[tuple[str, str]]:
     return found
 
 
+def returned_status(node: ast.Return, job: str | None) -> int | None:
+    """The exit status that ``return`` gives: a constant, or the status of the row of the result table that ``return show(...)`` names (a constant code or
+    ``f"{JOB}_<suffix>"`` with the module's ``JOB``)."""
+    value = node.value
+    if isinstance(value, ast.Constant) and isinstance(value.value, int):
+        return value.value
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "show" and value.args:
+        argument = value.args[0]
+        if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+            code = argument.value
+        elif isinstance(argument, ast.JoinedStr) and job is not None:
+            parts = [
+                str(part.value)
+                if isinstance(part, ast.Constant)
+                else job
+                if isinstance(part, ast.FormattedValue) and getattr(part.value, "id", "") == "JOB"
+                else None
+                for part in argument.values
+            ]
+            code = "".join(parts) if None not in parts else ""  # type: ignore[arg-type]
+        else:
+            return None
+        return results.TABLE[code].status if code in results.TABLE else None
+    return None
+
+
 def main_returns_2_for_settings_error(source: str) -> bool:
-    """Whether ``main`` has an ``except`` that names ``SettingsError`` and returns 2."""
-    for function in ast.walk(ast.parse(source)):
+    """Whether ``main`` has an ``except`` that names ``SettingsError`` and returns 2: the constant, or a row of the result table whose status is 2."""
+    tree = ast.parse(source)
+    job = next(
+        (
+            str(node.value.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign) and any(getattr(target, "id", "") == "JOB" for target in node.targets) and isinstance(node.value, ast.Constant)
+        ),
+        None,
+    )
+    for function in ast.walk(tree):
         if isinstance(function, ast.FunctionDef) and function.name == "main":
             for handler in (node for node in ast.walk(function) if isinstance(node, ast.ExceptHandler)):
                 names = {item.id for item in ast.walk(handler.type) if isinstance(item, ast.Name)} if handler.type else set()
-                returns = [node.value.value for node in ast.walk(handler) if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)]
+                returns = [returned_status(node, job) for node in ast.walk(handler) if isinstance(node, ast.Return)]
                 if "SettingsError" in names and returns == [2]:
                     return True
     return False
@@ -128,6 +164,12 @@ class Sources(unittest.TestCase):
                 self.assertFalse(main_returns_2_for_settings_error(bad))
 
 
+def number_advice(name: str, value: str, maximum: str) -> str:
+    """The job's line for the bad ``value`` of the number setting ``name``: the code of the job's settings row of the result table (``<job>: settings``),
+    which names no setting, no range and no value."""
+    return "settings"
+
+
 class Refusals(unittest.TestCase):
     def main_with(self, module: Any, argv: list[str], **environment: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -152,7 +194,7 @@ class Refusals(unittest.TestCase):
                     continue
                 with self.subTest(job=module.JOB, value=value):
                     code, out, err = self.main_with(module, argv, JOB_DEADLINE_SECONDS=value)
-                    self.assertEqual((2, "", f"{module.JOB}: SettingsError\n"), (code, out, err))
+                    self.assertEqual((2, "", f"{module.JOB}: {number_advice('JOB_DEADLINE_SECONDS', value, '86400')}\n"), (code, out, err))
 
     def test_a_nessie_timeout_that_cannot_be_used_is_the_settings_exit_in_every_job(self) -> None:
         for value in BAD:
@@ -160,7 +202,7 @@ class Refusals(unittest.TestCase):
                 continue
             with self.subTest(job="catalog_proof", value=value):
                 code, out, err = self.main_with(catalog_proof, ["--branch", "b", "--rows", "1"], NESSIE_TIMEOUT_SECONDS=value)
-                self.assertEqual((2, "", "catalog_proof: SettingsError\n"), (code, out, err))
+                self.assertEqual((2, "", f"catalog_proof: {number_advice('NESSIE_TIMEOUT_SECONDS', value, '600')}\n"), (code, out, err))
             with self.subTest(job="bronze_decode", value=value), mock.patch.dict(os.environ, {"NESSIE_URI": URI, "NESSIE_TIMEOUT_SECONDS": value}):
                 with self.assertRaises(SettingsError) as caught:
                     bronze_decode.nessie_client()
@@ -231,7 +273,7 @@ class TableChecksRuntime(unittest.TestCase):
                 continue
             with self.subTest(value=value):
                 code, out, err, session = self.run_main(staging, JOB_DEADLINE_SECONDS=value)
-                self.assertEqual((2, "", "table_checks: SettingsError\n"), (code, out, err))
+                self.assertEqual((2, "", f"table_checks: {number_advice('JOB_DEADLINE_SECONDS', value, '86400')}\n"), (code, out, err))
                 session.assert_not_called()
 
     def test_a_plan_that_cannot_be_used_ends_with_one_fixed_line_that_holds_no_value_of_the_plan(self) -> None:
@@ -246,7 +288,7 @@ class TableChecksRuntime(unittest.TestCase):
     def test_a_plan_that_cannot_be_read_is_one_fixed_line_with_the_error_type_and_no_path(self) -> None:
         with tempfile.TemporaryDirectory(prefix=f"{MARKER}_") as folder:
             code, out, err, session = self.run_main(Path(folder))
-        self.assertEqual((2, "", "table_checks: the plan cannot be read (FileNotFoundError)\n"), (code, out, err))
+        self.assertEqual((2, "", "table_checks: the plan cannot be read\n"), (code, out, err))
         session.assert_not_called()
 
     def test_a_deadline_that_can_be_used_is_passed_on_to_the_deadline_timer(self) -> None:

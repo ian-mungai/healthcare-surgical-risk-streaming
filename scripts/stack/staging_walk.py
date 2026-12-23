@@ -23,6 +23,9 @@ import stat
 import sys
 from collections.abc import Sequence
 
+from scripts.held_output import advise
+from scripts.operator_output import operator_command
+
 EXIT_USAGE = 2
 EXIT_OS_ERROR = 3
 BLOCK_BYTES = 512
@@ -89,10 +92,11 @@ def read_staging(pattern: str) -> dict[str, int]:
     return {"matches": len(matches), "files": files, "apparent_bytes": apparent, "allocated_bytes": allocated}
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if len(arguments) != 1 or not arguments[0].startswith("/") or any(ord(character) < 32 for character in arguments[0]):
-        sys.stderr.write(f"{USAGE}\n")
+        advise(f"{USAGE}\n")
         return EXIT_USAGE
     try:
         row = read_staging(arguments[0])

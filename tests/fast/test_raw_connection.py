@@ -27,6 +27,8 @@ PIN = json.loads(Path("tests/fixtures/vitaldb/release.json").read_text())
 PREFIX = PIN["source"]["release_path"]
 BUCKET = "imungai-example-project"
 REGION = "us-west-2"
+ENDPOINT = "http://10.42.0.1:9000"
+PUBLISHER_ENDPOINT = "http://10.42.0.1:9100"
 SOURCE_TAG = "4.17.1"
 DESTINATION_TAG = "1.9.11"
 SECRET_FIELDS = {"access_key_id", "secret_access_key", "aws_access_key_id", "aws_secret_access_key", "role_arn", "session_token"}
@@ -38,7 +40,15 @@ HOST_DISK_BYTES = 200 * 1024**3
 
 
 def state(selection: Selection | None = None) -> dict[str, Any]:
-    return desired_state(selection or full_release_selection(), bucket=BUCKET, region=REGION, source_tag=SOURCE_TAG, destination_tag=DESTINATION_TAG)
+    return desired_state(
+        selection or full_release_selection(),
+        bucket=BUCKET,
+        region=REGION,
+        endpoint=ENDPOINT,
+        publisher_endpoint=PUBLISHER_ENDPOINT,
+        source_tag=SOURCE_TAG,
+        destination_tag=DESTINATION_TAG,
+    )
 
 
 def keys_of(document: object) -> list[str]:
@@ -90,7 +100,7 @@ class FixedSampleTest(unittest.TestCase):
     def test_the_fixed_sample_is_the_development_candidates_and_the_two_tables(self) -> None:
         keys = set(fixed_sample_selection().source_keys)
         self.assertEqual({table["key"] for table in PIN["tables"]} | set(self.candidates()), keys)
-        self.assertEqual(11, len(keys))
+        self.assertEqual(12, len(keys))
 
     def test_the_fixed_sample_selects_no_case_of_a_test_patient(self) -> None:
         keys = set(fixed_sample_selection().source_keys)
@@ -125,6 +135,7 @@ class SourceAndDestinationTest(unittest.TestCase):
         self.assertEqual(BUCKET, destination["s3_bucket_name"])
         self.assertEqual("landing", destination["s3_bucket_path"])
         self.assertEqual(REGION, destination["s3_bucket_region"])
+        self.assertEqual(ENDPOINT, destination["s3_endpoint"])
         self.assertEqual("JSONL", destination["format"]["format_type"])
         self.assertEqual("No Compression", destination["format"]["compression"]["compression_type"])
 
@@ -133,10 +144,40 @@ class SourceAndDestinationTest(unittest.TestCase):
         self.assertEqual(
             set(), SECRET_FIELDS & set(keys_of({"source": document["source"]["configuration"], "destination": document["destination"]["configuration"]}))
         )
-        self.assertEqual("iam_user", document["source"]["configuration"]["credentials"]["auth_type"])
+        self.assertEqual(
+            {"auth_type": "iam_user"}, document["source"]["configuration"]["credentials"], "the key of the source is a constant of the apply module"
+        )
         for part in ("source", "destination"):
             self.assertNotIn("secret_fields", document[part], "the module holds the one table of the fields that take the key; the document names none")
         self.assertNotIn("secret_fields", json.dumps(document))
+
+    def test_the_source_reads_through_the_publisher_proxy_of_the_host_and_not_the_default_credentials_which_sign_with_no_key(self) -> None:
+        source = state()["source"]["configuration"]
+        self.assertEqual(PUBLISHER_ENDPOINT, source["endpoint"])
+        self.assertNotEqual("default_credentials", source["credentials"]["auth_type"])
+
+    def test_the_publisher_endpoint_is_plain_http_to_a_private_address_and_a_port_and_nothing_else_and_the_refusal_names_the_field_only(self) -> None:
+        for endpoint in (
+            "",
+            "https://10.42.0.1:9100",
+            "http://10.42.0.1",
+            "http://example.com:9100",
+            "http://127.0.0.1:9100",
+            "http://10.42.0.1:9100/",
+            "http://10.42.0.1:9100\n",
+        ):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ConnectionDefinitionError) as caught:
+                desired_state(
+                    full_release_selection(),
+                    bucket=BUCKET,
+                    region=REGION,
+                    endpoint=ENDPOINT,
+                    publisher_endpoint=endpoint,
+                    source_tag=SOURCE_TAG,
+                    destination_tag=DESTINATION_TAG,
+                )
+            self.assertIn("publisher_endpoint", str(caught.exception.notices))
+            self.assertNotIn(endpoint.strip() or "\0", str(caught.exception.notices))
 
     def test_the_definition_entries_hold_the_image_and_the_tag_and_no_name_that_could_select_a_definition(self) -> None:
         shared = connection.source_definition(SOURCE_TAG)
@@ -160,18 +201,94 @@ class SourceAndDestinationTest(unittest.TestCase):
         )
         for tag in ("latest", "", "4", "4.17"):
             with self.subTest(tag=tag), self.assertRaises(ConnectionDefinitionError):
-                desired_state(full_release_selection(), bucket=BUCKET, region=REGION, source_tag=tag, destination_tag=DESTINATION_TAG)
+                desired_state(
+                    full_release_selection(),
+                    bucket=BUCKET,
+                    region=REGION,
+                    endpoint=ENDPOINT,
+                    publisher_endpoint=PUBLISHER_ENDPOINT,
+                    source_tag=tag,
+                    destination_tag=DESTINATION_TAG,
+                )
 
     def test_a_bucket_or_region_of_another_form_is_refused(self) -> None:
         for bucket in ("", "Upper", "a", "has space", "landing/", "x" * 64):
             with self.subTest(bucket=bucket), self.assertRaises(ConnectionDefinitionError):
-                desired_state(full_release_selection(), bucket=bucket, region=REGION, source_tag=SOURCE_TAG, destination_tag=DESTINATION_TAG)
+                desired_state(
+                    full_release_selection(),
+                    bucket=bucket,
+                    region=REGION,
+                    endpoint=ENDPOINT,
+                    publisher_endpoint=PUBLISHER_ENDPOINT,
+                    source_tag=SOURCE_TAG,
+                    destination_tag=DESTINATION_TAG,
+                )
         with self.assertRaises(ConnectionDefinitionError):
-            desired_state(full_release_selection(), bucket=BUCKET, region="", source_tag=SOURCE_TAG, destination_tag=DESTINATION_TAG)
+            desired_state(
+                full_release_selection(),
+                bucket=BUCKET,
+                region="",
+                endpoint=ENDPOINT,
+                publisher_endpoint=PUBLISHER_ENDPOINT,
+                source_tag=SOURCE_TAG,
+                destination_tag=DESTINATION_TAG,
+            )
 
     def test_the_publisher_bucket_is_never_the_destination(self) -> None:
         with self.assertRaises(ConnectionDefinitionError):
-            desired_state(full_release_selection(), bucket=PIN["source"]["bucket"], region=REGION, source_tag=SOURCE_TAG, destination_tag=DESTINATION_TAG)
+            desired_state(
+                full_release_selection(),
+                bucket=PIN["source"]["bucket"],
+                region=REGION,
+                endpoint=ENDPOINT,
+                publisher_endpoint=PUBLISHER_ENDPOINT,
+                source_tag=SOURCE_TAG,
+                destination_tag=DESTINATION_TAG,
+            )
+
+    def test_the_destination_endpoint_is_plain_http_to_a_private_address_and_a_port_and_nothing_else(self) -> None:
+        for endpoint in ("http://10.42.0.1:9000", "http://172.16.0.1:9000", "http://192.168.1.2:19000"):
+            with self.subTest(endpoint=endpoint):
+                document = desired_state(
+                    full_release_selection(),
+                    bucket=BUCKET,
+                    region=REGION,
+                    endpoint=endpoint,
+                    publisher_endpoint=PUBLISHER_ENDPOINT,
+                    source_tag=SOURCE_TAG,
+                    destination_tag=DESTINATION_TAG,
+                )
+                self.assertEqual(endpoint, document["destination"]["configuration"]["s3_endpoint"])
+        refused = (
+            "",
+            "10.42.0.1:9000",
+            "https://10.42.0.1:9000",
+            "http://10.42.0.1",
+            "http://10.42.0.1:0",
+            "http://10.42.0.1:65536",
+            "http://10.42.0.1:9000/",
+            "http://10.42.0.1:9000/landing",
+            "http://user@10.42.0.1:9000",
+            "http://example.com:9000",
+            "http://8.8.8.8:9000",
+            "http://169.254.169.254:80",
+            "http://127.0.0.1:9000",
+            "http://100.64.0.1:9000",
+            "http://10.42.0.1:9000 ",
+            "http://10.42.0.1:9000\n",
+        )
+        for endpoint in refused:
+            with self.subTest(endpoint=endpoint), self.assertRaises(ConnectionDefinitionError) as caught:
+                desired_state(
+                    full_release_selection(),
+                    bucket=BUCKET,
+                    region=REGION,
+                    endpoint=endpoint,
+                    publisher_endpoint=PUBLISHER_ENDPOINT,
+                    source_tag=SOURCE_TAG,
+                    destination_tag=DESTINATION_TAG,
+                )
+            self.assertNotIn(endpoint.strip() or "\0", str(caught.exception.notices))
 
 
 class ConnectionTest(unittest.TestCase):
@@ -204,15 +321,43 @@ class RenderTest(unittest.TestCase):
         return code, output.getvalue(), errors.getvalue()
 
     def common(self) -> list[str]:
-        return ["render", "--bucket", BUCKET, "--region", REGION, "--source-tag", SOURCE_TAG, "--destination-tag", DESTINATION_TAG]
+        return [
+            "render",
+            "--bucket",
+            BUCKET,
+            "--region",
+            REGION,
+            "--endpoint",
+            ENDPOINT,
+            "--publisher-endpoint",
+            PUBLISHER_ENDPOINT,
+            "--source-tag",
+            SOURCE_TAG,
+            "--destination-tag",
+            DESTINATION_TAG,
+        ]
 
     def test_the_command_prints_the_document_of_the_full_release(self) -> None:
         code, output, errors = self.render(*self.common())
-        self.assertEqual((0, ""), (code, errors))
+        self.assertEqual((0, "the command finished\n"), (code, errors))
         self.assertEqual(state(), json.loads(output))
 
     def test_a_refusal_exits_1_names_the_field_and_prints_no_document(self) -> None:
-        code, output, errors = self.render("render", "--bucket", "Upper", "--region", REGION, "--source-tag", SOURCE_TAG, "--destination-tag", DESTINATION_TAG)
+        code, output, errors = self.render(
+            "render",
+            "--bucket",
+            "Upper",
+            "--region",
+            REGION,
+            "--endpoint",
+            ENDPOINT,
+            "--publisher-endpoint",
+            PUBLISHER_ENDPOINT,
+            "--source-tag",
+            SOURCE_TAG,
+            "--destination-tag",
+            DESTINATION_TAG,
+        )
         self.assertEqual((1, ""), (code, output))
         self.assertIn("bucket", errors)
         self.assertNotIn("Upper", errors)
@@ -310,7 +455,23 @@ class CustomSelectionTest(unittest.TestCase):
                 )
             )
             for arguments in (
-                ["render", "--bucket", BUCKET, "--region", REGION, "--source-tag", SOURCE_TAG, "--destination-tag", DESTINATION_TAG, "--selection", str(path)],
+                [
+                    "render",
+                    "--bucket",
+                    BUCKET,
+                    "--region",
+                    REGION,
+                    "--endpoint",
+                    ENDPOINT,
+                    "--publisher-endpoint",
+                    PUBLISHER_ENDPOINT,
+                    "--source-tag",
+                    SOURCE_TAG,
+                    "--destination-tag",
+                    DESTINATION_TAG,
+                    "--selection",
+                    str(path),
+                ],
                 ["selection", "--selection", str(path)],
             ):
                 with self.subTest(command=arguments[0]):

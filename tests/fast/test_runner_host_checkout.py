@@ -267,7 +267,7 @@ class EntryPoints(unittest.TestCase):
 class GoldHostImage(unittest.TestCase):
     """The Gold host mode runs the pinned Spark digest of its checkout when the operator gives no image, and the image that the operator gives otherwise.
 
-    The runner reads its image when it is imported (its record texts print it as a constant), so each case imports a private copy under its own settings."""
+    The runner reads its given image when it is imported, so each case imports a private copy under its own settings."""
 
     DIGEST = "ianmungai/healthcare_surgical_risk_streaming@sha256:" + "cd" * 32
 
@@ -301,19 +301,20 @@ class GoldHostImage(unittest.TestCase):
             return self.DIGEST
 
         module = self.loaded(reference, GOLD_DIMENSIONS_HOST="1")
-        self.assertEqual((["spark"], self.DIGEST, False), (asked, module.IMAGE, module.BUILT_HERE))
+        self.assertEqual((["spark"], self.DIGEST, False), (asked, module.GIVEN_IMAGE, module.BUILT_HERE))
 
     def test_an_image_that_the_operator_gives_is_the_image_and_the_pin_file_is_not_read(self) -> None:
         pinned = mock.Mock(side_effect=AssertionError("the pin file was read"))
         module = self.loaded(pinned, GOLD_DIMENSIONS_HOST="1", SPARK_IMAGE=self.DIGEST)
-        self.assertEqual((self.DIGEST, False), (module.IMAGE, module.BUILT_HERE))
+        self.assertEqual((self.DIGEST, False), (module.GIVEN_IMAGE, module.BUILT_HERE))
 
     def test_a_host_whose_pin_file_cannot_be_used_stops_with_fixed_words_before_any_work(self) -> None:
         failure = import_runner("host_checkout").HostCheckoutError("compose/image_pins.yml differs from the source manifest")
         module, code, errors = self.load(mock.Mock(side_effect=failure), GOLD_DIMENSIONS_HOST="1")
         self.assertEqual((None, 2), (module, code))
-        self.assertEqual("gold_dimensions: compose/image_pins.yml differs from the source manifest\n", errors)
+        self.assertEqual("gold_dimensions: refused: the image pin file of the checkout cannot be used\n", errors)
 
     def test_a_run_on_this_computer_builds_under_its_own_tag_and_never_reads_the_pin_file(self) -> None:
         module = self.loaded(mock.Mock(side_effect=AssertionError("the pin file was read")))
-        self.assertEqual(("surgical-risk-spark:p7-dim", True), (module.IMAGE, module.BUILT_HERE))
+        # The run builds under this tag with its own token, which no name on this computer holds before the run starts.
+        self.assertEqual((None, "surgical-risk-spark:p7-dim", True), (module.GIVEN_IMAGE, module.IMAGE_TAG, module.BUILT_HERE))

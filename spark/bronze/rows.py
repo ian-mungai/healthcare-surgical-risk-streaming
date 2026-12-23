@@ -17,13 +17,15 @@ from typing import Any
 from casefile.decoding import NUMERIC, STRING, WAVEFORM
 from features.sampling import SamplingError, packet_pieces
 from replay.events.stream import discriminators
+from scripts.ingestion.notice import RefusalCoded
 
 KIND_OF_TYPE = {WAVEFORM: "waveform", NUMERIC: "numeric", STRING: "string"}
 SAMPLE_TYPES = {1: "float32", 2: "float64", 3: "int8", 4: "uint8", 5: "int16", 6: "uint16", 7: "int32", 8: "uint32"}
 
 
-class StructureError(RuntimeError):
-    """A case file or a track that Bronze cannot decode. The message names the case and never a reading."""
+class StructureError(RefusalCoded, RuntimeError):
+    """A case file or a track that Bronze cannot decode. The message names the case and never a reading, and a command shows only the type name and the
+    refusal codes."""
 
 
 @dataclass(frozen=True, slots=True)

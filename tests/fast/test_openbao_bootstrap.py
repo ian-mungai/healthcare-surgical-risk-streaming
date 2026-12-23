@@ -22,6 +22,7 @@ from typing import Any
 from unittest import mock
 
 from tests.fast.ansible_paths import shared_module
+from tests.fast.framing_wire import declared, response_of
 from tests.fast.header_secret_support import raised_text, unsafe_values
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -383,7 +384,7 @@ class FakeConnection:
 
     def getresponse(self) -> Any:
         status, body = self.answer
-        return mock.Mock(status=status, read=lambda: body)
+        return response_of(declared(status, body))
 
     def close(self) -> None:
         pass

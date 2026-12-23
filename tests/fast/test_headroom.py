@@ -42,7 +42,7 @@ def run_of(minutes: dict[str, float] | None = None) -> list[dict[str, Any]]:
 class ExpectedLimitsTest(unittest.TestCase):
     def test_every_job_and_every_guard_shard_has_its_own_name_and_limit(self) -> None:
         self.assertEqual(len(EXPECTED), 14, sorted(EXPECTED))
-        self.assertEqual(EXPECTED[GUARDS_LEG], 25)
+        self.assertEqual(EXPECTED[GUARDS_LEG], 90)
         self.assertEqual(
             [name for name in EXPECTED if name.startswith("Planted faults")],
             [f"Planted faults through the real commit path, shard {n} of 8" for n in range(1, 9)],
@@ -65,16 +65,16 @@ class ProblemsTest(unittest.TestCase):
         self.assertEqual(headroom.problems(EXPECTED, run_of()), [])
 
     def test_a_job_over_80_percent_of_its_limit_is_named_and_one_at_80_percent_is_not(self) -> None:
-        self.assertEqual(headroom.problems(EXPECTED, run_of({GUARDS_LEG: 20.0})), [])
-        problems = headroom.problems(EXPECTED, run_of({GUARDS_LEG: 20.1}))
+        self.assertEqual(headroom.problems(EXPECTED, run_of({GUARDS_LEG: 72.0})), [])
+        problems = headroom.problems(EXPECTED, run_of({GUARDS_LEG: 72.1}))
         self.assertEqual(len(problems), 1, problems)
         self.assertIn(GUARDS_LEG, problems[0])
-        self.assertIn("20.1 minutes", problems[0])
-        self.assertIn("25 minutes", problems[0])
+        self.assertIn("72.1 minutes", problems[0])
+        self.assertIn("90 minutes", problems[0])
 
     def test_a_whole_job_time_counts_not_the_time_of_its_steps(self) -> None:
         """The control of the plant above: the time is the job's start to its end, so a long setup or a cache save counts."""
-        job = api_job(GUARDS_LEG, 21.0)
+        job = api_job(GUARDS_LEG, 73.0)
         job["steps"] = [{"name": "one short step", "started_at": job["started_at"], "completed_at": job["started_at"]}]
         jobs = [job, *(other for other in run_of() if other["name"] != GUARDS_LEG)]
         self.assertEqual(len(headroom.problems(EXPECTED, jobs)), 1)
@@ -105,7 +105,7 @@ class ProblemsTest(unittest.TestCase):
         self.assertIn("Every job of this run passed: it was still running", problems[0])
 
     def test_every_problem_is_named_in_one_report(self) -> None:
-        jobs = [job for job in run_of({GUARDS_LEG: 24.0}) if not job["name"].endswith("shard 5 of 8")]
+        jobs = [job for job in run_of({GUARDS_LEG: 80.0}) if not job["name"].endswith("shard 5 of 8")]
         problems = headroom.problems(EXPECTED, [*jobs, api_job("Unknown", 1.0)])
         self.assertEqual(len(problems), 3, problems)
 

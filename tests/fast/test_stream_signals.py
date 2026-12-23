@@ -95,7 +95,7 @@ class ArterialSecond(unittest.TestCase):
     def test_a_missing_sample_a_wrong_count_or_an_offset_start_is_named_by_its_cause(self) -> None:
         self.assertEqual(MISSING, art_second(0, (60.0, None, 80.0, 90.0), float(RATE), 0, {}).cause)
         self.assertEqual(INCOMPLETE, art_second(0, tuple(WAVE[:3]), float(RATE), 0, {}).cause)
-        self.assertEqual(INCOMPLETE, art_second(0, tuple(WAVE), float(RATE), 1, {}).cause)
+        self.assertEqual(INCOMPLETE, art_second(0, tuple(WAVE), float(RATE), 1_000_000 // RATE, {}).cause)
         self.assertEqual(INCOMPLETE, art_second(0, tuple(WAVE), 2.5, 0, {}).cause)
 
     def test_a_jump_of_exactly_30_is_valid_and_a_jump_over_30_is_not_inside_a_second_and_across_the_boundary(self) -> None:
@@ -141,7 +141,7 @@ class ArterialSecond(unittest.TestCase):
         other = (0.0, 1.0, 0.5, 0.2)
         self.assertTrue(second_valid("SNUADC/PLETH", other, float(RATE), 0))
         self.assertFalse(second_valid("SNUADC/PLETH", other[:3], float(RATE), 0))
-        self.assertFalse(second_valid("SNUADC/PLETH", other, float(RATE), 1))
+        self.assertFalse(second_valid("SNUADC/PLETH", other, float(RATE), 1_000_000 // RATE))
         self.assertFalse(second_valid("SNUADC/PLETH", (0.0, None, 0.5, 0.2), float(RATE), 0))
         self.assertFalse(art_second(0, other, float(RATE), 0, {}).valid)
 

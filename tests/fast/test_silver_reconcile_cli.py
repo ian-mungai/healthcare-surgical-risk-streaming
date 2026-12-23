@@ -29,13 +29,15 @@ from unittest import mock
 
 from scripts.stack.nessie import NessieError
 from spark.jobs.silver_reconcile import ReconcileLake
+from spark.publication import key_of
 from spark.reconcile.checks import OWNER_REFUSAL, SOURCE_TABLES, SPLIT_REFUSAL, ReconcileError
 from spark.reconcile.cli import JOB, run
+from spark.session import select_all
 from spark.settings import SettingsError
 from spark.silver_cases_sql import ownership_query
 from spark.split_cli import start_deadline
 from spark.split_table import RULE_VERSION
-from tests.fast.internal_line_support import assert_internal
+from tests.fast.internal_line_support import assert_row_only
 from tests.fast.test_replay_image import ignore_rules, imported_files
 from tests.fast.test_silver_signals_image import ROOT
 from tests.fast.test_spark_bronze_image import DOCKERFILE, IGNORE_FILE, image_problems
@@ -115,7 +117,7 @@ class CommandLine(unittest.TestCase):
         os.remove(f"{self.folder}/result.json")
         code, out, err = self.call(["verify", "--branch", "b"], raising(RuntimeError(MARKER)))
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, "silver_reconcile", "silver_reconcile: internal_error", (), MARKER)
+        assert_row_only(self, err, "silver_reconcile: internal_error", MARKER)
 
 
 def read_file(folder: str) -> Any:
@@ -282,7 +284,7 @@ class ResultFile(unittest.TestCase):
         with mock.patch("scripts.ingestion.output_file.os.link", refuse):
             code, out, err = self.call()
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, "silver_reconcile", "silver_reconcile: internal_error", (), MARKER)
+        assert_row_only(self, err, "silver_reconcile: internal_error", MARKER)
         self.assertEqual([], os.listdir(self.folder))
 
     def test_the_file_is_readable_by_another_user_and_is_not_executable(self) -> None:
@@ -313,7 +315,7 @@ class Reads(unittest.TestCase):
         lake = ReconcileLake(Session(), object(), "branch", "a" * 64)  # type: ignore[arg-type]
         lake.source_problems()
         self.assertEqual([f"lake.{table}" for table in SOURCE_TABLES], asked)
-        self.assertEqual("a" * 64, lake.at)
+        self.assertEqual("a" * 64, lake.pinned_hash)
 
     def test_every_table_that_is_not_there_is_counted_before_any_query_runs(self) -> None:
         class Session:
@@ -324,6 +326,22 @@ class Reads(unittest.TestCase):
 
         lake = ReconcileLake(Session(), object(), "branch", "a" * 64)  # type: ignore[arg-type]
         self.assertEqual([f"source_missing: {len(SOURCE_TABLES)} tables"], lake.source_problems())
+
+
+# The pins of the stand-in commit: one snapshot for each table that the reconciliation reads.
+SNAPSHOT = 7
+
+
+def unpinned(query: str) -> str:
+    """The query with each pin removed, so that a stand-in can match it by its tables."""
+    return query.replace(f" VERSION AS OF {SNAPSHOT}", "")
+
+
+def pinned_lake(session: Any) -> ReconcileLake:
+    """A reconciliation lake at a commit whose tables are pinned, so that the stand-in needs no inventory."""
+    lake = ReconcileLake(session, object(), "branch", "a" * 64)  # type: ignore[arg-type]
+    lake.pin("a" * 64, {key_of(table): SNAPSHOT for table in SOURCE_TABLES})
+    return lake
 
 
 class Refusals(unittest.TestCase):
@@ -343,16 +361,11 @@ class Refusals(unittest.TestCase):
 
         class Session:
             @staticmethod
-            def table(name: str) -> Result:
-                asked.append(f"table {name}")
-                return Result(split)
-
-            @staticmethod
             def sql(query: str) -> Result:
-                asked.append(query)
-                return Result([{"n": owner}])
+                asked.append(unpinned(query))
+                return Result(split if asked[-1].startswith("SELECT * FROM") else [{"n": owner}])
 
-        return ReconcileLake(Session(), object(), "branch", "a" * 64), asked  # type: ignore[arg-type]
+        return pinned_lake(Session()), asked
 
     def row(self, subjectid: str, name: str) -> dict[str, Any]:
         return {"subjectid": subjectid, "set": name, "rule_version": RULE_VERSION, "source_snapshot_id": 7}
@@ -363,7 +376,7 @@ class Refusals(unittest.TestCase):
     def test_a_split_that_follows_the_rule_and_cases_with_one_owner_are_no_refusal(self) -> None:
         lake, asked = self.lake(self.good())
         self.assertEqual([], lake.refusals())
-        self.assertIn("table lake.silver.patient_split", asked)
+        self.assertIn(select_all("lake.silver.patient_split"), asked)
         self.assertIn(ownership_query("lake.bronze.clinical_cases"), asked)
 
     def test_a_test_set_patient_labelled_training_is_refused_with_one_fixed_code(self) -> None:
@@ -406,9 +419,9 @@ class Flags(unittest.TestCase):
 
         class Session:
             def sql(self, query: str) -> Result:
-                return Result(1 if any(marker in query for marker in ones) else 0)
+                return Result(1 if any(marker in unpinned(query) for marker in ones) else 0)
 
-        return ReconcileLake(Session(), object(), "branch", "a" * 64)  # type: ignore[arg-type]
+        return pinned_lake(Session())
 
     def test_a_held_out_join_failure_sets_the_flag_of_its_table_only(self) -> None:
         owners = {

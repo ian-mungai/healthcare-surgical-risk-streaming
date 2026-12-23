@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from replay.events.formats import FEATURE_READY_TOPIC, INPUT_TOPIC
+from scripts.ingestion.notice import FixedTextError
 from spark.streaming.model import MINUTE, SECOND
 
 DEFAULT_LATE_LIMIT_SECONDS = 30.0
@@ -22,10 +23,12 @@ DEFAULT_TRIGGER_SECONDS = 2.0
 DEFAULT_MAX_OFFSETS = 50_000
 DEFAULT_BRANCH = "stream"
 MAXIMUM_SECONDS = 31_536_000.0
-MAXIMUM_OFFSETS = 2_147_483_647.0
+MAXIMUM_OFFSETS = 2_147_483_647
+MAX_DIGITS = 18
+MAX_TEXT = 64
 
 
-class StreamSettingsError(ValueError):
+class StreamSettingsError(FixedTextError, ValueError):
     """A setting is missing or cannot be used. The message names it and never holds a value that could be a secret."""
 
 
@@ -63,7 +66,9 @@ def number(env: Mapping[str, str], name: str, default: float, *, minimum: float,
         value = float(text)
     except ValueError:
         raise StreamSettingsError(f"{name} is not a number") from None
-    if not math.isfinite(value) or value < minimum or (value == 0 and not allow_zero):
+    if not math.isfinite(value):
+        raise StreamSettingsError(f"{name} is not a finite number")
+    if value < minimum or (value == 0 and not allow_zero):
         raise StreamSettingsError(f"{name} must be {'zero or more' if allow_zero else 'more than zero'}")
     if value > maximum:
         raise StreamSettingsError(f"{name} must be at most {maximum:g}")
@@ -77,25 +82,32 @@ WHOLE_NUMBER = re.compile(r"[0-9]+")
 def offset_count(env: Mapping[str, str], name: str, default: int) -> int:
     """The number of offsets per trigger: a whole number from 1 to ``MAXIMUM_OFFSETS``. The text is read exactly as a decimal, so a fraction that a float
     would round to a whole number (``1.0000000000000001``) is refused, and no fraction is ever cut to a whole number. Only plain ASCII digits with an optional
-    fraction are read: no sign, exponent, underscore or space, which ``Decimal`` would accept (``1e_9``, ``1_000``, `` 5``)."""
+    fraction are read, in at most ``MAX_TEXT`` characters: no sign, exponent, underscore or space, which ``Decimal`` would accept (``1e_9``, ``1_000``,
+    `` 5``)."""
     text = env.get(name, "")
     if not text:
         return default
-    if PLAIN_DECIMAL.fullmatch(text) is None:
-        raise StreamSettingsError(f"{name} must be a whole number from 1")
+    refusal = StreamSettingsError(f"{name} must be a whole number from 1 to {MAXIMUM_OFFSETS}")
+    if len(text) > MAX_TEXT or PLAIN_DECIMAL.fullmatch(text) is None:
+        raise refusal
     value = Decimal(text)
-    if not (value == value.to_integral_value() and 1 <= value <= MAXIMUM_OFFSETS):
-        raise StreamSettingsError(f"{name} must be a whole number from 1")
+    if value != value.to_integral_value() or not 1 <= value <= MAXIMUM_OFFSETS:
+        raise refusal
     return int(value)
+
+
+def whole_from_one(text: str) -> int:
+    """``text`` as a whole number from 1: at most ``MAX_DIGITS`` ASCII digits. ``int`` raises a ``ValueError`` for ``²`` and for thousands of digits."""
+    if WHOLE_NUMBER.fullmatch(text) is None or len(text) > MAX_DIGITS or int(text) < 1:
+        raise StreamSettingsError("STREAM_TEST_EXIT_AFTER_SINK must be a whole number from 1")
+    return int(text)
 
 
 def from_environment(env: Mapping[str, str]) -> StreamSettings:
     test_exit: int | None = None
     if env.get("STREAM_TEST_EXIT_AFTER_SINK", ""):
         text = env["STREAM_TEST_EXIT_AFTER_SINK"]
-        if WHOLE_NUMBER.fullmatch(text) is None or int(text) < 1:
-            raise StreamSettingsError("STREAM_TEST_EXIT_AFTER_SINK must be a whole number from 1")
-        test_exit = int(text)
+        test_exit = whole_from_one(text)
     cutoff_step_us = round(number(env, "STREAM_CUTOFF_STEP_SECONDS", MINUTE / SECOND, minimum=0) * SECOND)
     if cutoff_step_us < 1:
         raise StreamSettingsError("STREAM_CUTOFF_STEP_SECONDS must be at least one microsecond")

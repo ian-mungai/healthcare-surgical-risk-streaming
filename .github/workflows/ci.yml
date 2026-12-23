@@ -29,7 +29,7 @@ jobs:
   hooks:
     name: Hooks on every file and the commit messages
     runs-on: ubuntu-24.04
-    timeout-minutes: 10 # measured 3.5 min: make setup about 2 minutes (estimate), make check 76 seconds locally; the first hosted run replaces it
+    timeout-minutes: 20 # measured 8.5 min: hosted, run 46026844484 on Nov 27 2026 (make setup 19 s, make check 483 s, its fast group 454 s)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,7 +65,7 @@ jobs:
   infrastructure:
     name: Static checks of the Terraform and Ansible code
     runs-on: ubuntu-24.04
-    timeout-minutes: 10 # measured 2.5 min: make setup about 2 minutes (estimate), the two static checks 6 seconds locally; the first hosted run replaces it
+    timeout-minutes: 10 # measured 0.8 min: hosted, run 46026844484
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,7 +86,7 @@ jobs:
   slow:
     name: "The slow tests: Ansible roles, local servers and stand-ins, and planted workflow faults"
     runs-on: ubuntu-24.04
-    timeout-minutes: 45 # measured 20.5 min: make setup about 2 minutes (estimate), the slow group 18.5 minutes locally on an idle machine; the first hosted run replaces it
+    timeout-minutes: 100 # measured 45.2 min: hosted, run 46026903421 cancelled the job at its old 45-minute limit, so the whole job takes longer; run 46026844484 ended it in 41.8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,7 +102,7 @@ jobs:
   guards:
     name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8
     runs-on: ubuntu-24.04
-    timeout-minutes: 25 # measured 11 min: hosted wall time of the slowest shard (the shards take 5 to 11 minutes)
+    timeout-minutes: 90 # measured 41 min: estimate, no shard has ended since the fast group grew: 5 commits that run every hook, each up to the 483 s of make check, and 40 s of setup; the first hosted run replaces it
     outputs:
       shard_1: ${{ steps.leg.outputs.shard_1 }}
       shard_2: ${{ steps.leg.outputs.shard_2 }}
@@ -170,7 +170,7 @@ jobs:
   deadline:
     name: A project wait passes its deadline and fails visibly
     runs-on: ubuntu-24.04
-    timeout-minutes: 5 # measured 2.2 min: make setup about 2 minutes (estimate), the case 9 seconds locally; the first hosted run replaces it
+    timeout-minutes: 5 # measured 0.6 min: hosted, run 46026844484
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,7 +217,7 @@ jobs:
     needs: [hooks, infrastructure, slow, guards, deadline]
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 5 # measured 0.1 min: one short script; the first hosted run replaces it
+    timeout-minutes: 5 # measured 0.1 min: hosted, run 46026844484
     steps:
       - name: Check that every needed job succeeded
         shell: bash
@@ -269,7 +269,7 @@ jobs:
     needs: [hooks, infrastructure, slow, guards, deadline, required]
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 10 # measured 2.5 min: make setup about 2 minutes (estimate), the check a few seconds; the first hosted run replaces it
+    timeout-minutes: 10 # measured 0.6 min: hosted, run 46026844484
     permissions:
       actions: read
       contents: read

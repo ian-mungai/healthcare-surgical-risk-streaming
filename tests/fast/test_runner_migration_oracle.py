@@ -11,6 +11,7 @@ Failure modes covered here (the runner itself is untracked, so these tests skip 
 from __future__ import annotations
 
 import ast
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from tests.fast import run_registry
 from tests.fast.runner_import import import_runner
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -145,16 +147,20 @@ class MigrationWiring(unittest.TestCase):
         self.assertIn("base_hash", built)
 
     def test_the_result_of_the_check_is_part_of_the_verdict_and_no_weaker_test_of_the_commits_is(self) -> None:
-        record = next(n for n in ast.walk(self.case) if isinstance(n, ast.Call) and ast.unparse(n.func) == "self.record.expect")
-        verdict = ast.unparse(record.args[-1])
+        record = next(n for n in ast.walk(self.case) if isinstance(n, ast.Call) and ast.unparse(n.func) == "self.record.check")
+        verdict = ast.unparse(record.args[3])
         self.assertIn("migrated", verdict)
         self.assertNotIn("len(commits)", verdict)
         assign = next(n for n in ast.walk(self.case) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "migrated")
         self.assertIn("rebuilt_by_drop_then_create", ast.unparse(assign.value))
 
 
+PUT_COMMIT, DELETE_COMMIT = "2" * 64, "1" * 64
+
+
 class FakeNessie:
-    """Every branch is at the planted head, and the history of any branch is the migration: a put and then a delete of the table's key on the planted head."""
+    """Every branch is at the planted head but the rebuild branch, which is at the migration: a put and then a delete of the table's key on the planted
+    head. Its log, read at that head, is one chain of parents."""
 
     def __init__(self) -> None:
         self.created: list[tuple[str, str]] = []
@@ -163,10 +169,12 @@ class FakeNessie:
         self.created.append((branch, base))
 
     def reference(self, branch: str) -> SimpleNamespace:
-        return SimpleNamespace(hash=PLANTED)
+        return SimpleNamespace(hash=PUT_COMMIT if branch.startswith("rebuilt") else PLANTED)
 
-    def request(self, method: str, path: str, query: dict[str, str] | None = None) -> dict[str, Any]:
-        return log_of(entry("2", operation("PUT")), entry("1", operation("DELETE")), entry(PLANTED))
+    def request(self, method: str, path: str, _body: Any = None, query: dict[str, str] | None = None) -> dict[str, Any]:
+        chain = ((PUT_COMMIT, DELETE_COMMIT, operation("PUT")), (DELETE_COMMIT, PLANTED, operation("DELETE")), (PLANTED, FIRST, None))
+        entries = [{**entry(commit, *([found] if found else [])), "parentCommitHash": parent} for commit, parent, found in chain]
+        return {**log_of(*entries), "hasMore": False}
 
 
 class FakeStack:
@@ -192,7 +200,7 @@ class FakeRecord:
     def __init__(self) -> None:
         self.observations: list[tuple[str, bool]] = []
 
-    def expect(self, case: str, step: str, expected: str, observed: str, passed: bool) -> bool:
+    def check(self, case: str, step: str, expected: str, passed: bool, **_: Any) -> bool:
         self.observations.append((case, passed))
         return passed
 
@@ -206,7 +214,8 @@ class MigrationCaseRun(unittest.TestCase):
 
     def verdict(self, build: dict[str, Any]) -> bool:
         record = FakeRecord()
-        run = self.module.Run(FakeStack(build), FakeNessie(), record, {}, {})
+        registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oracle_"))), "0a1b2c3d")
+        run = self.module.Run(FakeStack(build), FakeNessie(), record, registry, {}, {})
         with mock.patch.object(self.module.Run, "spec"):
             run.schema_cases()
         case, passed = record.observations[0]

@@ -46,14 +46,15 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+from scripts.held_output import run_held
 from scripts.stack.nessie import NessieClient
-from spark.bronze.publication import NessiePublisher
 from spark.bronze.quality import column_checks
 from spark.bronze_clinical_lab_cli import run
 from spark.bronze_clinical_lab_publish import publish_job
 from spark.bronze_clinical_lab_run import JOB, NessieAdapter, SparkOps, run_job
 from spark.bronze_clinical_lab_spark import SparkAdapter, job_session_settings
 from spark.catalog import required_environment
+from spark.publication import NessiePublisher
 from spark.session import SCRATCH_FOLDER, start_deadline
 from spark.settings import MAX_DEADLINE_SECONDS, MAX_NESSIE_TIMEOUT_SECONDS, driver_memory_mib, number_setting, read_memory_limit_mib
 
@@ -105,7 +106,9 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run(argv, execute)
+    """The command inside the output boundary: a runner starts this module itself (``python -m spark.jobs.bronze_clinical_lab``), so the reply ends with the
+    one row of the result table that its reader requires (lead rule E9.9), also with no launcher around it (a nested boundary keeps one row)."""
+    return run_held(lambda: run(argv, execute))
 
 
 if __name__ == "__main__":

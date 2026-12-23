@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from scripts.stack.groups import ALWAYS_ON_GROUPS, profile_of
+from scripts.stack.groups import ALWAYS_ON_GROUPS, GATED_SERVICES, LAKE_PROFILE, profile_of
 from scripts.stack.limits import Limits, load_limits, parse_limits
 from scripts.stack.yaml_text import load_yaml
 
@@ -54,7 +54,8 @@ def profile_problems(name: str, document: dict[str, Any], limits: Limits) -> lis
     """Each way that a service file departs from the group the limits file gives it: a wrong profile, or a dependency that a group stop would break."""
     service = document["services"][name]
     group = limits.services[name].group
-    expected = [] if profile_of(group) is None else [group]
+    # A service that uses the lake is in its always-on group and carries only the lake profile, which only the connection playbook names.
+    expected = [LAKE_PROFILE] if name in GATED_SERVICES and profile_of(group) is None else [] if profile_of(group) is None else [group]
     problems = []
     if list(service.get("profiles") or []) != expected:
         problems.append(f"{name}: profiles must be {expected} for the group {group}, found {list(service.get('profiles') or [])}")

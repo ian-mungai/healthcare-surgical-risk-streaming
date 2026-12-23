@@ -38,11 +38,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args
 from unittest import mock
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
-from scripts.sample.candidates import CANDIDATES_FILE, SLOTS, read_candidates
+from scripts.sample.candidates import CANDIDATES_FILE, FIXED_SAMPLE_SHA256, SLOTS, read_candidates
 from scripts.sample.split import Part, patient_part
-from scripts.stack.nessie import NessieClient
+from scripts.stack.nessie import NessieClient, OtherAnswer
 from spark import split_cli, split_table
 from spark.split_table import (
     COLUMNS,
@@ -64,6 +64,7 @@ from spark.split_table import (
     table_problems,
     values_query,
 )
+from tests.fast.publication_wire import table_item
 
 JOB_FILE = Path(split_table.__file__).parent / "jobs" / "patient_split.py"
 COHORT = [str(number) for number in range(1, 6091)]
@@ -323,7 +324,7 @@ class FixedSampleTest(unittest.TestCase):
     def test_the_pin_is_the_row_count_and_the_digest_of_the_tracked_file(self) -> None:
         text = CANDIDATES_FILE.read_bytes()
         self.assertEqual(len(text.splitlines()) - 1, split_table.FIXED_SAMPLE_ROWS)
-        self.assertEqual(hashlib.sha256(text).hexdigest(), split_table.FIXED_SAMPLE_SHA256)
+        self.assertEqual(hashlib.sha256(text).hexdigest(), FIXED_SAMPLE_SHA256)
 
     def test_a_development_case_in_test_is_counted(self) -> None:
         sample = tracked_sample()
@@ -818,15 +819,16 @@ class CatalogTest(unittest.TestCase):
     def test_every_read_of_the_job_goes_through_a_catalog_that_was_pinned_to_the_hash_of_that_read(self) -> None:
         job = importlib.import_module("spark.jobs.patient_split")
         session = FakeSession()
-        lake = job.Lake(session, NessieClient("http://127.0.0.1:1/api/v2"), "b", self.SETTINGS)
+        lake = job.Lake(session, AnsweringNessie(self.HASH), "b", self.SETTINGS)
         other = "cd" * 32
         lake.read_source(self.HASH)
         first = list(session.reads)
         session.reads.clear()
         lake.read_table(other)
         second = list(session.reads)
-        self.assertEqual({"exists", "source", "snapshot"}, {kind for kind, _ in first})
-        self.assertEqual({"exists", "table", "snapshot"}, {kind for kind, _ in second})
+        self.assertEqual({"exists", "source", "pinned"}, {kind for kind, _ in first})
+        self.assertEqual({"exists", "table", "pinned"}, {kind for kind, _ in second})
+        self.assertEqual([str(COMMIT_SNAPSHOT)] * 2, session.versions)
         for reads, at in ((first, self.HASH), (second, other)):
             for kind, name in reads:
                 catalog = name.split(".")[0]
@@ -845,7 +847,7 @@ class SplitTableRowTest(unittest.TestCase):
         job = importlib.import_module("spark.jobs.patient_split")
         session = FakeSession()
         session.table = lambda name: FakeFrame(split_table.COLUMNS, [self.GOOD, row])  # type: ignore[method-assign]
-        job.Lake(session, NessieClient("http://127.0.0.1:1/api/v2"), "b", CatalogTest.SETTINGS).read_table("ab" * 32)
+        job.Lake(session, AnsweringNessie("ab" * 32), "b", CatalogTest.SETTINGS).read_table("ab" * 32)
 
     def test_a_row_that_is_not_in_form_is_refused_by_its_code(self) -> None:
         for change in ({"subjectid": None}, {"source_snapshot_id": None}, {"subjectid": 10}, {"source_snapshot_id": "5"}, {"source_snapshot_id": False}):
@@ -904,26 +906,26 @@ class FakeSession:
         self.missing = tuple(missing)
         self.conf_set: dict[str, str] = {}
         self.reads: list[tuple[str, str]] = []
+        self.versions: list[str] = []
         self.sql_calls: list[str] = []
         self.writes: list[str] = []
         self.conf = SimpleNamespace(set=self.conf_set.__setitem__)
         self.catalog = SimpleNamespace(tableExists=self.exists)
-        spark3 = SimpleNamespace(loadIcebergTable=self.load)
-        self._jvm = SimpleNamespace(org=SimpleNamespace(apache=SimpleNamespace(iceberg=SimpleNamespace(spark=SimpleNamespace(Spark3Util=spark3)))))
-        self._jsparkSession = object()
 
     def exists(self, name: str) -> bool:
         self.reads.append(("exists", name))
         return not any(name.endswith(suffix) for suffix in self.missing)
 
-    def load(self, _session: Any, name: str) -> Any:
-        self.reads.append(("snapshot", name))
-        return SimpleNamespace(currentSnapshot=lambda: SimpleNamespace(snapshotId=lambda: 5))
-
     def stop(self) -> None:
         return None
 
-    def sql(self, text: str) -> Chain:
+    def sql(self, text: str) -> Any:
+        """A pinned read of a table gives that table's frame; any other statement is recorded."""
+        pinned = PINNED_READ.fullmatch(text)
+        if pinned is not None:
+            self.reads.append(("pinned", pinned[1]))
+            self.versions.append(pinned[2])
+            return self.table(pinned[1])
         self.sql_calls.append(text)
         return Chain(self)
 
@@ -935,23 +937,48 @@ class FakeSession:
         return FakeFrame(split_table.COLUMNS, [{"subjectid": "10", "set": "training", "rule_version": RULE_VERSION, "source_snapshot_id": 5}])
 
 
+# The tables of the stand-in's commits, each at the snapshot that the stand-in rows were built from.
+COMMIT_TABLES = (("bronze", "clinical_cases"), ("silver", "patient_split"))
+COMMIT_SNAPSHOT = 5
+PINNED_READ = re.compile(r"SELECT \* FROM (\S+) VERSION AS OF (\d+)")
+
+
+def commit_entries(path: str, snapshot: int = COMMIT_SNAPSHOT, namespace: bool = False) -> bytes:
+    """The one page of the inventory of the commit that ``path`` asks for: the stand-in tables, and the silver namespace when ``namespace``."""
+    entries = [{"type": "NAMESPACE", "name": {"elements": ["silver"]}}] if namespace else []
+    entries += [table_item(key, snapshot) for key in COMMIT_TABLES]
+    return json.dumps({"entries": entries, "hasMore": False, "effectiveReference": answered_reference(path)}).encode()
+
+
+EMPTY_HISTORY = "e" * 64
+
+
 class AnsweringNessie(NessieClient):
     """The real Nessie client with only the wire replaced: each path gets a scripted answer, so the job's own adapter code runs."""
 
-    def __init__(self, head: str, *, log: list[dict[str, Any]] | None = None, namespace: bool = False) -> None:
+    def __init__(self, head: str, *, log: list[dict[str, Any]] | None = None, namespace: bool = False, snapshot: int = COMMIT_SNAPSHOT) -> None:
         super().__init__("http://127.0.0.1:1/api/v2")
         self.head_hash = head
         self.log = log or []
         self.namespace = namespace
+        self.snapshot = snapshot
 
     def send(self, method: str, target: str, payload: bytes | None) -> tuple[int, bytes]:
-        path = target.split("?")[0]
+        path, _, query = target.partition("?")
         if path.endswith("/history"):
-            return 200, json.dumps({"logEntries": self.log}).encode()
+            return 200, json.dumps(self.page(parse_qs(query))).encode()
+        if path.endswith("/config"):
+            return 200, json.dumps({"noAncestorHash": EMPTY_HISTORY}).encode()
         if path.endswith("/entries"):
-            entries = [{"type": "NAMESPACE", "name": {"elements": ["silver"]}}] if self.namespace else []
-            return 200, json.dumps({"entries": entries, "effectiveReference": answered_reference(path)}).encode()
+            return 200, commit_entries(path, self.snapshot, self.namespace)
         return 200, json.dumps({"reference": {"type": "BRANCH", "name": "b", "hash": self.head_hash}}).encode()
+
+    def page(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        """The page of the log that ``query`` asks for, in pages of ``max-records`` entries named by their start as the token."""
+        start, size = int(query.get("page-token", ["0"])[0]), int(query["max-records"][0])
+        end = start + size
+        more = end < len(self.log)
+        return {"logEntries": self.log[start:end], "hasMore": more, **({"token": str(end)} if more else {})}
 
 
 def answered_reference(path: str) -> dict[str, str]:
@@ -1002,12 +1029,16 @@ class LakeAdapterTest(unittest.TestCase):
         for label, log in (
             ("another parent", [log_entry(NAMESPACE_COMMIT, TABLE_COMMIT, ("silver",))]),
             ("another key", [log_entry(NAMESPACE_COMMIT, BASE, ("silver",), ("bronze", "clinical_cases"))]),
-            ("no commit", []),
         ):
             lake = self.lake(FakeSession(), AnsweringNessie(NAMESPACE_COMMIT, log=log))
             with self.subTest(label), self.assertRaises(PatientSplitError) as caught:
                 lake.prepare(BASE)
             self.assertEqual(["branch_moved: failed"], caught.exception.problems)
+
+    def test_an_empty_log_of_the_head_that_was_read_is_refused_as_another_answer(self) -> None:
+        lake = self.lake(FakeSession(), AnsweringNessie(NAMESPACE_COMMIT, log=[]))
+        with self.assertRaises(OtherAnswer):
+            lake.prepare(BASE)
 
     def build(self, session: FakeSession, client: AnsweringNessie) -> None:
         lake = self.lake(session, client)
@@ -1076,13 +1107,14 @@ class Wire:
         if path.endswith("/config"):
             return 200, b"{}"
         if path.endswith("/entries"):
-            return 200, json.dumps({"entries": [], "effectiveReference": answered_reference(path)}).encode()
+            return 200, commit_entries(path)
         if path.endswith("/history"):
             return 200, json.dumps({"logEntries": []}).encode()
         if method == "POST":
             return 200, json.dumps({"reference": {"type": "BRANCH", "name": "b", "hash": BASE}}).encode()
         head = self.heads.pop(0) if len(self.heads) > 1 else self.heads[0]
-        return 200, json.dumps({"reference": {"type": "BRANCH", "name": "b", "hash": head}}).encode()
+        # As Nessie answers a read of a reference: with the reference that was asked for.
+        return 200, json.dumps({"reference": {"type": "BRANCH", "name": path.rsplit("/", 1)[1], "hash": head}}).encode()
 
 
 class EntryPointTest(unittest.TestCase):

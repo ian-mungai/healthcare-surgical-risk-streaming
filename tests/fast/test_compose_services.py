@@ -23,6 +23,12 @@ from scripts.stack.yaml_text import load_yaml
 COMPOSE = Path(__file__).resolve().parents[2] / "compose"
 ROOT_FILE = COMPOSE / "compose.yml"
 SERVICES = COMPOSE / "services"
+# Trino, the replay, the orchestration services and the streaming job use the lake. The connection step starts them only on a check of the bucket in the same
+# run, so Docker must not start them on its own when its daemon starts or a container exits (ansible/group_vars/all.yml).
+GROUP_VARIABLES: Any = load_yaml((COMPOSE.parent / "ansible" / "group_vars" / "all.yml").read_text())
+GATED_SERVICES: frozenset[str] = frozenset(
+    GROUP_VARIABLES["compose_stack_lake_services"] + GROUP_VARIABLES["compose_stack_orchestration_services"] + GROUP_VARIABLES["compose_stack_stream_services"]
+)
 IMAGE = re.compile(r"^[a-z0-9./_-]+:(?!latest@)[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 PROJECT_IMAGE = re.compile(r"^\$\{(IMAGE_[A-Z0-9_]+):\?render the image pins first\}$")
 PROJECT_VARIABLES = {pins.variable_name(image["name"]) for image in pins.load_images()}
@@ -31,10 +37,12 @@ PROJECT_SERVICE_IMAGES = {
     "dagster_daemon": "IMAGE_DAGSTER",
     "dagster_webserver": "IMAGE_DAGSTER",
     "replay": "IMAGE_REPLAY",
+    "spark_records": "IMAGE_SPARK",
     "spark_bronze": "IMAGE_SPARK",
     "spark_silver": "IMAGE_SPARK",
     "spark_gold": "IMAGE_SPARK",
     "spark_maintenance": "IMAGE_SPARK",
+    "spark_stream": "IMAGE_SPARK",
 }
 RESTART_POLICIES = {"always", "unless-stopped"}
 HEALTHCHECK_FIELDS = {"test", "interval", "timeout", "retries", "start_period"}
@@ -93,7 +101,9 @@ def service_problems(name: str, document: dict[str, Any]) -> list[str]:
         problems.append(f"{name}: healthcheck must set {', '.join(sorted(HEALTHCHECK_FIELDS))}")
     if batch and service.get("restart") != "no":
         problems.append(f"{name}: a batch job's restart must be no")
-    if not batch and service.get("restart") not in RESTART_POLICIES:
+    if name in GATED_SERVICES and service.get("restart") != "no":
+        problems.append(f"{name}: a service that uses the lake starts only from the gated start, so its restart must be no")
+    if not batch and name not in GATED_SERVICES and service.get("restart") not in RESTART_POLICIES:
         problems.append(f"{name}: restart must be one of {', '.join(sorted(RESTART_POLICIES))}")
     volumes = service.get("volumes") or []
     declared = document.get("volumes") or {}
@@ -303,6 +313,8 @@ CREDENTIAL_READERS = {
     "spark_silver": ("silver", 20107),
     "spark_gold": ("gold", 20108),
     "spark_maintenance": ("maintenance", 20110),
+    "spark_records": ("records", 20111),
+    "spark_stream": ("stream", 20109),
 }
 EXTRA_GROUPS = {"dagster_code_location": ["<DOCKER_SOCKET_GID>"]}
 """The services that read a credential folder, each bound to its folder and its workload group. The table is fixed here, not derived from the mount, so a
@@ -888,6 +900,23 @@ class PlantedDefectTest(unittest.TestCase):
             problems = self.defect(mutate)
             self.assertEqual(1, len(problems))
             self.assertIn("restart", problems[0])
+
+    def test_a_gated_service_that_docker_restarts_on_its_own_is_named_and_the_list_is_every_service_that_uses_the_lake(self) -> None:
+        self.assertEqual({"trino", "replay", "dagster_code_location", "dagster_daemon", "dagster_webserver", "spark_stream"}, set(GATED_SERVICES))
+        self.assertEqual(set(groups.GATED_SERVICES), set(GATED_SERVICES))
+        for name in sorted(GATED_SERVICES):
+            for policy in ("unless-stopped", "always", "on-failure", None):
+                with self.subTest(name=name, policy=policy):
+                    document = load(SERVICES / f"{name}.yml")
+                    service = document["services"][name]
+                    if policy is None:
+                        service.pop("restart")
+                    else:
+                        service["restart"] = policy
+                    self.assertEqual(
+                        [f"{name}: a service that uses the lake starts only from the gated start, so its restart must be no"],
+                        [problem for problem in service_problems(name, document) if "restart" in problem],
+                    )
 
     def test_a_port_on_every_address_or_the_host_network_is_named(self) -> None:
         for port in ("5432:5432", "0.0.0.0:5432:5432", "${POSTGRES_HOST_PORT:-5432}:5432"):

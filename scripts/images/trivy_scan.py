@@ -45,10 +45,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts.held_output import advise, show_error
 from scripts.images.scan import ACCEPTED_FILE, Finding, ScanError, checked, checked_artifact, refused_constant, require_exit_zero, unique_keys
 from scripts.ingestion.folder import list_folder
-from scripts.ingestion.notice import describe_error
 from scripts.ingestion.output_file import write_new_file
+from scripts.operator_output import operator_command
 from scripts.process import TimeoutExpired, run_command, timeout_text
 from scripts.quality import install_tools
 from scripts.stack.yaml_text import YamlError, load_yaml
@@ -148,8 +149,9 @@ def own_files(work: Path) -> list[str]:
     return [f"--config={work / 'trivy.yaml'}", f"--module-dir={work / 'modules'}"]
 
 
-def scan_arguments(tag: str, report: Path, databases: Path, work: Path) -> list[str]:
-    """The ``trivy`` arguments: the fixable HIGH and CRITICAL findings of the local linux/amd64 image, as JSON in ``report``."""
+def scan_arguments(tag: str, report: Path, databases: Path, work: Path, seconds: int) -> list[str]:
+    """The ``trivy`` arguments: the fixable HIGH and CRITICAL findings of the local linux/amd64 image, as JSON in ``report``. ``seconds`` is the caller's
+    limit on the scan, given to Trivy as its own ``--timeout``: without it Trivy stops its analysis at its 5-minute default, before the caller's limit."""
     return [
         "image",
         *own_files(work),
@@ -160,6 +162,7 @@ def scan_arguments(tag: str, report: Path, databases: Path, work: Path) -> list[
         "--offline-scan",
         "--skip-version-check",
         "--disable-telemetry",
+        f"--timeout={seconds}s",
         "--image-src=docker",
         "--platform=linux/amd64",
         "--scanners=vuln",
@@ -196,7 +199,7 @@ def download(trivy: str, folder: Path, databases: Databases) -> None:
             arguments += ["--skip-version-check", "--disable-telemetry", "--no-progress"]
             status = run_trivy(trivy, arguments, work, DOWNLOAD_SECONDS, "the download of a Trivy database")
             if status != 0:
-                raise ScanError(f"the download of a Trivy database failed with the exit status {status} of trivy")
+                raise ScanError("the download of a Trivy database failed: check the network and the pinned repositories, then run make trivy-db again")
     if not written(folder):
         raise ScanError("the download of the Trivy databases did not write every database file")
     write_new_file(folder / COMPLETE, json.dumps({name: file_record(folder / name) for name in DATABASE_FILES}))
@@ -313,16 +316,16 @@ def read_report(text: str, exit_status: object, tag: str) -> frozenset[Finding]:
     return frozenset(reported(kind, type_, target, value) for kind, type_, target, found in checked_results for value in found)
 
 
+@operator_command
 def main(argv: Sequence[str] | None = None, trivy: str = str(install_tools.TRIVY.path), cache: Path = CACHE, database_file: Path = DATABASE_FILE) -> int:
     """Download the pinned databases of ``database_file`` with ``trivy`` into ``cache``."""
     if list(sys.argv[1:] if argv is None else argv):
-        sys.stderr.write("usage: python -m scripts.images.trivy_scan\n")
+        advise("usage: python -m scripts.images.trivy_scan\n")
         return 2
     try:
         fetched = fetch_databases(trivy, cache, load_databases(database_file))
     except ScanError as error:
-        sys.stderr.write(f"trivy-db: {describe_error(error)}\n")
-        return 1
+        return show_error(error)
     sys.stdout.write(f"the pinned Trivy databases are {'downloaded' if fetched else 'already downloaded'}\n")
     return 0
 

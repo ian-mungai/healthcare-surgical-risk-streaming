@@ -1,6 +1,6 @@
 # Reads compose_stack_bin_directory, compose_stack_aistor_licence_script, compose_stack_aistor_licence_sudoers, compose_stack_visudo, compose_stack_owner and
 # compose_stack_group. AIStor's licence never enters Ansible: the launcher reads it on the owner's computer (from its OpenBao) and pipes it, on standard input of one SSH
-# command, to the script that this step installs. The script and the shared atomic file helper that it imports are placed in a folder only the owner of the files can
+# command and only after the script's ready line, to the script that this step installs. The script and the shared atomic file helper that it imports are placed in a folder only the owner of the files can
 # enter (mode 0700 for the script and the folder, 0600 for the helper). The script refuses anything that cannot be a licence by a fixed code and writes the one
 # root-only licence file that the Compose service mounts. Nothing in this step reads or holds the licence. The sudoers drop-in beside them turns off sudo's input and
 # output recording for exactly the command line that the launcher runs; it is checked with visudo before it takes its place, so a file that sudo cannot read is never

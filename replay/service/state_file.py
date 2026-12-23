@@ -27,7 +27,7 @@ class StateFile:
         self.path = state / STATE_NAME
 
     def load(self) -> RunState | None:
-        return RunState.from_json(self.path.read_text()) if self.path.is_file() else None
+        return RunState.from_json(self.path.read_bytes().decode("utf-8")) if self.path.is_file() else None
 
     def save(self, state: RunState) -> None:
         self.state.mkdir(parents=True, exist_ok=True)
@@ -41,7 +41,7 @@ class ScheduleFile:
         self.path = path
 
     def load(self) -> FrozenSchedule | None:
-        return FrozenSchedule.from_json(self.path.read_text()) if self.path.is_file() else None
+        return FrozenSchedule.from_json(self.path.read_bytes().decode("utf-8")) if self.path.is_file() else None
 
     def freeze(self, frozen: FrozenSchedule) -> None:
         """Write the schedule. A schedule that already exists is never replaced: the caller compares it with the new one first."""

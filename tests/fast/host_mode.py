@@ -34,7 +34,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.images import pins
+from scripts.stack.yaml_text import load_yaml
+from tests.fast import data_cache
+
 MIB = 1024 * 1024
+# The profiles file of a compose folder (compose_stack_profiles_file of ansible/group_vars/all.yml) and the env files that every Compose command reads.
+PROFILES_FILE = "profiles.env"
+STACK_ENV_FILES = ("limits.env", "host.env", PROFILES_FILE)
 FOLDER_SETTINGS = ("LANDED_CACHE", "SIGNAL_CASE_CACHE")
 # What a Compose or Docker call may take from the caller: where to find the programs, the home folder (the Docker client's plugins and contexts) and the
 # settings that choose the daemon. Nothing else: no deployment setting and no ``COMPOSE_*`` setting.
@@ -389,6 +396,35 @@ def read_env_file(text: str) -> dict[str, str]:
     return values
 
 
+def stack_env_files(directory: str | Path) -> list[str]:
+    """The Compose environment files of a stack's compose folder, in the deploy's order (``compose_stack_command`` of ``ansible/group_vars/all.yml``): the
+    limits, the host settings and the profiles file, the one place that turns a Compose profile on. Every runner's Compose command reads these."""
+    return [f"{directory}/{name}" for name in STACK_ENV_FILES]
+
+
+def env_file_arguments(directory: str | Path) -> list[str]:
+    """The ``--env-file`` options of ``stack_env_files``."""
+    return [word for path in stack_env_files(directory) for word in ("--env-file", path)]
+
+
+def parsed_pins(text: str) -> dict[str, dict[str, str]]:
+    """The images of the text of an image pin file, checked as ``pins.load`` checks a file, for a caller that holds the text and writes no copy of it. A text
+    that is not YAML raises ``ValueError``, and one that is not a pin file ``pins.PinError``."""
+    document = load_yaml(text)
+    if not isinstance(document, dict) or set(document) != {"images"} or not isinstance(document["images"], dict):
+        raise pins.PinError("the pin file must hold one mapping named images")
+    found: dict[str, dict[str, str]] = document["images"]
+    pins.validate(found)
+    return found
+
+
+def write_profiles(folder: Path, profiles: tuple[str, ...]) -> Path:
+    """Write the profiles file of a runner's own folder: ``COMPOSE_PROFILES`` turns on exactly ``profiles`` (none for an empty tuple). Returns its path."""
+    path = folder / PROFILES_FILE
+    data_cache.write_text(path, f"COMPOSE_PROFILES={','.join(profiles)}\n" if profiles else "")
+    return path
+
+
 def docker_environment(environ: Mapping[str, str], binding: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of one Compose or Docker call: the names of ``DOCKER_PASSTHROUGH`` that the caller has, then the run's binding (its catalog, warehouse,
     ports, mounts and memory limits), which beats a caller's value of the same name. No other setting of the caller is passed."""
@@ -405,10 +441,11 @@ def available_problem(available_mib: int | None, needed_bytes: int, reserve_byte
     return "available_memory" if available_mib * MIB < needed_bytes + reserve_bytes else None
 
 
-def memory_problem(total_bytes: int, available_mib: int | None, needed_bytes: int, host: bool, reserve_bytes: int = 0) -> str | None:
-    """A fixed code for the memory that is not enough, or None. The daemon holds twice the memory of the services' limits in both modes. On the host the
-    deployed stack already holds memory, so the needed memory and the host's reserve (``host_reserve_mib`` of ``compose/limits.yml``) must also be free now."""
-    if total_bytes < 2 * needed_bytes:
+def memory_problem(total_bytes: int, available_mib: int | None, needed_bytes: int, host: bool, reserve_bytes: int) -> str | None:
+    """A fixed code for the memory that is not enough, or None. The daemon holds the services' limits plus the host's reserve (``host_reserve_mib`` of
+    ``compose/limits.yml``) in both modes, the project's one memory rule. On the host the deployed stack already holds memory, so the needed memory and the
+    reserve must also be free now."""
+    if total_bytes < needed_bytes + reserve_bytes:
         return "daemon_memory"
     if not host:
         return None

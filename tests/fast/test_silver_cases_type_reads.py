@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import ast
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from spark.silver_cases import CASE_COLUMNS, LAB_COLUMNS
-from tests.e2e.run_record import Record
+from tests.fast import run_minimal
 from tests.fast.test_runner_flag_compare import stand_in_namespace
 from tests.fast.test_runner_gold_sealed import runner
 
@@ -78,7 +79,7 @@ class DumpsReadTheirOwnTypes(unittest.TestCase):
         module = runner("silver_cases")
         specs: list[dict[str, Any]] = []
         run = module.Run.__new__(module.Run)
-        run.record, run.facts = Record(feature="t", slug="t", rerun="none"), {}
+        run.record = run_minimal.MinimalRecord(feature="t", slug="silver_cases", rerun="t", sources=(Path(str(module.__file__)),))
         run.known = SimpleNamespace(lab_development_collapsed=1, lab_development_rows=2)
         run.stack = SimpleNamespace(write_spec=specs.append, stand_in=lambda mode, branch, **keywords: (0, {}, "", 3.0))
         run.independent_read({"branch": "b"})

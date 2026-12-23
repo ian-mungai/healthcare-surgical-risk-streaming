@@ -19,11 +19,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.e2e import run_record
 from tests.fast import runner_import
 from tests.fast.runner_import import RunnerImportFailed, import_runner, safe_execute, safe_import
 from tests.fast.test_heldout_figures import FIGURE
 
 HERE = Path(__file__).resolve().parent
+TEST_FOLDERS = (HERE, HERE.parent / "slow")
 TRACKED = frozenset({"run_record", "commit_guards", "deadline"})
 LINE = "the_line_that_must_not_be_printed = ("
 PATH_WORDS = ("RUNNER", "E2E", "e2e")
@@ -90,11 +92,11 @@ class RunnerImportCheck(unittest.TestCase):
 
     def test_no_test_module_imports_a_runner_on_its_own(self) -> None:
         found = {}
-        for path in sorted(HERE.glob("*.py")):
-            if path.name in ("runner_import.py", Path(__file__).name):
+        for path in sorted(item for folder in TEST_FOLDERS for item in folder.glob("*.py")):
+            if path in (HERE / "runner_import.py", Path(__file__).resolve()):
                 continue
             if rules := runner_imports(path.read_text()):
-                found[path.name] = rules
+                found[f"{path.parent.name}/{path.name}"] = rules
         self.assertEqual({}, found, "a test module imports a runner without tests/fast/runner_import.py: the file, the rule and the line")
 
 
@@ -177,6 +179,15 @@ class FailureIsSafe(unittest.TestCase):
         with self.assertRaises(unittest.SkipTest):
             safe_import("skipping_runner", "skipping_runner.py")
         self.assertEqual(3, safe_import("good_runner", "good_runner.py").VALUE)
+
+    def test_a_runner_first_imported_while_a_test_moves_the_root_keeps_the_real_one(self) -> None:
+        """Dec 23 2026: the parallel runner gives one process several modules. A runner copies ``ROOT`` when it is first imported, so one that was imported
+        inside a test with a stand-in root kept that folder, and the tests of later modules looked for the project's files there."""
+        self.folder_with({"copying_runner.py": "from tests.e2e.run_record import ROOT\nVALUE = ROOT\n"})
+        real, stand_in = run_record.ROOT, Path("/stand-in")
+        with mock.patch.object(run_record, "ROOT", stand_in):
+            self.assertEqual(real, safe_import("copying_runner", "copying_runner.py").VALUE)
+            self.assertEqual(stand_in, run_record.ROOT, "the test's own stand-in stays in place")
 
     def test_an_absent_runner_is_a_skip_and_a_present_one_is_imported(self) -> None:
         empty = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="runner_absent_")))

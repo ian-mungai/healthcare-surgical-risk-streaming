@@ -118,10 +118,7 @@ class Tables(unittest.TestCase):
 
 def pairs(table: str) -> set[tuple[str, str]]:
     return {
-        (check.expectation, check.kwargs.get("column") or ",".join(check.kwargs["column_list"]))
-        for checks in column_plan(table, INPUT.cases).values()
-        for check in checks
-        if check.expectation != ROW_COUNT
+        (check.expectation, check.kwargs["column"]) for checks in column_plan(table, INPUT.cases).values() for check in checks if check.expectation != ROW_COUNT
     }
 
 
@@ -135,7 +132,7 @@ class GreatExpectations(unittest.TestCase):
                 self.assertEqual(
                     {
                         ("ExpectColumnValuesToNotBeNull", "case_id"),
-                        ("ExpectCompoundColumnsToBeUnique", "case_id"),
+                        ("ExpectColumnValuesToBeUnique", "case_id"),
                         ("ExpectColumnValuesToNotBeNull", "label"),
                         ("ExpectColumnValuesToNotBeNull", "eligible"),
                         ("ExpectColumnValuesToNotBeNull", "eligibility_reason"),
@@ -170,7 +167,7 @@ class GreatExpectations(unittest.TestCase):
                 ("ExpectColumnValuesToNotBeNull", "statistic"),
                 ("ExpectColumnValuesToNotBeNull", "unit"),
                 ("ExpectColumnValuesToNotBeNull", "value"),
-                ("ExpectCompoundColumnsToBeUnique", "statistic"),
+                ("ExpectColumnValuesToBeUnique", "statistic"),
                 ("ExpectColumnValuesToBeInSet", "unit"),
             },
             pairs(MEASURE),
@@ -195,8 +192,8 @@ class GreatExpectations(unittest.TestCase):
 
     def test_the_key_flag_holds_the_key_checks_and_the_value_flag_the_others(self) -> None:
         plan = column_plan(ICU, INPUT.cases)
-        self.assertEqual({"ExpectColumnValuesToNotBeNull", "ExpectCompoundColumnsToBeUnique"}, {check.expectation for check in plan["icu_duplicate_key"]})
-        self.assertEqual({"case_id"}, {c.kwargs.get("column") or c.kwargs["column_list"][0] for c in plan["icu_duplicate_key"]})
+        self.assertEqual({"ExpectColumnValuesToNotBeNull", "ExpectColumnValuesToBeUnique"}, {check.expectation for check in plan["icu_duplicate_key"]})
+        self.assertEqual({"case_id"}, {c.kwargs["column"] for c in plan["icu_duplicate_key"]})
         self.assertNotIn("case_id", {check.kwargs.get("column") for check in plan["icu_label_value"]})
 
 

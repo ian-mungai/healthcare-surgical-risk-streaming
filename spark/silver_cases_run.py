@@ -1,9 +1,9 @@
 """The sequence of the Silver cases job and its command line, with the Spark steps as parameters. This module imports no Spark, so the whole sequence runs on
 stand-in steps in the fast tests.
 
-``build`` runs every input check and the freeze before it writes anything, writes the four tables, and then checks the written tables against Bronze. A rerun
-that changes nothing writes nothing. ``verify`` runs the same input checks and the output checks on what a branch holds and writes nothing. The merge of the
-branch is the caller's step.
+``build`` runs every input check and the freeze before it writes anything, writes the four tables, pins the reads of the checks to the commit that holds the
+writes, and then checks the written tables against Bronze. A rerun that changes nothing writes nothing. ``verify`` runs the same input checks and the output
+checks on what a branch holds and writes nothing. ``publish`` runs ``verify`` and then publishes the branch (``spark/publication.py``).
 
 The test set is sealed, and the clinical table that the tables come from holds the outcome columns. A message holds a code and a flag (``key_null: failed``)
 and no count. The result holds the hashes, the snapshot IDs, the checks that ran, one pass flag for each table and measures of the development
@@ -25,6 +25,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from scripts.held_output import show_now
 from spark.result_file import add_result_option, release_reserved, run_sealed
 from spark.silver_cases import (
     FLAG,
@@ -66,7 +67,8 @@ RULES_READ_BACK = f"readback_differs: {FLAG}"
 
 class SilverOps(Protocol):
     """The Spark steps of the job. ``input_facts`` holds the counts over Bronze and the split, ``output_facts`` the counts over the written tables, and
-    ``development_lengths`` the operation lengths of the development patients only. A write gives ``True`` when it changed the table and ``False`` when the
+    ``development_lengths`` the operation lengths of the development patients only. ``pin_written`` pins every later read to the commit that holds the
+    writes, and ``snapshot_ids`` gives the pins that the reads used. A write gives ``True`` when it changed the table and ``False`` when the
     table already held the rows; the sequence does not put that in the result."""
 
     def split_problems(self) -> list[str]: ...
@@ -84,6 +86,8 @@ class SilverOps(Protocol):
     def write_lab(self) -> bool: ...
 
     def write_rules(self, measure: list[MeasureRow], cutoffs: list[CutoffRow]) -> bool: ...
+
+    def pin_written(self) -> None: ...
 
     def output_schema_tables_wrong(self) -> int: ...
 
@@ -157,6 +161,7 @@ def run_build(ops: SilverOps, *, pinned: bool) -> Outcome:
     ops.write_cases()
     ops.write_lab()
     ops.write_rules(measure, cutoffs)
+    ops.pin_written()
     check_stored_schema(ops)
     saved = ops.existing_rules()
     output = ops.output_facts()
@@ -189,8 +194,7 @@ def start_deadline(seconds: float, exit_with: Callable[[int], object] = os._exit
     """Stop the whole process, with the fixed code ``timeout`` and exit 124, when the job runs past ``seconds``. The message holds no duration."""
 
     def expire() -> None:
-        sys.stderr.write(f"{JOB}: timeout\n")
-        sys.stderr.flush()
+        show_now(f"{JOB}_timeout")
         release_reserved()
         exit_with(DEADLINE_EXIT_CODE)
 
@@ -209,17 +213,22 @@ class QuietParser(argparse.ArgumentParser):
 
 
 def parser() -> argparse.ArgumentParser:
-    command = QuietParser(prog=f"python -m spark.jobs.{JOB}", description="Build or verify silver.cases and silver.lab_results on a private Nessie branch.")
+    command = QuietParser(
+        prog=f"python -m spark.jobs.{JOB}", description="Build, verify or publish silver.cases and silver.lab_results on a private Nessie branch."
+    )
     modes = command.add_subparsers(dest="mode", required=True)
     for name, text in (
         ("build", "create the branch from the base and write the Silver tables on it"),
         ("verify", "check the Silver tables that the branch holds"),
+        ("publish", "check the Silver tables at the head of the branch and assign the base to that commit"),
     ):
         mode = modes.add_parser(name, help=text)
         mode.add_argument("--branch", required=True, type=reference_name, help="the private branch" + (" to create" if name == "build" else " to check"))
         mode.add_argument("--pinned-release", action="store_true", help="the full release: require its exact row counts")
-        if name == "build":
-            mode.add_argument("--base", default="main", type=reference_name, help="the branch to create the private branch from")
+        if name != "verify":
+            mode.add_argument(
+                "--base", default="main", type=reference_name, help="the branch to create the private branch from (publish: the branch to assign)"
+            )
         add_result_option(mode)
     return command
 

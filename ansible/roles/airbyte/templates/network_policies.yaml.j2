@@ -14,12 +14,17 @@ spec:
       ports:
         - protocol: TCP
           port: {{ airbyte_database_port | int }}
+        - protocol: TCP
+          port: {{ airbyte_aistor_port | int }}
+        - protocol: TCP
+          port: {{ airbyte_publisher_proxy_port | int }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
               - {{ airbyte_bridge_address }}/32
-{% for namespace in airbyte_other_namespaces | difference([airbyte_namespace]) | unique | sort %}
+              - {{ compose_stack_tailscale_address }}/32
+{% for namespace in airbyte_allowed_namespaces | difference([airbyte_namespace]) | unique | sort %}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -155,6 +155,17 @@ class KeyChecksTest(unittest.TestCase):
         self.assertEqual({GUARD_KEY}, {check.guard for check in found})
         self.assertEqual({"lab_results"}, {check.table for check in found})
 
+    def test_a_key_of_one_column_gets_the_unique_check_of_that_column(self) -> None:
+        found = key_checks("clinical_cases", ("caseid",))
+        self.assertEqual(
+            [
+                ("caseid not null", "ExpectColumnValuesToNotBeNull", {"column": "caseid"}),
+                ("key unique", "ExpectColumnValuesToBeUnique", {"column": "caseid"}),
+            ],
+            [(check.name, check.expectation, check.kwargs) for check in found],
+        )
+        self.assertEqual({GUARD_KEY}, {check.guard for check in found})
+
     def test_the_plan_holds_exactly_the_key_checks_of_each_table(self) -> None:
         for table in TABLES:
             self.assertEqual(key_checks(table.name, table.key), [check for check in checks_for(table) if check.guard == GUARD_KEY])
@@ -184,6 +195,28 @@ class VerdictTest(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertEqual(GUARD_KEY, result.failed[0].guard)
         self.assertEqual(-1, result.failed[0].unexpected)
+
+    def test_a_reply_whose_flag_and_count_disagree_fails_its_check(self) -> None:
+        for passed, unexpected in ((False, 0), (True, 2)):
+            results = [
+                CheckResult(item.check, passed, unexpected) if item.check.ident == ("numeric_observations", "key unique") else item for item in passing(plan())
+            ]
+            with self.subTest(passed=passed, unexpected=unexpected):
+                result = verdict(plan(), results)
+                self.assertFalse(result.passed)
+                self.assertEqual([("numeric_observations", "key unique", GUARD_KEY)], [(f.table, f.name, f.guard) for f in result.failed])
+
+    def test_a_check_that_fails_is_failed_on_its_own_line_and_in_the_failed_list(self) -> None:
+        for passed, unexpected in ((False, 0), (True, 2), (True, -1)):
+            results = [
+                CheckResult(item.check, passed, unexpected) if item.check.ident == ("numeric_observations", "key unique") else item for item in passing(plan())
+            ]
+            with self.subTest(passed=passed, unexpected=unexpected):
+                document = result_document(verdict(plan(), results))
+                lines = {(row["table"], row["name"]): row["passed"] for row in document["checks"]}
+                self.assertIs(False, lines[("numeric_observations", "key unique")])
+                self.assertEqual([("numeric_observations", "key unique")], [(row["table"], row["name"]) for row in document["failed"]])
+                self.assertEqual(len(plan()) - 1, sum(lines.values()))
 
     def test_a_result_for_a_check_that_the_plan_does_not_hold_is_refused(self) -> None:
         extra = CheckResult(checks_for(TRACKS)[0].__class__("tracks", GUARD_KEY, "invented", "ExpectColumnValuesToNotBeNull", {"column": "case_id"}), True, 0)

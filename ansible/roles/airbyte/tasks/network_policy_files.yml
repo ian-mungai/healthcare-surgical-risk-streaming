@@ -1,5 +1,31 @@
-# Reads airbyte_directory, airbyte_owner, airbyte_group, airbyte_namespace, airbyte_bridge_address, airbyte_database_port and airbyte_other_namespaces. The first policy
-# keeps Airbyte's pods to the bridge address on the database port. Every other namespace is refused that address, so no pod outside Airbyte's namespace has a path to it.
+# Reads airbyte_directory, airbyte_owner, airbyte_group, airbyte_namespace, airbyte_bridge_address, airbyte_database_port, airbyte_aistor_port,
+# airbyte_publisher_proxy_port, airbyte_allowed_namespaces and compose_stack_tailscale_address. The first policy keeps Airbyte's pods to the bridge address on the database port and the object store's
+# port (the route to AIStor), the publisher route's port, and from every port of the host's Tailscale
+# address: the gateway listens there, and its Nessie port passes requests to Nessie with no sign-in. Every other namespace of the deploy's allow list, the one
+# that the admission policy (admission_policy.yml) admits, is refused the bridge address, so no pod outside Airbyte's namespace has a path to the database through it.
+# The deny policies here are the first use of the allow list in a deploy, so its check runs first: a bad list stops the deploy with this advice before any
+# policy file is written. admission_policy.yml, which main.yml runs after this file, takes the list as checked here.
+- name: Refuse an allow list that is not a list of namespace names that holds Airbyte's
+  ansible.builtin.assert:
+    that:
+      - airbyte_allowed_namespaces is sequence and airbyte_allowed_namespaces is not string
+      - airbyte_namespace in airbyte_allowed_namespaces
+      - airbyte_allowed_namespaces | map('string') | select('match', '[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\\Z') | list | length == airbyte_allowed_namespaces | length
+    fail_msg: >-
+      The deploy's allow list of namespaces (airbyte_allowed_namespaces) must be a list of namespace names (lowercase letters, digits and dashes, at most 63
+      characters) that holds Airbyte's namespace, so neither the network policies nor the admission policy is written.
+    quiet: true
+
+- name: Refuse to write the policies without the host's Tailscale address
+  ansible.builtin.assert:
+    that:
+      - >-
+        compose_stack_tailscale_address | default('') is
+        regex('100[.](6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])([.](25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}', match_type='fullmatch')
+    fail_msg: >-
+      The host's Tailscale address is not one address of Tailscale's range, so Airbyte's network policy cannot keep Airbyte's pods from it and is not
+      written. Join the host to the network, then run the deploy again.
+
 - name: Write the network policies
   ansible.builtin.template:
     src: network_policies.yaml.j2
@@ -7,3 +33,4 @@
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0644"
+  diff: false

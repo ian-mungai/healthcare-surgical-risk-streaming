@@ -15,8 +15,8 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from scripts.stack.nessie import NessieError
-from spark.internal_diagnostic import internal_error_line
 from spark.profile.checks import SignalProfileError
+from spark.result_file import SealedError
 from spark.settings import SettingsError
 from spark.split_cli import INTERNAL_EXIT_CODE, NOT_FOUND, REFERENCE_NOT_FOUND, reference_name
 
@@ -33,14 +33,22 @@ class QuietParser(argparse.ArgumentParser):
 
 
 def parser() -> argparse.ArgumentParser:
-    command = QuietParser(prog=f"python -m spark.jobs.{JOB}", description="Build or verify the development signal profile tables on a private Nessie branch.")
+    command = QuietParser(
+        prog=f"python -m spark.jobs.{JOB}", description="Build, verify or publish the development signal profile tables on a private Nessie branch."
+    )
     modes = command.add_subparsers(dest="mode", required=True)
-    for name, text in (("build", "create the branch from the base and write the tables on it"), ("verify", "check the tables that the branch holds")):
+    for name, text in (
+        ("build", "create the branch from the base and write the tables on it"),
+        ("verify", "check the tables that the branch holds"),
+        ("publish", "check the tables at the head of the branch and assign the base to that commit"),
+    ):
         mode = modes.add_parser(name, help=text)
         mode.add_argument("--branch", required=True, type=reference_name, help="the private branch" + (" to create" if name == "build" else " to check"))
         mode.add_argument("--pinned-release", action="store_true", help="the full cohort: judge every prespecified source count")
-        if name == "build":
-            mode.add_argument("--base", default="main", type=reference_name, help="the branch to create the private branch from")
+        if name != "verify":
+            mode.add_argument(
+                "--base", default="main", type=reference_name, help="the branch to create the private branch from (publish: the branch to assign)"
+            )
     return command
 
 
@@ -49,7 +57,7 @@ def run(argv: Sequence[str] | None, execute: Callable[[argparse.Namespace], dict
     arguments = parser().parse_args(argv)
     try:
         result = execute(arguments)
-    except SignalProfileError as error:
+    except (SignalProfileError, SealedError) as error:
         for problem in error.problems:
             sys.stderr.write(f"{JOB}: {problem}\n")
         return 1
@@ -59,9 +67,8 @@ def run(argv: Sequence[str] | None, execute: Callable[[argparse.Namespace], dict
     except SettingsError:
         sys.stderr.write(f"{JOB}: settings\n")
         return 2
-    except Exception as error:
-        diagnostic = internal_error_line(error)
-        sys.stderr.write(f"{JOB}: internal_error\n{JOB}: {diagnostic}\n")
+    except Exception:  # noqa: BLE001 - no text of the error is shown: the job's row of the table
+        sys.stderr.write(f"{JOB}: internal_error\n")
         return INTERNAL_EXIT_CODE
     sys.stdout.write(RESULT_PREFIX + json.dumps(result, sort_keys=True) + "\n")
     return 0

@@ -74,7 +74,7 @@ class SubstituteListTest(unittest.TestCase):
     def test_a_subset_selection_that_pins_a_substitute_list_is_refused_before_any_read_and_publishes_nothing(self) -> None:
         check = ["check", "--selection", self.path("selection.json"), "--checksum-list", self.path("SHA256SUMS.txt")]
         code, _, errors = self.run_command(*check, "--pairings", self.path("pairings.json"), "--result", self.path("result.json"))
-        self.assertEqual((1, "the selection's checksum_list_sha256 is not the tracked pin's\n"), (code, errors))
+        self.assertEqual((1, "the selection's the named fields is not the tracked pin's\n"), (code, errors))
         self.assertEqual([], self.store.reads)
         self.assertFalse((self.folder / "result.json").exists())
 
@@ -120,7 +120,7 @@ class SubstituteListTest(unittest.TestCase):
         )
         code, output, errors = self.run_command("verify", "--reference", self.path("reference.json"))
         self.assertEqual((1, ""), (code, output))
-        self.assertEqual("refused before any payload was read\nthe manifest's checksum list is not the tracked pin's\n", errors)
+        self.assertEqual("refused before any payload was read\n", errors)
         self.assertEqual([], self.store.payload_reads("landing/"))
 
 

@@ -6,7 +6,9 @@ a package that no listed lock file pins fails on the host, after the deploy has 
 elsewhere; the tracked modules that every runner shares are checked everywhere.
 
 The chosen set is the root ``requirements.txt`` alone. The host process of these runners imports PyYAML (``scripts/stack/yaml_text.py``) and, through the topic
-parser that ``stream_host.py`` loads by path, ansible-core (``kafka_topics.py`` imports ``AnsibleModule``). Both are in the root lock. The packages of the other
+parser that ``stream_host.py`` loads by path, ansible-core (``kafka_topics.py`` imports ``AnsibleModule``), and urllib3 2 through the strict reply reader
+(``scripts/stack/wire.py``, which ``scripts/stack/tags.py`` and ``scripts/stack/nessie.py`` import; the owner's decision of Dec 3 2026 put it in the root lock).
+All three are in the root lock. The packages of the other
 lock files (``spark/``, ``replay/`` and ``orchestration/``: vitaldb, confluent-kafka, fastavro, boto3, pyarrow, Dagster) belong to the code that the runners
 start in containers, and no module of the host process imports them, so the host does not install them and needs no lock file besides the root's.
 
@@ -34,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST_RUNNERS = ("tests/e2e/silver_signals.py", "tests/e2e/silver_hypotension.py", "tests/e2e/gold_dimensions.py", "tests/e2e/stream_host.py")
 # The tracked modules that the host runners share; the module that stream_host.py loads by its path is LOADED_BY_PATH of the placement tool.
 SHARED = ("tests/e2e/run_record.py", "tests/e2e/commit_guards.py", "tests/e2e/deadline.py")
-LOCK_PACKAGES = {"yaml": "pyyaml", "ansible": "ansible-core"}
+LOCK_PACKAGES = {"yaml": "pyyaml", "ansible": "ansible-core", "urllib3": "urllib3"}
 
 
 def installed_locks() -> list[str]:
@@ -53,7 +55,7 @@ class RealRunnersTest(unittest.TestCase):
     def test_every_third_party_package_of_the_shared_modules_and_the_loaded_topic_parser_is_pinned_by_an_installed_lock_file(self) -> None:
         found = closure(DISK, entry_files())
         self.assertEqual([], found.missing)
-        self.assertEqual({"yaml", "ansible"}, set(found.third_party), "the host process's packages; a new one is a decision about the lock files")
+        self.assertEqual(set(LOCK_PACKAGES), set(found.third_party), "the host process's packages; a new one is a decision about the lock files")
         self.assertEqual([], unlocked(found.third_party, locked_distributions(installed_locks())))
 
     def test_every_third_party_package_of_each_host_runner_that_is_on_disk_is_pinned_by_an_installed_lock_file(self) -> None:
@@ -66,7 +68,7 @@ class RealRunnersTest(unittest.TestCase):
                 found = closure(DISK, [runner, *entry_files()])
                 self.assertEqual([], found.missing)
                 self.assertEqual([], unlocked(found.third_party, locked))
-                self.assertLessEqual(set(found.third_party), set(LOCK_PACKAGES), "only PyYAML and ansible-core are expected in the host process")
+                self.assertLessEqual(set(found.third_party), set(LOCK_PACKAGES), "only PyYAML, ansible-core and urllib3 are expected in the host process")
 
     def test_a_host_runner_that_loads_a_module_at_run_time_is_one_that_this_test_lists_with_the_module_it_loads(self) -> None:
         for name in HOST_RUNNERS:
@@ -96,7 +98,7 @@ class ChosenSetTest(unittest.TestCase):
         host = locked_distributions(installed_locks())
         containers = locked_distributions([(ROOT / folder / "requirements.txt").read_text() for folder in ("spark", "replay")])
         self.assertTrue({"vitaldb", "confluent-kafka", "fastavro", "boto3", "pyarrow"} <= containers)
-        self.assertTrue({"pyyaml", "ansible-core"} <= host)
+        self.assertTrue(set(LOCK_PACKAGES.values()) <= host)
         self.assertEqual(set(), {"vitaldb", "fastavro", "pyarrow", "great-expectations"} & host)
 
     def test_the_role_installs_every_file_it_is_given(self) -> None:

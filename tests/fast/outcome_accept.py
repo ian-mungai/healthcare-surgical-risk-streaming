@@ -29,6 +29,8 @@ from spark.jobs.silver_cases import READ_TABLES
 RESULT_NAME = "result.json"
 PART_NAME = f"{RESULT_NAME}.part"
 RESULT_LIMIT_BYTES = 1_000_000
+NOT_ALLOWED = "the result is not a plain file of a size that is allowed"
+NOT_WHOLE = "the result file is not one whole JSON document"
 BRONZE_JOB = "bronze_clinical_lab"
 BRONZE_COMMANDS = ("write", "verify")
 BRONZE_TABLES = {
@@ -104,14 +106,33 @@ def read_result_file(folder: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > RESULT_LIMIT_BYTES:
-            return None, "the result is not a plain file of a size that is allowed"
+            return None, NOT_ALLOWED
         with open(path, "rb") as handle:
-            document = json.loads(handle.read(RESULT_LIMIT_BYTES + 1).decode("utf-8"), object_pairs_hook=pairs_without_repeat)
-    except OSError, ValueError, RecursionError:
-        return None, "the result file is not one whole JSON document"
+            content = handle.read(RESULT_LIMIT_BYTES + 1)
+    except OSError:
+        return None, NOT_WHOLE
+    return result_document(content)
+
+
+def result_document(content: bytes) -> tuple[dict[str, Any] | None, str | None]:
+    """The one document of a result file's bytes, and why it is refused as a fixed text that holds nothing of it, or ``None``."""
+    if len(content) > RESULT_LIMIT_BYTES:
+        return None, NOT_ALLOWED
+    try:
+        document = json.loads(content.decode("utf-8"), object_pairs_hook=pairs_without_repeat)
+    except ValueError, RecursionError:
+        return None, NOT_WHOLE
     if not isinstance(document, dict):
         return None, "the result is not one document"
     return document, None
+
+
+def read_result_text(text: str) -> tuple[dict[str, Any] | None, str | None]:
+    """``read_result_file`` for a result that was read over a connection as ``text``, so that nothing of it is written to disk before it is judged. No text is
+    no result and no problem."""
+    if not text:
+        return None, None
+    return result_document(text.encode("utf-8", errors="surrogateescape"))
 
 
 def diagnostics_are(document: Mapping[str, Any], wanted: Sequence[str]) -> bool:
@@ -509,7 +530,7 @@ def sealed_facts(node: ast.AST) -> bool:
 
 def fact_value_problem(target: ast.AST, value: ast.AST | None) -> bool:
     """Whether the value written to a fact target is anything but written text, empty facts or the facts of the run."""
-    if value is None:
+    if value is None or call_name(value) == "written":
         return False
     if isinstance(target, ast.Subscript):
         return not is_fixed_choice(value)
@@ -598,8 +619,14 @@ def is_constant_text(node: ast.AST) -> bool:
 
 
 def is_saved_text(node: ast.AST) -> bool:
-    """Text that may be saved or logged: written text, or the output of ``sealed_observed`` itself."""
-    return is_constant_text(node) or is_sealed_call(node)
+    """Text that may be saved or logged: written text, the output of ``sealed_observed`` itself, or a text that the shared code proves (``PROVEN_CALLS``; its
+    arguments are judged by ``proof_problem``)."""
+    return is_constant_text(node) or is_sealed_call(node) or is_proof_call(node)
+
+
+def is_proof_call(node: ast.AST) -> bool:
+    """A call of ``written``, ``named`` or ``joined``, each of which gives proven text only for arguments that it can prove."""
+    return call_name(node) in ("written", "named", "joined")
 
 
 def is_exact_boolean(node: ast.AST) -> bool:
@@ -629,8 +656,8 @@ def call_argument(call: ast.Call, position: int, name: str) -> ast.AST | None:
 
 
 def saved_list(node: ast.AST | None) -> bool:
-    """Whether the value of a saved list is a written list of saved texts."""
-    return isinstance(node, ast.List) and all(is_saved_text(item) for item in node.elts)
+    """Whether the value of a saved list is a written list of saved texts, or one that ``written`` proves."""
+    return (isinstance(node, ast.List) and all(is_saved_text(item) for item in node.elts)) or (node is not None and call_name(node) == "written")
 
 
 def joined_cleanup(node: ast.AST | None) -> bool:
@@ -685,6 +712,8 @@ def sink_problem(node: ast.AST, forwarded: frozenset[int] = frozenset()) -> str 
     the log, a limit, a cleanup line, a command or a ``sealed_observed`` call itself."""
     if isinstance(node, ast.Call):
         name = call_name(node)
+        if (problem := proof_problem(node)) is not None:
+            return problem
         if name == "expect":
             return expect_problem(node, forwarded)
         if (problem := list_sink_problem(node)) is not None:
@@ -733,8 +762,11 @@ def innermost_functions(tree: ast.AST) -> dict[ast.Call, ast.FunctionDef | ast.A
     return holder
 
 
-def forwarded_expectations(tree: ast.AST) -> tuple[frozenset[int], dict[ast.Call, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]]:
-    """The calls that pass a parameter of their function on as an expectation, and the calls of the functions that receive one, in the same source.
+def forwarded_expectations(
+    tree: ast.AST, slot: int = 2, label: str = "expected"
+) -> tuple[frozenset[int], dict[ast.Call, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]]:
+    """The calls that pass a parameter of their function on as an expectation, and the calls of the functions that receive one, in the same source. ``slot``
+    and ``label`` name another argument of ``expect`` to follow in the same way.
 
     A call of ``expect`` whose expectation is a parameter of its function makes that function a forwarder of that parameter. A call of a forwarder that
     gives one of its own parameters makes its function a forwarder too (the text passes through any number of functions). The text is checked where it
@@ -745,7 +777,7 @@ def forwarded_expectations(tree: ast.AST) -> tuple[frozenset[int], dict[ast.Call
     forwarders: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]] = {}
     for call in calls:
         function = holder.get(call)
-        expected = call_argument(call, 2, "expected") if call_name(call) == "expect" else None
+        expected = call_argument(call, slot, label) if call_name(call) == "expect" else None
         if function is not None and isinstance(expected, ast.Name) and expected.id in parameters(function):
             forwarded.add(id(call))
             forwarders[function.name] = (function, expected.id)
@@ -808,7 +840,12 @@ def sink_leaks(source: str) -> list[tuple[str, int]]:
       the expectation of ``expect`` (a parameter of that function).
     - ``passed_not_boolean``: a verdict that is not an exact Boolean expression (``and`` and ``or`` count each operand).
     - ``log_not_sealed``, ``limits_not_fixed``, ``cleanup_not_fixed`` and ``command_not_sealed``: a line of the log, a limit, a cleanup line or a command that
-      is not written text or a sealed text. Written text may name the allowlisted constants (``EXPECTATION_CONSTANTS``) in an f-string, and nothing else.
+      is not written text, a sealed text or a text that the shared code proves. Written text may name the allowlisted constants (``EXPECTATION_CONSTANTS``) in
+      an f-string, and nothing else.
+    - ``written_not_fixed``: a call of ``written``, or a template of ``named``, that is not written text, or a key of a document that is written out and not
+      proven (``proof_problem``).
+    - ``made_not_composed``: a call of ``made`` with no part that the source writes, or with a part that is a text built in place (an f-string, a sum, a call
+      of another function or a value taken out of another), and a call of ``one_of`` whose set is not a constant of the source (``proof_problem``).
 
     A source that does not parse raises ``SyntaxError``."""
     tree = ast.parse(source)
@@ -847,4 +884,207 @@ def saved_text_nodes(tree: ast.AST) -> list[ast.AST]:
             if written and not joined_cleanup(node.value):
                 found += node.value.elts if isinstance(node.value, ast.List) else [node.value]
     found += [given for call, forwarder in called.items() if (given := forwarded_argument(call, forwarder)) is not None]
-    return sorted(found, key=lambda item: (getattr(item, "lineno", 0), getattr(item, "col_offset", 0)))
+    return sorted((text for item in found for text in written_nodes(item)), key=lambda item: (getattr(item, "lineno", 0), getattr(item, "col_offset", 0)))
+
+
+def written_nodes(node: ast.AST) -> list[ast.AST]:
+    """The texts of the source that a saved text holds: those inside a call of ``written`` (a text, or each item of a list or a mapping), the template of
+    ``named``, the items of a list that ``joined`` joins, else the node itself. A list that ``joined`` names is read where its items are added."""
+    name = call_name(node) if isinstance(node, ast.Call) else None
+    if name == "named" and node.args:  # type: ignore[attr-defined]
+        return [node.args[0]]  # type: ignore[attr-defined]
+    if name not in ("written", "joined") or not node.args:  # type: ignore[attr-defined]
+        return [node]
+    value = node.args[0]  # type: ignore[attr-defined]
+    if isinstance(value, ast.List):
+        return [text for item in value.elts for text in written_nodes(item)]
+    if name == "joined":
+        return []
+    if isinstance(value, ast.Dict):
+        return [text for item in value.values for text in written_nodes(item)]
+    return [value]
+
+
+# The calls that make a proven text of a sealed run's record (``tests.fast.run_data.is_typed``), besides ``sealed_observed``.
+PROVEN_CALLS = frozenset({SEALED_CALL, "written", "made", "one_of", "named", "joined", "document", "formed", "source_text"})
+FACT_UPDATES = frozenset({"facts", "environment"})
+
+
+def is_proven(node: ast.AST) -> bool:
+    """An expression that is proven text, a list or a mapping of proven text with proven keys, or the facts of a sealed value or of the run, which hold nothing
+    else."""
+    if isinstance(node, ast.IfExp):
+        return is_proven(node.body) and is_proven(node.orelse)
+    if isinstance(node, ast.List | ast.Tuple):
+        return all(is_proven(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and is_proven(key) and is_proven(item) for key, item in zip(node.keys, node.values, strict=True))
+    # The facts of a run hold nothing else, because each write into them is read by this rule.
+    if isinstance(node, ast.Attribute | ast.Name):
+        return terminal_name(node) == "facts"
+    if isinstance(node, ast.Call) and call_name(node) == "dict":
+        return not node.keywords and all(is_proven(item) for item in node.args)
+    return call_name(node) in PROVEN_CALLS
+
+
+def is_written_value(node: ast.AST) -> bool:
+    """A value that ``written`` may take: written text, a sealed value, or a list or a mapping, with written keys, of such values."""
+    if isinstance(node, ast.List | ast.Tuple):
+        return all(is_written_value(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and is_constant_text(key) and is_written_value(item) for key, item in zip(node.keys, node.values, strict=True))
+    if isinstance(node, ast.IfExp):
+        return is_written_value(node.body) and is_written_value(node.orelse)
+    return is_constant_text(node) or is_sealed_call(node)
+
+
+def composed(node: ast.AST) -> bool:
+    """A text that the source composes: an f-string or a sum with text of its own beside what it holds."""
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(item, ast.Constant) and item.value for item in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return any(is_fixed_text(side) or composed(side) for side in (node.left, node.right))
+    return False
+
+
+def open_document_keys(node: ast.AST) -> bool:
+    """Whether a document that the source writes out holds a key that is not proven text, at any depth of its written mappings and lists."""
+    if isinstance(node, ast.Dict):
+        return any(key is not None and not is_proven(key) for key in node.keys) or any(open_document_keys(item) for item in node.values)
+    if isinstance(node, ast.List | ast.Tuple):
+        return any(open_document_keys(item) for item in node.elts)
+    return False
+
+
+def name_part(node: ast.AST) -> bool:
+    """An expression that a call of ``made`` may take as a part: a call of ``written``, ``one_of``, ``run_token`` or ``RunCounter.next``, or a name or an
+    attribute, which ``made`` takes at run time only when the shared code proved it. A text built in place is none of these."""
+    if isinstance(node, ast.Call):
+        return call_name(node) in ("written", "one_of", "run_token") or (isinstance(node.func, ast.Attribute) and node.func.attr == "next" and not node.args)
+    return isinstance(node, ast.Name | ast.Attribute)
+
+
+def proof_problem(node: ast.Call) -> str | None:
+    """``written_not_fixed``: a call of ``written`` whose argument, or of ``named`` whose template, is not text that the source writes, or a ``document``
+    whose written keys are not proven. ``made_not_composed``: a call of ``made`` or ``one_of`` as ``sink_leaks`` states it."""
+    name = call_name(node)
+    if name == "made":
+        sourced = any(call_name(item) == "written" for item in node.args)
+        return None if sourced and not node.keywords and all(name_part(item) for item in node.args) else "made_not_composed"
+    if name == "one_of":
+        constant = len(node.args) == 2 and isinstance(node.args[1], ast.Name) and node.args[1].id.isupper()
+        return None if constant and not node.keywords else "made_not_composed"
+    if name == "document":
+        return "written_not_fixed" if any(open_document_keys(item) for item in node.args) else None
+    if name == "written":
+        return None if len(node.args) == 1 and not node.keywords and is_written_value(node.args[0]) else "written_not_fixed"
+    if name == "named":
+        return None if node.args and is_constant_text(node.args[0]) else "written_not_fixed"
+    return None
+
+
+def untyped_target(target: ast.AST, value: ast.AST) -> str | None:
+    """The saved slot of an assignment whose value is not proven: the log, the limits, the cleanup text, the commands, the environment or a fact."""
+    slot = terminal_name(target.value) if isinstance(target, ast.Subscript) else terminal_name(target)
+    if slot not in SAVED_LISTS and slot not in FACT_UPDATES:
+        return None
+    # An empty list or mapping holds no text: what is put into it later is read where it is put.
+    if (isinstance(value, ast.List) and not value.elts) or (isinstance(value, ast.Dict) and not value.keys):
+        return None
+    # The list of the log is handed on as itself, and the facts that the local run gives back are the run's own facts.
+    if (slot == "log" and isinstance(value, ast.Name) and value.id == "log") or (slot == "facts" and call_name(value) == "run_local"):
+        return None
+    # The name of a fact is saved as its value is.
+    if isinstance(target, ast.Subscript) and slot in FACT_UPDATES and not is_proven(target.slice):
+        return f"untyped_{slot}"
+    return None if is_proven(value) else f"untyped_{slot}"
+
+
+def attachment_mapping(node: ast.AST) -> ast.Dict | None:
+    """A written mapping of attachments: one that a save is given, or one that is named ``attachments``."""
+    mapping: ast.AST | None = None
+    if isinstance(node, ast.Call) and call_name(node) in ("save_run", "save_run_folder"):
+        mapping = call_argument(node, 2, "attachments")
+    elif isinstance(node, ast.Assign) and any(terminal_name(target) == "attachments" for target in node.targets):
+        mapping = node.value
+    return mapping if isinstance(mapping, ast.Dict) else None
+
+
+def attachment_problems(node: ast.AST) -> list[tuple[str, int]]:
+    """Each attachment of a written mapping whose name is not proven, or whose text is not given by a function that proves it."""
+    mapping = attachment_mapping(node)
+    if mapping is None:
+        return []
+    names = [("untyped_attachment_name", item.lineno) for item in mapping.keys if item is not None and not is_proven(item)]
+    return names + [("untyped_attachment", item.lineno) for item in mapping.values if not (isinstance(item, ast.Lambda) and is_proven(item.body))]
+
+
+def uncomposed_name(node: ast.AST) -> bool:
+    """Whether a mapping of names of a sealed value that the source writes out (flags, exit codes or confirmed IDs) holds a name that is neither text of the
+    source nor composed from it, also in a mapping that it spreads in. A mapping that the code builds elsewhere is not read here: the runners build theirs
+    from names of their own, and the value that goes with each name is checked by ``sealed_observed``."""
+    if isinstance(node, ast.Dict):
+        return any(
+            uncomposed_name(item) if key is None else not (is_constant_text(key) or composed(key)) for key, item in zip(node.keys, node.values, strict=True)
+        )
+    if isinstance(node, ast.BoolOp):
+        return any(uncomposed_name(item) for item in node.values)
+    return isinstance(node, ast.IfExp) and (uncomposed_name(node.body) or uncomposed_name(node.orelse))
+
+
+def sealed_names_problem(call: ast.Call) -> list[tuple[str, int]]:
+    if not is_sealed_call(call):
+        return []
+    given = [*call.args[:1], *(item.value for item in call.keywords if item.arg in ("flags", "exits", "confirmed"))]
+    return [("sealed_name_not_composed", call.lineno) for item in given if uncomposed_name(item)]
+
+
+# The texts that a runner names a record and each observation with, besides the observation itself: the position and the name of each argument.
+OBSERVATION_TEXTS = ((0, "case"), (1, "step"), (2, "expected"))
+RECORD_TEXTS = ((0, "feature"), (2, "rerun"))
+
+
+def untyped_observation_texts(tree: ast.AST) -> list[tuple[str, int]]:
+    """Each case, step and expectation of an observation that is not proven text, followed through the functions that pass it on as a parameter."""
+    found: list[tuple[str, int]] = []
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and call_name(node) == "expect"]
+    for slot, label in OBSERVATION_TEXTS:
+        forwarded, called = forwarded_expectations(tree, slot, label)
+        given = [(call, call_argument(call, slot, label)) for call in calls if id(call) not in forwarded]
+        given += [(call, forwarded_argument(call, forwarder)) for call, forwarder in called.items()]
+        found += [(f"untyped_{label}", call.lineno) for call, text in given if text is not None and not is_proven(text)]
+    return found
+
+
+def untyped_record_texts(call: ast.Call) -> list[tuple[str, int]]:
+    """The feature and the rerun command of a record that is made, when either is not proven text."""
+    if call_name(call) != "Record":
+        return []
+    given = [(label, call_argument(call, position, label)) for position, label in RECORD_TEXTS]
+    return [(f"untyped_{label}", call.lineno) for label, text in given if text is not None and not is_proven(text)]
+
+
+def untyped_sinks(source: str) -> list[tuple[str, int]]:
+    """The rule and the 1-based line of each text, key or name that a sealed runner puts into a saved slot of its record and that the shared save cannot prove,
+    and of each call that would prove a text that the source does not write. Read by ``tests/fast/test_sealed_runners.py``."""
+    tree = ast.parse(source)
+    found = untyped_observation_texts(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            found += untyped_record_texts(node)
+            if (problem := proof_problem(node)) is not None:
+                found.append((problem, node.lineno))
+            found += sealed_names_problem(node)
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                slot = terminal_name(func.value)
+                if slot in SAVED_LISTS and func.attr in ("append", "insert", "extend") and node.args:
+                    if not is_proven(node.args[-1]):
+                        found.append((f"untyped_{slot}", node.lineno))
+                elif slot in FACT_UPDATES and func.attr == "update" and not (not node.keywords and all(is_proven(item) for item in node.args)):
+                    found.append((f"untyped_{slot}", node.lineno))
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            found += [(problem, node.lineno) for target in targets if (problem := untyped_target(target, node.value)) is not None]
+        found += attachment_problems(node)
+    return sorted(found, key=lambda item: (item[1], item[0]))

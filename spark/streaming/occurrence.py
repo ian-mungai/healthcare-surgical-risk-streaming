@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 
 from features.batch import compute_rows, row_document
 from features.eligibility import warning_eligibility
-from features.model import ClinicalValue, Reading, WaveformSecond, WaveformWindow, WindowInput
+from features.model import ClinicalValue, FeatureInputError, Reading, WaveformSecond, WaveformWindow, WindowInput
 from features.registry import ARTERIAL_SERIES, NUMERIC_TRACKS, NUMERIC_WINDOW_SECONDS, WAVEFORM_TRACKS, WAVEFORM_WINDOW_SECONDS, complete_seconds
 from features.signal_validity import numeric_verdict
 from spark.streaming.model import (
@@ -47,6 +47,9 @@ from spark.streaming.state import OccurrenceState, WaveSecondState
 from spark.streaming.version import error_id, feature_id, ledger_id
 
 PRUNE_SLACK_SECONDS = 2
+"""The fixed reason codes of an error record. The text of a refusal can hold an input (a field name), so the record keeps the code and never the text."""
+FEATURE_INPUT_REFUSED = "feature_input_refused"
+FEATURE_VALUE_REFUSED = "feature_value_refused"
 
 
 def new_state(event: Event) -> OccurrenceState:
@@ -216,13 +219,14 @@ def row_record(state: OccurrenceState, context: Context, cutoff_us: int, final: 
         eligibility = warning_eligibility(cutoff_us, series, window.waveforms.get(ARTERIAL_WAVEFORM, WaveformWindow(1.0, ())))
         text = json.dumps(row_document(identity, row), sort_keys=True, allow_nan=False)
     except ValueError as error:
+        reason = FEATURE_INPUT_REFUSED if isinstance(error, FeatureInputError) else FEATURE_VALUE_REFUSED
         return ErrorRecord(
             error_id(state.run_id, state.room, state.occurrence_id, cutoff_us, context.version),
             state.run_id,
             state.room,
             state.occurrence_id,
             cutoff_us,
-            str(error)[:500],
+            reason,
         )
     start = state.start_us if state.start_us is not None else 0
     return FeatureRecord(

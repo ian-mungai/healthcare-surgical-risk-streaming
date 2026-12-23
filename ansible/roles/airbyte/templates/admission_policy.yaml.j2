@@ -1,0 +1,32 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: namespace-admission
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [namespaces]
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [UPDATE, DELETE]
+        resources: [networkpolicies]
+  validations:
+    - expression: 'request.resource.resource != "namespaces" || object.metadata.name in {{ airbyte_allowed_namespaces | unique | sort | to_json }}'
+      reason: Forbidden
+      message: Only a namespace of the deploy's allow list (airbyte_allowed_namespaces) may be created.
+    - expression: 'request.resource.resource != "networkpolicies" || oldObject.metadata.name != "deny-postgres-bridge"'
+      reason: Forbidden
+      message: The deny policy deny-postgres-bridge keeps its namespace from the k3s bridge address and may not be changed or deleted.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: namespace-admission
+spec:
+  policyName: namespace-admission
+  validationActions: [Deny]

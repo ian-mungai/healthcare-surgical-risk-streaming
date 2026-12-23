@@ -1,4 +1,4 @@
-"""The verify-before-read gate that the record connection, Bronze and the replay call before they read a payload.
+"""The verify-before-read gate that the record load, Bronze and the replay call before they read a payload.
 
 Given the reference of a passed manifest and the source keys a reader needs, it confirms that the current object version in the bucket for
 each key is the version the manifest binds, and that the bound version exists with the bound size. It lists versions and reads the manifest
@@ -35,6 +35,12 @@ class GateRefused(ClosedError, RuntimeError):
     def __init__(self, *notices: Notice, problems: Sequence[Problem] = ()) -> None:
         super().__init__(*notices)
         self.problems = tuple(problems)
+
+    @property
+    def causes(self) -> list[str]:
+        """The closed cause of the problems, each once, in the order of its first problem: fixed codes, never a key, a place or a count, so a log line may
+        hold them (lead rule E4)."""
+        return list(dict.fromkeys(problem.cause.value for problem in self.problems))
 
 
 def verify_before_read(store: ObjectStore, reference: ManifestRef, source_keys: Sequence[str] | None = None) -> tuple[CheckedFile, ...]:

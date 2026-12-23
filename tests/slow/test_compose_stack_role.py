@@ -16,11 +16,12 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from scripts.images import pins
 from scripts.stack.limits import load_limits, render_environment
 from scripts.stack.yaml_text import load_yaml
+from tests.fast.runner_import import ABSENT, import_runner, present
 from tests.slow.ansible_support import ROLES, run_playbook
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,9 @@ GROUP = grp.getgrgid(os.getgid()).gr_name
 UID, GID = os.getuid(), os.getgid()
 TOOL_GID = next((group for group in os.getgroups() if group != GID), GID)
 CHANGED_NONE = re.compile(r"changed=0\s")
+CONNECTION = ROOT / "ansible" / "connection.yml"
+LAKE_PROFILE = "lake"
+TURN_ON = "Turn the lake profile on for a bucket that this run's check found ready, and off otherwise"
 
 
 def pin_file(folder: Path) -> Path:
@@ -54,6 +58,7 @@ def variables(folder: Path) -> dict[str, object]:
         "compose_stack_group": GROUP,
         "compose_stack_postgres_port": 15432,
         "openbao_port": 18200,
+        "compose_stack_nessie_port": 29120,
         "unlock_key_file": str(folder / "unlock.env"),
         "secret_files_root_owner": f"{UID}:{GID}",
         "compose_stack_docker_socket": str(folder),
@@ -64,17 +69,44 @@ def variables(folder: Path) -> dict[str, object]:
         "airbyte_namespace": "airbyte",
         "airbyte_release": "airbyte",
         "compose_stack_aistor_licence_file": str(folder / "secrets" / "aistor" / "licence"),
+        "compose_stack_profiles_file": str(folder / "compose" / "profiles.env"),
+        "compose_stack_aistor_airbyte_user": "airbyte_landing",
+        "compose_stack_aistor_airbyte_id_file": str(folder / "secrets" / "airbyte" / "access_key_id"),
+        "compose_stack_aistor_airbyte_password_file": str(folder / "secrets" / "airbyte" / "secret_access_key"),
     }
 
 
-def run_tasks(task_files: list[str], values: dict[str, object]) -> tuple[int, str]:
+def include(name: str) -> str:
+    return f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: {name}\n"
+
+
+def run_steps(steps: list[str], values: dict[str, object]) -> tuple[int, str]:
+    """One play of the given task texts (each an item of the play's task list), through the real ``ansible-playbook``."""
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
-        includes = "".join(f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: {name}\n" for name in task_files)
         playbook = work / "check.yml"
-        playbook.write_text(f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n{includes}")
+        playbook.write_text("- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n" + "".join(steps))
         result = run_playbook(work, playbook, ["-v", "-i", "localhost,", "--extra-vars", json.dumps(values)])
     return result.returncode, result.stdout + result.stderr
+
+
+def run_tasks(task_files: list[str], values: dict[str, object]) -> tuple[int, str]:
+    return run_steps([include(name) for name in task_files], values)
+
+
+def connection_tasks() -> list[dict[str, Any]]:
+    """Every task of the connection playbook, the tasks of its blocks and rescues included."""
+    found: list[dict[str, Any]] = []
+
+    def walk(tasks: list[dict[str, Any]]) -> None:
+        for task in tasks:
+            found.append(task)
+            for key in ("block", "rescue", "always"):
+                walk(task.get(key) or [])
+
+    for play in cast(list[dict[str, Any]], load_yaml(CONNECTION.read_text())):
+        walk(play.get("tasks") or [])
+    return found
 
 
 class PlacementTest(unittest.TestCase):
@@ -106,7 +138,8 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertEqual(render_environment(load_limits()), limits)
         self.assertEqual(
-            f"SECRETS_DIR={folder / 'secrets'}\nPOSTGRES_HOST_PORT=15432\nOPENBAO_HOST_PORT=18200\nOPENBAO_UNLOCK_KEY_FILE={folder / 'unlock.env'}\n"
+            f"SECRETS_DIR={folder / 'secrets'}\nPOSTGRES_HOST_PORT=15432\nOPENBAO_HOST_PORT=18200\n"
+            f"NESSIE_HOST_PORT=29120\nOPENBAO_UNLOCK_KEY_FILE={folder / 'unlock.env'}\n"
             f"DOCKER_SOCKET_GID={socket_gid}\nSTACK_K3S_NAMESPACE=airbyte\nSTACK_K3S_RELEASE=airbyte\nPLATFORM_COMMIT={'c' * 40}\n"
             "WAREHOUSE_LOCATION=s3://example-bucket/warehouse/\nAWS_REGION=us-west-2\n"
             f"AISTOR_LICENCE_FILE={folder / 'secrets' / 'aistor' / 'licence'}\n"
@@ -117,6 +150,58 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(0o644, stat.S_IMODE(heavy_mode))
         self.assertEqual(0, again_code, again)
         self.assertRegex(again, CHANGED_NONE)
+
+    def test_a_lake_profile_that_the_last_passed_deploy_turned_on_is_kept_by_the_render_of_a_re_deploy(self) -> None:
+        # The recorded limit (README, the profiles file): a re-deploy that fails in the storage or the connection playbook before its bucket check keeps the
+        # COMPOSE_PROFILES=lake that the last deploy whose bucket check passed wrote, because the render makes the file only when it is missing.
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "compose").mkdir()
+            (folder / "compose" / "profiles.env").write_text(f"COMPOSE_PROFILES={LAKE_PROFILE}\n")
+            code, output = run_tasks(["render_environment.yml"], variables(folder))
+            profiles = (folder / "compose" / "profiles.env").read_text()
+        self.assertEqual(0, code, output)
+        self.assertEqual(f"COMPOSE_PROFILES={LAKE_PROFILE}\n", profiles)
+
+    def test_a_missing_profiles_file_is_made_with_no_profile_on(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "compose").mkdir()
+            code, output = run_tasks(["render_environment.yml"], variables(folder))
+            profiles = (folder / "compose" / "profiles.env").read_text()
+        self.assertEqual(0, code, output)
+        self.assertEqual("", profiles)
+
+    @unittest.skipUnless(present("stack_joined"), ABSENT)
+    def test_a_repeat_of_the_render_and_the_joined_stack_runners_lake_step_changes_nothing(self) -> None:
+        lake_on = import_runner("stack_joined").LAKE_ON
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "compose").mkdir()
+            values = variables(folder) | {"compose_stack_lake_profile": LAKE_PROFILE}
+            code, output = run_steps([include("render_environment.yml"), lake_on], values)
+            again_code, again = run_steps([include("render_environment.yml"), lake_on], values)
+            profiles = (folder / "compose" / "profiles.env").read_text()
+        self.assertEqual(0, code, output)
+        self.assertEqual(0, again_code, again)
+        self.assertRegex(again, CHANGED_NONE)
+        self.assertEqual(f"COMPOSE_PROFILES={LAKE_PROFILE}\n", profiles)
+
+    def test_a_repeat_deploy_on_a_ready_bucket_changes_nothing_in_the_profiles_file(self) -> None:
+        # A second make host-up: the stack playbook's render, then the connection playbook's task for a bucket that its check found ready.
+        (turn_on,) = [task for task in connection_tasks() if task.get("name") == TURN_ON]
+        step = "    - " + json.dumps(turn_on) + "\n"
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "compose").mkdir()
+            values = variables(folder) | {"compose_stack_lake_profile": LAKE_PROFILE, "compose_stack_aistor_bucket_check": {"bucket_ready": True}}
+            code, output = run_steps([include("render_environment.yml"), step], values)
+            again_code, again = run_steps([include("render_environment.yml"), step], values)
+            profiles = (folder / "compose" / "profiles.env").read_text()
+        self.assertEqual(0, code, output)
+        self.assertEqual(0, again_code, again)
+        self.assertRegex(again, CHANGED_NONE)
+        self.assertEqual(f"COMPOSE_PROFILES={LAKE_PROFILE}\n", profiles)
 
     def test_the_socket_group_that_containers_see_is_taken_when_it_is_given(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
@@ -232,11 +317,13 @@ class StepOrderTest(unittest.TestCase):
 
 
 class OrchestrationStartTest(unittest.TestCase):
-    def test_the_orchestration_start_starts_those_services_then_gives_nessie_its_first_commit(self) -> None:
+    def test_the_orchestration_start_starts_the_lake_services_then_those_services_gives_nessie_its_first_commit_then_starts_the_streaming_job(self) -> None:
         tasks: Any = load_yaml((ROLE / "tasks" / "start_orchestration.yml").read_text())
-        files = [task["ansible.builtin.include_tasks"] for task in tasks if "ansible.builtin.include_tasks" in task]
-        self.assertEqual(["start.yml", "nessie.yml"], files)
-        self.assertEqual("{{ compose_stack_orchestration_services }}", tasks[0]["vars"]["compose_stack_start_services"])
+        included = [task for task in tasks if "ansible.builtin.include_tasks" in task]
+        self.assertEqual(["start.yml", "start.yml", "nessie.yml", "start.yml"], [task["ansible.builtin.include_tasks"] for task in included])
+        self.assertEqual("{{ compose_stack_lake_services }}", included[0]["vars"]["compose_stack_start_services"])
+        self.assertEqual("{{ compose_stack_orchestration_services }}", included[1]["vars"]["compose_stack_start_services"])
+        self.assertEqual("{{ compose_stack_stream_services }}", included[3]["vars"]["compose_stack_start_services"])
 
     def test_the_host_playbook_does_not_start_them_and_the_connection_playbook_does_after_the_raw_connection(self) -> None:
         host_document: Any = load_yaml((ROOT / "ansible" / "host.yml").read_text())
@@ -248,10 +335,14 @@ class OrchestrationStartTest(unittest.TestCase):
         self.assertEqual(["compose_stack", "airbyte"], stack_roles)
         for play in (host, stack):
             self.assertNotIn("post_tasks", play, "the key that the code location mounts is placed after these playbooks")
-        connection_document: Any = load_yaml((ROOT / "ansible" / "connection.yml").read_text())
-        connection = connection_document[0]
-        names = [task["ansible.builtin.include_role"]["name"] + "/" + task["ansible.builtin.include_role"]["tasks_from"] for task in connection["tasks"]]
-        self.assertEqual(["airbyte/connection.yml", "compose_stack/start_orchestration.yml"], names)
+        names = [
+            task["ansible.builtin.include_role"]["name"] + "/" + task["ansible.builtin.include_role"]["tasks_from"]
+            for task in connection_tasks()
+            if "ansible.builtin.include_role" in task
+        ]
+        self.assertEqual(
+            ["airbyte/connection.yml", "airbyte/verify_main_head.yml", "compose_stack/aistor_bucket_ready.yml", "compose_stack/start_orchestration.yml"], names
+        )
 
 
 class PasswordFilesTest(unittest.TestCase):
@@ -476,6 +567,84 @@ class AistorCredentialsTest(unittest.TestCase):
                 self.assertIn("the output has been hidden due to the fact that 'no_log: true' was specified for this result", output)
 
 
+class AirbyteKeyFilesTest(unittest.TestCase):
+    """The key of Airbyte's AIStor account is made on the host: the account's name as the key ID and a random secret, in two root-only files."""
+
+    def make(self, folder: Path, **changes: object) -> tuple[int, str]:
+        return run_tasks(["aistor_airbyte_key.yml"], variables(folder) | changes)
+
+    def test_the_two_files_are_made_for_root_with_mode_0400_and_the_secret_is_random_and_never_printed(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            code, output = self.make(folder)
+            target = folder / "secrets" / "airbyte"
+            ident, secret = target / "access_key_id", target / "secret_access_key"
+            statuses = [(stat.S_IMODE(path.stat().st_mode), path.stat().st_uid, path.stat().st_gid) for path in (ident, secret, target)]
+            texts = (ident.read_text(), secret.read_text())
+        self.assertEqual(0, code, output)
+        self.assertEqual([(0o400, UID, GID), (0o400, UID, GID), (0o700, UID, GID)], statuses)
+        self.assertEqual("airbyte_landing\n", texts[0])
+        self.assertRegex(texts[1], r"^[A-Za-z0-9_-]{40,}$")
+        self.assertNotIn(texts[1], output)
+
+    def test_a_second_run_changes_nothing_and_keeps_the_secret_and_a_secret_with_another_mode_is_given_0400(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            self.make(folder)
+            secret = folder / "secrets" / "airbyte" / "secret_access_key"
+            value = secret.read_text()
+            code, output = self.make(folder)
+            self.assertEqual(0, code, output)
+            self.assertRegex(output, CHANGED_NONE)
+            secret.chmod(0o640)
+            code, output = self.make(folder)
+            self.assertEqual(0, code, output)
+            self.assertEqual((0o400, value), (stat.S_IMODE(secret.stat().st_mode), secret.read_text()))
+
+    def test_an_empty_secret_or_one_with_whitespace_at_an_edge_is_refused_and_never_filled_in(self) -> None:
+        for content in ("", " planted-value-0123456789", "planted-value-0123456789\t"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch)
+                self.make(folder)
+                secret = folder / "secrets" / "airbyte" / "secret_access_key"
+                secret.chmod(0o600)
+                secret.write_text(content)
+                secret.chmod(0o400)
+                code, output = self.make(folder)
+                self.assertNotEqual(0, code)
+                self.assertNotIn("planted-value-0123456789", output)
+                self.assertEqual(content, secret.read_text())
+
+    def test_a_key_id_file_with_another_content_or_mode_is_made_right_again(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            self.make(folder)
+            ident = folder / "secrets" / "airbyte" / "access_key_id"
+            ident.chmod(0o600)
+            ident.write_text("someone_else\n")
+            code, output = self.make(folder)
+            self.assertEqual(0, code, output)
+            self.assertEqual((0o400, "airbyte_landing\n"), (stat.S_IMODE(ident.stat().st_mode), ident.read_text()))
+
+    def test_the_verbose_output_holds_no_checksum_of_the_secret_and_no_mime_type(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            code, output = self.make(folder)
+            secret = (folder / "secrets" / "airbyte" / "secret_access_key").read_bytes()
+        self.assertEqual(0, code, output)
+        for digest in (hashlib.sha1(secret, usedforsecurity=False), hashlib.sha256(secret)):
+            self.assertNotIn(digest.hexdigest(), output)
+        self.assertNotIn("mimetype", output)
+
+    def test_the_credential_task_makes_the_key_too_so_the_stack_playbook_has_it_before_the_aistor_step(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            code, output = run_tasks(["aistor_credentials.yml"], variables(folder))
+            made = sorted(path.name for path in (folder / "secrets" / "airbyte").iterdir())
+        self.assertEqual(0, code, output)
+        self.assertEqual(["access_key_id", "secret_access_key"], made)
+
+
 class AistorCredentialVerifyTest(unittest.TestCase):
     """The check after the files are made passes a plain file of root with content and mode 0400 and refuses every other file by a message that names it."""
 
@@ -678,6 +847,8 @@ class AistorStepWithoutLicenceTest(unittest.TestCase):
     def run_step(self, folder: Path, placement: str | None = None) -> tuple[int, str]:
         values = variables(folder) | {
             "compose_stack_aistor_state_file": str(folder / "compose" / "aistor.state"),
+            "compose_stack_aistor_bucket_marker": str(folder / "compose" / "aistor.bucket"),
+            "compose_stack_aistor_container_state_file": str(folder / "secrets" / "aistor_state" / "state"),
             "compose_stack_storage_services": ["aistor"],
         }
         if placement is not None:
@@ -689,14 +860,29 @@ class AistorStepWithoutLicenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             (folder / "secrets" / "aistor").mkdir(parents=True, mode=0o700)
+            (folder / "compose").mkdir()
+            (folder / "compose" / "aistor.bucket").write_text("the bucket of an earlier deploy\n")
             code, output = self.run_step(folder)
             state = folder / "compose" / "aistor.state"
             text, mode = state.read_text(), stat.S_IMODE(state.stat().st_mode)
+            marker_left = (folder / "compose" / "aistor.bucket").exists()
+            container = folder / "secrets" / "aistor_state" / "state"
+            seen = container.read_text(), stat.S_IMODE(container.stat().st_mode), stat.S_IMODE(container.parent.stat().st_mode)
         self.assertEqual(0, code, output)
         self.assertTrue(text.startswith("skipped"))
         self.assertEqual(0o644, mode)
+        self.assertEqual((text, 0o644, 0o755), seen, "the code location reads the same record from the folder that it mounts")
         self.assertIn("AIStor is skipped", output)
-        for name in ("Start AIStor and wait for its health", "Verify the AIStor project user as itself", "Record that AIStor started"):
+        self.assertIn("no workload user, session or data path is made", output)
+        self.assertFalse(marker_left, "a deploy without the licence removes the marker of the bucket, so nothing starts on an earlier bucket")
+        self.assertNotRegex(output.lower(), r"amazonaws|\baws\b.*fall")
+        for name in (
+            "Start AIStor and wait for its health",
+            "Verify the AIStor project user as itself",
+            "Record that AIStor started",
+            "Make each workload's AIStor user",
+            "Renew each workload's session now",
+        ):
             self.assertRegex(output, rf"{name}[^\n]*\] \*+\nskipping: \[localhost\]", f"{name} is skipped")
         self.assertNotIn("included: ", output.split("Say that AIStor is skipped")[1], "no task file is included after the skip")
 
@@ -716,12 +902,31 @@ class AistorStepWithoutLicenceTest(unittest.TestCase):
             (folder / "secrets" / "aistor").mkdir(parents=True, mode=0o700)
             (folder / "compose").mkdir()
             (folder / "compose" / "aistor.state").write_text("started\n")
+            (folder / "secrets" / "aistor_state").mkdir()
+            (folder / "secrets" / "aistor_state" / "state").write_text("started\n")
             code, output = self.run_step(folder, "placed")
-            left = (folder / "compose" / "aistor.state").exists()
+            left = [path.exists() for path in (folder / "compose" / "aistor.state", folder / "secrets" / "aistor_state" / "state")]
         self.assertNotEqual(0, code)
         self.assertIn("the launcher placed the AIStor licence, but the licence file is missing on the host", output)
         self.assertNotIn("AIStor is skipped", output, "no skip is claimed for a licence that was placed")
-        self.assertFalse(left)
+        self.assertEqual([False, False], left, "neither record keeps the earlier claim")
+
+    def test_a_skip_after_a_start_removes_the_host_copy_before_it_writes_either_record(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "secrets" / "aistor").mkdir(parents=True, mode=0o700)
+            (folder / "compose").mkdir()
+            (folder / "compose" / "aistor.state").write_text("started\n")
+            (folder / "secrets" / "aistor_state").mkdir()
+            (folder / "secrets" / "aistor_state" / "state").write_text("started\n")
+            code, output = self.run_step(folder)
+            texts = [path.read_text() for path in (folder / "compose" / "aistor.state", folder / "secrets" / "aistor_state" / "state")]
+        self.assertEqual(0, code, output)
+        self.assertRegex(output, r"Remove the host copy of the AIStor record before either record changes[^\n]*\] \*+\nchanged: \[localhost\]")
+        removal = output.index("Remove the host copy of the AIStor record before either record changes")
+        self.assertLess(removal, output.index("Record that AIStor is skipped"), "the copy that says started is gone before the authority changes")
+        self.assertLess(output.index("Record that AIStor is skipped"), output.index("Copy the skipped record to the host"), "the authority is written first")
+        self.assertTrue(all(text.startswith("skipped:") for text in texts), texts)
 
     def test_a_second_run_with_the_licence_still_missing_changes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
@@ -741,11 +946,13 @@ class AistorStepWithoutLicenceTest(unittest.TestCase):
             licence.chmod(0o400)
             (folder / "compose").mkdir()
             (folder / "compose" / "aistor.state").write_text("started\n")
+            (folder / "secrets" / "aistor_state").mkdir()
+            (folder / "secrets" / "aistor_state" / "state").write_text("started\n")
             code, output = self.run_step(folder)
-            left = (folder / "compose" / "aistor.state").exists()
+            left = [path.exists() for path in (folder / "compose" / "aistor.state", folder / "secrets" / "aistor_state" / "state")]
         self.assertNotEqual(0, code)
         self.assertIn("the AIStor step failed and its record is removed", output)
-        self.assertFalse(left, "a step that fails leaves no earlier claim")
+        self.assertEqual([False, False], left, "a step that fails leaves no earlier claim in either record")
 
 
 class SecretsCheckTest(unittest.TestCase):

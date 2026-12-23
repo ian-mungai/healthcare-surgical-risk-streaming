@@ -24,6 +24,7 @@ import yaml
 
 from scripts.process import run_command
 from scripts.project_config import ROOT
+from scripts.stack import groups_k3s
 from scripts.stack.limits import load_limits
 from tests.fast.ansible_paths import group_variables
 from tests.fast.test_postgres_connection_budget import DATABASE_CLIENT_SERVICES, EXPECTED_AIRBYTE_ENV_VARS, VALUES_FILE_PATH
@@ -237,6 +238,16 @@ class RenderedReleaseTest(unittest.TestCase):
         for name in group_variables()["airbyte_recreate_deployments"]:
             with self.subTest(listed=name):
                 self.assertGreaterEqual(after[f"airbyte-{name}"]["spec"]["replicas"], 1)
+
+    def test_the_group_stops_selector_of_each_scaled_workload_is_what_its_rendered_pods_carry(self) -> None:
+        """The group stop looks for each workload's pods by these labels, also when its Deployment or StatefulSet is gone."""
+        rendered = {item["metadata"]["name"]: item for item in self.documents if item["kind"] in ("Deployment", "StatefulSet")}
+        for entry in groups_k3s.SCALED:
+            document = rendered[groups_k3s.object_name("airbyte", entry)]
+            labels = groups_k3s.pod_selector("airbyte", entry)
+            with self.subTest(entry=entry):
+                self.assertTrue(labels)
+                self.assertLessEqual(labels.items(), document["spec"]["template"]["metadata"]["labels"].items())
 
     def test_each_listed_deployments_selector_labels_select_only_its_own_pods(self) -> None:
         """The role waits for a deployment's pods to go with the deployment's own selector, which must name something that the pod template carries."""

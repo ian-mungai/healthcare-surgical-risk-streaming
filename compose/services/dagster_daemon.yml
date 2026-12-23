@@ -2,8 +2,12 @@ services:
   dagster_daemon:
     image: ${IMAGE_DAGSTER:?render the image pins first}
     platform: linux/amd64
+    # Out of Compose's default selection: only the deploy's profiles file turns this profile on, written by the connection playbook after its own check of the bucket (compose_stack_profiles_file).
+    profiles: [lake]
     mem_limit: ${MEM_LIMIT_DAGSTER_DAEMON:?render the limits first}
-    restart: unless-stopped
+    # The connection step starts this service only on a check of the bucket in the same run (compose_stack_orchestration_services), so Docker never starts it on its
+    # own, at the start of its daemon or after an exit: a host that started again runs it after the next make host-up.
+    restart: "no"
     init: true
     user: "10001:10001"
     command: [dagster-daemon, run, --workspace, /opt/dagster/instance/workspace.yaml]

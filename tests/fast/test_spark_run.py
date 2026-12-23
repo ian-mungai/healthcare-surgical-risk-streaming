@@ -11,12 +11,14 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
+import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import mock
 
+from scripts import operator_output, results
 from scripts.stack import groups, spark_run
 from scripts.stack import spark_slot as slot
 from scripts.stack.job_workloads import JOB_WORKLOADS, SERVICE_WORKLOADS, profile_of_job, service_of
@@ -31,6 +33,8 @@ class SparkRunTest(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = Engine()
         self.enterContext(mock.patch.object(slot, "run_command", self.engine.run_command))
+        self.local = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="spark_run_local_")))
+        self.enterContext(mock.patch.object(operator_output, "LOCAL_FOLDER", self.local))
         self.output = io.StringIO()
         self.error = io.StringIO()
 
@@ -42,7 +46,7 @@ class SparkRunTest(unittest.TestCase):
                 return int(stop.code or 0) if not isinstance(stop.code, str) else 2
 
     def test_the_command_starts_the_job_in_its_workloads_service_and_profile_with_its_own_arguments(self) -> None:
-        self.engine.on_start = finishes(0, "job output\n")
+        self.engine.on_start = finishes(0, "job output\n", results.line("exited_0"))
         self.assertEqual(0, self.go(["table_maintenance", "--dry-run"]))
         (launch,) = self.engine.launches()
         text = " ".join(launch)
@@ -68,14 +72,83 @@ class SparkRunTest(unittest.TestCase):
                 self.assertEqual([service_of(job), job, "--x", "y"], launch[-4:])
                 self.assertEqual(profile_of_job(job), launch[launch.index("--profile") + 1])
                 limit = f"MEM_LIMIT_SPARK_{workload.upper()}"
-                self.assertEqual(groups.rendered_environment(load_limits(LIMITS_FILE))[limit], started.call_args.kwargs["env"][limit])
+                self.assertEqual(
+                    groups.rendered_environment(groups.settings_from_environment(), load_limits(LIMITS_FILE))[limit], started.call_args.kwargs["env"][limit]
+                )
 
-    def test_the_container_exit_code_is_the_exit_code_and_its_error_output_is_written(self) -> None:
+    def test_the_container_exit_code_is_the_exit_code_and_its_error_output_is_neither_written_nor_kept(self) -> None:
         self.engine.on_start = finishes(3, "", "the job failed\n")
         self.assertEqual(3, self.go(["table_maintenance"]))
-        self.assertEqual("the job failed\n", self.error.getvalue())
+        self.assertEqual(results.line("reply_invalid"), self.error.getvalue())
+        self.assertEqual("reply_invalid\n", (self.local / spark_run.OUTPUT_FILE).read_text())
 
-    def test_a_job_that_exits_1_with_the_refusal_words_after_the_wait_keeps_its_own_output_and_is_not_reported_as_refused(self) -> None:
+    def test_the_job_s_own_row_and_its_status_pass_through_unchanged(self) -> None:
+        for status, row in ((1, "table_maintenance_branches_in_flight"), (124, "table_maintenance_timeout"), (137, "exited_137")):
+            with self.subTest(row):
+                self.engine.on_start = finishes(status, "", results.line(row))
+                self.error.truncate(0), self.error.seek(0)
+                self.assertEqual(status, self.go(["table_maintenance"]))
+                self.assertEqual(results.line(row), self.error.getvalue())
+                self.assertEqual(f"{row}\n", (self.local / spark_run.OUTPUT_FILE).read_text())
+
+    def test_the_job_s_exit_status_decides_the_row_and_whether_its_output_is_written(self) -> None:
+        for status, shown, row, written in (
+            (137, "exited_0", "reply_invalid", ""),
+            (1, "exited_0", "reply_invalid", ""),
+            (42, "exited_2", "reply_invalid", ""),
+            (2, "table_maintenance_branches_in_flight", "reply_invalid", ""),
+            (0, "table_maintenance_branches_in_flight", "reply_invalid", ""),
+            (0, "exited_0", "exited_0", "job output\n"),
+        ):
+            with self.subTest(status=status, shown=shown):
+                self.engine.on_start = finishes(status, "job output\n", results.line(shown))
+                for stream in (self.output, self.error):
+                    stream.truncate(0), stream.seek(0)
+                self.assertEqual(status, self.go(["table_maintenance"]))
+                self.assertEqual((written, results.line(row)), (self.output.getvalue(), self.error.getvalue()))
+                self.assertEqual(f"{row}\n", (self.local / spark_run.OUTPUT_FILE).read_text())
+
+    def test_the_job_s_warnings_and_its_row_pass_only_in_a_reply_with_no_other_line(self) -> None:
+        warning, row = results.line("catalog_proof_branch_created"), results.line("table_maintenance_branches_in_flight")
+        for label, error, shown, kept in (
+            ("a warning first", warning + row, warning + row, "table_maintenance_branches_in_flight\n"),
+            ("progress before", f"synthetic compose progress\n{warning}synthetic progress\n{row}", results.line("reply_invalid"), "reply_invalid\n"),
+            ("progress after", f"{warning}{row}synthetic compose progress\nan unfinished line", results.line("reply_invalid"), "reply_invalid\n"),
+        ):
+            with self.subTest(label):
+                self.engine.on_start = finishes(1, "", error)
+                self.error.truncate(0), self.error.seek(0)
+                self.assertEqual(1, self.go(["table_maintenance"]))
+                self.assertEqual(shown, self.error.getvalue())
+                self.assertEqual(kept, (self.local / spark_run.OUTPUT_FILE).read_text())
+
+    def test_two_terminal_rows_of_the_job_are_a_conflict_that_ends_with_the_invalid_row_and_no_warning(self) -> None:
+        warning, branches, first = results.line("catalog_proof_branch_created"), results.line("table_maintenance_branches_in_flight"), results.line("exited_1")
+        invalid = results.line("reply_invalid")
+        for label, status, error, shown in (
+            ("the generic row first", 1, warning + first + branches, invalid),
+            ("the specific row first", 1, warning + branches + first, invalid),
+            ("the same row twice", 1, branches + branches, invalid),
+            ("two rows of another status", 2, results.line("exited_2") + results.line("table_maintenance_timeout"), invalid),
+        ):
+            with self.subTest(label):
+                self.engine.on_start = finishes(status, "", error)
+                self.error.truncate(0), self.error.seek(0)
+                self.assertEqual(status, self.go(["table_maintenance"]))
+                self.assertEqual(shown, self.error.getvalue())
+                self.assertEqual(f"{results.code_of(shown.splitlines()[-1])}\n", (self.local / spark_run.OUTPUT_FILE).read_text())
+
+    def test_a_row_that_was_cut_off_before_its_line_end_is_not_the_job_s_row(self) -> None:
+        self.engine.on_start = finishes(1, "", results.line("table_maintenance_branches_in_flight")[:-1])
+        self.assertEqual(1, self.go(["table_maintenance"]))
+        self.assertEqual(results.line("reply_invalid"), self.error.getvalue())
+
+    def test_a_status_that_the_table_does_not_name_stays_the_status_and_ends_with_the_invalid_row(self) -> None:
+        self.engine.on_start = finishes(7, "", "")
+        self.assertEqual(7, self.go(["table_maintenance"]))
+        self.assertEqual(results.line("reply_invalid"), self.error.getvalue())
+
+    def test_a_job_that_exits_1_with_the_refusal_words_after_the_wait_keeps_its_exit_status_and_is_not_reported_as_refused(self) -> None:
         exact = f"{CONFLICT.format(name=SLOT_NAME, other='f' * 64)}\n"
         now = [0.0]
 
@@ -86,7 +159,8 @@ class SparkRunTest(unittest.TestCase):
         self.engine.on_start = container
         with mock.patch.object(spark_run, "run_in_slot", functools.partial(slot.run_in_slot, clock=lambda: now[0])):
             self.assertEqual(1, self.go(["--wait-seconds", "1", "table_maintenance"]))
-        self.assertEqual(exact, self.error.getvalue())
+        self.assertEqual(results.line("reply_invalid"), self.error.getvalue())
+        self.assertEqual("reply_invalid\n", (self.local / spark_run.OUTPUT_FILE).read_text())
         self.assertEqual(({}, 1), (self.engine.boxes, len(self.engine.launches())))
 
     def test_a_job_that_is_unknown_or_has_no_service_or_is_missing_is_refused_with_status_2_and_no_docker_call(self) -> None:
@@ -95,9 +169,9 @@ class SparkRunTest(unittest.TestCase):
                 self.assertEqual(2, self.go(argv))
         self.assertEqual([], self.engine.calls)
 
-    def test_a_running_spark_service_refuses_the_start_with_its_name_and_no_container_is_made(self) -> None:
+    def test_a_running_spark_service_refuses_the_start_with_the_slot_s_closed_code_and_no_container_is_made(self) -> None:
         self.assertEqual(1, self.go(["table_maintenance"], running=lambda _: ["spark_silver", "nessie"]))
-        self.assertIn("spark_silver", self.error.getvalue())
+        self.assertEqual(results.line("spark_slot_busy"), self.error.getvalue())
         self.assertEqual([], self.engine.launches())
 
     def test_a_slot_container_of_another_launch_refuses_the_start_and_is_left_alone(self) -> None:
@@ -106,7 +180,7 @@ class SparkRunTest(unittest.TestCase):
             engine.hold(state=state)
             with self.subTest(state=state), mock.patch.object(slot, "run_command", engine.run_command):
                 self.assertEqual(1, self.go(["table_maintenance"]))
-            self.assertIn(SLOT_NAME, self.error.getvalue())
+            self.assertEqual({results.TABLE["spark_slot_busy"].advice}, set(self.error.getvalue().splitlines()))
             self.assertEqual([], engine.launches())
             self.assertEqual(1, len(engine.boxes))
 
@@ -129,13 +203,19 @@ class SparkRunTest(unittest.TestCase):
         self.engine.on_start = killed
         self.assertEqual(124, self.go(["table_maintenance"]))
         self.assertEqual({}, self.engine.boxes)
-        self.assertIn("passed its deadline", self.error.getvalue())
+        self.assertEqual(results.line("spark_run_the_job_passed_its"), self.error.getvalue())
 
     def test_a_container_that_cannot_be_removed_after_the_deadline_is_a_refusal_with_status_1(self) -> None:
         self.engine.on_start = killed
         self.engine.removal_fails = True
         self.assertEqual(1, self.go(["table_maintenance"]))
-        self.assertIn("still there", self.error.getvalue())
+        self.assertEqual(results.line("spark_slot_left") + results.line("exited_1"), self.error.getvalue())
+
+    def test_a_failed_job_whose_container_stays_is_the_refusal_of_the_slot_and_not_the_job_s_row(self) -> None:
+        self.engine.on_start = finishes(1, "", results.line("table_maintenance_branches_in_flight"))
+        self.engine.removal_fails = True
+        self.assertEqual(1, self.go(["table_maintenance"]))
+        self.assertEqual(results.line("spark_slot_left") + results.line("exited_1"), self.error.getvalue())
 
     def test_the_wait_and_the_deadline_options_reach_the_slot_and_the_container(self) -> None:
         with mock.patch("scripts.stack.spark_run.run_in_slot", wraps=slot.run_in_slot) as claimed:

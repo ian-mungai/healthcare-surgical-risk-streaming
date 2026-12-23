@@ -24,6 +24,7 @@ from typing import Any
 from unittest import mock
 
 from tests.e2e.run_record import Record
+from tests.fast import run_minimal
 from tests.fast.silver_accept import Catalog, accept_keep
 from tests.fast.test_outcome_acceptance import split_run
 from tests.fast.test_runner_gold_sealed import runner
@@ -59,10 +60,18 @@ class Nessie:
         raise Stop
 
 
+def record_of(module: Any) -> Record:
+    """The record that the runner's run uses: the minimal form for a runner that has moved to it."""
+    if "run_minimal" in vars(module):
+        return run_minimal.MinimalRecord(feature="test", slug=Path(module.__file__).stem, rerun="none", sources=(Path(module.__file__),))
+    return Record(feature="test", slug="test", rerun="none")
+
+
 def flow(module: Any, nessie: Nessie, branch_head: str) -> Any:
     """A run of the runner with the fakes that its merge step reads. ``branch_head`` is what ``head`` answers for the branch that was verified."""
     run = module.Run.__new__(module.Run)
-    run.record, run.nessie, run.trunk, run.suffix, run.facts = Record(feature="test", slug="test", rerun="none"), nessie, "trunk_x1", "x1", {}
+    run.record, run.nessie, run.trunk, run.suffix, run.facts = record_of(module), nessie, "trunk_x1", "x1", {}
+    run.registry, run.entries = SimpleNamespace(run="0a1b2c3d", add=lambda *_: None), {}
     run.tags, run.made, run.counter = [], [], 0
     run.head = lambda name: branch_head if name == BRANCH else BASE
     return run
@@ -91,7 +100,7 @@ class MergeTheVerifiedHash(unittest.TestCase):
                 self.assertEqual([], nessie.merges)
                 failed = [item for item in run.record.observations if not item.passed]
                 self.assertEqual(1, len(failed), [item.observed for item in run.record.observations])
-                self.assertIn("still at the verified hash False", failed[0].observed)
+                self.assertRegex(failed[0].observed, r"still at the verified hash:? False")
                 self.assertNotIn(MOVED, json.dumps([item.observed for item in run.record.observations]))
                 self.assertEqual({}, run.facts)
 
@@ -123,7 +132,7 @@ class GateOnTheVerify(unittest.TestCase):
             "merge_and_rebuild": step("merge"),
             "merge_tag_rebuild": step("merge"),
         }
-        run = SimpleNamespace(facts={}, **steps)
+        run = SimpleNamespace(facts={}, signals_branches={}, **steps)
         for later in ("plant", "plant_numeric", "plant_waveform", "bronze_faults", "empty_rebuild", "tampers", "moved_null", "bounded_failure"):
             setattr(run, later, step("later " + later))
         for later in ("planted", "sample_sized", "faults"):
@@ -169,7 +178,7 @@ class VerifyVerdict(unittest.TestCase):
         run = self.run_of(name, answer)
         built = {"branch": BRANCH, "branch_hash": VERIFIED}
         if name == "silver_hypotension":
-            return bool(run.verify(BRANCH, "the fixed sample", VERIFIED))
+            return bool(run.verify(BRANCH, "the fixed sample", "verify on the fixed sample", VERIFIED))
         return bool(run.verify_control(built))
 
     def healthy(self, name: str) -> dict[str, Any]:
@@ -232,7 +241,7 @@ class VerifyFlags(unittest.TestCase):
         run.silver = lambda *_, **__: done
         if name == "silver_signals":
             return bool(run.verify_control({"branch": "b", "branch_hash": HEAD}))
-        return bool(run.verify("b", "the fixed sample", HEAD))
+        return bool(run.verify("b", "the fixed sample", "verify on the fixed sample", HEAD))
 
     def test_a_verify_with_every_flag_true_gives_true(self) -> None:
         for name in ("silver_signals", "silver_hypotension"):
@@ -255,11 +264,11 @@ class CasesMergeOnlyWhileTheBranchIsAtTheVerifiedHash(unittest.TestCase):
     def cases_run(self, module: Any, head_of_branch: str) -> tuple[Any, list[dict[str, Any]]]:
         merges: list[dict[str, Any]] = []
         run = module.Run.__new__(module.Run)
-        run.record, run.made, run.trunk, run.facts, run.labels = Record(feature="test", slug="test", rerun="none"), [], "trunk", {}, {}
+        run.record = run_minimal.MinimalRecord(feature="test", slug="silver_cases", rerun="none", sources=(Path(str(module.__file__)),))
+        run.registry, run.trunk, run.labels, run.taken = SimpleNamespace(run="x1", add=lambda *_: None), "trunk", {}, set()
         run.nessie = SimpleNamespace(create_branch=lambda *_: None, entries=lambda *_: {})
         run.staged = contextlib.nullcontext
         run.name = lambda base: base
-        run.recreate = lambda *_: None
         run.fork = lambda base, label: label
         run.tag = lambda *_: None
         run.candidates = [SimpleNamespace(case=1, slot="a_development")]
@@ -278,11 +287,16 @@ class CasesMergeOnlyWhileTheBranchIsAtTheVerifiedHash(unittest.TestCase):
         run, merges = self.cases_run(module, head_of_branch)
         built = {"checks_run": module.CHECKS_SAMPLE, "branch_hash": VERIFIED}
         answers = {"build": (0, built, "", 0.1), "verify": (0, {"branch_hash": VERIFIED, "snapshot_ids": {}}, "", 0.1)}
+
+        def silver(mode: str, branch: str, **_: Any) -> tuple[int, Any, str, float]:
+            answered = answers.get(mode, (1, {}, "", 0.1))
+            return answered[0], answered[1], branch, answered[3]
+
         run.stack = SimpleNamespace(
             write_spec=lambda _: None,
-            stand_in=lambda *_, **__: (0, {}, "", 0.1),
-            split=lambda *_, **__: (0, {}, "", 0.1),
-            silver=lambda mode, *_, **__: answers.get(mode, (1, {}, "", 0.1)),
+            stand_in=lambda mode, branch, **__: (0, {}, branch, 0.1),
+            split=lambda branch, base, **__: (0, {}, branch, 0.1),
+            silver=silver,
         )
         run.lab_rows_of = lambda *_: 0
         names = ("loader_answered", "split_answered", "wrote", "all_passed", "no_removed_fields")
@@ -304,7 +318,7 @@ class CasesMergeOnlyWhileTheBranchIsAtTheVerifiedHash(unittest.TestCase):
         self.assertEqual([], [item for item in merges if item["message"] == "sample-sized silver"])
         failed = [item for item in run.record.observations if "merge of the verified hash" in item.case]
         self.assertEqual([False], [item.passed for item in failed])
-        self.assertIn("still at the verified hash False", failed[0].observed)
+        self.assertIn("still at the verified hash: False", failed[0].observed)
         self.assertNotIn(MOVED, json.dumps([item.observed for item in run.record.observations]))
 
     def test_the_full_branch_that_moved_after_its_verify_is_not_merged_and_not_tagged(self) -> None:
@@ -315,8 +329,7 @@ class CasesMergeOnlyWhileTheBranchIsAtTheVerifiedHash(unittest.TestCase):
                 tagged.clear()
                 run, merges = self.cases_run(module, head)
                 run.tag = lambda *_: tagged.append("tag")
-                run.suffix = "x1"
-                run.stack = SimpleNamespace(silver=lambda *_, **__: (1, {}, "", 0.1))
+                run.stack = SimpleNamespace(silver=lambda mode, branch, **__: (1, {}, branch, 0.1))
                 run.trunk_snapshots = {}
                 run.merge_and_rebuild({"branch": BRANCH, "branch_hash": VERIFIED}, {"branch_hash": VERIFIED, "snapshot_ids": {}})
                 self.assertEqual(merged, bool(merges))
@@ -325,4 +338,4 @@ class CasesMergeOnlyWhileTheBranchIsAtTheVerifiedHash(unittest.TestCase):
                     self.assertEqual([VERIFIED], [item["source_hash"] for item in merges])
                 else:
                     failed = [item for item in run.record.observations if not item.passed]
-                    self.assertIn("still at the verified hash False", failed[0].observed)
+                    self.assertRegex(failed[0].observed, r"still at the verified hash:? False")

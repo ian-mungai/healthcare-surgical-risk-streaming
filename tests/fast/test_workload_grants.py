@@ -1,4 +1,4 @@
-"""No workload in the environment's variable file is granted more than the design declares for it: its prefixes, its modes and the publisher's dataset.
+"""No workload in the environment's variable file is granted more than the design declares for it: its prefixes and its modes. None reads the publisher.
 
 Terraform builds each workload's role from ``workloads`` in ``infra/environments/dev.tfvars``, and its tests check how a role is built from an entry, not
 which entries the file holds. So a widened entry, such as a write mode for a reader, would reach the plan unnoticed. ``DECLARED`` is the design's least
@@ -8,6 +8,7 @@ too. The planted cases widen one grant at a time.
 
 from __future__ import annotations
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -16,15 +17,18 @@ from typing import Any
 from scripts.infra.host import PROJECT_WORKLOAD_GIDS
 
 TFVARS = Path(__file__).resolve().parents[2] / "infra" / "environments" / "dev.tfvars"
-# The design's grants: Airbyte lands the copy and reads the publisher; the checksum check reads the copy and writes the manifests; each Spark layer workload
-# reads what its layer is built from and writes its own layer's folder of the warehouse (Bronze also reads the copy and the manifests, and the loaded tables;
-# Silver reads the loaded tables and Bronze; Gold reads Silver and Bronze); the streaming job writes its own two folders; the maintenance job reads the whole
-# warehouse for its tag checks and writes the files of every layer and of the catalog proof's namespace, never raw_records, and deletes nothing; Trino reads
-# the tables; the replay reads the copy and the manifests; the orchestrator's record load reads the copy and the manifests and makes, reads and deletes the
-# versions of its own read copies under records_input.
+# The design's grants (Airbyte has none: its connectors take AIStor's own key and read the publisher with none); the checksum check reads the copy and
+# writes the manifests; each Spark layer workload
+# reads what its layer is built from and writes its own layer's folder of the warehouse (Bronze also reads the copy, the manifests and the loaded tables,
+# which it checks and cannot change; Silver reads the loaded tables and Bronze; Gold reads Silver and Bronze); the records identity, which only the record job
+# runs as, reads and puts the read copies under records_input and writes the loaded tables, with no delete in either; the streaming job writes its own two
+# folders; the maintenance job reads the whole warehouse for its tag checks and writes the files
+# of every layer and of the catalog proof's namespace, never raw_records, and deletes nothing; Trino reads the tables; the replay reads the copy and the
+# manifests; the orchestrator's record load reads the copy and the manifests and makes, reads and deletes the versions of its own read copies under
+# records_input.
 DECLARED: dict[str, dict[str, Any]] = {
-    "airbyte": {"access": {"landing": {"write"}}, "publisher_read": True},
-    "ingestion_check": {"access": {"landing": {"read"}, "manifests": {"read", "write"}}, "publisher_read": False},
+    "ingestion_check": {"access": {"landing": {"read"}, "manifests": {"read", "write"}}},
+    "records": {"access": {"records_input": {"read", "write"}, "warehouse/raw_records": {"read", "write"}}},
     "bronze": {
         "access": {
             "landing": {"read"},
@@ -32,17 +36,14 @@ DECLARED: dict[str, dict[str, Any]] = {
             "warehouse/raw_records": {"read"},
             "warehouse/bronze": {"read", "write", "delete"},
         },
-        "publisher_read": False,
     },
     "silver": {
         "access": {"warehouse/raw_records": {"read"}, "warehouse/bronze": {"read"}, "warehouse/silver": {"read", "write", "delete"}},
-        "publisher_read": False,
     },
     "gold": {
         "access": {"warehouse/bronze": {"read"}, "warehouse/silver": {"read"}, "warehouse/gold": {"read", "write", "delete"}},
-        "publisher_read": False,
     },
-    "stream": {"access": {"warehouse/feature": {"read", "write", "delete"}, "warehouse/stream": {"read", "write", "delete"}}, "publisher_read": False},
+    "stream": {"access": {"warehouse/feature": {"read", "write", "delete"}, "warehouse/stream": {"read", "write", "delete"}}},
     "maintenance": {
         "access": {
             "warehouse": {"read"},
@@ -53,13 +54,83 @@ DECLARED: dict[str, dict[str, Any]] = {
             "warehouse/stream": {"write"},
             "warehouse/catalog_proof": {"write"},
         },
-        "publisher_read": False,
     },
-    "trino": {"access": {"warehouse": {"read"}}, "publisher_read": False},
-    "replay": {"access": {"landing": {"read"}, "manifests": {"read"}}, "publisher_read": False},
-    "orchestrator": {"access": {"landing": {"read"}, "manifests": {"read"}, "records_input": {"read", "write", "delete"}}, "publisher_read": False},
+    "trino": {"access": {"warehouse": {"read"}}},
+    "replay": {"access": {"landing": {"read"}, "manifests": {"read"}}},
+    "orchestrator": {"access": {"landing": {"read"}, "manifests": {"read"}, "records_input": {"read", "write", "delete"}}},
 }
 TOKEN = re.compile(r'\s*(?:(?P<name>[a-z_][a-z0-9_]*)|(?P<text>"[^"\\\n]*")|(?P<mark>[{}\[\]=,]))')
+
+
+# Every declared workload as an entry of ``workloads``, in the file's own form: the text that the planted cases widen, now that the real file grants none.
+WORKLOADS = """workloads = {
+  ingestion_check = {
+    access = { landing = ["read"], manifests = ["read", "write"] }
+  }
+  records = {
+    access = {
+      records_input           = ["read", "write"]
+      "warehouse/raw_records" = ["read", "write"]
+    }
+  }
+  bronze = {
+    access = {
+      landing                 = ["read"]
+      manifests               = ["read"]
+      "warehouse/raw_records" = ["read"]
+      "warehouse/bronze"      = ["read", "write", "delete"]
+    }
+  }
+  silver = {
+    access = {
+      "warehouse/raw_records" = ["read"]
+      "warehouse/bronze"      = ["read"]
+      "warehouse/silver"      = ["read", "write", "delete"]
+    }
+  }
+  gold = {
+    access = {
+      "warehouse/bronze" = ["read"]
+      "warehouse/silver" = ["read"]
+      "warehouse/gold"   = ["read", "write", "delete"]
+    }
+  }
+  stream = {
+    access = {
+      "warehouse/feature" = ["read", "write", "delete"]
+      "warehouse/stream"  = ["read", "write", "delete"]
+    }
+  }
+  maintenance = {
+    access = {
+      warehouse                 = ["read"]
+      "warehouse/bronze"        = ["write"]
+      "warehouse/silver"        = ["write"]
+      "warehouse/gold"          = ["write"]
+      "warehouse/feature"       = ["write"]
+      "warehouse/stream"        = ["write"]
+      "warehouse/catalog_proof" = ["write"]
+    }
+  }
+  trino = {
+    access = { warehouse = ["read"] }
+  }
+  replay = {
+    access = { landing = ["read"], manifests = ["read"] }
+  }
+  orchestrator = {
+    access = { landing = ["read"], manifests = ["read"], records_input = ["read", "write", "delete"] }
+  }
+}
+"""
+
+
+def planted_file() -> str:
+    """The real variable file with each declared workload in its empty ``workloads``."""
+    text = TFVARS.read_text()
+    if text.count("workloads = {}\n") != 1:
+        raise AssertionError("the variable file does not hold one empty workloads mapping")
+    return text.replace("workloads = {}\n", WORKLOADS)
 
 
 class FormError(ValueError):
@@ -131,36 +202,55 @@ def excess(workloads: dict[str, Any]) -> list[str]:
         if declared is None:
             found.append(f"{name}: a workload the design does not declare")
             continue
-        unknown = set(entry) - {"access", "publisher_read"}
+        unknown = set(entry) - {"access"}
         if unknown:
             found.append(f"{name}: unknown fields {sorted(unknown)}")
         for prefix, modes in sorted((entry.get("access") or {}).items()):
             wider = set(modes) - declared["access"].get(prefix, set())
             if wider:
                 found.append(f"{name}: {prefix} {sorted(wider)} beyond the declared {sorted(declared['access'].get(prefix, set()))}")
-        if entry.get("publisher_read", False) and not declared["publisher_read"]:
-            found.append(f"{name}: reads the publisher's dataset, which the design does not declare")
     return found
 
 
 class RealFileTest(unittest.TestCase):
-    def test_no_workload_is_granted_more_than_the_design_declares(self) -> None:
+    def test_the_file_holds_no_workload_with_an_aws_role_and_no_grant_beyond_the_design(self) -> None:
+        """The ten workloads take AIStor keys (``compose/workload_grants.json``), and Airbyte writes with the static key of its own AIStor account."""
         workloads = read_workloads(TFVARS.read_text())
+        self.assertEqual({}, workloads)
+        self.assertEqual([], excess(workloads))
+
+    def test_no_workload_is_granted_more_than_the_design_declares(self) -> None:
+        """The control of the planted cases: every declared workload in the file's own form is within the design."""
+        workloads = read_workloads(planted_file())
         self.assertEqual(sorted(DECLARED), sorted(workloads))
         self.assertEqual([], excess(workloads))
 
+    def test_the_ten_moved_workloads_are_the_whole_difference_with_the_workloads_of_the_design(self) -> None:
+        """The owner's apply destroys exactly the roles of these ten, and Airbyte's, and leaves the host and its other resources as they are."""
+        moved = sorted(set(DECLARED) - set(read_workloads(TFVARS.read_text())))
+        self.assertEqual(
+            sorted(("ingestion_check", "records", "bronze", "silver", "gold", "stream", "maintenance", "trino", "replay", "orchestrator")),
+            moved,
+        )
+
+    def test_airbyte_has_no_aws_workload_and_no_workload_reads_the_publishers_bucket(self) -> None:
+        text = TFVARS.read_text()
+        self.assertNotIn("airbyte", read_workloads(text))
+        self.assertNotIn("publisher_read", text)
+        self.assertNotIn("physionet", text)
+
 
 class HostFolderTest(unittest.TestCase):
-    def test_every_declared_workload_has_its_own_fixed_group_so_the_host_makes_its_credential_folder(self) -> None:
-        """The host makes ``/run/workload_access/<name>/`` for each workload that Terraform gives a role, with the workload's own group."""
-        workloads = read_workloads(TFVARS.read_text())
-        self.assertEqual(sorted(workloads), sorted(PROJECT_WORKLOAD_GIDS))
+    def test_every_workload_with_a_credential_folder_has_its_own_fixed_group_so_the_host_makes_it(self) -> None:
+        """The host makes ``/run/workload_access/<name>/`` for each workload of the grants file, with the workload's own group. Airbyte takes no such folder."""
+        grants = json.loads((TFVARS.parents[2] / "compose" / "workload_grants.json").read_text())["workloads"]
+        self.assertEqual(sorted((*grants, *read_workloads(TFVARS.read_text()))), sorted(PROJECT_WORKLOAD_GIDS))
         self.assertEqual(len(PROJECT_WORKLOAD_GIDS), len(set(PROJECT_WORKLOAD_GIDS.values())))
 
 
 class PlantedGrantTest(unittest.TestCase):
     def planted(self, old: str, new: str) -> list[str]:
-        text = TFVARS.read_text()
+        text = planted_file()
         self.assertEqual(1, text.count(old))
         return excess(read_workloads(text.replace(old, new)))
 
@@ -169,7 +259,7 @@ class PlantedGrantTest(unittest.TestCase):
         cases = {
             "a write mode for a reader": (replay, replay.replace('landing = ["read"]', 'landing = ["read", "write"]'), "replay: landing ['write']"),
             "another prefix": (replay, replay.replace('manifests = ["read"]', 'manifests = ["read"], warehouse = ["read"]'), "replay: warehouse ['read']"),
-            "the publisher": (replay, replay.replace("}\n  }", "}\n    publisher_read = true\n  }"), "replay: reads the publisher's"),
+            "the publisher": (replay, replay.replace("}\n  }", "}\n    publisher_read = true\n  }"), "replay: unknown fields ['publisher_read']"),
             "another workload": (replay, replay + '\n  extra = {\n    access = { landing = ["read"] }\n  }', "extra: a workload the design"),
         }
         for label, (old, new, named) in cases.items():
@@ -185,7 +275,7 @@ class PlantedGrantTest(unittest.TestCase):
             "a delete mode on landing": (block.replace('landing = ["read"]', 'landing = ["read", "delete"]'), "orchestrator: landing ['delete']"),
             "a write mode on manifests": (block.replace('manifests = ["read"]', 'manifests = ["read", "write"]'), "orchestrator: manifests ['write']"),
             "the warehouse": (block.replace("records_input =", 'warehouse = ["read"], records_input ='), "orchestrator: warehouse ['read']"),
-            "the publisher": (block.replace("}\n  }", "}\n    publisher_read = true\n  }"), "orchestrator: reads the publisher's"),
+            "the publisher": (block.replace("}\n  }", "}\n    publisher_read = true\n  }"), "orchestrator: unknown fields ['publisher_read']"),
         }
         for label, (new, named) in cases.items():
             with self.subTest(label):
@@ -216,10 +306,26 @@ class PlantedGrantTest(unittest.TestCase):
                 "gold: warehouse/silver ['write']",
             ),
             "bronze writes gold": (bronze, bronze + '\n      "warehouse/gold" = ["read", "write"]', "bronze: warehouse/gold ['read', 'write']"),
+            "records deletes raw_records": (
+                '"warehouse/raw_records" = ["read", "write"]',
+                '"warehouse/raw_records" = ["read", "write", "delete"]',
+                "records: warehouse/raw_records ['delete']",
+            ),
+            "records deletes the read copies": (
+                'records_input           = ["read", "write"]',
+                'records_input           = ["read", "write", "delete"]',
+                "records: records_input ['delete']",
+            ),
+            "bronze reaches the read copies": (bronze, bronze + '\n      records_input = ["read"]', "bronze: records_input ['read']"),
             "bronze writes raw_records": (
-                '"warehouse/raw_records" = ["read"]\n      "warehouse/bronze"      = ["read", "write", "delete"]',
-                '"warehouse/raw_records" = ["read", "write"]\n      "warehouse/bronze"      = ["read", "write", "delete"]',
+                '"warehouse/raw_records" = ["read"]\n      ' + bronze,
+                '"warehouse/raw_records" = ["read", "write"]\n      ' + bronze,
                 "bronze: warehouse/raw_records ['write']",
+            ),
+            "silver writes raw_records": (
+                '"warehouse/raw_records" = ["read"]\n      ' + silver,
+                '"warehouse/raw_records" = ["read", "write"]\n      ' + silver,
+                "silver: warehouse/raw_records ['write']",
             ),
             "maintenance deletes": (
                 '"warehouse/silver"        = ["write"]',
@@ -243,10 +349,23 @@ class PlantedGrantTest(unittest.TestCase):
                 self.assertEqual(1, len(found), found)
                 self.assertTrue(found[0].startswith(named), found)
 
+    def test_airbyte_as_an_aws_workload_is_named_with_and_without_the_publisher_read(self) -> None:
+        for more in ("", "\n    publisher_read = true", "\n    publisher_read = false"):
+            with self.subTest(more=more):
+                entry = f'workloads = {{\n  airbyte = {{\n    access = {{ landing = ["write"] }}{more}\n  }}\n}}\n'
+                self.assertEqual(
+                    ["airbyte: a workload the design does not declare"], excess(read_workloads(TFVARS.read_text().replace("workloads = {}\n", entry)))
+                )
+
+    def test_a_moved_workload_that_comes_back_into_the_file_is_not_the_empty_set(self) -> None:
+        entry = 'workloads = {\n  replay = {\n    access = { landing = ["read"], manifests = ["read"] }\n  }\n}\n'
+        self.assertEqual(["replay"], sorted(read_workloads(TFVARS.read_text().replace("workloads = {}\n", entry))))
+
     def test_a_grant_written_in_another_form_is_refused(self) -> None:
         for old, new in (('landing = ["read"], manifests', "landing = local.read, manifests"), ('manifests = ["read"] }\n  }', 'manifests = ["read"] }\n  }}')):
             with self.subTest(new=new), self.assertRaises((FormError, IndexError)):
-                text = TFVARS.read_text()
+                text = planted_file()
+                self.assertIn(old, text)
                 read_workloads(text.replace(old, new, 1))
 
 

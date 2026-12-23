@@ -20,14 +20,14 @@ from unittest import mock
 from scripts.ingestion import selection
 from scripts.ingestion.check import (
     CHECKED_FILE_FIELDS,
-    FINDING_FIELDS,
+    FAULT_ROWS,
     RESULT_FIELDS,
     CheckResult,
     ChecksumListError,
     PinnedListError,
     ResultFormatError,
 )
-from scripts.ingestion.cli import InputError, read_input, write_private
+from scripts.ingestion.cli import GATE_ROWS, InputError, read_input, write_private
 from scripts.ingestion.closed import ClosedInputError
 from scripts.ingestion.gate import GateRefused
 from scripts.ingestion.landing import PAIRING_FIELDS, PairingError, load_pairing_records
@@ -273,12 +273,11 @@ class CommandErrorTest(unittest.TestCase):
 
 class NoticeTest(unittest.TestCase):
     def test_a_notice_takes_only_the_closed_values_its_text_names(self) -> None:
-        self.assertEqual("vitaldb/1.0.0/a.csv: missing", render(Notice(Code.FINDING_KEY, key="vitaldb/1.0.0/a.csv", cause=Cause.MISSING)))
+        self.assertEqual("manifest entry 1: missing", render(Notice(Code.ENTRY_POSITION, position=1, cause=Cause.MISSING)))
         wrong: list[Callable[[], object]] = [
-            lambda: Notice(Code.FINDING_KEY, key="private value", cause=Cause.MISSING),
-            lambda: Notice(Code.FINDING_KEY, key="private-value", cause=Cause.MISSING),
-            lambda: Notice(Code.FINDING_POSITION, position="1", cause=Cause.MISSING),  # type: ignore[arg-type]
-            lambda: Notice(Code.FINDING_POSITION, position=True, cause=Cause.MISSING),
+            lambda: Notice(Code.ENTRY_POSITION, position="1", cause=Cause.MISSING),  # type: ignore[arg-type]
+            lambda: Notice(Code.ENTRY_POSITION, position=True, cause=Cause.MISSING),
+            lambda: Notice(Code.ENTRY_POSITION, position=1, key="private-value", cause=Cause.MISSING),  # type: ignore[call-arg]
             lambda: Notice(Code.OBJECT_FIELDS, subject=Subject.SELECTION, fields=("private_value",)),
             lambda: Notice(Code.CHECK_PASSED, count=1, total=1, digest="private-value"),
             lambda: Notice(Code.NOT_PASSED, count=1),
@@ -326,7 +325,8 @@ class FrozenAuthorityTest(unittest.TestCase):
             CASE_FILES_FIELDS,
             PAIRING_FIELDS,
             RESULT_FIELDS,
-            FINDING_FIELDS,
+            FAULT_ROWS,
+            GATE_ROWS,
             REFERENCE_FIELDS,
             MANIFEST_FIELDS,
             MANIFEST_SELECTION_FIELDS,

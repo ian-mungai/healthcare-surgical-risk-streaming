@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 ADMIN_ROLE = "bootstrap"
+NO_CONTENT = 204
 
 
 def matches(items: tuple[str, ...], full: str) -> bool:
@@ -96,8 +97,13 @@ class StandIn:
         self.drops.append([method, prefix, after])
 
     def fail_next(self, method: str, prefix: str, status: int, text: str) -> None:
-        """Answer the first call that matches with this status and an error list that holds ``text`` (a real server can repeat a rejected value there)."""
-        self.failures.append([method, prefix, status, text])
+        """Answer the first call that matches with this status and an error list that holds ``text`` (a real server can repeat a rejected value there). A 204
+        carries no body."""
+        self.failures.append([method, prefix, status, text, False])
+
+    def declare_body_next(self, method: str, prefix: str, status: int) -> None:
+        """Answer the first call that matches with this status and a declared body of an empty document, even when the status carries no body."""
+        self.failures.append([method, prefix, status, "", True])
 
     def tamper_next_digest(self, stored: str) -> None:
         """Store this text as the digest of the next write instead of the one it was sent (the value is stored as sent)."""
@@ -127,8 +133,8 @@ class StandIn:
             def log_message(self, *_: object) -> None:
                 return
 
-            def answer(self, status: int, document: dict[str, Any] | None = None) -> None:
-                body = json.dumps(document or {}).encode()
+            def answer(self, status: int, document: dict[str, Any] | None = None, *, declared: bool = False) -> None:
+                body = b"" if status == NO_CONTENT and not declared else json.dumps(document or {}).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -152,7 +158,7 @@ class StandIn:
                 for failure in list(outer.failures):
                     if failure[0] == method and path.startswith(failure[1]):
                         outer.failures.remove(failure)
-                        return self.answer(failure[2], {"errors": [failure[3]]})
+                        return self.answer(failure[2], {"errors": [failure[3]]} if failure[3] else None, declared=failure[4])
                 token = self.headers.get("X-Vault-Token", "")
                 if path == "/v1/sys/seal-status":
                     return self.answer(200, {"initialized": True, "sealed": False})

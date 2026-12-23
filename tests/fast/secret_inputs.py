@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import json
 import re
 import secrets
 from collections.abc import Iterable
@@ -87,16 +88,72 @@ def search_forms(value: str) -> dict[str, list[str]]:
     return forms
 
 
+# A quote, or a backslash with the character after it: taken together, an escaped quote is never taken for a string's quote.
+QUOTE_OR_ESCAPE = re.compile(r'\\.|"', re.DOTALL)
+# The most characters that the decoding of one text may read, over all of its levels: a multiple of the text's own length, with a floor for a short text. Every
+# string of one level lies between two quotes of that level and no two overlap, so one level reads no more than the level above holds; only strings held in
+# strings, level after level, can pass the bound.
+DECODED_PER_CHARACTER = 4
+DECODED_FLOOR = 4096
+
+
+class ScanUnfinished(RuntimeError):
+    """A search that stopped before it read all that it had to: the text holds more decoding than its bound. It is a failure of the search, never a pass."""
+
+
+def decoded_strings(text: str) -> list[str]:
+    """What each JSON string of ``text`` that is written with an escape means, and what each such string inside a decoded one means, as for a JSON text held
+    in a string. JSON can write any character as an escape (Go writes ``&`` as ``\\u0026``), which a search of the raw text does not find. A string with no
+    escape means its own raw text, which the raw search covers. A JSON string starts and ends at two quotes with no unescaped quote between them, so each such
+    pair of neighbouring quotes is read once, and no stray quote before a string can hide it. Escapes of other forms than JSON's are not decoded. Raise
+    ``ScanUnfinished`` when the decoding would read more than its bound."""
+    allowed = DECODED_PER_CHARACTER * len(text) + DECODED_FLOOR
+    found: list[str] = []
+    pending = [text]
+    while pending:
+        current = pending.pop()
+        if "\\" not in current:
+            continue
+        allowed -= len(current)
+        if allowed < 0:
+            raise ScanUnfinished("the search could not finish: decoding the JSON strings of a text passed its bound")
+        opening = -1
+        for match in QUOTE_OR_ESCAPE.finditer(current):
+            if match.group() != '"':
+                continue
+            if opening >= 0 and current.find("\\", opening, match.start()) >= 0:
+                try:
+                    value = json.loads(current[opening : match.start() + 1], strict=False)
+                except ValueError:
+                    pass
+                else:
+                    found.append(value)
+                    pending.append(value)
+            opening = match.start()
+    return found
+
+
 def scan_text(data: str | bytes, markers: Iterable[Marker]) -> list[Hit]:
-    """Each marker found in ``data``, once for each form it appears in. A marker that is too short to rule out a chance match is refused."""
+    """Each marker found in ``data``, once for each form it appears in. A marker that the raw text does not hold in any form is looked for in what the JSON
+    strings of the text mean (``decoded_strings``), so a JSON escape hides nothing. A marker that is too short to rule out a chance match is refused, and a
+    text whose decoding passes its bound raises ``ScanUnfinished``."""
     text = data.decode("latin-1") if isinstance(data, bytes) else data
+    # The decoded strings are searched as one text, parted by a character that no value holds.
+    decoded: str | None = None
     hits: list[Hit] = []
     for marker in markers:
         if len(marker.value) < MINIMUM_MARKER_CHARACTERS:
             raise ValueError(f"marker {marker.label!r} is shorter than {MINIMUM_MARKER_CHARACTERS} characters")
-        for form, candidates in search_forms(marker.value).items():
-            if any(candidate in text for candidate in candidates if form == "plain" or candidate != marker.value):
-                hits.append(Hit(marker.label, form))
+        forms = {
+            form: [candidate for candidate in candidates if form == "plain" or candidate != marker.value]
+            for form, candidates in search_forms(marker.value).items()
+        }
+        found = [form for form, candidates in forms.items() if any(candidate in text for candidate in candidates)]
+        if not found:
+            if decoded is None:
+                decoded = "\x00".join(decoded_strings(text))
+            found = [form for form, candidates in forms.items() if any(candidate in decoded for candidate in candidates)]
+        hits += [Hit(marker.label, form) for form in found]
     return hits
 
 
@@ -116,16 +173,6 @@ def listed_names(path: Path) -> list[str]:
     """The names of a tracked list: the first word of each line, comments and blank lines ignored, a tool's databases after its colon ignored."""
     words = [line.split("#", 1)[0].partition(":")[0].split() for line in path.read_text().splitlines()]
     return [line[0] for line in words if line]
-
-
-def string_constants(path: Path, names: Iterable[str]) -> dict[str, str]:
-    """The module-level string constants of a Python file that has the given names, read without importing the file."""
-    wanted = set(names)
-    found: dict[str, str] = {}
-    for node in ast.parse(path.read_text()).body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            found |= {target.id: node.value.value for target in node.targets if isinstance(target, ast.Name) and target.id in wanted}
-    return found
 
 
 def generated_names(path: Path) -> list[str]:
@@ -163,15 +210,15 @@ def derived_files(root: Path = ROOT) -> set[str]:
     files |= {f"postgres/{tool}.password" for tool in listed_names(root / "compose" / "postgres_tools.txt")}
     files |= {f"openbao/{service}.secret_id" for service in listed_names(root / "compose" / "openbao_services.txt")}
     files |= {f"airbyte/{name}" for name in generated_names(roles / "airbyte" / "library" / "airbyte_secrets.py")}
-    script = string_constants(roles / "airbyte" / "files" / "airbyte_key_install.py", ["FOLDER", "CONTAINER_FOLDER", "ID_FILE", "VALUE_FILE"])
-    files |= {f"{folder}/{name}" for folder in (script["FOLDER"], script["CONTAINER_FOLDER"]) for name in (script["ID_FILE"], script["VALUE_FILE"])}
+    variables = load_yaml((root / "ansible" / "group_vars" / "all.yml").read_text())
+    if isinstance(variables, dict):
+        folder = "{{ compose_stack_secrets_directory }}/"
+        files |= {str(variables[name]).removeprefix(folder) for name in ("compose_stack_aistor_airbyte_id_file", "compose_stack_aistor_airbyte_password_file")}
     files |= {f"airbyte_api/{name}" for name in re.findall(r"\{name: (\w+), value:", (roles / "airbyte" / "tasks" / "record_client_files.yml").read_text())}
     files |= {f"k3s/{name}" for name in re.findall(r"\{name: ([\w.]+), value:", (roles / "airbyte" / "tasks" / "group_access.yml").read_text())}
     credentials = roles / "workload_access" / "files" / "workload_credentials.py"
     if "credentials.json" in credentials.read_text():
         files.add("workload_access/credentials.json")
-    if "iam/security-credentials" in credentials.read_text():
-        files.add("instance_metadata/host_role_credentials")
     files |= {f"config/{key}" for key, pattern in OPTIONAL_PATTERNS.items() if pattern.pattern.startswith("(?!tskey)")}
     return files
 
@@ -287,22 +334,13 @@ INPUTS: tuple[SecretInput, ...] = (
         "the script writes the one root-only file and answers one code; a missing file is a recorded skip of AIStor, an empty one a fixed refusal",
     ),
     SecretInput(
-        "project_key_id",
-        ("airbyte/aws_access_key_id", "airbyte_api/aws_access_key_id"),
-        "aws_key_id",
+        "airbyte_aistor_key_secret",
+        ("airbyte/secret_access_key",),
+        "urlsafe",
         "local",
-        "standard input of the key script, which the launcher feeds from the project profile",
-        "Airbyte's connectors (root file) and the code location (copy for its user)",
-        "the four files hold the marker, each for its own owner, and the script's answer is one code",
-    ),
-    SecretInput(
-        "project_key_secret",
-        ("airbyte/aws_secret_access_key", "airbyte_api/aws_secret_access_key"),
-        "aws_secret",
-        "local",
-        "standard input of the key script, which the launcher feeds from the project profile",
-        "Airbyte's connectors (root file) and the code location (copy for its user)",
-        "the four files hold the marker, each for its own owner, and the script's answer is one code",
+        "the file under the secrets folder; the secret_file module keeps an existing file",
+        "the AIStor step (the password of Airbyte's account, which it keeps in OpenBao) and Airbyte's destination connector, through the connection step",
+        "a sign-in as Airbyte's account with the marker reaches the landing prefix only, and the connection step sends the marker to the destination only",
     ),
     SecretInput(
         "airbyte_admin_password",
@@ -363,18 +401,9 @@ INPUTS: tuple[SecretInput, ...] = (
         ("workload_access/credentials.json",),
         "plain",
         "host",
-        "the credential helper's call of AWS STS with the host role, one file for each workload",
-        "each workload's own AWS access, read through the credential process of its AWS configuration",
+        "the credential helper's AssumeRole call to AIStor's STS, signed with the workload's own AIStor key that OpenBao keeps, one file for each workload",
+        "each workload's own AIStor session, read through the credential process of its S3 client configuration",
         "a permitted operation, a refused operation and a renewal for each workload",
-    ),
-    SecretInput(
-        "host_role_credentials",
-        ("instance_metadata/host_role_credentials",),
-        "plain",
-        "host",
-        "the instance metadata service, which gives the host role's temporary credentials to the credential helper only",
-        "the credential helper (workload-credentials.service), which assumes each workload's role with them; the metadata guard refuses every other process",
-        "a container on the host network, a container on the bridge network and an Airbyte pod cannot reach the metadata address",
     ),
     SecretInput(
         "tailscale_client_id",
@@ -390,5 +419,8 @@ INPUTS: tuple[SecretInput, ...] = (
 NOT_SECRET: dict[str, str] = {
     "k3s/ca.crt": "the certificate authority of the cluster, a public certificate",
     "airbyte_api/api_url": "an address on the bridge network",
-    "airbyte_api/nessie_url": "an address on the bridge network",
+    "airbyte_api/aistor_endpoint": "the address and port of the route to AIStor on the bridge network",
+    "airbyte_api/publisher_endpoint": "the address and port of the publisher proxy on the bridge network",
+    "aistor_state": "the folder of the AIStor step's record, started or skipped, for the code location container",
+    "airbyte/access_key_id": "the name of Airbyte's AIStor account, which is the key's ID",
 }

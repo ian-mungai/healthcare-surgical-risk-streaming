@@ -17,10 +17,12 @@ import os
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import operator_output, results
 from scripts.process import TimeoutExpired
 from scripts.stack import lifecycle
 from scripts.stack.warehouse import WAREHOUSE_PREFIX
@@ -39,7 +41,7 @@ def rule(rule_id: str, scope: dict[str, Any] | None, *, expiration: dict[str, An
     return document
 
 
-def problems(*rules: dict[str, Any]) -> list[str]:
+def problems(*rules: dict[str, Any]) -> Sequence[str]:
     return lifecycle.expiring_rule_problems({"Rules": list(rules)}, PROTECTED)
 
 
@@ -158,7 +160,7 @@ REVIEWER_JSON = """{
 """
 
 
-def declared(files: dict[str, str]) -> list[str]:
+def declared(files: dict[str, str]) -> Sequence[str]:
     """The problems that ``declared_problems`` finds in a temporary ``infra`` folder holding ``files`` (a name with folders in it makes them)."""
     with tempfile.TemporaryDirectory() as directory:
         for name, text in files.items():
@@ -245,8 +247,9 @@ NO_CONFIGURATION_LINE = cli_error("NoSuchLifecycleConfiguration")
 DENIED_LINE = cli_error("AccessDenied", message="Access Denied")
 
 
-def run_check(stdout: str = "", stderr: str = "", returncode: int = 0, *, timeout: bool = False) -> tuple[int, str, str]:
-    """``lifecycle check`` with the real shared client: only the program that it starts is stubbed, so the client's own error handling is in the test."""
+def run_check(stdout: str = "", stderr: str = "", returncode: int = 0, *, timeout: bool = False, local: Path | None = None) -> tuple[int, str, str]:
+    """``lifecycle check`` with the real shared client: only the program that it starts is stubbed, so the client's own error handling is in the test.
+    The details of a failure are kept in ``local``, or in a temporary folder, and never in the repository's ``runs/local``."""
     out, err = io.StringIO(), io.StringIO()
     completed = subprocess.CompletedProcess(["aws"], returncode, stdout, stderr)
     with tempfile.TemporaryDirectory() as directory:
@@ -260,6 +263,7 @@ def run_check(stdout: str = "", stderr: str = "", returncode: int = 0, *, timeou
             mock.patch.object(lifecycle, "load_configuration", return_value=CONFIGURATION),
             mock.patch("scripts.aws_cli.RAW_ERRORS", raw),
             mock.patch.object(lifecycle, "RAW_ERRORS", raw),
+            mock.patch.object(operator_output, "LOCAL_FOLDER", local or Path(directory, "local")),
             stub,
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
@@ -268,8 +272,8 @@ def run_check(stdout: str = "", stderr: str = "", returncode: int = 0, *, timeou
     return code, out.getvalue(), err.getvalue()
 
 
-def answer(document: Any) -> tuple[int, str, str]:
-    return run_check(stdout=json.dumps(document))
+def answer(document: Any, local: Path | None = None) -> tuple[int, str, str]:
+    return run_check(stdout=json.dumps(document), local=local)
 
 
 class NoConfigurationTest(unittest.TestCase):
@@ -290,7 +294,7 @@ class NoConfigurationTest(unittest.TestCase):
                 code, out, err = run_check(stderr=diagnostic + DENIED_LINE, returncode=255)
                 self.assertEqual(1, code)
                 self.assertNotIn("no lifecycle configuration", out)
-                self.assertIn("AwsError", err)
+                self.assertEqual(results.line("aws_error"), err)
 
     def test_the_real_error_first_and_a_mention_after_it_exits_1_too(self) -> None:
         code, out, _ = run_check(
@@ -383,10 +387,12 @@ class NoConfigurationTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
-    def test_a_bucket_whose_rules_expire_the_warehouse_exits_1_and_names_the_rule(self) -> None:
-        code, out, err = answer({"Rules": [rule("cleanup", {"Prefix": ""}, expiration={"Days": 30})]})
+    def test_a_bucket_whose_rules_expire_the_warehouse_exits_1_and_keeps_only_its_code(self) -> None:
+        local = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lifecycle_local_")))
+        code, out, err = answer({"Rules": [rule("cleanup", {"Prefix": ""}, expiration={"Days": 30})]}, local)
         self.assertEqual(1, code)
-        self.assertIn("cleanup", err)
+        self.assertEqual(results.line("lifecycle_rule_expires"), err)
+        self.assertEqual("lifecycle_bucket_rule_expires\n", (local / lifecycle.PROBLEMS_FILE).read_text())
         self.assertNotIn("ok", out)
 
     def test_a_bucket_with_a_clear_rule_exits_0(self) -> None:
@@ -400,7 +406,7 @@ class CommandTest(unittest.TestCase):
                 self.assertEqual(1, code)
                 self.assertNotIn("no lifecycle configuration", out)
                 self.assertNotIn("no rule", out)
-                self.assertIn("ValueError", err)
+                self.assertEqual(results.line("the_bucket_s_lifecycle_configuration_came"), err)
 
     def test_an_empty_answer_exits_1(self) -> None:
         self.assertEqual(1, run_check(stdout="")[0])
@@ -422,7 +428,7 @@ class CommandTest(unittest.TestCase):
     def test_a_failed_read_exits_1_names_the_code_and_is_never_taken_for_no_rules(self) -> None:
         code, out, err = run_check(stderr=DENIED_LINE, returncode=254)
         self.assertEqual(1, code)
-        self.assertIn("AwsError", err)
+        self.assertEqual(results.line("aws_error"), err)
         self.assertNotIn("no rule", out)
 
 

@@ -27,15 +27,15 @@ from typing import Any
 from unittest import mock
 
 from scripts.stack.nessie import NessieConflict, NessieError
-from spark.bronze.publication import PublicationError
 from spark.bronze_clinical_lab import BronzeRulesError
 from spark.bronze_clinical_lab_cli import EXIT_CODES, code_of, run
 from spark.bronze_clinical_lab_run import CHECK_NAMES, CHECKS_PASSED, JOB, NotABranch, SourceNotInHistory
 from spark.jobs import bronze_clinical_lab as job
+from spark.publication import PublicationError
 from spark.result_file import release_reserved, reserve
 from spark.session import start_deadline
 from spark.settings import SettingsError
-from tests.fast.internal_line_support import assert_internal
+from tests.fast.internal_line_support import assert_row_only
 from tests.fast.test_bronze_job_sequence import BRANCH, HASH, Harness
 
 MARKER = "MARKER_9917"
@@ -88,12 +88,12 @@ class Endings(unittest.TestCase):
         self.assertEqual({"job", "command", "branch", "passed", "diagnostics", *RAN}, set(self.written()))
 
     def test_a_failed_check_writes_the_result_with_one_code_and_prints_the_failed_checks_by_name(self) -> None:
-        result = self.verified(duplicates=3)
+        result = self.verified(unique_held=False)
         code, out, err = invoke(self.argv, lambda arguments: result)
         self.assertEqual((1, ""), (code, out))
         self.assertEqual({**result, "diagnostics": [{"code": "checks_failed"}]}, self.written())
         self.assertFalse(self.written()["passed"])
-        self.assertEqual(f"{JOB}: checks_failed: failed\n{JOB}: clinical_cases: key unique: failed\n{JOB}: lab_results: key unique: failed\n", err)
+        self.assertEqual("bronze_clinical_lab: checks_failed: failed\n", err)
 
     def test_every_other_ending_is_one_code_in_the_file_and_the_text_of_the_error_is_in_no_output(self) -> None:
         endings: tuple[tuple[Exception, int, str], ...] = (
@@ -112,7 +112,7 @@ class Endings(unittest.TestCase):
                 code, out, err = invoke(self.argv, raising(error))
                 self.assertEqual((status, ""), (code, out))
                 if expected == "internal_error":
-                    assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", ("builtins.RuntimeError",), MARKER)
+                    assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
                 else:
                     self.assertEqual(f"{JOB}: {expected}: failed\n", err)
                 self.assertEqual(
@@ -194,7 +194,7 @@ class Endings(unittest.TestCase):
         with mock.patch("os.link", refuse):
             code, out, err = invoke(self.argv, lambda arguments: self.verified())
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", (), MARKER)
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
         self.assertEqual([], os.listdir(self.folder))
 
     def test_the_file_is_the_same_whatever_the_streams_hold(self) -> None:

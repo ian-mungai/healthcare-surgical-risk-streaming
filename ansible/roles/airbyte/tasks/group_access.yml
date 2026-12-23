@@ -1,10 +1,13 @@
 # Reads airbyte_namespace, airbyte_directory, airbyte_secrets_directory, airbyte_owner, airbyte_group and, optionally, airbyte_group_access_deadline_seconds
 # (default 60). The group commands of Dagster scale Airbyte's workloads through the Kubernetes API with the token of one service account, and that account's
-# role (templates/group_access.yaml.j2) allows reading and scaling the namespace's workloads and nothing else. The token is a long-lived service account token
-# that the cluster writes into a secret. It is copied to a file that the code-location container reads as its own user, mode 0400, with the cluster's
-# certificate authority beside it. The token never appears in a task result or a log. Replace the token by deleting the secret and running the role again.
-# A second run changes nothing. Every wait ends at its deadline and a failure names the secret. The stack role runs this step, after cluster.yml, before it
-# starts the code location, so the step creates Airbyte's folder itself.
+# role (templates/group_access.yaml.j2) allows reading and scaling the namespace's workloads and deleting single pods there (for the job pods that ended), and
+# nothing else; the admission policy of job_pod_policy.yml refuses it every pod deletion there but an ended job pod's, and this file applies that policy and
+# reads it back before it applies the role, so no path grants the deletion without it. The last task asks the cluster about the
+# role, and tests/fast/test_k3s_group_access.py holds the answers that it requires to the role. The token is a
+# long-lived service account token that the cluster writes into a secret. It is copied to a file that the code-location container reads as its own user, mode
+# 0400, with the cluster's certificate authority beside it. The token never appears in a task result or a log. Replace the token by deleting the secret and
+# running the role again. A second run changes nothing. Every wait ends at its deadline and a failure names the secret. The stack role runs this step, after
+# cluster.yml, before it starts the code location, so the step creates Airbyte's folder itself.
 - name: Give the group commands their narrow access to Airbyte's workloads
   vars:
     airbyte_group_account: dagster-groups
@@ -19,6 +22,9 @@
         owner: "{{ airbyte_owner }}"
         group: "{{ airbyte_group }}"
         mode: "0755"
+
+    - name: Apply the admission policy of this account and confirm that it is there, before the account is given the deletion of pods
+      ansible.builtin.include_tasks: job_pod_policy.yml
 
     - name: Write the service account, role, binding and token secret
       ansible.builtin.template:
@@ -120,7 +126,9 @@
         - {verb: list, resource: pods, answer: "yes"}
         - {verb: get, resource: deployments.apps, answer: "yes"}
         - {verb: patch, resource: deployments.apps, answer: "no"}
-        - {verb: delete, resource: pods, answer: "no"}
+        - {verb: delete, resource: pods, answer: "yes"}
+        - {verb: deletecollection, resource: pods, answer: "no"}
+        - {verb: delete, resource: pods, namespace: kube-system, answer: "no"}
         - {verb: create, resource: pods, subresource: exec, answer: "no"}
         - {verb: get, resource: secrets, answer: "no"}
         - {verb: list, resource: pods, namespace: kube-system, answer: "no"}

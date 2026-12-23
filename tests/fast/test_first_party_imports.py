@@ -21,7 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.fast.git_fixture import git_in
+from tests.fast.git_fixture import git_in, listed_files
 
 ROOT = Path(__file__).resolve().parents[2]
 FIRST_PARTY = ("spark", "scripts", "features", "orchestration", "replay", "casefile", "tests")
@@ -30,8 +30,7 @@ FIRST_PARTY = ("spark", "scripts", "features", "orchestration", "replay", "casef
 def tracked_python(root: Path) -> set[Path]:
     """The Python files that the Git index of ``root`` tracks. A file that Git ignores (the untracked runners under ``tests/e2e``) is neither checked nor an
     import target: the check must give the same answer on a clean checkout."""
-    listed = git_in(root, "ls-files", "-z", "--", "*.py", keep_newlines=True).stdout
-    return {root / name for name in listed.split("\0") if name}
+    return {root / name for name in listed_files(root, "--", "*.py")}
 
 
 def module_file(root: Path, module: str, tracked: set[Path]) -> Path | None:

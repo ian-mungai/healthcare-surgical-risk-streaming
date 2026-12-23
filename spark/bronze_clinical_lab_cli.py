@@ -19,10 +19,9 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from scripts.stack.nessie import NessieConflict, NessieError
-from spark.bronze.publication import PublicationError
 from spark.bronze_clinical_lab import BronzeRulesError
 from spark.bronze_clinical_lab_run import JOB, NotABranch, SourceNotInHistory, parser
-from spark.internal_diagnostic import internal_error_line
+from spark.publication import PublicationError
 from spark.result_file import INTERNAL_EXIT_CODE, line_of, run_sealed
 from spark.settings import SettingsError
 
@@ -62,29 +61,18 @@ def code_of(error: Exception) -> tuple[int, str]:
     return INTERNAL_EXIT_CODE, "internal_error"
 
 
-def check_lines(result: dict[str, Any]) -> list[str]:
-    """The lines for standard error of a run in which a check failed: the code, then each failed check by its table and its name, each with a flag."""
-    failed = [
-        f"{table['bronze_table'].rpartition('.')[2]}: {check['name']}"
-        for table in result["tables"].values()
-        for check in table["checks"]
-        if not check["passed"]
-    ]
-    return [line_of(CHECKS_FAILED), *[line_of(name) for name in failed]]
-
-
 def ending(arguments: argparse.Namespace, execute: Callable[[argparse.Namespace], dict[str, Any]], job: str = JOB) -> tuple[int, dict[str, Any], list[str]]:
-    """Run ``execute`` and return the exit code, the document of the result file and the lines for standard error, each a fixed code and the flag (an
-    ``internal_error`` adds the line of its classes and frames)."""
+    """Run ``execute`` and return the exit code, the document of the result file and the lines for standard error: one fixed code and the flag, which
+    picks the job's row of the table (the failed checks are in the result file)."""
     try:
         result = execute(arguments)
     except Exception as error:
         status, code = code_of(error)
         document = {"job": JOB, "command": arguments.command, "branch": arguments.branch, "passed": False, "diagnostics": [{"code": code}]}
-        return status, document, [line_of(code), *([internal_error_line(error)] if code == "internal_error" else [])]
+        return status, document, [line_of(code)]
     if result["passed"]:
         return 0, {**result, "diagnostics": []}, []
-    return 1, {**result, "diagnostics": [{"code": CHECKS_FAILED}]}, check_lines(result)
+    return 1, {**result, "diagnostics": [{"code": CHECKS_FAILED}]}, [line_of(CHECKS_FAILED)]
 
 
 def run(argv: Sequence[str] | None, execute: Callable[[argparse.Namespace], dict[str, Any]]) -> int:

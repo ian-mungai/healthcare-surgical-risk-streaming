@@ -1,19 +1,20 @@
 """The AIStor bootstrap uses the root pair once per host, and every later deploy checks the live state as a read-only audit identity.
 
-This is the only use of the root pair: the module's root calls run ``mc`` inside the AIStor container, which reads the root files from its own secrets mount,
-so the root pair is never an argument, never in the module's environment and never on the host's command line. The root step makes the project user, its
-policy and the read-only audit identity, and only on the first bootstrap of a host (the marker file is absent) or for one deploy that the owner approved
-(``repair``). After that a redeploy reads the live state as the audit identity and the project user, makes no call as root and no write, and fails with a
-fixed message that names each difference. The cases hold what the bootstrap can get wrong: a policy wider than what the pinned Terraform provider calls, a
-root value or a password on the host's command line, a user that is created again when it already matches, a user or a policy that is made because a read
-failed and not because it is absent, a user that keeps a policy or a group that is not its own, a disabled user that is enabled before its extra access is
-gone, a drifted live state that a redeploy accepts because of a saved digest, a refused sign-in or ``AccessDenied`` that sends the deploy to root, a write in
-a check run and a failure message that carries output. The stand-in server answers the module's calls and keeps what the calls changed, so a second run
-shows that nothing changes. The real ``mc`` calls are the host run's job.
+This is the only use of the root pair: the module's root calls run ``mc`` inside the AIStor container, which reads the root files from its own secrets
+mount, so the root pair is never an argument, never in the module's environment and never on the host's command line. The root step makes the project user,
+its policy and the read-only audit identity, and only on the first bootstrap of a host (the marker file is absent) or for one deploy that the owner
+approved (``repair``). After that a redeploy reads the live state as the audit identity and the project user, makes no call as root and no write, and fails
+with a fixed message that names each difference. The cases hold what the bootstrap can get wrong: a policy wider than what the pinned Terraform provider
+calls, a root value or a password on the host's command line, a user that is created again when it already matches, a user or a policy that is made because
+a read failed and not because it is absent, a user that keeps a policy or a group that is not its own (a group that the user's answer leaves out included),
+a disabled user that is enabled before its extra access is gone, a drifted live state that a redeploy accepts because of a saved digest, a refused sign-in
+or ``AccessDenied`` that sends the deploy to root, a write in a check run and a failure message that carries output. The stand-in server answers the
+module's calls and keeps what the calls changed, so a second run shows that nothing changes. The real ``mc`` calls are the host run's job.
 """
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -21,14 +22,17 @@ import re
 import stat
 import sys
 import tempfile
+import traceback
 import unittest
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
+from scripts.exact_framing import curl_reply
 from tests.fast.ansible_paths import shared_module
+from tests.fast.framing_wire import curl_like, declared
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "ansible" / "roles" / "compose_stack" / "library" / "aistor_project_user.py"
@@ -42,12 +46,19 @@ AUDIT_VALUE = "example-audit-password-0123456789abcdef"
 ROOT_FIRST = "example-root-user-0123456789abcdef"
 ROOT_SECOND = "example-root-password-0123456789abcdef"
 COMPOSE = ["docker", "compose", "--project-directory", "/opt/platform/compose"]
-NO_SUCH_USER = json.dumps(
-    {"status": "error", "error": {"cause": {"error": {"Code": "XMinioAdminNoSuchUser", "Message": "The specified user does not exist."}}}}
-)
-NO_SUCH_POLICY = json.dumps(
-    {"status": "error", "error": {"cause": {"error": {"Code": "XMinioAdminNoSuchPolicy", "Message": "The canned policy does not exist."}}}}
-)
+
+
+def mc_error(code: str, message: str = "text") -> str:
+    """The client's JSON error of a refused admin call: ``cause.error`` is madmin's whole ``ErrorResponse``."""
+    error = {"Code": code, "Message": message, "BucketName": "", "Key": "", "RequestID": "0", "HostID": "0", "Region": ""}
+    cause = {"message": message, "error": error}
+    return json.dumps({"status": "error", "error": {"message": "Unable to read.", "cause": cause, "type": "fatal"}})
+
+
+NO_SUCH_USER = mc_error("XMinioAdminNoSuchUser", "The specified user does not exist.")
+NO_SUCH_POLICY = mc_error("XMinioAdminNoSuchPolicy", "The canned policy does not exist.")
+NO_SUCH_GROUP = mc_error("XMinioAdminNoSuchGroup", "The specified group does not exist.")
+EMPTY_POLICY = {"PolicyName": "", "Policy": None}
 NOT_AN_ANSWER = "mc: <ERROR> Unable to initialize admin connection. Get http://127.0.0.1:9000: connection refused"
 
 # Each action of the project's policy with the call of the pinned provider (aminueza/minio v3.46.2, files under minio/) that needs it, and nothing else. A call
@@ -90,34 +101,76 @@ bootstrap: Any = load_module()
 
 
 AUTH_ERROR = "InvalidAccessKeyId"
+BUILT_IN = ("consoleAdmin", "diagnostics", "readonly", "readwrite", "writeonly")
 PUBLISH = "write the project user's sign-in to OpenBao"
 PUBLISH_AUDIT = "write the audit identity's sign-in to OpenBao"
 RECORD = "record the first bootstrap on the host"
 SET_VALUE = "set the project user's password to the one of the password file"
 SET_AUDIT_VALUE = "set the audit user's password to the one of the password file"
 FIRST_ACTIONS = [
-    "create the policy",
     "create the user",
+    "disable the user",
+    "create the policy",
     "attach the policy to the user",
-    "create the audit policy",
+    "enable the user",
     "create the audit user",
+    "disable the audit user",
+    "create the audit policy",
     "attach the audit policy to the audit user",
+    "enable the audit user",
     PUBLISH,
     PUBLISH_AUDIT,
     RECORD,
 ]
+AIRBYTE_USER = "airbyte_landing"
+AIRBYTE_POLICY = "airbyte_landing_prefix"
+AIRBYTE_VALUE = "example-airbyte-password-0123456789abcdef"
+AIRBYTE_PREFIX = "landing"
+AIRBYTE_PUBLISH = "write the airbyte user's sign-in to OpenBao"
 OTHER_VALUE = "example-older-password-0123456789abcdef"
 LOST_VALUE = "example-regenerated-password-0123456789abcdef"
 APPROVAL = "--aistor-repair"
 
 
+def printed(status: int, body: str) -> Any:
+    """What the raw request's curl prints, with exit status 0, for a whole answer of ``status`` with ``body``: its header block and the body, as exact bytes."""
+    return bootstrap.Result(0, "", curl_like(declared(status, body.encode()), include=True, write_out=False, raw=True))
+
+
+def printed_as(text: str) -> Any:
+    """``printed`` for a case written as the body, a new line and the status; a case with no HTTP status at its end is what curl printed, and no reply."""
+    body, _, status = text.rpartition("\n")
+    return printed(int(status), body) if re.fullmatch(r"[1-5][0-9]{2}", status) and "\n" in text else bootstrap.Result(0, text, text.encode())
+
+
+def user_body(body: dict[str, Any]) -> str:
+    """The raw ``GetUserInfo`` body: madmin's ``UserInfo`` always writes ``updatedAt``."""
+    return json.dumps({"updatedAt": "2026-11-25T00:00:00Z"} | body)
+
+
+def s3_client_error(code: str, bucket: str = "") -> Any:
+    """A failed ``mc ls`` whose ``cause.error`` is minio-go's whole ``ErrorResponse`` with this code."""
+    error = {name: "" for name in ("Message", "Key", "Resource", "RequestID", "HostID", "Region", "Server")} | {"Code": code, "BucketName": bucket}
+    cause = {"message": "text", "error": error}
+    return bootstrap.Result(1, json.dumps({"status": "error", "error": {"message": "Unable to list folder.", "cause": cause, "type": "error"}}))
+
+
+S3_REST = "<Resource>/r</Resource><RequestId>0</RequestId><HostId>0</HostId>"
+
+
+def whole_error(body: str) -> str:
+    """An S3 error body with the elements that the server always writes, where the case leaves them out."""
+    return body if "<Resource>" in body else body.replace("</Error>", S3_REST + "</Error>")
+
+
 def raw_error(code: str, status: int) -> Any:
-    """The answer of a raw admin request that the server refused: its JSON error (``writeErrorResponseJSON``), a new line and the HTTP status."""
-    return bootstrap.Result(0, json.dumps({"Code": code, "Message": "text", "RequestID": "0"}) + f"\n{status}")
+    """The answer of a raw admin request that the server refused: its JSON error (``writeErrorResponseJSON``) with the HTTP status."""
+    body = {"Code": code, "Message": "text", "Resource": "/minio/admin/v3/user-info", "RequestId": "0", "HostId": "0"}
+    return printed(status, json.dumps(body))
 
 
 def error_answer(code: str) -> Any:
-    return bootstrap.Result(1, json.dumps({"status": "error", "error": {"cause": {"error": {"Code": code, "Message": "text"}}}}))
+    return bootstrap.Result(1, mc_error(code))
 
 
 # The whole answer of ``mc ls --json`` for a bucket that does not exist, as the pinned AIStor client gave it on the host; only the bucket's name is masked.
@@ -145,6 +198,22 @@ def changed_answer(*path: str, to: Any) -> Any:
     return bootstrap.Result(1, json.dumps(document) + "\n")
 
 
+def written(call: Any) -> dict[str, Any]:
+    """The success answer of a write: ``userPolicyMessage``, ``userMessage``, ``policyAssociationMessage`` or ``groupMessage`` of the client."""
+    words = list(call.arguments)
+    if call.kind == "policy_create":
+        return {"status": "success", "policy": words[0], "policyInfo": EMPTY_POLICY, "isGroup": False}
+    if call.kind == "user_add":
+        return {"status": "success", "accessKey": words[0], "secretKey": call.stdin.rstrip("\n"), "userStatus": "enabled"}
+    if words[:3] == ["admin", "policy", "attach"]:
+        return {"status": "success", "policiesAttached": [words[4]], "user": words[6]}
+    if words[:3] == ["admin", "policy", "detach"]:
+        return {"status": "success", "policiesDetached": [words[4]], "user": words[6]}
+    if words[:3] in (["admin", "user", "enable"], ["admin", "user", "disable"]):
+        return {"status": "success", "accessKey": words[4]}
+    return {"status": "success", "groupName": words[4], "members": [words[5]]}
+
+
 @dataclass
 class Server:
     """A stand-in for the calls of the module: it keeps the policies, the users, each user's policies, groups, status and password, as AIStor would.
@@ -162,6 +231,18 @@ class Server:
     bucket_exists: bool = True
     sign_in_answer: Any = None
     audit_answer: Any = None
+    # Writes, by their first three words (or a call kind of one word, such as policy_create), that the server acknowledges (exit status 0) and does not apply.
+    acknowledged_only: tuple[tuple[str, ...], ...] = ()
+    # A policy read that answers with another name and document than the policy holds: policy -> (the name answered, the document answered).
+    answered: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    # Writes that the server answers as done and does not make: any of "policy_create", "detach", "group_remove", "attach", "enable".
+    stuck: set[str] = field(default_factory=set)
+    # The root's user answer leaves out memberOf once the module has written, and a forced answer of ``admin group info``.
+    hides_groups: bool = False
+    # Every user answer leaves out memberOf, before any write too, as an answer of a deploy without the approval can.
+    omits_groups: bool = False
+    group_answer: Any = None
+    known_groups: set[str] = field(default_factory=set)
 
     def __call__(self, call: Any) -> Any:
         self.calls.append(call)
@@ -179,11 +260,20 @@ class Server:
             return self.audit(words[0], words[1:], call.stdin.rstrip("\n"))
         if kind == "audit_user":
             return self.raw_user(words[0], words[1], call.stdin.rstrip("\n"))
+        if kind == "location":
+            return self.location(words[0], call.stdin.rstrip("\n"), words[1])
+        if kind == "read" and words[:3] in (["admin", "user", "list"], ["admin", "policy", "list"]):
+            return self.listing(words[1])
         if kind == "read" and words[:3] in (["admin", "policy", "info"], ["admin", "user", "info"]):
             return self.info(words)
+        if kind == "read" and words[:3] == ["admin", "group", "info"]:
+            return self.group_info(words[4])
         self.order.append(kind if kind != "read" else " ".join(words[:3]))
+        if (kind == "read" and tuple(words[:3]) in self.acknowledged_only) or (kind,) in self.acknowledged_only:
+            return bootstrap.Result(0, json.dumps(written(call)) + "\n")
         if kind == "policy_create":
-            self.policies[words[0]] = json.loads(call.stdin)
+            if "policy_create" not in self.stuck:
+                self.policies[words[0]] = json.loads(call.stdin)
         elif kind == "user_add":
             existing = self.users.get(words[0])
             if existing is not None:
@@ -191,16 +281,23 @@ class Server:
             else:
                 self.users[words[0]] = {"status": "enabled", "policies": [], "groups": [], "password": call.stdin.rstrip("\n")}
         elif kind == "read" and words[:3] == ["admin", "policy", "attach"]:
-            self.users[words[6]]["policies"].append(words[4])
+            if "attach" not in self.stuck:
+                self.users[words[6]]["policies"].append(words[4])
         elif kind == "read" and words[:3] == ["admin", "policy", "detach"]:
-            self.users[words[6]]["policies"].remove(words[4])
+            if "detach" not in self.stuck:
+                self.users[words[6]]["policies"].remove(words[4])
         elif kind == "read" and words[:3] == ["admin", "user", "enable"]:
-            self.users[words[4]]["status"] = "enabled"
+            if "enable" not in self.stuck:
+                self.users[words[4]]["status"] = "enabled"
+        elif kind == "read" and words[:3] == ["admin", "user", "disable"]:
+            self.users[words[4]]["status"] = "disabled"
         elif kind == "read" and words[:3] == ["admin", "group", "remove"]:
-            self.users[words[5]]["groups"].remove(words[4])
+            self.known_groups.add(words[4])
+            if "group_remove" not in self.stuck:
+                self.users[words[5]]["groups"].remove(words[4])
         else:
             raise AssertionError(f"the module made a call that the stand-in does not know: {kind} {words}")
-        return bootstrap.Result(0, "")
+        return bootstrap.Result(0, json.dumps(written(call)) + "\n")
 
     def info(self, words: list[str]) -> Any:
         """The answer of ``mc --json admin user info`` or ``admin policy info``."""
@@ -208,17 +305,41 @@ class Server:
             document = self.policies.get(words[4])
             if document is None:
                 return bootstrap.Result(1, NO_SUCH_POLICY)
-            return bootstrap.Result(0, json.dumps({"status": "success", "policy": words[4], "policyInfo": {"PolicyName": words[4], "Policy": document}}))
+            name, document = self.answered.get(words[4], (words[4], document))
+            info = {"PolicyName": name, "Policy": document}
+            return bootstrap.Result(0, json.dumps({"status": "success", "policy": name, "policyInfo": info, "isGroup": False}))
         user = self.users.get(words[4])
         if user is None:
             return bootstrap.Result(1, NO_SUCH_USER)
         groups = [{"name": name, "policies": ["readwrite"]} for name in user["groups"]]
-        return bootstrap.Result(
-            0,
-            json.dumps(
-                {"status": "success", "accessKey": words[4], "policyName": ",".join(user["policies"]), "userStatus": user["status"], "memberOf": groups}
-            ),
-        )
+        body = {"status": "success", "accessKey": words[4], "policyName": ",".join(user["policies"]), "userStatus": user["status"], "memberOf": groups}
+        if (self.hides_groups and self.order) or self.omits_groups:
+            del body["memberOf"]
+        return bootstrap.Result(0, json.dumps(body))
+
+    def listing(self, what: str) -> Any:
+        """The answer of ``mc --json admin user list`` or ``admin policy list``: one JSON line for each user or policy, the built-in policies included."""
+        if what == "user":
+            lines = [
+                {"status": "success", "accessKey": name, "policyName": ",".join(user["policies"]), "userStatus": user["status"]}
+                for name, user in self.users.items()
+            ]
+        else:
+            names = [*sorted(BUILT_IN), *self.policies]
+            lines = [{"status": "success", "policy": name, "policyInfo": EMPTY_POLICY, "isGroup": False} for name in names]
+        return bootstrap.Result(0, "".join(json.dumps(line) + "\n" for line in lines))
+
+    def group_info(self, group: str) -> Any:
+        """The answer of ``mc --json admin group info``: a group stays after its last member leaves, and its members field is left out when it has none."""
+        if self.group_answer is not None:
+            return self.group_answer
+        members = sorted(name for name, user in self.users.items() if group in user["groups"])
+        if not members and group not in self.known_groups:
+            return bootstrap.Result(1, NO_SUCH_GROUP)
+        body: dict[str, Any] = {"status": "success", "groupName": group, "groupStatus": "enabled", "groupPolicy": "readwrite"}
+        if members:
+            body["members"] = members
+        return bootstrap.Result(0, json.dumps(body))
 
     def sign_in(self, words: list[str], password: str) -> Any:
         """The answer of a call made as the project user: the S3 error code that AIStor gives for each reason that a sign-in fails."""
@@ -234,6 +355,17 @@ class Server:
         if not user["policies"]:
             return error_answer("AccessDenied")
         return bootstrap.Result(0, "") if self.bucket_exists else no_bucket_answer(words[1])
+
+    def location(self, name: str, password: str, bucket: str) -> Any:
+        """The answer of the signed ``GET /<bucket>?location`` as the Airbyte account, as curl prints it: its header block and the body."""
+        user = self.users.get(name)
+        if user is None or user["status"] != "enabled":
+            return xml_error(AUTH_ERROR, 403)
+        if user["password"] != password:
+            return xml_error("SignatureDoesNotMatch", 403)
+        if not self.allows(user, "s3:GetBucketLocation"):
+            return xml_error("AccessDenied", 403)
+        return printed(200, "<LocationConstraint></LocationConstraint>") if self.bucket_exists else xml_error("NoSuchBucket", 404, bucket)
 
     def allows(self, user: dict[str, Any], action: str) -> bool:
         """Whether one of the policies that the user holds allows the action, as AIStor decides an admin call."""
@@ -261,7 +393,7 @@ class Server:
         return self.info(words)
 
     def raw_user(self, name: str, target: str, password: str) -> Any:
-        """The answer of the raw ``GetUserInfo`` request that the audit identity makes, as the host's curl prints it: the body, a new line and the HTTP status.
+        """The answer of the raw ``GetUserInfo`` request that the audit identity makes, as the host's curl prints it: its header block and the body.
 
         The handler allows a user to read its own record without the action (``checkDenyOnly``) and needs ``admin:GetUser`` for any other. It gives the policy
         names, the status and the group names, and reads no group: ``admin:GetGroup`` is not needed."""
@@ -280,20 +412,26 @@ class Server:
         if found is None:
             return raw_error("XMinioAdminNoSuchUser", 404)
         body: dict[str, Any] = {"policyName": ",".join(found["policies"]), "status": found["status"], "updatedAt": "2026-11-25T00:00:00Z"}
-        if found["groups"]:
+        if found["groups"] and not self.omits_groups:
             body["memberOf"] = list(found["groups"])
-        return bootstrap.Result(0, json.dumps(body) + "\n200")
+        return printed(200, json.dumps(body))
 
     def root_calls(self) -> list[Any]:
-        return [call for call in self.calls if call.kind not in ("sign_in", "audit", "audit_user")]
+        return [call for call in self.calls if call.kind not in ("sign_in", "audit", "audit_user", "location")]
 
     def writes(self) -> list[str]:
         return [call.kind if call.kind != "read" else " ".join(call.arguments[:3]) for call in self.calls if self.is_write(call)]
 
     @staticmethod
     def is_write(call: Any) -> bool:
-        written = {("admin", "policy", "attach"), ("admin", "policy", "detach"), ("admin", "user", "enable"), ("admin", "group", "remove")}
-        return call.kind not in ("read", "sign_in", "audit", "audit_user") or tuple(call.arguments[:3]) in written
+        written = {
+            ("admin", "policy", "attach"),
+            ("admin", "policy", "detach"),
+            ("admin", "user", "enable"),
+            ("admin", "user", "disable"),
+            ("admin", "group", "remove"),
+        }
+        return call.kind not in ("read", "sign_in", "audit", "audit_user", "location") or tuple(call.arguments[:3]) in written
 
 
 @dataclass
@@ -323,9 +461,17 @@ class FakeMarker:
     exists: bool = False
     writes: int = 0
     before_write: list[Callable[[], None]] = field(default_factory=list)
+    # The group record beside the marker: the groups that a root step saw each user in, kept across runs as the file on the host keeps them.
+    recorded: dict[str, list[str]] = field(default_factory=dict)
 
     def present(self) -> bool:
         return self.exists
+
+    def groups(self, user: str) -> list[str]:
+        return list(self.recorded.get(user, []))
+
+    def keep_groups(self, user: str, groups: list[str]) -> None:
+        self.recorded = {name: kept for name, kept in (self.recorded | {user: list(groups)}).items() if kept}
 
     def write(self) -> None:
         for check in self.before_write:
@@ -341,7 +487,9 @@ class World:
     server: Server = field(default_factory=Server)
     bao: Bao = field(default_factory=Bao)
     audit_bao: Bao = field(default_factory=Bao)
+    airbyte_bao: Bao = field(default_factory=Bao)
     marker: FakeMarker = field(default_factory=FakeMarker)
+    airbyte: bool = False
 
     def run(
         self,
@@ -350,11 +498,13 @@ class World:
         repair: bool = False,
         password: str = PROJECT_VALUE,
         audit_password: str = AUDIT_VALUE,
+        airbyte_password: str = AIRBYTE_VALUE,
         runner: Callable[[Any], Any] | None = None,
     ) -> list[str]:
         project = bootstrap.project_account(USER, POLICY, BUCKET, password, self.bao)
         audit = bootstrap.audit_account(AUDIT_USER, AUDIT_POLICY, audit_password, self.audit_bao)
-        return list(bootstrap.reconcile(runner or self.server, self.marker, project, audit, BUCKET, check_only=check_only, repair=repair))
+        extra = [bootstrap.airbyte_account(AIRBYTE_USER, AIRBYTE_POLICY, BUCKET, AIRBYTE_PREFIX, airbyte_password, self.airbyte_bao)] if self.airbyte else []
+        return list(bootstrap.reconcile(runner or self.server, self.marker, project, audit, BUCKET, check_only=check_only, repair=repair, extra=extra))
 
     def settle(self) -> World:
         """Forget the calls of earlier runs, so a case sees only what its own run does."""
@@ -362,17 +512,26 @@ class World:
         self.server.order.clear()
         self.bao.written.clear()
         self.audit_bao.written.clear()
+        self.airbyte_bao.written.clear()
         self.marker.writes = 0
         return self
 
 
-def deployed() -> World:
-    """A host after its first bootstrap: both accounts made, both sign-ins in OpenBao, the marker written."""
-    world = World()
+def deployed(*, airbyte: bool = False) -> World:
+    """A host after its first bootstrap: the accounts made, their sign-ins in OpenBao, the marker written."""
+    world = World(airbyte=airbyte)
     world.run()
-    if not (world.marker.exists and world.bao.stored and world.audit_bao.stored):
+    if not (world.marker.exists and world.bao.stored and world.audit_bao.stored and (world.airbyte_bao.stored or not airbyte)):
         raise AssertionError("the first bootstrap did not finish")
     return world.settle()
+
+
+def xml_error(code: str, status: int, bucket: str | None = None) -> Any:
+    """An S3 error answer as curl prints it (exit 0): its header block with the HTTP status and the XML body. An error about a bucket
+    names it (``BucketName``)."""
+    named = "" if bucket is None else f"<BucketName>{bucket}</BucketName>"
+    rest = "<Resource>/r</Resource><RequestId>0</RequestId><HostId>0</HostId>"
+    return printed(status, f"<Error><Code>{code}</Code><Message>m</Message>{named}{rest}</Error>")
 
 
 def kinds(server: Server) -> list[str]:
@@ -551,6 +710,7 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("IFS= read -r secret_value", script)
         self.assertIn('printf \'user = "%s:%s"\\n\' "$1" "$secret_value" | curl', script, "the pair is the text of a config on curl's standard input")
         self.assertIn("--config -", script)
+        self.assertIn("--include --raw", script, "the chunk framing stays in the output, where the rule for a whole reply checks it")
         self.assertIn("--aws-sigv4 aws:amz:us-east-1:s3", script)
         self.assertIn('"http://127.0.0.1:9000/minio/admin/v3/user-info?accessKey=$2"', script, "the admin call GetUserInfo, which reads no group")
         self.assertNotRegex(script, r"--user|-u |--data|\$secret_value[^\"]", "the password is in no argument of curl")
@@ -629,12 +789,18 @@ class FirstBootstrapTest(unittest.TestCase):
                 self.assertEqual([], world.server.calls)
 
     def test_the_run_after_a_failed_one_finishes_and_a_run_after_that_uses_no_root(self) -> None:
+        """Owner decision Dec 5 2026 13:16 PST ("A"): the disabled user that the failed run left without its policy is a partial account, which a first
+        bootstrap does not complete; the owner's approved repair finishes it."""
         world = World()
-        world.server.fail_on = "user_add"
+        world.server.fail_on = "policy_create"
         with self.assertRaises(bootstrap.BootstrapError):
             world.run()
         world.server.fail_on = ""
-        world.run()
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.settle().run()
+        self.assertIn("--aistor-repair", caught.exception.notice or "")
+        self.assertEqual([], world.server.writes(), "a first bootstrap without the approval does not complete a partial account")
+        world.run(repair=True)
         self.assertTrue(world.marker.exists)
         world.settle()
         self.assertEqual([], world.run())
@@ -753,26 +919,48 @@ class AbsenceTest(unittest.TestCase):
 class GrantsTest(unittest.TestCase):
     """In the root step each account holds exactly its policy and no group: an added policy or group is removed, and a disabled user is enabled last."""
 
+    def test_a_user_whose_status_is_neither_enabled_nor_disabled_stops_the_repair_before_any_write(self) -> None:
+        world = deployed()
+        world.server.users[USER].update(status="pending", policies=["consoleAdmin", POLICY])
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=True)
+        self.assertIn("the project user", caught.exception.notice or "")
+        self.assertEqual([], world.server.writes(), "an answer outside its declaration is never the ground of a write")
+        self.assertEqual((["consoleAdmin", POLICY], "pending"), (world.server.users[USER]["policies"], world.server.users[USER]["status"]))
+
     def test_a_user_that_holds_another_policy_loses_it_so_the_user_is_never_wider_than_the_project_policy(self) -> None:
         world = deployed()
         world.server.users[USER]["policies"] = ["consoleAdmin", POLICY]
-        self.assertEqual(["detach the policy consoleAdmin from the user"], world.run(repair=True))
+        self.assertEqual(["disable the user", "detach the policy consoleAdmin from the user", "enable the user"], world.run(repair=True))
         self.assertEqual([POLICY], world.server.users[USER]["policies"])
         world.server.users[USER]["policies"] = ["consoleAdmin"]
-        self.assertEqual(["detach the policy consoleAdmin from the user", "attach the policy to the user"], world.run(repair=True))
+        self.assertEqual(
+            ["disable the user", "detach the policy consoleAdmin from the user", "attach the policy to the user", "enable the user"], world.run(repair=True)
+        )
         self.assertEqual([POLICY], world.server.users[USER]["policies"])
 
     def test_the_audit_user_loses_a_policy_that_is_not_its_own_in_the_same_way(self) -> None:
         world = deployed()
         world.server.users[AUDIT_USER]["policies"] = [AUDIT_POLICY, "consoleAdmin"]
         world.server.users[AUDIT_USER]["groups"] = ["admins"]
-        self.assertEqual(["detach the policy consoleAdmin from the audit user", "remove the audit user from the group admins"], world.run(repair=True))
+        self.assertEqual(
+            [
+                "disable the audit user",
+                "detach the policy consoleAdmin from the audit user",
+                "remove the audit user from the group admins",
+                "enable the audit user",
+            ],
+            world.run(repair=True),
+        )
         self.assertEqual([AUDIT_POLICY], world.server.users[AUDIT_USER]["policies"])
+        self.assertEqual({}, world.marker.recorded, "a group that the step took the user out of leaves no entry in the record")
 
     def test_a_user_in_a_group_is_removed_from_it_because_the_group_policies_reach_the_user(self) -> None:
         world = deployed()
         world.server.users[USER]["groups"] = ["admins", "analysts"]
-        self.assertEqual(["remove the user from the group admins", "remove the user from the group analysts"], world.run(repair=True))
+        self.assertEqual(
+            ["disable the user", "remove the user from the group admins", "remove the user from the group analysts", "enable the user"], world.run(repair=True)
+        )
         self.assertEqual([], world.server.users[USER]["groups"])
         self.assertEqual([], world.run(repair=True))
 
@@ -805,6 +993,44 @@ class GrantsTest(unittest.TestCase):
         self.assertIn("exit status 1", str(caught.exception))
         self.assertNotIn(ROOT_SECOND, str(caught.exception))
 
+    def test_a_detach_acknowledged_but_not_applied_leaves_a_disabled_account_disabled_and_names_the_account(self) -> None:
+        for user, noun in ((USER, "the user"), (AUDIT_USER, "the audit user")):
+            with self.subTest(user=user):
+                world = deployed()
+                world.server.users[user].update(status="disabled", policies=[*world.server.users[user]["policies"], "consoleAdmin"])
+                world.server.acknowledged_only = (("admin", "policy", "detach"),)
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=True)
+                self.assertEqual("disabled", world.server.users[user]["status"])
+                self.assertNotIn("admin user enable", world.server.order)
+                self.assertIn(noun, str(caught.exception))
+                self.assertIn("acknowledged", str(caught.exception))
+
+    def test_a_wider_policy_under_the_accounts_name_whose_replacement_is_acknowledged_but_not_applied_leaves_a_disabled_account_disabled(self) -> None:
+        for user, policy, noun in ((USER, POLICY, "the user"), (AUDIT_USER, AUDIT_POLICY, "the audit user")):
+            with self.subTest(user=user):
+                world = deployed()
+                world.server.users[user]["status"] = "disabled"
+                world.server.policies[policy]["Statement"].append({"Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"]})
+                world.server.acknowledged_only = (("policy_create",),)
+                world.server.order.clear()
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=True)
+                self.assertEqual("disabled", world.server.users[user]["status"])
+                self.assertNotIn("admin user enable", world.server.order)
+                self.assertIn(noun, str(caught.exception))
+                self.assertIn("policy", str(caught.exception))
+                self.assertIn("acknowledged", str(caught.exception))
+
+    def test_an_attach_acknowledged_but_not_applied_leaves_a_disabled_account_disabled(self) -> None:
+        world = deployed()
+        world.server.users[USER].update(status="disabled", policies=[])
+        world.server.acknowledged_only = (("admin", "policy", "attach"),)
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True)
+        self.assertEqual("disabled", world.server.users[USER]["status"])
+        self.assertNotIn("admin user enable", world.server.order)
+
     def test_a_failed_group_removal_leaves_a_disabled_user_disabled(self) -> None:
         world = deployed()
         world.server.users[USER].update(status="disabled", groups=["admins"])
@@ -832,15 +1058,110 @@ class GrantsTest(unittest.TestCase):
         world = deployed()
         world.server.policies[POLICY]["Statement"][0]["Resource"].append("arn:aws:s3:::*")
         world.server.users[USER]["policies"] = []
-        self.assertEqual(["create the policy", "attach the policy to the user"], world.run(repair=True))
-        self.assertEqual(["policy_create", "admin policy attach"], world.server.writes())
+        self.assertEqual(["disable the user", "create the policy", "attach the policy to the user", "enable the user"], world.run(repair=True))
+        self.assertEqual(["admin user disable", "policy_create", "admin policy attach", "admin user enable"], world.server.writes())
         self.assertNotIn("arn:aws:s3:::*", json.dumps(world.server.policies[POLICY]))
 
     def test_a_user_without_the_policy_gets_it_attached_and_is_not_created_again(self) -> None:
         world = deployed()
         world.server.users[USER]["policies"] = []
-        self.assertEqual(["attach the policy to the user"], world.run(repair=True))
+        self.assertEqual(["disable the user", "attach the policy to the user", "enable the user"], world.run(repair=True))
         self.assertNotIn("user_add", world.server.writes())
+
+
+WIDER = {"Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"]}
+
+
+class DisabledRepairTest(unittest.TestCase):
+    """A repair makes or changes an account while it is disabled, reads its policy back by its exact name and compares the document, reads the user's
+    policies and groups back, and enables it only when both match. Any failure leaves the account disabled."""
+
+    def refused_and_disabled(self, world: World, user: str) -> None:
+        world.server.order.clear()
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True)
+        self.assertEqual("disabled", world.server.users[user]["status"])
+        self.assertNotIn("admin user enable", world.server.order)
+
+    def test_a_policy_read_that_answers_the_wanted_document_under_another_name_never_enables_the_account(self) -> None:
+        for user, policy, document in ((USER, POLICY, bootstrap.policy_document(BUCKET)), (AUDIT_USER, AUDIT_POLICY, bootstrap.audit_policy_document())):
+            with self.subTest(user=user):
+                world = deployed()
+                world.server.users[user]["status"] = "disabled"
+                world.server.policies[policy]["Statement"].append(WIDER)
+                world.server.answered = {policy: ("consoleAdmin", document)}
+                world.server.acknowledged_only = (("policy_create",),)
+                self.refused_and_disabled(world, user)
+
+    def test_a_missing_user_is_made_disabled_and_stays_disabled_when_its_wider_policy_was_not_replaced(self) -> None:
+        world = deployed()
+        del world.server.users[USER]
+        world.server.policies[POLICY]["Statement"].append(WIDER)
+        world.server.acknowledged_only = (("policy_create",),)
+        self.refused_and_disabled(world, USER)
+
+    def test_an_enabled_account_whose_group_removal_or_attach_is_acknowledged_and_not_applied_is_left_disabled(self) -> None:
+        for user, change, write in (
+            (USER, {"groups": ["admins"]}, ("admin", "group", "remove")),
+            (AUDIT_USER, {"groups": ["admins"]}, ("admin", "group", "remove")),
+            (USER, {"policies": []}, ("admin", "policy", "attach")),
+        ):
+            with self.subTest(user=user, write=write):
+                world = deployed()
+                world.server.users[user].update(change)
+                world.server.acknowledged_only = (write,)
+                self.refused_and_disabled(world, user)
+
+    def test_an_enabled_account_with_a_drifted_policy_whose_user_read_fails_gets_no_write(self) -> None:
+        for user, policy in ((USER, POLICY), (AUDIT_USER, AUDIT_POLICY)):
+            with self.subTest(user=user):
+                world = deployed()
+                world.server.policies[policy]["Statement"].append(WIDER)
+                world.server.fail_words = ("admin", "user", "info", bootstrap.ALIAS, user)
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(repair=True)
+                self.assertEqual([], world.server.order, "no policy is created, detached or attached before the account reads back disabled")
+                self.assertIn(WIDER, world.server.policies[policy]["Statement"])
+                self.assertEqual("enabled", world.server.users[user]["status"])
+
+    def test_an_enabled_account_whose_disable_is_acknowledged_and_not_applied_is_left_untouched(self) -> None:
+        for user, change in ((USER, {"policies": []}), (USER, {"policies": ["consoleAdmin", POLICY]}), (AUDIT_USER, {"groups": ["admins"]})):
+            with self.subTest(user=user, change=change):
+                world = deployed()
+                world.server.users[user].update(json.loads(json.dumps(change)))
+                before = dict(world.server.users[user], policies=list(world.server.users[user]["policies"]), groups=list(world.server.users[user]["groups"]))
+                world.server.acknowledged_only = (("admin", "user", "disable"),)
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=True)
+                self.assertIn("disabled", str(caught.exception))
+                self.assertEqual(["admin user disable"], world.server.order, "nothing is written after a disable that does not read back as disabled")
+                self.assertEqual(before, world.server.users[user])
+
+    def test_a_drifted_policy_is_replaced_only_after_the_account_reads_back_disabled(self) -> None:
+        world = deployed()
+        world.server.policies[POLICY]["Statement"].append(WIDER)
+        self.assertEqual(["disable the user", "create the policy", "enable the user"], world.run(repair=True))
+        self.assertEqual(["admin user disable", "policy_create", "admin user enable"], world.server.order)
+        disable, create = (
+            next(n for n, call in enumerate(world.server.calls) if call.kind == "read" and tuple(call.arguments[:3]) == ("admin", "user", "disable")),
+            next(n for n, call in enumerate(world.server.calls) if call.kind == "policy_create"),
+        )
+        reads = [call for call in world.server.calls[disable + 1 : create] if call.kind == "read" and tuple(call.arguments[:3]) == ("admin", "user", "info")]
+        self.assertEqual(1, len(reads), "the disable is read back before the policy is created")
+
+    def test_a_new_user_is_disabled_and_read_back_before_its_policy_is_created_or_attached(self) -> None:
+        world = deployed()
+        del world.server.users[USER]
+        world.server.policies[POLICY]["Statement"].append(WIDER)
+        world.run(repair=True)
+        self.assertEqual(["user_add", "admin user disable", "policy_create", "admin policy attach", "admin user enable"], world.server.order)
+
+    def test_control_an_enabled_account_with_an_added_policy_is_disabled_repaired_read_back_and_enabled(self) -> None:
+        world = deployed()
+        world.server.users[USER]["policies"] = ["consoleAdmin", POLICY]
+        self.assertEqual(["disable the user", "detach the policy consoleAdmin from the user", "enable the user"], world.run(repair=True))
+        self.assertEqual(["admin user disable", "admin policy detach", "admin user enable"], world.server.order)
+        self.assertEqual({"status": "enabled", "policies": [POLICY], "groups": [], "password": PROJECT_VALUE}, world.server.users[USER])
 
 
 class LiveCheckTest(unittest.TestCase):
@@ -857,7 +1178,7 @@ class LiveCheckTest(unittest.TestCase):
         self.assertIn(APPROVAL, message, "the message names the one approval that lets the root pair repair it")
         self.assertEqual([], world.server.root_calls(), "no call as root")
         self.assertEqual([], world.server.writes())
-        self.assertTrue(set(kinds(world.server)) <= {"audit", "audit_user", "sign_in"})
+        self.assertTrue(set(kinds(world.server)) <= {"audit", "audit_user", "sign_in", "location"})
         self.assertEqual(([], []), (world.bao.written, world.audit_bao.written))
         for value in (PROJECT_VALUE, AUDIT_VALUE, ROOT_SECOND):
             self.assertNotIn(value, message)
@@ -887,19 +1208,30 @@ class LiveCheckTest(unittest.TestCase):
 
     def test_the_raw_answer_is_turned_into_the_form_that_the_rest_of_the_check_reads_and_a_failed_call_keeps_no_output(self) -> None:
         body = json.dumps({"policyName": f"{POLICY},b", "status": "disabled", "memberOf": ["g1", "g2"], "updatedAt": "2026-11-25T00:00:00Z"})
-        done = bootstrap.audit_user_info(lambda call: bootstrap.Result(0, body + "\n200"), AUDIT_USER, AUDIT_VALUE, USER)
+        done = bootstrap.audit_user_info(lambda call: printed(200, body), AUDIT_USER, AUDIT_VALUE, USER)
         self.assertEqual((0, ("disabled", [POLICY, "b"], ["g1", "g2"])), (done.status, bootstrap.parse_user_info(done.output, USER)))
-        bare = bootstrap.audit_user_info(lambda call: bootstrap.Result(0, json.dumps({"status": "enabled"}) + "\n200"), AUDIT_USER, AUDIT_VALUE, USER)
+        bare = bootstrap.audit_user_info(lambda call: printed(200, user_body({"status": "enabled"})), AUDIT_USER, AUDIT_VALUE, USER)
         self.assertEqual(("enabled", [], []), bootstrap.parse_user_info(bare.output, USER))
         for code in ("XMinioAdminNoSuchUser", "AccessDenied", "SignatureDoesNotMatch"):
             with self.subTest(code=code):
-                answer = bootstrap.audit_user_info(lambda call, code=code: raw_error(code, 403), AUDIT_USER, AUDIT_VALUE, USER)
+                status = 404 if code == "XMinioAdminNoSuchUser" else 403
+                answer = bootstrap.audit_user_info(lambda call, code=code, status=status: raw_error(code, status), AUDIT_USER, AUDIT_VALUE, USER)
                 self.assertEqual(code, bootstrap.error_code(answer))
         failed = bootstrap.audit_user_info(lambda call: bootstrap.Result(7, f"curl: (7) {NOT_AN_ANSWER} {AUDIT_VALUE}"), AUDIT_USER, AUDIT_VALUE, USER)
         self.assertEqual((7, ""), (failed.status, failed.output))
-        for text in ("<html>gateway</html>\n502", "garbage\n200", "[]\n200", json.dumps({"status": 5}) + "\n200", json.dumps({"memberOf": "g"}) + "\n200"):
-            with self.subTest(text=text), self.assertRaises(bootstrap.BootstrapError):
-                answer = bootstrap.audit_user_info(lambda call, text=text: bootstrap.Result(0, text), AUDIT_USER, AUDIT_VALUE, USER)
+        shaped = {"policyName": POLICY, "status": "enabled"}
+        planted = tuple((user_body({**shaped, "memberOf": value}), 200) for value in (False, 0, "", "g", {}, {"name": "g"}))
+        misshapen = (
+            ("<html>gateway</html>", 502),
+            ("garbage", 200),
+            ("[]", 200),
+            (user_body({"status": 5}), 200),
+            (user_body({"status": "enabled", "memberOf": "g"}), 200),
+            *planted,
+        )
+        for body, status in misshapen:
+            with self.subTest(body=body, status=status), self.assertRaises(bootstrap.BootstrapError):
+                answer = bootstrap.audit_user_info(lambda call, body=body, status=status: printed(status, body), AUDIT_USER, AUDIT_VALUE, USER)
                 self.assertIsNone(bootstrap.error_code(answer))
                 bootstrap.checked(answer, "read the user") if answer.status else bootstrap.parse_user_info(answer.output, USER)
 
@@ -1096,7 +1428,14 @@ class RootOnlyOnceTest(unittest.TestCase):
         world.server.users[USER]["groups"] = ["admins"]
         world.server.policies[POLICY]["Statement"][0]["Action"].remove("s3:GetBucketVersioning")
         self.assertEqual(
-            ["create the policy", "detach the policy consoleAdmin from the user", "remove the user from the group admins", "attach the policy to the user"],
+            [
+                "disable the user",
+                "create the policy",
+                "detach the policy consoleAdmin from the user",
+                "remove the user from the group admins",
+                "attach the policy to the user",
+                "enable the user",
+            ],
             world.run(repair=True),
         )
         world.settle()
@@ -1113,7 +1452,7 @@ class RootOnlyOnceTest(unittest.TestCase):
     def test_a_user_that_is_gone_is_made_again_only_with_the_approval(self) -> None:
         world = deployed()
         del world.server.users[USER]
-        self.assertEqual(["create the user", "attach the policy to the user"], world.run(repair=True))
+        self.assertEqual(["create the user", "disable the user", "attach the policy to the user", "enable the user"], world.run(repair=True))
         self.assertEqual(PROJECT_VALUE, world.server.users[USER]["password"])
 
     def test_a_sign_in_that_openbao_lost_is_written_again_only_with_the_approval_after_a_sign_in_with_the_files_password(self) -> None:
@@ -1159,16 +1498,14 @@ class MissingBucketTest(unittest.TestCase):
     def test_the_clients_answer_for_the_projects_missing_bucket_is_a_sign_in(self) -> None:
         self.assertIs(True, self.answered(no_bucket_answer(BUCKET)))
 
-    def test_a_code_in_the_answer_decides_it_whatever_the_rest_says(self) -> None:
-        def coded(code: Any) -> Any:
-            return changed_answer("error", "cause", "error", "Code", to=code)
-
+    def test_a_code_decides_it_only_in_the_clients_whole_error(self) -> None:
         for code in ("InvalidAccessKeyId", "SignatureDoesNotMatch"):
             with self.subTest(code=code):
-                self.assertIs(False, self.answered(coded(code)))
-        for other in ("AccessDenied", "InternalError", "", None, 404):
+                self.assertIs(False, self.answered(s3_client_error(code, BUCKET)))
+                self.refused_as_unknown(changed_answer("error", "cause", "error", "Code", to=code))
+        for other in ("AccessDenied", "InternalError", ""):
             with self.subTest(code=other):
-                self.refused_as_unknown(coded(other))
+                self.refused_as_unknown(s3_client_error(other, BUCKET))
 
     def test_any_other_form_that_speaks_of_a_missing_bucket_is_not_a_sign_in(self) -> None:
         sentence = f"Bucket `{BUCKET}` does not exist."
@@ -1210,9 +1547,25 @@ class MissingBucketTest(unittest.TestCase):
             with self.subTest(label):
                 self.refused_as_unknown(result)
 
+    def test_an_answer_that_names_a_key_twice_is_no_sign_in_whichever_value_comes_last(self) -> None:
+        good = no_bucket_answer(BUCKET).output.strip()
+        status, kind, bucket = '"status": "error"', '"type": "error"', f'"error": {{"Bucket": "{BUCKET}"}}'
+        documents = [
+            ("the status twice with one value", good.replace(status, f"{status}, {status}", 1)),
+            ("the type twice with one value", good.replace(kind, f"{kind}, {kind}", 1)),
+            ("the bucket twice with one value", good.replace(bucket, f'"error": {{"Bucket": "{BUCKET}", "Bucket": "{BUCKET}"}}', 1)),
+            ("a status of success before the last", good.replace(status, f'"status": "success", {status}', 1)),
+            ("another type before the last", good.replace(kind, f'"type": "fatal", {kind}', 1)),
+            ("another bucket before the last", good.replace(bucket, f'"error": {{"Bucket": "another-bucket", "Bucket": "{BUCKET}"}}', 1)),
+        ]
+        for label, text in documents:
+            with self.subTest(label):
+                self.assertNotEqual(good, text)
+                self.refused_as_unknown(bootstrap.Result(1, text + "\n"))
+
     def test_the_missing_bucket_answer_is_no_sign_in_of_the_audit_identity_and_no_answer_to_its_reads(self) -> None:
         with self.assertRaises(bootstrap.BootstrapError):
-            bootstrap.audit_signed_in(lambda call: no_bucket_answer(BUCKET), AUDIT_USER, AUDIT_VALUE)
+            bootstrap.audit_signed_in(lambda call: no_bucket_answer(BUCKET), bootstrap.audit_account(AUDIT_USER, AUDIT_POLICY, AUDIT_VALUE, None), AUDIT_VALUE)
         with self.assertRaises(bootstrap.BootstrapError):
             bootstrap.checked(no_bucket_answer(BUCKET), "read the policy")
 
@@ -1223,24 +1576,39 @@ class SignInTest(unittest.TestCase):
             return bootstrap.signed_in(lambda call: result, USER, BUCKET, PROJECT_VALUE)
 
         self.assertIs(True, answered(bootstrap.Result(0, "")))
-        self.assertIs(True, answered(error_answer("NoSuchBucket")))
+        self.assertIs(True, answered(no_bucket_answer(BUCKET)), "the client's whole answer for the project's own bucket")
         for code in ("InvalidAccessKeyId", "SignatureDoesNotMatch"):
             with self.subTest(code=code):
                 self.assertIs(False, answered(error_answer(code)))
-        for result in (error_answer("AccessDenied"), error_answer("InternalError"), bootstrap.Result(1, NOT_AN_ANSWER)):
+        # A coded NoSuchBucket names no bucket that the step can trust (lead rule C9 c): it is a failure.
+        for result in (error_answer("NoSuchBucket"), error_answer("AccessDenied"), error_answer("InternalError"), bootstrap.Result(1, NOT_AN_ANSWER)):
             with self.subTest(result=result), self.assertRaises(bootstrap.BootstrapError):
                 answered(result)
 
     def test_each_answer_of_an_audit_sign_in_is_the_same(self) -> None:
         def answered(result: Any) -> Any:
-            return bootstrap.audit_signed_in(lambda call: result, AUDIT_USER, AUDIT_VALUE)
+            return bootstrap.audit_signed_in(lambda call: result, bootstrap.audit_account(AUDIT_USER, AUDIT_POLICY, AUDIT_VALUE, None), AUDIT_VALUE)
 
-        self.assertIs(True, answered(bootstrap.Result(0, json.dumps({"status": "enabled", "policyName": AUDIT_POLICY}) + "\n200")))
+        self.assertIs(True, answered(printed(200, user_body({"status": "enabled", "policyName": AUDIT_POLICY}))))
         for code in ("InvalidAccessKeyId", "SignatureDoesNotMatch"):
             with self.subTest(code=code):
                 self.assertIs(False, answered(raw_error(code, 403)))
         for result in (raw_error("AccessDenied", 403), raw_error("InternalError", 500), bootstrap.Result(1, NOT_AN_ANSWER)):
             with self.subTest(result=result), self.assertRaises(bootstrap.BootstrapError):
+                answered(result)
+
+    def test_a_bucket_answer_or_a_success_status_that_is_no_user_status_is_no_audit_sign_in(self) -> None:
+        # A user read answers with user information or a refusal: a bucket code, or a 200 whose status is no account status, is neither, and stops the
+        # bootstrap before the audit credential is published or the marker written.
+        def answered(result: Any) -> Any:
+            return bootstrap.audit_signed_in(lambda call: result, bootstrap.audit_account(AUDIT_USER, AUDIT_POLICY, AUDIT_VALUE, None), AUDIT_VALUE)
+
+        for label, result in (
+            ("a 404 with NoSuchBucket", raw_error("NoSuchBucket", 404)),
+            ("a 200 with an error status", printed(200, user_body({"status": "error", "policyName": AUDIT_POLICY}))),
+            ("a 200 with another status word", printed(200, user_body({"status": "success", "policyName": AUDIT_POLICY}))),
+        ):
+            with self.subTest(label), self.assertRaises(bootstrap.BootstrapError):
                 answered(result)
 
 
@@ -1361,12 +1729,13 @@ class VerifyBeforePublishTest(unittest.TestCase):
 class MainWiringTest(unittest.TestCase):
     """``main`` gives ``reconcile`` the approval, the check mode and the marker exactly as the task's parameters name them, and the passwords from the files."""
 
-    def run_main(self, *, repair: bool, check_mode: bool) -> dict[str, Any]:
+    def run_main(self, *, repair: bool, check_mode: bool, airbyte: bool = False, raised: Exception | None = None) -> dict[str, Any]:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         folder = Path(directory.name)
         (folder / "project").write_text(PROJECT_VALUE + "\n")
         (folder / "audit").write_text(AUDIT_VALUE + "\n")
+        (folder / "airbyte").write_text(AIRBYTE_VALUE + "\n")
         params = {
             "compose_command": COMPOSE,
             "service": "aistor",
@@ -1385,6 +1754,14 @@ class MainWiringTest(unittest.TestCase):
             "audit_openbao_path": "secret/data/services/aistor/audit",
             "repair": repair,
         }
+        if airbyte:
+            params |= {
+                "airbyte_user": AIRBYTE_USER,
+                "airbyte_policy": AIRBYTE_POLICY,
+                "airbyte_prefix": AIRBYTE_PREFIX,
+                "airbyte_password_file": str(folder / "airbyte"),
+                "airbyte_openbao_path": "secret/data/services/airbyte/aistor",
+            }
         seen: dict[str, Any] = {}
 
         class FakeModule:
@@ -1398,8 +1775,10 @@ class MainWiringTest(unittest.TestCase):
             def fail_json(self, **fields: Any) -> None:
                 seen["fail"] = fields
 
-        def fake_reconcile(runner: Any, marker: Any, project: Any, audit: Any, bucket: str, *, check_only: bool, repair: bool) -> list[str]:
-            seen.update(marker=marker.path, project=project, audit=audit, bucket=bucket, check_only=check_only, repair=repair)
+        def fake_reconcile(runner: Any, marker: Any, project: Any, audit: Any, bucket: str, *, check_only: bool, repair: bool, extra: Any = ()) -> list[str]:
+            seen.update(marker=marker.path, project=project, audit=audit, bucket=bucket, check_only=check_only, repair=repair, extra=list(extra))
+            if raised is not None:
+                raise raised
             return []
 
         original = (bootstrap.AnsibleModule, bootstrap.reconcile)
@@ -1410,6 +1789,13 @@ class MainWiringTest(unittest.TestCase):
             bootstrap.AnsibleModule, bootstrap.reconcile = original
         seen["folder"] = folder
         return seen
+
+    def test_only_the_airbyte_account_notice_is_given_to_the_task_as_its_notice(self) -> None:
+        """The task shows the field ``notice`` and hides every other message: only the fixed notice of AIStor's Airbyte account may fill it."""
+        notice = self.run_main(repair=False, check_mode=False, raised=bootstrap.AccountNotice("synthetic fixed notice"))["fail"]
+        self.assertEqual({"msg": "synthetic fixed notice", "notice": "synthetic fixed notice"}, notice)
+        other = self.run_main(repair=False, check_mode=False, raised=bootstrap.BootstrapError("synthetic other message"))["fail"]
+        self.assertEqual({"msg": "synthetic other message"}, other)
 
     def test_the_approval_and_the_check_mode_are_passed_as_they_are_given(self) -> None:
         for repair in (False, True):
@@ -1431,6 +1817,1012 @@ class MainWiringTest(unittest.TestCase):
         )
         self.assertEqual(str(seen["folder"] / "marker"), str(seen["marker"]))
         self.assertEqual(BUCKET, seen["bucket"])
+
+    def test_the_airbyte_account_is_made_only_when_its_parameters_are_given_and_has_its_own_file_policy_prefix_and_openbao_path(self) -> None:
+        self.assertEqual([], self.run_main(repair=False, check_mode=False)["extra"])
+        (account,) = self.run_main(repair=False, check_mode=False, airbyte=True)["extra"]
+        self.assertEqual(
+            (AIRBYTE_USER, AIRBYTE_POLICY, AIRBYTE_VALUE, "secret/data/services/airbyte/aistor", True),
+            (account.user, account.policy, account.password, account.store.path, account.file_wins),
+        )
+        self.assertEqual(bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX), account.document)
+
+
+class EffectiveGrantsTest(unittest.TestCase):
+    """A write that the server reports as done is not taken for done: the root step reads the account back and calls it ready only when it holds exactly its
+    policy, no group and is enabled, and the policy's document is the desired one."""
+
+    # The Airbyte account is never repaired: AirbyteAccountTest holds it to its exact created state.
+    ACCOUNTS = (("the project user", USER, False), ("the audit user", AUDIT_USER, False))
+
+    def host(self, user: str, **change: Any) -> World:
+        """A host after its first bootstrap whose ``user`` was changed by someone, so the next root run has something to take away or give back."""
+        world = deployed(airbyte=True)
+        world.server.users[user].update(change)
+        return world
+
+    def refuse(self, world: World, phrase: str, *, repair: bool = True) -> str:
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=repair)
+        message = str(caught.exception)
+        self.assertIn(phrase, message)
+        for value in (AIRBYTE_VALUE, PROJECT_VALUE, AUDIT_VALUE, ROOT_SECOND):
+            self.assertNotIn(value, message)
+        return message
+
+    def test_a_detach_that_the_server_reports_and_does_not_make_fails_the_repair_for_each_account_and_names_the_policy(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, policies=[{USER: POLICY, AUDIT_USER: AUDIT_POLICY}[user], "consoleAdmin"])
+                world.server.stuck = {"detach"}
+                self.refuse(world, f"{label} still holds the policy consoleAdmin")
+                self.assertIn("consoleAdmin", world.server.users[user]["policies"])
+
+    def test_a_group_removal_that_is_reported_and_not_made_fails_the_repair_and_names_the_group(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, groups=["admins"])
+                world.server.stuck = {"group_remove"}
+                self.refuse(world, f"{label} is still a member of the group admins")
+
+    def test_a_group_removal_that_is_not_made_is_found_by_a_read_of_the_group_when_the_user_answer_leaves_out_the_groups(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, status="disabled", groups=["admins"])
+                world.server.stuck, world.server.hides_groups = {"group_remove"}, True
+                world.server.order.clear()
+                message = self.refuse(world, f"{label} is still a member of the group admins")
+                self.assertIn("stays disabled", message)
+                self.assertEqual("disabled", world.server.users[user]["status"])
+                self.assertNotIn("admin user enable", world.server.order)
+
+    def test_a_retry_whose_user_answer_leaves_out_the_groups_still_takes_the_account_out_of_the_group_an_earlier_attempt_saw(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, status="disabled", groups=["admins"])
+                world.server.stuck = {"group_remove"}
+                world.server.order.clear()
+                self.refuse(world, f"{label} is still a member of the group admins")
+                self.assertEqual({user: ["admins"]}, world.marker.recorded, "the group is recorded before the step writes")
+                world.server.hides_groups = True
+                message = self.refuse(world, f"{label} is still a member of the group admins")
+                self.assertIn("stays disabled", message)
+                self.assertEqual("disabled", world.server.users[user]["status"])
+                self.assertNotIn("admin user enable", world.server.order)
+                world.server.stuck = set()
+                world.run(repair=True)
+                self.assertEqual(("enabled", []), (world.server.users[user]["status"], world.server.users[user]["groups"]))
+                self.assertEqual({}, world.marker.recorded, "a clean read-back clears the account's entry")
+
+    def test_an_ordinary_deploy_refuses_while_the_group_record_holds_a_group_of_an_account_although_the_user_answer_leaves_out_the_groups(self) -> None:
+        """Class rule A11: the record of the groups that a root step saw is durable state, so a deploy without the approval reads it too."""
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, groups=["admins"])
+                world.server.stuck = {"group_remove"}
+                self.refuse(world, f"{label} is still a member of the group admins")
+                self.assertEqual({user: ["admins"]}, world.marker.recorded)
+                world.server.omits_groups = True
+                world.settle()
+                message = self.refuse(world, "admins", repair=False)
+                self.assertIn(label, message)
+                self.assertIn(bootstrap.APPROVAL, message)
+                self.assertEqual([], world.server.root_calls())
+                self.assertEqual([], world.server.writes())
+                world.server.stuck = set()
+                world.run(repair=True)
+                world.settle()
+                self.assertEqual([], world.run(), "control: once a clean read-back clears the record, an ordinary deploy passes")
+
+    def test_a_group_removal_that_is_reported_and_not_made_keeps_the_user_disabled_on_a_retry_whose_answers_leave_out_the_groups(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, status="disabled", groups=["admins"])
+                world.server.stuck = {"group_remove"}
+                world.settle()
+                self.refuse(world, f"{label} is still a member of the group admins")
+                self.assertEqual("disabled", world.server.users[user]["status"])
+                world.settle()
+                world.server.omits_groups = True
+                self.refuse(world, f"{label} is still a member of the group admins")
+                self.assertEqual(("disabled", ["admins"]), (world.server.users[user]["status"], world.server.users[user]["groups"]))
+                self.assertNotIn("admin user enable", world.server.writes())
+
+    def test_a_removed_group_counts_as_left_only_on_a_complete_group_answer_and_a_group_that_is_gone_counts_as_left(self) -> None:
+        for answer in (
+            bootstrap.Result(0, json.dumps({"status": "success", "groupName": "another", "groupStatus": "enabled"})),
+            bootstrap.Result(0, json.dumps({"status": "success", "groupName": "admins", "groupStatus": "enabled", "members": USER})),
+            bootstrap.Result(0, json.dumps({"status": "success", "groupName": "admins", "groupStatus": "enabled", "members": [5]})),
+            bootstrap.Result(0, json.dumps({"status": "success", "groupName": "admins"})),
+            bootstrap.Result(0, "[]"),
+            bootstrap.Result(1, NOT_AN_ANSWER),
+            error_answer("AccessDenied"),
+        ):
+            with self.subTest(answer=answer.output):
+                world = self.host(USER, status="disabled", groups=["admins"])
+                world.server.hides_groups, world.server.group_answer = True, answer
+                world.server.order.clear()
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(repair=True)
+                self.assertEqual("disabled", world.server.users[USER]["status"])
+        world = self.host(USER, status="disabled", groups=["admins"])
+        world.server.hides_groups, world.server.group_answer = True, bootstrap.Result(1, NO_SUCH_GROUP)
+        world.server.order.clear()
+        world.run(repair=True)
+        self.assertEqual("enabled", world.server.users[USER]["status"])
+
+    def test_an_attach_or_an_enable_that_is_reported_and_not_made_fails_the_repair(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label, what="attach"):
+                world = self.host(user, policies=[])
+                world.server.stuck = {"attach"}
+                self.refuse(world, f"{label} does not hold its policy")
+            with self.subTest(label, what="enable"):
+                world = self.host(user, status="disabled")
+                world.server.stuck = {"enable"}
+                self.refuse(world, f"{label} is not enabled")
+
+    def test_a_disabled_account_is_not_enabled_while_a_read_shows_a_grant_that_is_not_its_own_for_each_account(self) -> None:
+        own = {USER: POLICY, AUDIT_USER: AUDIT_POLICY}
+        for label, user, _ in self.ACCOUNTS:
+            for stuck, change, phrase in (
+                ("detach", {"policies": [own[user], "consoleAdmin"]}, f"{label} still holds the policy consoleAdmin"),
+                ("group_remove", {"groups": ["admins"]}, f"{label} is still a member of the group admins"),
+                ("attach", {"policies": []}, f"{label} does not hold its policy"),
+                ("policy_create", {}, "document differs from the desired one"),
+            ):
+                with self.subTest(label, stuck=stuck):
+                    world = self.host(user, status="disabled", **change)
+                    if stuck == "policy_create":
+                        world.server.policies[own[user]]["Statement"].append({"Effect": "Allow", "Action": ["admin:*"]})
+                    world.server.stuck = {stuck}
+                    world.server.order.clear()
+                    message = self.refuse(world, phrase)
+                    self.assertIn("stays disabled", message)
+                    self.assertEqual("disabled", world.server.users[user]["status"], "an acknowledged write is not a grant that was taken away")
+                    self.assertNotIn("admin user enable", world.server.order)
+
+    def test_a_disabled_account_whose_grants_read_back_as_its_own_is_enabled_last(self) -> None:
+        for label, user, _ in self.ACCOUNTS:
+            with self.subTest(label):
+                world = self.host(user, status="disabled", groups=["admins"])
+                world.server.order.clear()
+                world.run(repair=True)
+                self.assertEqual("enabled", world.server.users[user]["status"])
+                self.assertEqual("admin user enable", world.server.order[-1])
+
+    def test_the_marker_and_the_openbao_writes_wait_for_the_read_back(self) -> None:
+        world = World(airbyte=True)
+        world.server.stuck = {"attach"}
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run()
+        self.assertEqual(0, world.marker.writes)
+        self.assertFalse(world.marker.exists)
+        self.assertEqual([], world.airbyte_bao.written, "OpenBao is not given a sign-in of an account that is not ready")
+
+    def test_a_clean_repair_reads_each_account_back_and_passes_and_a_check_run_makes_no_read_back_of_its_own_writes(self) -> None:
+        world = self.host(USER, policies=[POLICY, "consoleAdmin"])
+        actions = world.run(repair=True)
+        self.assertEqual(["disable the user", "detach the policy consoleAdmin from the user", "enable the user"], actions)
+        self.assertEqual([POLICY], world.server.users[USER]["policies"])
+        checking = self.host(USER, policies=[POLICY, "consoleAdmin"])
+        checking.run(repair=True, check_only=True)
+        self.assertEqual(["consoleAdmin"], [name for name in checking.server.users[USER]["policies"] if name != POLICY], "a check run changes nothing")
+
+    def test_a_policy_that_was_created_and_does_not_read_back_as_the_desired_document_fails_the_step(self) -> None:
+        world = World(airbyte=True)
+        original = world.server.__call__
+
+        def drop_policy_document(call: Any) -> Any:
+            result = original(call)
+            if call.kind == "policy_create":
+                world.server.policies[call.arguments[0]] = {"Version": "2012-10-17", "Statement": []}
+            return result
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=drop_policy_document)
+        self.assertIn("the policy that the step created does not read back", str(caught.exception))
+        self.assertFalse(world.marker.exists)
+
+
+AIRBYTE_NOTICE = "remove its user and policy by hand"
+
+
+class AirbyteAccountTest(unittest.TestCase):
+    """Airbyte's connectors take one static key. Its account is made in the one root step, limited to the landing prefix, kept in OpenBao, and checked live."""
+
+    FIRST = [
+        *FIRST_ACTIONS[:10],
+        "create the airbyte policy",
+        "create the airbyte user",
+        "attach the airbyte policy to the airbyte user",
+        PUBLISH,
+        PUBLISH_AUDIT,
+        AIRBYTE_PUBLISH,
+        RECORD,
+    ]
+
+    def test_the_policy_allows_the_bucket_location_the_listing_of_the_prefix_folder_and_the_objects_below_it_and_nothing_else(self) -> None:
+        document = bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX)
+        bucket, listing, objects = document["Statement"]
+        self.assertEqual("2012-10-17", document["Version"])
+        self.assertEqual((["s3:GetBucketLocation"], [f"arn:aws:s3:::{BUCKET}"]), (bucket["Action"], bucket["Resource"]))
+        self.assertNotIn("Condition", bucket)
+        self.assertEqual((["s3:ListBucket"], [f"arn:aws:s3:::{BUCKET}"]), (listing["Action"], listing["Resource"]))
+        self.assertNotIn(
+            "s3:ListBucketMultipartUploads",
+            json.dumps(document),
+            "destination-s3 1.9.11 never lists the bucket's multipart uploads, and s3:prefix is no condition key of that action",
+        )
+        self.assertEqual(
+            {"StringLike": {"s3:prefix": [f"{AIRBYTE_PREFIX}/*"]}},
+            listing["Condition"],
+            "the folder only: another folder of the same first letters is no match",
+        )
+        self.assertEqual([f"arn:aws:s3:::{BUCKET}/{AIRBYTE_PREFIX}/*"], objects["Resource"])
+        self.assertEqual(
+            {"s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"},
+            set(objects["Action"]),
+        )
+        for statement in document["Statement"]:
+            self.assertEqual("Allow", statement["Effect"])
+            for action in statement["Action"]:
+                self.assertNotIn("*", action)
+                self.assertTrue(action.startswith("s3:"), "no admin action")
+        for forbidden in ("s3:DeleteObjectVersion", "s3:PutBucketPolicy", "s3:DeleteBucket", "s3:PutBucketVersioning", "s3:GetObjectVersion"):
+            self.assertNotIn(forbidden, json.dumps(document))
+        self.assertEqual(f"arn:aws:s3:::{BUCKET}/{AIRBYTE_PREFIX}/*", objects["Resource"][0], "no object outside the prefix")
+
+    def test_every_listing_grant_of_the_bucket_resource_holds_the_prefix_condition_and_the_condition_matches_the_folder_and_no_sibling(self) -> None:
+        import fnmatch
+
+        document = bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX)
+        for statement in document["Statement"]:
+            actions = set(statement["Action"])
+            if actions & {"s3:ListBucket", "s3:ListBucketMultipartUploads"}:
+                self.assertEqual(actions & {"s3:GetBucketLocation"}, set(), "the location grant has no listing action")
+                patterns = statement["Condition"]["StringLike"]["s3:prefix"]
+                for prefix, expected in (
+                    (f"{AIRBYTE_PREFIX}/", True),
+                    (f"{AIRBYTE_PREFIX}/a/b", True),
+                    (AIRBYTE_PREFIX, False),
+                    (f"{AIRBYTE_PREFIX}-archive/", False),
+                    ("", False),
+                    ("other/", False),
+                ):
+                    with self.subTest(prefix=prefix):
+                        self.assertIs(expected, any(fnmatch.fnmatchcase(prefix, pattern) for pattern in patterns))
+
+    def test_a_bucket_or_a_prefix_of_another_form_is_refused(self) -> None:
+        for prefix in ("", "Landing", "a/b", "../x", "*", "landing/", " landing", "1landing", "x" * 64):
+            with self.subTest(prefix=prefix), self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.airbyte_policy_document(BUCKET, prefix)
+        for bucket in ("", "Upper", "a", "has space", "a/b"):
+            with self.subTest(bucket=bucket), self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.airbyte_policy_document(bucket, AIRBYTE_PREFIX)
+
+    def test_a_fresh_server_gets_the_airbyte_account_in_the_first_bootstrap_and_openbao_keeps_the_password_files_value(self) -> None:
+        world = World(airbyte=True)
+        world.marker.before_write.append(lambda: self.assertTrue(world.airbyte_bao.written, "the marker follows the write of the Airbyte sign-in"))
+        self.assertEqual(self.FIRST, world.run())
+        self.assertEqual(
+            bootstrap.normalised(bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX)), bootstrap.normalised(world.server.policies[AIRBYTE_POLICY])
+        )
+        self.assertEqual({"status": "enabled", "policies": [AIRBYTE_POLICY], "groups": [], "password": AIRBYTE_VALUE}, world.server.users[AIRBYTE_USER])
+        self.assertEqual([{"user": AIRBYTE_USER, "password": AIRBYTE_VALUE}], world.airbyte_bao.written)
+        self.assertEqual(1, world.marker.writes)
+
+    def test_the_airbyte_account_signs_in_with_the_password_file_before_openbao_keeps_it_and_the_other_accounts_are_made_as_before(self) -> None:
+        world = World(airbyte=True)
+        world.marker.before_write.append(lambda: self.assertTrue(world.airbyte_bao.written))
+        world.run()
+        probes = [call for call in world.server.calls if call.kind == "location"]
+        self.assertEqual([(AIRBYTE_USER, BUCKET)], [call.arguments for call in probes])
+        self.assertEqual(
+            [AIRBYTE_VALUE + "\n"],
+            [call.stdin for call in probes],
+            "the file's password is the one that the connection step uses, so it is the one that is tried",
+        )
+        for call in world.server.calls:
+            if call.kind in ("sign_in", "audit", "audit_user"):
+                self.assertNotIn(AIRBYTE_USER, call.arguments)
+        alone = World()
+        alone.run()
+        self.assertEqual(FIRST_ACTIONS, World().run(), "a run with no Airbyte account is the run of before")
+        for name in (USER, AUDIT_USER):
+            self.assertEqual(alone.server.users[name], world.server.users[name])
+
+    def test_a_missing_bucket_is_a_sign_in_but_a_refused_key_and_every_other_answer_are_not(self) -> None:
+        for label, exists, answer, expected in (
+            ("the bucket is not made yet", False, None, True),
+            ("the bucket exists", True, None, True),
+            ("an unknown key", True, xml_error("InvalidAccessKeyId", 403), False),
+            ("a wrong secret", True, xml_error("SignatureDoesNotMatch", 403), False),
+        ):
+            with self.subTest(label):
+                server = Server(bucket_exists=exists)
+                server.users[AIRBYTE_USER] = {"status": "enabled", "policies": [AIRBYTE_POLICY], "groups": [], "password": AIRBYTE_VALUE}
+                server.policies[AIRBYTE_POLICY] = bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX)
+                runner = server if answer is None else (lambda call, forced=answer: forced)
+                self.assertIs(expected, bootstrap.location_signed_in(runner, AIRBYTE_USER, BUCKET, AIRBYTE_VALUE if answer is None else "x"))
+        server = Server()
+        server.users[AIRBYTE_USER] = {"status": "enabled", "policies": [], "groups": [], "password": AIRBYTE_VALUE}
+        for label, forced in (
+            ("a user without its policy", None),
+            ("a server that answers something else", xml_error("InternalError", 500)),
+            ("a failed curl", bootstrap.Result(7, "")),
+        ):
+            with self.subTest(label), self.assertRaises(bootstrap.BootstrapError) as caught:
+                bootstrap.location_signed_in(server if forced is None else (lambda call, answer=forced: answer), AIRBYTE_USER, BUCKET, AIRBYTE_VALUE)
+            self.assertNotIn(AIRBYTE_VALUE, str(caught.exception))
+
+    def test_every_condition_holds_only_actions_whose_documented_condition_keys_include_it(self) -> None:
+        # MinIO's condition map (policy/action.go of github.com/minio/pkg): s3:prefix is a key of ListBucket and ListBucketVersions only.
+        prefix_actions = {"s3:ListBucket", "s3:ListBucketVersions"}
+        for statement in bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX)["Statement"]:
+            if "Condition" in statement:
+                self.assertLessEqual(set(statement["Action"]), prefix_actions)
+
+    def test_only_a_complete_documented_answer_counts_as_a_sign_in_and_every_other_answer_stops_the_run(self) -> None:
+        declared = '<?xml version="1.0" encoding="UTF-8"?>\n<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>'
+        for label, output, expected in (
+            ("the server's location answer", declared + "\n200", True),
+            ("an empty location", "<LocationConstraint></LocationConstraint>\n200", True),
+            ("a location of no region", '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>\n200', True),
+            ("a bucket that is not made yet", f"<Error><Code>NoSuchBucket</Code><Message>m</Message><BucketName>{BUCKET}</BucketName></Error>\n404", True),
+            (
+                "the server's whole answer for a bucket that is not made yet",
+                '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message>'
+                f"<Key></Key><BucketName>{BUCKET}</BucketName><Resource>/b</Resource><Region>us-east-1</Region><RequestId>1</RequestId><HostId>h</HostId></Error>\n404",
+                True,
+            ),
+            ("an unknown key", "<Error><Code>InvalidAccessKeyId</Code><Message>m</Message></Error>\n403", False),
+        ):
+            with self.subTest(label):
+                reply = whole_error(output)
+                self.assertIs(expected, bootstrap.location_signed_in(lambda call, out=reply: printed_as(out), AIRBYTE_USER, BUCKET, "x"))
+        for label, output in (
+            ("an empty 200", "\n200"),
+            ("a 200 and nothing else", "200"),
+            ("an auth error at 200", "<Error><Code>InvalidAccessKeyId</Code><Message>m</Message></Error>\n200"),
+            ("a signature error at 200", "<Error><Code>SignatureDoesNotMatch</Code></Error>\n200"),
+            ("a missing bucket with no bucket name", "<Error><Code>NoSuchBucket</Code><Message>m</Message></Error>\n404"),
+            ("a missing bucket of another bucket", "<Error><Code>NoSuchBucket</Code><BucketName>synthetic-other</BucketName></Error>\n404"),
+            (
+                "a missing bucket named twice",
+                f"<Error><Code>NoSuchBucket</Code><BucketName>{BUCKET}</BucketName><BucketName>{BUCKET}</BucketName></Error>\n404",
+            ),
+            ("a missing bucket at 503", "<Error><Code>NoSuchBucket</Code><Message>m</Message></Error>\n503"),
+            ("a missing bucket at 200", "<Error><Code>NoSuchBucket</Code></Error>\n200"),
+            ("a refusal at 500", "<Error><Code>InvalidAccessKeyId</Code></Error>\n500"),
+            ("a cut location", "<LocationConstraint>\n200"),
+            ("a cut error", "<Error><Code>NoSuchBucket</Code>\n404"),
+            ("an error of two codes", "<Error><Code>NoSuchBucket</Code><Code>AccessDenied</Code></Error>\n404"),
+            ("a missing bucket with an element that is not closed", "<Error><Code>NoSuchBucket</Code><Message>m</Error>\n404"),
+            ("a missing bucket with an element closed by another name", "<Error><Code>NoSuchBucket</Code><Message>m</Key></Error>\n404"),
+            ("a missing bucket with an element in an element", "<Error><Code>NoSuchBucket</Code><Message><Key>k</Key></Message></Error>\n404"),
+            ("a document type", '<!DOCTYPE Error [<!ENTITY m "m">]><Error><Code>NoSuchBucket</Code><Message>&m;</Message></Error>\n404'),
+            ("a missing bucket whose message holds a NUL", "<Error><Code>NoSuchBucket</Code><Message>m\x00</Message></Error>\n404"),
+            ("a missing bucket whose message holds a control character", "<Error><Code>NoSuchBucket</Code><Message>m\x0b</Message></Error>\n404"),
+            ("a missing bucket whose message holds a noncharacter", "<Error><Code>NoSuchBucket</Code><Message>m\ufffe</Message></Error>\n404"),
+            ("a missing bucket with a NUL after the document", "<Error><Code>NoSuchBucket</Code><Message>m</Message></Error>\x00\n404"),
+            ("a page that is not S3", "<html>ok</html>\n200"),
+            ("no status", "<LocationConstraint></LocationConstraint>"),
+            ("a status of another form", "<LocationConstraint></LocationConstraint>\n2OO"),
+        ):
+            with self.subTest(label), self.assertRaises(bootstrap.BootstrapError) as caught:
+                reply = whole_error(output)
+                bootstrap.location_signed_in(lambda call, out=reply: printed_as(out), AIRBYTE_USER, BUCKET, AIRBYTE_VALUE)
+            self.assertNotIn(AIRBYTE_VALUE, str(caught.exception))
+
+    def test_the_location_call_holds_the_user_and_the_bucket_as_arguments_and_the_password_on_standard_input_only(self) -> None:
+        script = bootstrap.SCRIPTS["location"]
+        self.assertIn("--aws-sigv4", script)
+        self.assertIn("IFS= read -r secret_value", script)
+        self.assertIn('printf \'user = "%s:%s"\\n\' "$1" "$secret_value" | curl', script, "the pair is the text of a config on curl's standard input")
+        self.assertNotRegex(script, r"--user|-u |--data|\$secret_value[^\"]", "the password is in no argument of curl")
+        line = bootstrap.command_line(COMPOSE, "aistor", bootstrap.Call("location", (AIRBYTE_USER, BUCKET), AIRBYTE_VALUE + "\n"))
+        self.assertNotIn(AIRBYTE_VALUE, " ".join(line))
+        self.assertEqual([AIRBYTE_USER, BUCKET], line[-2:])
+
+    def test_the_run_after_the_first_bootstrap_reads_only_and_finds_nothing_to_change(self) -> None:
+        world = deployed(airbyte=True)
+        self.assertEqual([], world.run())
+        self.assertEqual([], world.server.root_calls())
+        self.assertEqual([], world.server.writes())
+        self.assertEqual(([], [], []), (world.bao.written, world.audit_bao.written, world.airbyte_bao.written))
+
+    def differs(self, mutate: Callable[[World], object], *phrases: str, password: str = AIRBYTE_VALUE) -> str:
+        world = deployed(airbyte=True)
+        mutate(world)
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(airbyte_password=password)
+        message = str(caught.exception)
+        for phrase in phrases:
+            self.assertIn(phrase, message)
+        self.assertIn(APPROVAL, message)
+        self.assertEqual([], world.server.root_calls(), "no call as root")
+        self.assertEqual([], world.server.writes())
+        self.assertEqual([], world.airbyte_bao.written)
+        for value in (AIRBYTE_VALUE, PROJECT_VALUE, AUDIT_VALUE, ROOT_SECOND, OTHER_VALUE):
+            self.assertNotIn(value, message)
+        return message
+
+    def test_the_live_check_names_a_widened_policy_an_extra_policy_a_group_a_disabled_user_and_a_missing_user_or_policy(self) -> None:
+        widened = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:*"], "Resource": [f"arn:aws:s3:::{BUCKET}/*"]}]}
+        self.differs(lambda world: world.server.policies.__setitem__(AIRBYTE_POLICY, widened), "the airbyte policy's document differs from the desired one")
+        self.differs(lambda world: world.server.users[AIRBYTE_USER]["policies"].append("consoleAdmin"), "the airbyte user holds the policy consoleAdmin")
+        self.differs(lambda world: world.server.users[AIRBYTE_USER]["groups"].append("admins"), "the airbyte user is a member of the group admins")
+        self.differs(lambda world: world.server.users[AIRBYTE_USER].update(status="disabled"), "the airbyte user is not enabled")
+        self.differs(lambda world: world.server.users.pop(AIRBYTE_USER), "the airbyte user does not exist")
+        self.differs(lambda world: world.server.policies.pop(AIRBYTE_POLICY), "the airbyte policy does not exist")
+
+    def test_the_live_check_names_a_password_file_that_is_not_the_sign_in_that_openbao_keeps_and_an_openbao_that_keeps_none(self) -> None:
+        self.differs(lambda world: None, "the password file of the airbyte user differs from the sign-in that OpenBao keeps", password=OTHER_VALUE)
+        self.differs(lambda world: setattr(world.airbyte_bao, "stored", None), "OpenBao keeps no sign-in for the airbyte user")
+        self.differs(
+            lambda world: setattr(world.airbyte_bao, "stored", {"user": "someone_else", "password": AIRBYTE_VALUE}),
+            "OpenBao keeps no sign-in for the airbyte user",
+        )
+
+    def test_a_live_password_that_is_not_the_files_is_found_although_the_file_and_the_openbao_copy_agree_and_nothing_is_changed(self) -> None:
+        self.differs(
+            lambda world: world.server.users[AIRBYTE_USER].update(password=OTHER_VALUE), "the sign-in of the airbyte user with the password file is refused"
+        )
+
+    def test_the_live_check_signs_in_with_the_password_file_after_it_found_no_other_difference_and_not_for_an_account_that_is_missing(self) -> None:
+        world = deployed(airbyte=True)
+        world.run()
+        self.assertEqual([AIRBYTE_VALUE + "\n"], [call.stdin for call in world.server.calls if call.kind == "location"])
+        world.settle()
+        world.server.users.pop(AIRBYTE_USER)
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run()
+        self.assertNotIn(
+            "the sign-in of the airbyte user with the password file is refused", str(caught.exception), "an account that is not there is named once, as missing"
+        )
+        self.assertEqual([], [call for call in world.server.calls if call.kind == "location"])
+
+    def test_a_host_that_was_bootstrapped_before_the_account_existed_is_refused_until_the_owner_approves_the_repair_and_only_the_new_account_changes(
+        self,
+    ) -> None:
+        world = deployed()
+        world.airbyte = True
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run()
+        self.assertIn("the airbyte user does not exist", str(caught.exception))
+        self.assertIn(APPROVAL, str(caught.exception))
+        self.assertEqual([], world.server.writes())
+        world.settle()
+        actions = world.run(repair=True)
+        self.assertEqual(["create the airbyte policy", "create the airbyte user", "attach the airbyte policy to the airbyte user", AIRBYTE_PUBLISH], actions)
+        self.assertEqual([{"user": AIRBYTE_USER, "password": AIRBYTE_VALUE}], world.airbyte_bao.written)
+        self.assertEqual(([], []), (world.bao.written, world.audit_bao.written))
+        world.settle()
+        self.assertEqual([], world.run())
+
+    def test_a_password_file_that_was_made_again_is_refused_without_the_approval_and_changes_nothing(self) -> None:
+        world = deployed(airbyte=True)
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=False, airbyte_password=OTHER_VALUE)
+        self.assertIn("the password file of the airbyte user differs from the sign-in that OpenBao keeps", str(caught.exception))
+        self.assertEqual(AIRBYTE_VALUE, world.server.users[AIRBYTE_USER]["password"])
+
+    def test_a_password_file_that_was_made_again_is_refused_by_a_root_step_too_and_the_password_is_never_set(self) -> None:
+        world = deployed(airbyte=True)
+        self.stopped(world, repair=True, airbyte_password=OTHER_VALUE)
+        self.assertEqual(AIRBYTE_VALUE, world.server.users[AIRBYTE_USER]["password"])
+        self.assertEqual({"user": AIRBYTE_USER, "password": AIRBYTE_VALUE}, world.airbyte_bao.stored)
+
+    def test_a_root_step_with_a_file_that_already_signs_in_and_an_openbao_copy_that_agrees_writes_nothing(self) -> None:
+        world = deployed(airbyte=True)
+        self.assertEqual([], world.run(repair=True))
+        self.assertEqual([], world.airbyte_bao.written)
+        self.assertEqual([], world.server.writes())
+
+    def test_a_first_bootstrap_that_stopped_before_openbao_kept_the_sign_in_finishes_with_the_password_that_the_file_signs_in_with(self) -> None:
+        world = World(airbyte=True)
+        world.airbyte_bao.lose_writes = True
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run()
+        self.assertFalse(world.marker.exists)
+        world.airbyte_bao.lose_writes = False
+        world.run()
+        self.assertEqual({"user": AIRBYTE_USER, "password": AIRBYTE_VALUE}, world.airbyte_bao.stored)
+        self.assertTrue(world.marker.exists)
+
+    def test_a_user_that_exists_with_a_password_that_the_file_does_not_sign_in_with_is_refused_in_a_first_bootstrap_and_in_a_repair(self) -> None:
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                world = World(airbyte=True)
+                world.server.policies[AIRBYTE_POLICY] = bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX)
+                world.server.users[AIRBYTE_USER] = {"status": "enabled", "policies": [AIRBYTE_POLICY], "groups": [], "password": OTHER_VALUE}
+                self.stopped(world, repair=repair)
+                self.assertFalse(world.marker.exists)
+                self.assertEqual(OTHER_VALUE, world.server.users[AIRBYTE_USER]["password"])
+
+    def airbyte_writes(self, world: World) -> list[Any]:
+        """Every write that names the Airbyte account's user or policy."""
+        return [call for call in world.server.calls if world.server.is_write(call) and {AIRBYTE_USER, AIRBYTE_POLICY} & set(call.arguments)]
+
+    def stopped(self, world: World, **run: Any) -> str:
+        """The root step stops with the fixed notice and sends no write to the Airbyte account, whatever it found."""
+        before = len(world.server.calls)
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(**run)
+        message = str(caught.exception)
+        self.assertIn(AIRBYTE_NOTICE, message)
+        for value in (AIRBYTE_VALUE, OTHER_VALUE, PROJECT_VALUE, AUDIT_VALUE, ROOT_SECOND, AIRBYTE_USER, AIRBYTE_POLICY, "consoleAdmin", "admins", BUCKET):
+            self.assertNotIn(value, message, "the notice names kinds of difference and no name, value or path")
+        self.assertEqual([], [call for call in world.server.calls[before:] if call in self.airbyte_writes(world)])
+        self.assertFalse(any(call.kind == "user_add" and call.arguments == (AIRBYTE_USER,) for call in world.server.calls[before:]), "no password is set")
+        return message
+
+    SINGLE_DIFFERENCES: dict[str, Callable[[World], object]] = {
+        "a widened policy": lambda world: world.server.policies[AIRBYTE_POLICY]["Statement"].append({"Effect": "Allow", "Action": ["s3:*"]}),
+        "another policy held": lambda world: world.server.users[AIRBYTE_USER]["policies"].append("consoleAdmin"),
+        "its policy not held": lambda world: world.server.users[AIRBYTE_USER].update(policies=[]),
+        "a group": lambda world: world.server.users[AIRBYTE_USER]["groups"].append("admins"),
+        "a disabled user": lambda world: world.server.users[AIRBYTE_USER].update(status="disabled"),
+        "the policy missing": lambda world: world.server.policies.pop(AIRBYTE_POLICY),
+        "the user missing and its policy there": lambda world: world.server.users.pop(AIRBYTE_USER),
+    }
+
+    def test_an_existing_account_passes_a_root_step_only_in_its_exact_created_state_and_each_single_difference_stops_with_no_write_to_it(self) -> None:
+        for repair in (False, True):
+            with self.subTest("control: the exact created state", repair=repair):
+                world = deployed(airbyte=True)
+                if not repair:
+                    world.marker.exists = False
+                self.assertEqual([] if repair else [bootstrap.RECORD], world.run(repair=repair))
+                self.assertEqual([], self.airbyte_writes(world))
+            for label, change in self.SINGLE_DIFFERENCES.items():
+                with self.subTest(label, repair=repair):
+                    world = deployed(airbyte=True)
+                    # Without the approval, a root step runs only on a first bootstrap: a host whose marker is gone.
+                    world.marker.exists = repair
+                    change(world)
+                    snapshot = json.dumps([world.server.users.get(AIRBYTE_USER), world.server.policies.get(AIRBYTE_POLICY)], sort_keys=True)
+                    self.stopped(world, repair=repair)
+                    after = json.dumps([world.server.users.get(AIRBYTE_USER), world.server.policies.get(AIRBYTE_POLICY)], sort_keys=True)
+                    self.assertEqual(snapshot, after, "the account is as it was")
+                    self.assertFalse(world.marker.writes, "the first bootstrap is not ended")
+
+    def test_a_created_account_that_does_not_read_back_in_its_exact_state_stops_the_step(self) -> None:
+        for stuck in ("attach", "policy_create"):
+            with self.subTest(stuck=stuck):
+                world = World(airbyte=True)
+                original = world.server.__call__
+
+                def only_airbyte(call: Any, stuck: str = stuck, original: Any = original, world: World = world) -> Any:
+                    world.server.stuck = {stuck} if {AIRBYTE_USER, AIRBYTE_POLICY} & set(call.arguments) else set()
+                    return original(call)
+
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(runner=only_airbyte)
+                self.assertIn(AIRBYTE_NOTICE, str(caught.exception))
+                self.assertFalse(world.marker.exists)
+                self.assertEqual([], world.airbyte_bao.written)
+
+    def test_a_check_run_reports_the_actions_and_makes_no_call_that_writes(self) -> None:
+        world = World(airbyte=True)
+        self.assertEqual(self.FIRST, world.run(check_only=True))
+        self.assertEqual([], world.server.writes())
+        self.assertEqual(([], [], []), (world.bao.written, world.audit_bao.written, world.airbyte_bao.written))
+
+    def test_the_accounts_must_have_names_of_their_own_and_none_is_the_root_user_or_a_built_in_policy(self) -> None:
+        for user, policy in (
+            (USER, AIRBYTE_POLICY),
+            (AUDIT_USER, AIRBYTE_POLICY),
+            (AIRBYTE_USER, POLICY),
+            (AIRBYTE_USER, AUDIT_POLICY),
+            ("root", AIRBYTE_POLICY),
+            (AIRBYTE_USER, "readwrite"),
+        ):
+            with self.subTest(user=user, policy=policy):
+                world = World()
+                extra = [bootstrap.airbyte_account(user, policy, BUCKET, AIRBYTE_PREFIX, AIRBYTE_VALUE, world.airbyte_bao)]
+                project = bootstrap.project_account(USER, POLICY, BUCKET, PROJECT_VALUE, world.bao)
+                audit = bootstrap.audit_account(AUDIT_USER, AUDIT_POLICY, AUDIT_VALUE, world.audit_bao)
+                with self.assertRaises(bootstrap.BootstrapError):
+                    bootstrap.reconcile(world.server, world.marker, project, audit, BUCKET, check_only=False, extra=extra)
+                self.assertEqual([], world.server.calls, "refused before any call")
+
+
+def two_codes(absent: str) -> Any:
+    """A failed answer whose error holds two codes, the server's statement of absence last: a JSON reader that keeps the last key would read it as absence."""
+    return bootstrap.Result(1, '{"status":"error","error":{"cause":{"error":{"Code":"AccessDenied","Code":"' + absent + '"}}}}')
+
+
+class StrictAnswerTest(unittest.TestCase):
+    """Lead rule C7: a decision is taken only from whole answers that agree. An answer with a key twice, a field of another type or another object's name is
+    not whole, and a created object is read back before the next write."""
+
+    def answering(self, world: World, change: Callable[[Any, Any], Any]) -> Callable[[Any], Any]:
+        def runner(call: Any) -> Any:
+            return change(call, world.server(call))
+
+        return runner
+
+    def test_an_answer_with_two_error_codes_and_absence_last_is_refused_before_any_write_for_each_account(self) -> None:
+        absent = {AIRBYTE_USER: "XMinioAdminNoSuchUser", AIRBYTE_POLICY: "XMinioAdminNoSuchPolicy", USER: "XMinioAdminNoSuchUser"}
+        absent |= {POLICY: "XMinioAdminNoSuchPolicy"}
+        for label, airbyte, names in (
+            ("the Airbyte user and policy", True, (AIRBYTE_USER, AIRBYTE_POLICY)),
+            ("the project user", False, (USER,)),
+            ("the project policy", False, (POLICY,)),
+        ):
+            with self.subTest(label):
+                world = deployed(airbyte=airbyte)
+
+                def change(call: Any, answer: Any, names: tuple[str, ...] = names) -> Any:
+                    if call.kind == "read" and call.arguments[2:3] == ("info",) and call.arguments[-1] in names:
+                        return two_codes(absent[call.arguments[-1]])
+                    return answer
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(repair=True, airbyte_password=OTHER_VALUE, runner=self.answering(world, change))
+                self.assertEqual([], [kind for kind in world.server.writes() if kind in ("policy_create", "user_add")], "no policy or password write")
+                user, value = (AIRBYTE_USER, AIRBYTE_VALUE) if airbyte else (USER, PROJECT_VALUE)
+                self.assertEqual(value, world.server.users[user]["password"], "the password is not set")
+
+    def test_a_policy_create_that_does_not_read_back_stops_before_the_user_is_created(self) -> None:
+        world = World(airbyte=True)
+
+        def change(call: Any, answer: Any) -> Any:
+            if call.kind == "policy_create" and call.arguments == (AIRBYTE_POLICY,):
+                world.server.policies.pop(AIRBYTE_POLICY)
+                return bootstrap.Result(0, '{"status":')
+            return answer
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(runner=self.answering(world, change))
+        airbyte = [call.kind for call in world.server.calls if world.server.is_write(call) and {AIRBYTE_USER, AIRBYTE_POLICY} & set(call.arguments)]
+        self.assertEqual(["policy_create"], airbyte, "the user is not created and nothing is attached")
+        self.assertNotIn(AIRBYTE_USER, world.server.users)
+
+    def test_a_user_create_that_does_not_read_back_stops_before_the_policy_is_attached(self) -> None:
+        world = World(airbyte=True)
+
+        def runner(call: Any) -> Any:
+            attach = call.kind == "read" and call.arguments[:3] == ("admin", "policy", "attach") and call.arguments[-1] == AIRBYTE_USER
+            if attach and AIRBYTE_USER not in world.server.users:
+                world.server.calls.append(call)
+                return bootstrap.Result(0, "")
+            answer = world.server(call)
+            if call.kind == "user_add" and call.arguments == (AIRBYTE_USER,):
+                world.server.users.pop(AIRBYTE_USER)
+            return answer
+
+        with self.assertRaises(bootstrap.AccountNotice) as caught:
+            world.run(runner=runner)
+        self.assertIn("the user that the step created does not read back", str(caught.exception))
+        airbyte = [call.kind for call in world.server.calls if world.server.is_write(call) and {AIRBYTE_USER, AIRBYTE_POLICY} & set(call.arguments)]
+        self.assertEqual(["policy_create", "user_add"], airbyte)
+
+    def test_a_group_that_one_root_read_names_stops_the_step_although_a_later_read_leaves_out_the_groups(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[AIRBYTE_USER]["groups"] = ["admins"]
+        reads: list[int] = []
+
+        def change(call: Any, answer: Any) -> Any:
+            if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == AIRBYTE_USER:
+                reads.append(1)
+                if len(reads) > 1:
+                    body = json.loads(answer.output)
+                    body.pop("memberOf", None)
+                    return bootstrap.Result(answer.status, json.dumps(body))
+            return answer
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=True, runner=self.answering(world, change))
+        self.assertIn("the user is in a group", str(caught.exception))
+        self.assertEqual([], world.server.writes())
+
+    def test_an_audit_answer_whose_groups_are_not_a_list_is_refused(self) -> None:
+        values: tuple[object, ...] = (False, None, "admins", {})
+        for value in values:
+            with self.subTest(member_of=value):
+                world = deployed(airbyte=True)
+                world.server.users[AIRBYTE_USER]["groups"] = ["admins"]
+
+                def change(call: Any, answer: Any, value: Any = value) -> Any:
+                    if call.kind == "audit_user" and call.arguments[-1] == AIRBYTE_USER:
+                        code, body = curl_reply(answer.raw)
+                        parsed = json.loads(body)
+                        parsed["memberOf"] = value
+                        return printed(code, json.dumps(parsed))
+                    return answer
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(runner=self.answering(world, change))
+                self.assertEqual([], world.server.writes())
+
+    def test_a_policy_answer_that_names_another_policy_is_refused_as_root_and_as_the_audit_identity(self) -> None:
+        for kind, repair in (("read", True), ("audit", False)):
+            for field_name in ("policy", "PolicyName"):
+                with self.subTest(kind=kind, field=field_name):
+                    world = deployed(airbyte=True)
+
+                    def change(call: Any, answer: Any, kind: str = kind, field_name: str = field_name) -> Any:
+                        if call.kind == kind and call.arguments[-1] == AIRBYTE_POLICY and "info" in call.arguments and answer.status == 0:
+                            parsed = json.loads(answer.output)
+                            if field_name == "policy":
+                                parsed["policy"] = "synthetic-other-policy"
+                            else:
+                                parsed["policyInfo"]["PolicyName"] = "synthetic-other-policy"
+                            return bootstrap.Result(0, json.dumps(parsed))
+                        return answer
+
+                    with self.assertRaises(bootstrap.BootstrapError):
+                        world.run(repair=repair, runner=self.answering(world, change))
+                    self.assertEqual([], world.server.writes())
+
+    def test_a_user_answer_with_a_key_twice_is_refused(self) -> None:
+        world = deployed(airbyte=True)
+
+        def change(call: Any, answer: Any) -> Any:
+            if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == AIRBYTE_USER:
+                return bootstrap.Result(0, answer.output[:-1] + ', "userStatus": "enabled"}')
+            return answer
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True, runner=self.answering(world, change))
+        self.assertEqual([], world.server.writes())
+
+    def test_the_airbyte_account_notice_is_its_own_error_so_the_task_can_show_it_and_hide_every_other_message(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[AIRBYTE_USER]["status"] = "disabled"
+        with self.assertRaises(bootstrap.AccountNotice) as caught:
+            world.run(repair=True)
+        self.assertIn(AIRBYTE_NOTICE, str(caught.exception))
+        self.assertIsInstance(caught.exception, bootstrap.BootstrapError)
+
+
+class GroupRecordTest(unittest.TestCase):
+    """A group that one answer showed is kept in the marker's group record before the step stops, because a later answer can leave out memberOf: the
+    Airbyte account in the root step, and any account in the read-only check of a deploy without the approval."""
+
+    ACCOUNTS = (("the project user", USER), ("the audit identity", AUDIT_USER), ("the Airbyte account", AIRBYTE_USER))
+
+    def test_the_airbyte_account_in_a_group_is_recorded_before_its_notice_and_a_retry_whose_answer_omits_the_groups_stops(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[AIRBYTE_USER]["groups"] = ["admins"]
+        with self.assertRaises(bootstrap.AccountNotice) as caught:
+            world.run(repair=True)
+        self.assertIn("the user is in a group", str(caught.exception))
+        self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded, "the group is recorded before the notice")
+        world.server.omits_groups = True
+        world.settle()
+        with self.assertRaises(bootstrap.AccountNotice) as caught:
+            world.run(repair=True)
+        self.assertIn("the user is in a group", str(caught.exception))
+        self.assertEqual([], world.server.writes())
+        with self.assertRaises(bootstrap.BootstrapError) as refused:
+            world.settle().run()
+        self.assertIn("admins", str(refused.exception), "a deploy without the approval refuses through the record")
+        self.assertEqual([], world.server.root_calls())
+        world.server.users[AIRBYTE_USER]["groups"] = []
+        world.settle().run(repair=True)
+        self.assertEqual({}, world.marker.recorded, "control: a read of the recorded group that no longer names the account clears its entry")
+        self.assertEqual([], world.settle().run())
+
+    def test_a_group_in_the_read_of_the_created_airbyte_user_is_recorded_before_the_step_stops(self) -> None:
+        world = World(airbyte=True)
+
+        def runner(call: Any) -> Any:
+            answer = world.server(call)
+            if call.kind == "user_add" and call.arguments[0] == AIRBYTE_USER:
+                world.server.users[AIRBYTE_USER]["groups"] = ["admins"]
+            return answer
+
+        with self.assertRaises(bootstrap.AccountNotice):
+            world.run(runner=runner)
+        self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded)
+
+    def test_a_group_that_the_read_after_the_attachment_shows_is_recorded_and_a_retry_whose_answers_omit_it_stops(self) -> None:
+        world = World(airbyte=True)
+
+        def runner(call: Any) -> Any:
+            answer = world.server(call)
+            if call.kind == "read" and call.arguments[:3] == ("admin", "policy", "attach") and call.arguments[-1] == AIRBYTE_USER:
+                world.server.users[AIRBYTE_USER]["groups"] = ["admins"]
+            return answer
+
+        with self.assertRaises(bootstrap.AccountNotice):
+            world.run(runner=runner)
+        self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded)
+        world.server.omits_groups = True
+        with self.assertRaises(bootstrap.AccountNotice):
+            world.settle().run()
+        self.assertFalse(world.marker.exists, "the first bootstrap is not ended")
+        self.assertIsNone(world.airbyte_bao.stored, "no sign-in of the account is kept")
+        self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded)
+
+    def test_a_group_first_seen_in_the_read_back_of_a_root_repair_is_recorded_and_a_later_deploy_whose_answers_omit_it_refuses(self) -> None:
+        for label, user in (("the project user", USER), ("the audit identity", AUDIT_USER)):
+            with self.subTest(label):
+                world = deployed()
+                world.server.users[user]["policies"].append("consoleAdmin")
+                world.server.users[user]["groups"] = ["admins"]
+                reads: list[int] = []
+
+                def runner(call: Any, world: World = world, user: str = user, reads: list[int] = reads) -> Any:
+                    answer = world.server(call)
+                    if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == user:
+                        reads.append(1)
+                        # The look at the account, the repair's own read and the read after the disable leave out the group; the read back shows it.
+                        if len(reads) <= 3:
+                            body = json.loads(answer.output)
+                            body.pop("memberOf", None)
+                            return bootstrap.Result(answer.status, json.dumps(body))
+                    return answer
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(repair=True, runner=runner)
+                self.assertEqual({user: ["admins"]}, world.marker.recorded, "the read-back's group is recorded before the step stops")
+                world.server.omits_groups = True
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.settle().run()
+                self.assertIn("admins", str(caught.exception))
+                self.assertEqual([], world.server.root_calls())
+
+    def test_a_recorded_group_is_cleared_only_by_a_whole_read_of_the_group_that_does_not_name_the_user(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.recorded = {AIRBYTE_USER: ["admins"]}
+        world.server.known_groups.add("admins")
+        world.server.group_answer = bootstrap.Result(0, json.dumps({"status": "success", "groupName": "admins"}))
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True)
+        self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded, "a group answer that is not whole clears nothing")
+        world.server.group_answer = None
+        world.settle().run(repair=True)
+        self.assertEqual({}, world.marker.recorded, "control: a whole read of the group without the user clears the entry")
+
+    def test_an_answer_that_shows_a_new_group_and_leaves_out_a_recorded_one_keeps_both_in_the_record(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.recorded = {AIRBYTE_USER: ["admins"]}
+        world.server.known_groups.add("admins")
+        world.server.users[AIRBYTE_USER]["groups"] = ["readers"]
+        with self.assertRaises(bootstrap.AccountNotice):
+            world.run(repair=True)
+        self.assertEqual({AIRBYTE_USER: ["admins", "readers"]}, world.marker.recorded, "an answer that leaves a recorded group out clears nothing")
+
+    def test_a_group_read_that_names_the_user_after_an_earlier_one_did_not_stops_the_step_and_stays_in_the_record(self) -> None:
+        """Any reply of a sequence that names the account in a group stops the step after it is recorded: the last reply never wins over an earlier one."""
+        for label, user in self.ACCOUNTS:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.marker.recorded = {user: ["admins"]}
+                world.server.known_groups.add("admins")
+                reads: list[int] = []
+                later: list[str] = []
+
+                def runner(call: Any, world: World = world, user: str = user, reads: list[int] = reads, later: list[str] = later) -> Any:
+                    if call.kind == "read" and call.arguments[:3] == ("admin", "group", "info") and call.arguments[-1] == "admins":
+                        reads.append(1)
+                        if len(reads) > 1:
+                            body = {"status": "success", "groupName": "admins", "groupStatus": "enabled", "members": [user]}
+                            return bootstrap.Result(0, json.dumps(body))
+                    elif len(reads) > 1:
+                        later.append(call.kind)
+                    return world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=True, runner=runner)
+                self.assertIn("admins", str(caught.exception))
+                self.assertLessEqual(2, len(reads), "the step reads the group, and a later read names the user")
+                self.assertEqual({user: ["admins"]}, world.marker.recorded, "only a whole read of the group without the user clears the entry")
+                self.assertEqual([], later, "the step stops at the read that names the user")
+
+    def test_a_group_that_only_the_audit_sign_in_shows_is_recorded_and_the_first_bootstrap_is_not_ended(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        world.server.users[AUDIT_USER]["groups"] = ["admins"]
+
+        def runner(call: Any) -> Any:
+            answer = world.server(call)
+            if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == AUDIT_USER:
+                body = json.loads(answer.output)
+                body.pop("memberOf", None)
+                return bootstrap.Result(answer.status, json.dumps(body))
+            return answer
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=runner)
+        self.assertIn("admins", str(caught.exception))
+        self.assertTrue(any(call.kind == "audit_user" for call in world.server.calls), "the audit identity's sign-in answered")
+        self.assertEqual({AUDIT_USER: ["admins"]}, world.marker.recorded, "the sign-in's group is recorded before the step stops")
+        self.assertFalse(world.marker.exists, "the first bootstrap is not ended")
+        world.server.omits_groups = True
+        with self.assertRaises(bootstrap.GroupRefusal):
+            world.settle().run()
+        self.assertEqual(["admins"], world.server.users[AUDIT_USER]["groups"], "a first bootstrap without the approval removes no group")
+        world.settle().run(repair=True)
+        self.assertEqual([], world.server.users[AUDIT_USER]["groups"], "control: the approved repair reads the recorded group and takes the identity out")
+        self.assertEqual({}, world.marker.recorded)
+        self.assertTrue(world.marker.exists)
+
+    def test_a_check_run_of_the_root_step_records_no_group(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[AIRBYTE_USER]["groups"] = ["admins"]
+        with self.assertRaises(bootstrap.AccountNotice):
+            world.run(repair=True, check_only=True)
+        self.assertEqual({}, world.marker.recorded)
+
+    def test_the_airbyte_account_removed_by_hand_is_created_again_once_its_recorded_group_no_longer_names_it(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users.pop(AIRBYTE_USER)
+        world.server.policies.pop(AIRBYTE_POLICY)
+        world.marker.recorded = {AIRBYTE_USER: ["admins"]}
+        world.server.known_groups.add("admins")
+        world.run(repair=True)
+        self.assertIn(AIRBYTE_USER, world.server.users)
+        self.assertEqual({}, world.marker.recorded)
+
+    def test_a_recorded_group_that_still_names_the_airbyte_user_removed_by_hand_stops_the_create(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users.pop(AIRBYTE_USER)
+        world.server.policies.pop(AIRBYTE_POLICY)
+        world.marker.recorded = {AIRBYTE_USER: ["admins"]}
+        body = {"status": "success", "groupName": "admins", "groupStatus": "enabled", "members": [AIRBYTE_USER]}
+        world.server.group_answer = bootstrap.Result(0, json.dumps(body))
+        with self.assertRaises(bootstrap.AccountNotice) as caught:
+            world.run(repair=True)
+        self.assertIn("a group names the user", str(caught.exception))
+        self.assertNotIn(AIRBYTE_USER, world.server.users)
+        self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded)
+
+    def test_a_deploy_without_the_approval_that_sees_any_account_in_a_group_records_it_and_a_later_answer_that_omits_the_groups_still_refuses(self) -> None:
+        for label, user in self.ACCOUNTS:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.server.users[user]["groups"] = ["admins"]
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run()
+                self.assertIn("admins", str(caught.exception))
+                self.assertEqual({user: ["admins"]}, world.marker.recorded, "the read-only check records the group it saw")
+                world.server.omits_groups = True
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.settle().run()
+                self.assertIn("admins", str(caught.exception))
+                self.assertIn(bootstrap.APPROVAL, str(caught.exception))
+                self.assertEqual([], world.server.root_calls())
+                self.assertEqual([], world.server.writes())
+
+    def test_a_check_run_without_the_approval_records_no_group(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[USER]["groups"] = ["admins"]
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(check_only=True)
+        self.assertEqual({}, world.marker.recorded)
+
+    def test_the_created_airbyte_user_must_read_back_enabled_with_no_policy_and_no_group_before_the_policy_is_attached(self) -> None:
+        for name, field_name, value in (
+            ("disabled", "userStatus", "disabled"),
+            ("a policy", "policyName", "consoleAdmin"),
+            ("a group", "memberOf", [{"name": "admins", "policies": ["readwrite"]}]),
+        ):
+            with self.subTest(name):
+                world = World(airbyte=True)
+                reads: list[int] = []
+
+                def runner(call: Any, world: World = world, reads: list[int] = reads, field_name: str = field_name, value: Any = value) -> Any:
+                    answer = world.server(call)
+                    if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == AIRBYTE_USER:
+                        reads.append(1)
+                        # The look at the account and its absence, the fresh reads before the policy's and the user's creates, then the read back.
+                        if AIRBYTE_USER in world.server.users and len(reads) == 5:
+                            body = json.loads(answer.output)
+                            body[field_name] = value
+                            return bootstrap.Result(answer.status, json.dumps(body))
+                    return answer
+
+                with self.assertRaises(bootstrap.AccountNotice) as caught:
+                    world.run(runner=runner)
+                self.assertIn("the user that the step created", str(caught.exception))
+                airbyte = [call.kind for call in world.server.calls if world.server.is_write(call) and {AIRBYTE_USER, AIRBYTE_POLICY} & set(call.arguments)]
+                self.assertEqual(["policy_create", "user_add"], airbyte, "nothing is attached")
 
 
 class MarkerTest(unittest.TestCase):
@@ -1484,6 +2876,37 @@ class MarkerTest(unittest.TestCase):
         finally:
             os.geteuid = original
 
+    def test_the_group_record_beside_the_marker_is_a_root_only_file_that_a_new_marker_object_reads_back(self) -> None:
+        folder = self.folder()
+        path = folder / "aistor.bootstrap"
+        self.assertEqual([], bootstrap.Marker(str(path)).groups("synthetic-user"))
+        bootstrap.Marker(str(path)).keep_groups("synthetic-user", ["admins", "readers"])
+        bootstrap.Marker(str(path)).keep_groups("other-user", ["admins"])
+        self.assertEqual(["admins", "readers"], bootstrap.Marker(str(path)).groups("synthetic-user"))
+        record = folder / "aistor.bootstrap.groups"
+        status = record.lstat()
+        self.assertEqual((stat.S_IFREG, 0o400, os.geteuid()), (stat.S_IFMT(status.st_mode), stat.S_IMODE(status.st_mode), status.st_uid))
+        self.assertIs(False, bootstrap.Marker(str(path)).present(), "the record is not the marker")
+        bootstrap.Marker(str(path)).keep_groups("synthetic-user", [])
+        self.assertEqual(([], ["admins"]), (bootstrap.Marker(str(path)).groups("synthetic-user"), bootstrap.Marker(str(path)).groups("other-user")))
+
+    def test_a_group_record_that_is_not_a_root_only_file_of_group_names_is_refused_and_never_read_as_empty(self) -> None:
+        for label, text, mode in (
+            ("a mode of 0644", '{"synthetic-user": ["admins"]}', 0o644),
+            ("not JSON", "admins", 0o400),
+            ("not an object", '["admins"]', 0o400),
+            ("a group name of another form", '{"synthetic-user": ["a b"]}', 0o400),
+            ("groups that are not a list", '{"synthetic-user": "admins"}', 0o400),
+        ):
+            with self.subTest(label):
+                folder = self.folder()
+                record = folder / "aistor.bootstrap.groups"
+                record.write_text(text)
+                record.chmod(mode)
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    bootstrap.Marker(str(folder / "aistor.bootstrap")).groups("synthetic-user")
+                self.assertIn("group record", str(caught.exception))
+
     def test_a_marker_that_cannot_be_looked_at_is_a_failure_and_not_absence(self) -> None:
         path = self.folder() / "missing_folder" / "aistor.bootstrap"
         self.assertIs(False, bootstrap.Marker(str(path)).present(), "a missing file is absent")
@@ -1527,6 +2950,1337 @@ class UserInfoTest(unittest.TestCase):
         for text in ("something else\n", "", "[]", json.dumps({"status": "success"}), json.dumps({"status": "error", "userStatus": "enabled"})):
             with self.subTest(text=text), self.assertRaises(bootstrap.BootstrapError):
                 bootstrap.parse_user_info(text)
+
+
+class AuditSignInTest(unittest.TestCase):
+    """The audit identity signs in only by the whole success answer of its own user information. A sign-in refusal is a failed sign-in; any other answer
+    (NoSuchBucket, which only a bucket's listing gives for a sign-in, AccessDenied or another error) stops the step: nothing is kept in OpenBao and the first
+    bootstrap is not ended. Failure mode: a 404 NoSuchBucket of the user-information call confirms a password."""
+
+    def test_an_answer_of_the_user_information_call_other_than_its_success_never_confirms_a_password(self) -> None:
+        for code, status in (("NoSuchBucket", 404), ("AccessDenied", 403), ("InternalError", 500), ("NoSuchKey", 404)):
+            with self.subTest(code):
+                world = deployed(airbyte=True)
+                world.marker.exists = False
+                world.audit_bao.stored = None
+                world.server.users[AUDIT_USER]["password"] = OTHER_VALUE
+
+                def reply(call: Any, world: World = world, code: str = code, status: int = status) -> Any:
+                    return raw_error(code, status) if call.kind == "audit_user" else world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(audit_password=LOST_VALUE, runner=reply)
+                self.assertEqual([], world.audit_bao.written)
+                self.assertFalse(world.marker.exists)
+
+
+class GroupNoticeTest(unittest.TestCase):
+    """Every refusal that a group causes gives the task the account's fixed notice, which the task shows while every other message stays hidden: the Airbyte
+    account's notice for it, and for the project user and the audit identity a notice that names the account and the approval of a repair. The notice holds
+    no group name. The step's own message is unchanged."""
+
+    ACCOUNTS = (("the project user", USER), ("the audit user", AUDIT_USER), ("the Airbyte account", AIRBYTE_USER))
+
+    def notice_of(self, raised: Exception) -> str:
+        wiring = MainWiringTest()
+        self.addCleanup(wiring.doCleanups)
+        fields = wiring.run_main(repair=True, check_mode=False, airbyte=True, raised=raised)["fail"]
+        self.assertIn("notice", fields, "the task hides a message that has no notice field")
+        notice: str = fields["notice"]
+        return notice
+
+    def assert_notice(self, label: str, notice: str) -> None:
+        self.assertNotIn("admins", notice)
+        if label == "the Airbyte account":
+            self.assertTrue(notice.startswith("the AIStor account for Airbyte is there"), notice)
+        else:
+            self.assertIn(label, notice)
+            self.assertIn(bootstrap.APPROVAL, notice)
+
+    def refused(self, world: World, **run: Any) -> Exception:
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(**run)
+        raised: Exception = caught.exception
+        return raised
+
+    def test_a_later_read_of_a_recorded_group_that_names_the_account_gives_its_notice(self) -> None:
+        for label, user in self.ACCOUNTS:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.marker.recorded = {user: ["admins"]}
+                world.server.known_groups.add("admins")
+                reads: list[int] = []
+
+                def runner(call: Any, world: World = world, user: str = user, reads: list[int] = reads) -> Any:
+                    if call.kind == "read" and call.arguments[:3] == ("admin", "group", "info") and call.arguments[-1] == "admins":
+                        reads.append(1)
+                        if len(reads) > 1:
+                            body = {"status": "success", "groupName": "admins", "groupStatus": "enabled", "members": [user]}
+                            return bootstrap.Result(0, json.dumps(body))
+                    return world.server(call)
+
+                self.assert_notice(label, self.notice_of(self.refused(world, repair=True, runner=runner)))
+
+    def test_a_read_of_a_recorded_group_of_the_airbyte_account_that_is_not_whole_gives_its_notice_and_keeps_the_record(self) -> None:
+        cut = {"status": "success", "groupName": "admins"}
+        replies = (
+            ("a cut JSON answer", bootstrap.Result(0, '{"status": "success", "groupName": "adm')),
+            ("an answer without the group status", bootstrap.Result(0, json.dumps(cut))),
+            ("a failed call", bootstrap.Result(1, "")),
+        )
+        for state in ("the account is there", "the account was removed by hand"):
+            for form, reply in replies:
+                with self.subTest(f"{state}: {form}"):
+                    world = deployed(airbyte=True)
+                    if state == "the account was removed by hand":
+                        world.server.users.pop(AIRBYTE_USER)
+                        world.server.policies.pop(AIRBYTE_POLICY)
+                    world.marker.recorded = {AIRBYTE_USER: ["admins"]}
+                    world.server.group_answer = reply
+                    notice = self.notice_of(self.refused(world, repair=True))
+                    self.assert_notice("the Airbyte account", notice)
+                    self.assertIn("a read of a group that the group record keeps is not whole", notice)
+                    self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded)
+                    self.assertEqual([], world.server.writes())
+
+    def test_a_release_read_of_a_recorded_group_that_is_not_whole_gives_the_accounts_notice_and_keeps_the_record(self) -> None:
+        for label, user in self.ACCOUNTS:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.marker.recorded = {user: ["admins"]}
+                world.server.known_groups.add("admins")
+                reads: list[int] = []
+
+                def runner(call: Any, world: World = world, reads: list[int] = reads) -> Any:
+                    if call.kind == "read" and call.arguments[:3] == ("admin", "group", "info") and call.arguments[-1] == "admins":
+                        reads.append(1)
+                        if len(reads) > 1:
+                            return bootstrap.Result(0, '{"status": "success", "groupName": "adm')
+                    return world.server(call)
+
+                notice = self.notice_of(self.refused(world, repair=True, runner=runner))
+                self.assert_notice(label, notice)
+                self.assertEqual(2, len(reads), "the first read is whole and the release read is cut")
+                self.assertEqual({user: ["admins"]}, world.marker.recorded)
+
+    def test_the_first_read_of_a_recorded_group_that_is_not_whole_gives_each_accounts_notice_with_no_write(self) -> None:
+        for label, user in self.ACCOUNTS:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.marker.recorded = {user: ["admins"]}
+                world.server.group_answer = bootstrap.Result(0, '{"status": "success", "groupName": "adm')
+                self.assert_notice(label, self.notice_of(self.refused(world, repair=True)))
+                self.assertEqual({user: ["admins"]}, world.marker.recorded)
+                self.assertEqual([], world.server.writes())
+
+    def test_a_read_of_a_group_after_the_repair_took_the_account_out_of_it_that_is_not_whole_gives_its_notice(self) -> None:
+        for label, user in self.ACCOUNTS[:2]:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.server.users[user]["groups"] = ["admins"]
+                world.server.users[user]["status"] = "disabled"
+                world.server.group_answer = bootstrap.Result(0, '{"status": "success", "groupName": "adm')
+                self.assert_notice(label, self.notice_of(self.refused(world, repair=True)))
+                self.assertEqual("disabled", world.server.users[user]["status"])
+                self.assertEqual({user: ["admins"]}, world.marker.recorded)
+
+    def test_an_ordinary_deploy_that_finds_an_account_differing_without_a_group_gives_that_accounts_notice(self) -> None:
+        for label, policies, name in (
+            ("the Airbyte account", "policies", AIRBYTE_POLICY),
+            ("the project user", "policies", POLICY),
+        ):
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                getattr(world.server, policies)[name] = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject"]}]}
+                notice = self.notice_of(self.refused(world))
+                self.assertNotIn("admins", notice)
+                if label == "the Airbyte account":
+                    self.assertTrue(notice.startswith("the AIStor account for Airbyte is there"), notice)
+                else:
+                    self.assertIn(label, notice)
+                    self.assertIn(bootstrap.APPROVAL, notice)
+                    self.assertNotIn("group", notice)
+                self.assertEqual([], world.server.writes())
+
+    def test_a_group_that_the_repair_does_not_take_the_account_out_of_gives_its_notice(self) -> None:
+        for label, user in self.ACCOUNTS[:2]:
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.server.users[user]["groups"] = ["admins"]
+                world.server.stuck = {"group_remove"}
+                self.assert_notice(label, self.notice_of(self.refused(world, repair=True)))
+
+    def test_a_group_that_only_the_audit_sign_in_shows_gives_its_notice(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        world.server.users[AUDIT_USER]["groups"] = ["admins"]
+
+        def runner(call: Any) -> Any:
+            answer = world.server(call)
+            if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == AUDIT_USER:
+                body = json.loads(answer.output)
+                body.pop("memberOf", None)
+                return bootstrap.Result(answer.status, json.dumps(body))
+            return answer
+
+        self.assert_notice("the audit user", self.notice_of(self.refused(world, runner=runner)))
+
+    def test_a_deploy_without_the_approval_that_sees_a_group_or_holds_one_in_the_record_gives_the_accounts_notice(self) -> None:
+        for label, user in self.ACCOUNTS:
+            with self.subTest(f"{label}: the live check"):
+                world = deployed(airbyte=True)
+                world.server.users[user]["groups"] = ["admins"]
+                self.assert_notice(label, self.notice_of(self.refused(world)))
+            with self.subTest(f"{label}: the group record"):
+                world = deployed(airbyte=True)
+                world.marker.recorded = {user: ["admins"]}
+                self.assert_notice(label, self.notice_of(self.refused(world)))
+
+
+def first_bootstrap() -> World:
+    """A host whose project user and audit identity a first bootstrap made, before the Airbyte account: the marker is not there."""
+    world = deployed(airbyte=True)
+    world.marker.exists = False
+    world.server.users.pop(AIRBYTE_USER)
+    world.server.policies.pop(AIRBYTE_POLICY)
+    world.airbyte_bao.stored = None
+    return world.settle()
+
+
+def stale_once(world: World, words: tuple[str, ...], answer: Any) -> tuple[Callable[[Any], Any], list[int]]:
+    """A runner whose first answer to the read of ``words`` is ``answer`` and whose other answers are the server's."""
+    used: list[int] = []
+
+    def run(call: Any) -> Any:
+        if not used and call.kind == "read" and tuple(call.arguments[: len(words)]) == words:
+            used.append(1)
+            return answer
+        return world.server(call)
+
+    return run, used
+
+
+class AirbyteCreateOnlyTest(unittest.TestCase):
+    """Lead rule C9 (a): the Airbyte account's ``user add`` and ``policy create``, which both replace, run only when a fresh read of the object and a fresh
+    whole list agree that it is absent; any disagreement or failed read stops the step with the Airbyte account's notice, and the write is read back.
+    Failure mode: one stale "no such user" or "no such policy" answer replaces an existing password or policy."""
+
+    def stopped(self, world: World, runner: Callable[[Any], Any]) -> str:
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=runner)
+        notice = caught.exception.notice or ""
+        self.assertTrue(notice.startswith("the AIStor account for Airbyte"), notice)
+        self.assertFalse(world.marker.exists)
+        return notice
+
+    def test_a_stale_no_such_user_answer_never_replaces_an_existing_airbyte_password(self) -> None:
+        world = first_bootstrap()
+        world.server.users[AIRBYTE_USER] = {"status": "enabled", "policies": [], "groups": [], "password": OTHER_VALUE}
+        runner, used = stale_once(world, ("admin", "user", "info", "aistor", AIRBYTE_USER), bootstrap.Result(1, NO_SUCH_USER))
+        self.stopped(world, runner)
+        self.assertEqual(([1], OTHER_VALUE), (used, world.server.users[AIRBYTE_USER]["password"]))
+        self.assertNotIn("user_add", world.server.writes())
+
+    def test_a_stale_no_such_policy_answer_never_replaces_an_existing_airbyte_policy(self) -> None:
+        world = first_bootstrap()
+        earlier = bootstrap.audit_policy_document()
+        world.server.policies[AIRBYTE_POLICY] = earlier
+        runner, used = stale_once(world, ("admin", "policy", "info", "aistor", AIRBYTE_POLICY), bootstrap.Result(1, NO_SUCH_POLICY))
+        self.stopped(world, runner)
+        self.assertEqual(([1], earlier), (used, world.server.policies[AIRBYTE_POLICY]))
+        self.assertNotIn("policy_create", world.server.writes())
+
+    def test_a_list_that_shows_the_object_stops_although_every_read_of_it_says_absent(self) -> None:
+        for what, name in (("policy", AIRBYTE_POLICY), ("user", AIRBYTE_USER)):
+            with self.subTest(what):
+                world = first_bootstrap()
+                real = world.server.listing
+
+                def listed(kind: str, real: Any = real, what: str = what, name: str = name) -> Any:
+                    answer = real(kind)
+                    line = {"status": "success", "accessKey": name} if kind == "user" else {"status": "success", "policy": name, "isGroup": False}
+                    return bootstrap.Result(0, answer.output + json.dumps(line) + "\n") if kind == what else answer
+
+                world.server.listing = listed  # type: ignore[method-assign, assignment]
+                self.stopped(world, world.server)
+                self.assertNotIn("user_add", world.server.writes())
+                if what == "policy":
+                    self.assertNotIn("policy_create", world.server.writes())
+
+    def test_a_list_that_is_not_whole_stops_before_the_write(self) -> None:
+        cut_line = '{"status":"success","acc'
+        for what in ("policy", "user"):
+            for label, change in (
+                ("cut", lambda text: text + cut_line),
+                ("a failed list", None),
+                ("a line of another form", lambda text: text + json.dumps({"status": "error"}) + "\n"),
+                ("a name listed twice", lambda text: text + text.splitlines(keepends=True)[-1]),
+                ("a list without the accounts that the step made", lambda text: ""),
+            ):
+                with self.subTest(what=what, label=label):
+                    world = first_bootstrap()
+                    real = world.server.listing
+
+                    def listed(kind: str, real: Any = real, what: str = what, change: Any = change) -> Any:
+                        answer = real(kind)
+                        if kind != what:
+                            return answer
+                        return bootstrap.Result(1, NOT_AN_ANSWER) if change is None else bootstrap.Result(0, change(answer.output))
+
+                    world.server.listing = listed  # type: ignore[method-assign, assignment]
+                    self.stopped(world, world.server)
+                    self.assertNotIn("user_add", world.server.writes())
+                    if what == "policy":
+                        self.assertNotIn("policy_create", world.server.writes())
+
+    def test_each_write_is_preceded_by_a_fresh_read_and_a_fresh_list(self) -> None:
+        world = first_bootstrap()
+        world.run()
+        names = [" ".join(call.arguments[:3]) if call.kind == "read" else call.kind for call in world.server.calls]
+        for write, reads in (("policy_create", ("admin policy info", "admin policy list")), ("user_add", ("admin user info", "admin user list"))):
+            with self.subTest(write):
+                before = names[: names.index(write)]
+                self.assertEqual(set(reads), set(before[-2:]), "the two reads right before the write")
+
+    def test_control_a_first_bootstrap_creates_the_account_and_reads_it_back(self) -> None:
+        world = first_bootstrap()
+        world.run()
+        self.assertTrue(world.marker.exists)
+        self.assertEqual((AIRBYTE_VALUE, [AIRBYTE_POLICY]), (world.server.users[AIRBYTE_USER]["password"], world.server.users[AIRBYTE_USER]["policies"]))
+
+
+class SignInAnswerTest(unittest.TestCase):
+    """Lead rule C9 (c) for the sign-ins: the audit identity signs in only by HTTP 200 and the exact form of its user information, and the project user's
+    listing counts a missing bucket only for the project's own bucket. Anything else stops: nothing is kept in OpenBao and the marker is not written."""
+
+    def test_an_audit_answer_at_200_that_is_not_the_user_information_never_confirms_a_password(self) -> None:
+        for label, body in (
+            ("an error status", {"status": "error"}),
+            ("another status", {"status": "unknown"}),
+            ("a field that user information does not have", {"status": "enabled", "error": "text"}),
+            ("a policy name that is not text", {"status": "enabled", "policyName": 5}),
+        ):
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.marker.exists = False
+                world.audit_bao.stored = None
+                world.server.users[AUDIT_USER]["password"] = OTHER_VALUE
+
+                def reply(call: Any, world: World = world, body: dict[str, Any] = body) -> Any:
+                    return printed(200, user_body(body)) if call.kind == "audit_user" else world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(audit_password=LOST_VALUE, runner=reply)
+                self.assertEqual(([], False), (world.audit_bao.written, world.marker.exists))
+
+    def test_a_sign_in_refusal_counts_only_at_its_documented_status(self) -> None:
+        for code, status in (("SignatureDoesNotMatch", 200), ("SignatureDoesNotMatch", 400), ("SignatureDoesNotMatch", 500), ("InvalidAccessKeyId", 404)):
+            with self.subTest(code=code, status=status):
+                world = deployed(airbyte=True)
+                world.marker.exists = False
+                world.audit_bao.stored = None
+                world.server.users[AUDIT_USER]["password"] = OTHER_VALUE
+
+                def reply(call: Any, world: World = world, code: str = code, status: int = status) -> Any:
+                    return raw_error(code, status) if call.kind == "audit_user" else world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(audit_password=LOST_VALUE, runner=reply)
+                self.assertEqual(([], False), (world.audit_bao.written, world.marker.exists))
+
+    def test_a_repair_run_sets_no_password_on_a_refusal_at_another_status(self) -> None:
+        """A refusal at its documented status is a failed sign-in, which an approved repair answers by setting the password file's value; the same refusal
+        at another status is no answer, so the run stops before that write."""
+        for code, status, refused in (
+            ("SignatureDoesNotMatch", 500, False),
+            ("SignatureDoesNotMatch", 400, False),
+            ("InvalidAccessKeyId", 404, False),
+            ("SignatureDoesNotMatch", 403, True),
+        ):
+            with self.subTest(code=code, status=status):
+                world = deployed(airbyte=True)
+                world.audit_bao.stored = None
+
+                def reply(call: Any, world: World = world, code: str = code, status: int = status) -> Any:
+                    return raw_error(code, status) if call.kind == "audit_user" else world.server(call)
+
+                if refused:
+                    # Control: the documented refusal is a failed sign-in, and the repair goes on to set the password (the stand-in still refuses after it).
+                    with self.assertRaises(bootstrap.BootstrapError) as raised:
+                        world.run(repair=True, runner=reply)
+                    self.assertIn("after the password was set", str(raised.exception))
+                    continue
+                with self.assertRaises(bootstrap.BootstrapError) as raised:
+                    world.run(repair=True, runner=reply)
+                self.assertNotIn("user_add", world.server.writes())
+                self.assertNotIn("after the password was set", str(raised.exception))
+
+    def test_control_the_whole_user_information_signs_the_audit_identity_in(self) -> None:
+        # Round 16: the answer must name exactly the audit policy, so an answer with no policy is no longer a sign-in (ClosedReplyTest).
+        for body in ({"policyName": AUDIT_POLICY, "status": "enabled"}, {"policyName": AUDIT_POLICY, "status": "enabled", "updatedAt": "2026-11-25T00:00:00Z"}):
+            with self.subTest(body=body):
+                self.assertTrue(bootstrap.audit_signed_in(lambda call, body=body: printed(200, user_body(body)), audit_of(), AUDIT_VALUE))
+
+    def test_a_coded_no_such_bucket_or_one_for_another_bucket_never_confirms_the_project_password(self) -> None:
+        for label, answer in (
+            ("a coded NoSuchBucket of another bucket", s3_client_error("NoSuchBucket", "synthetic-other")),
+            ("a coded NoSuchBucket of the project's bucket", s3_client_error("NoSuchBucket", BUCKET)),
+            ("the client's answer for another bucket", no_bucket_answer("synthetic-other")),
+        ):
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.server.users[USER]["password"] = OTHER_VALUE
+
+                def reply(call: Any, world: World = world, answer: Any = answer) -> Any:
+                    return answer if call.kind == "sign_in" else world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(runner=reply)
+
+    def test_control_the_clients_answer_for_the_projects_own_missing_bucket_signs_in(self) -> None:
+        self.assertTrue(bootstrap.signed_in(lambda call: no_bucket_answer(BUCKET), USER, BUCKET, PROJECT_VALUE))
+
+
+def audit_of() -> Any:
+    return bootstrap.audit_account(AUDIT_USER, AUDIT_POLICY, AUDIT_VALUE, Bao())
+
+
+class AccountNoticeTest(unittest.TestCase):
+    """Every refusal that the step makes about an account gives the task that account's fixed notice; only a refusal that concerns no account (a name or a
+    password file of the wrong form, the marker, OpenBao's client) gives none, and the task shows its generic text for it."""
+
+    def notice(self, world: World, **run: Any) -> str:
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(**run)
+        notice = caught.exception.notice
+        self.assertIsNotNone(notice, str(caught.exception))
+        return str(notice)
+
+    def test_an_ordinary_deploy_whose_audit_policy_denies_its_reads_names_the_audit_user(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.policies[AUDIT_POLICY] = bootstrap.policy_document(BUCKET)
+        self.assertIn("the audit user", self.notice(world))
+        self.assertEqual([], world.server.writes())
+
+    def test_a_missing_openbao_entry_names_its_account(self) -> None:
+        for entry, label in (("bao", "the project user"), ("audit_bao", "the audit user")):
+            with self.subTest(entry):
+                world = deployed(airbyte=True)
+                getattr(world, entry).stored = None
+                self.assertIn(label, self.notice(world))
+
+    def test_a_group_seen_before_a_failed_read_of_the_same_account_keeps_the_group_notice(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[AIRBYTE_USER]["groups"] = ["synthetic-group"]
+
+        def reply(call: Any) -> Any:
+            if call.kind == "audit" and call.arguments[-1] == AIRBYTE_POLICY:
+                return error_answer("AccessDenied")
+            return world.server(call)
+
+        self.assertTrue(self.notice(world, runner=reply).startswith("the AIStor account for Airbyte"))
+        self.assertEqual({AIRBYTE_USER: ["synthetic-group"]}, world.marker.recorded)
+
+    def test_a_first_read_of_the_airbyte_user_that_is_not_whole_gives_its_notice(self) -> None:
+        world = first_bootstrap()
+        runner, _ = stale_once(world, ("admin", "user", "info", "aistor", AIRBYTE_USER), bootstrap.Result(0, '{"status":"success"}'))
+        self.assertTrue(self.notice(world, runner=runner).startswith("the AIStor account for Airbyte"))
+        self.assertEqual([], world.server.writes())
+
+    def test_every_failed_or_changed_answer_of_each_kind_of_run_gives_a_notice(self) -> None:
+        """Each call of a first bootstrap, an approved repair and an ordinary deploy, with and without a group in the group record, is answered in turn with
+        each kind of failure and each change of its own answer (once, or from then on), and each OpenBao entry is missing, unreadable or loses its write.
+        Every refusal has a notice, and together the runs reach every raise of the account steps."""
+        reached: set[int] = set()
+        runs = 0
+        for scenario in SCENARIOS:
+            counted = scenario_world(scenario)
+            counted.run(repair=scenario.startswith("repair"))
+            for index, call in enumerate(counted.server.calls):
+                for sticky, answer in variants():
+                    world = scenario_world(scenario)
+                    runs += 1
+                    reached |= self.refusal_lines(world, scenario, failing(world, call, index, answer, sticky=sticky))
+            for entry in ("bao", "audit_bao", "airbyte_bao"):
+                for fault in ("missing", "unreadable", "lose_writes"):
+                    world = scenario_world(scenario)
+                    bao = getattr(world, entry)
+                    if fault == "missing":
+                        bao.stored = None
+                    else:
+                        setattr(bao, fault, True)
+                    runs += 1
+                    reached |= self.refusal_lines(world, scenario, world.server)
+        self.assertGreater(runs, 1000)
+        missing = sorted(account_raises() - reached)
+        self.assertEqual([], missing, "raises of the account steps that no run reached")
+
+    def refusal_lines(self, world: World, scenario: str, runner: Callable[[Any], Any]) -> set[int]:
+        try:
+            world.run(repair=scenario.startswith("repair"), runner=runner)
+        except bootstrap.BootstrapError as error:
+            self.assertIsNotNone(error.notice, f"{scenario}: {error}")
+            return raise_lines(error)
+        return set()
+
+
+class ParsedAnswerTest(unittest.TestCase):
+    """Lead rule C10 and Sol's round-15 findings: every answer is read by its parser, a mistyped answer gets the account's fixed notice, a sign-in counts only
+    by the whole answer of this account and bucket, and the Airbyte account's user and policy are both shown absent before its first write."""
+
+    def test_an_orphan_airbyte_user_that_a_stale_read_missed_stops_before_its_policy_is_created(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        del world.server.policies[AIRBYTE_POLICY]
+        world.server.users[AIRBYTE_USER]["policies"] = []
+        reply, intercepted = stale_once(world, ("admin", "user", "info", "aistor", AIRBYTE_USER), error_answer(bootstrap.NO_SUCH_USER))
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=reply)
+        self.assertIn("Airbyte", caught.exception.notice or "")
+        self.assertEqual([1], intercepted)
+        self.assertEqual((False, False), (world.marker.exists, AIRBYTE_POLICY in world.server.policies))
+        self.assertNotIn("user_add", world.server.writes())
+
+    def test_a_mistyped_audit_status_gets_the_audit_identitys_fixed_notice(self) -> None:
+        for body in ('{"status":[]}', '{"status":{}}', '{"memberOf":"admins","status":"enabled"}', '{"memberOf":[7],"status":"enabled"}'):
+            with self.subTest(body):
+                world = deployed(airbyte=True)
+                world.marker.exists = False
+
+                def reply(call: Any, world: World = world, body: str = body) -> Any:
+                    return printed_as(body + "\n200") if call.kind == "audit_user" else world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(runner=reply)
+                self.assertEqual(bootstrap.ACCOUNT_NOTICE.format(label="the audit user"), caught.exception.notice)
+
+    def test_a_disabled_audit_identity_does_not_confirm_the_password_file(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        world.audit_bao.stored = None
+        world.server.users[AUDIT_USER]["password"] = OTHER_VALUE
+
+        def reply(call: Any) -> Any:
+            if call.kind == "audit_user":
+                return printed_as(user_body({"status": "disabled", "policyName": AUDIT_POLICY}) + "\n200")
+            return world.server(call)
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(audit_password=LOST_VALUE, runner=reply)
+        self.assertEqual((False, False), (bool(world.audit_bao.written), world.marker.exists))
+
+    def test_an_error_body_is_no_project_sign_in_whatever_the_exit_status(self) -> None:
+        for answer in (bootstrap.Result(0, error_answer("AccessDenied").output), bootstrap.Result(0, '{"status":"success"}\n{"status":"error"}\n')):
+            with self.subTest(answer.output):
+                world = deployed(airbyte=True)
+                world.server.users[USER]["password"] = OTHER_VALUE
+
+                def reply(call: Any, world: World = world, answer: Any = answer) -> Any:
+                    return answer if call.kind == "sign_in" else world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(runner=reply)
+
+    def test_a_listing_of_whole_success_lines_is_a_project_sign_in(self) -> None:
+        line = json.dumps(LISTING_ROW) + "\n"
+        for output in ("", line, line * 2):
+            with self.subTest(output):
+                self.assertIs(True, bootstrap.signed_in(lambda call, output=output: bootstrap.Result(0, output), USER, BUCKET, "x"))
+
+    def test_a_missing_bucket_of_another_bucket_is_no_airbyte_sign_in(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[AIRBYTE_USER]["password"] = OTHER_VALUE
+
+        def reply(call: Any) -> Any:
+            if call.kind == "location":
+                return printed_as("<Error><Code>NoSuchBucket</Code><BucketName>synthetic-other</BucketName></Error>\n404")
+            return world.server(call)
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(runner=reply)
+
+    def test_every_parser_turns_an_error_of_its_own_into_the_fixed_refusal(self) -> None:
+        for name, arguments in (
+            ("parse_user_info", ('{"status":"success","accessKey":"u","userStatus":"enabled","memberOf":[{"name":1}]}',)),
+            ("parse_policy_names", ("a,a",)),
+            ("parse_list", (bootstrap.Result(0, '{"status":"success","accessKey":[]}\n'), "user", ())),
+            ("parse_group_info", (bootstrap.Result(0, '{"status":"success","groupName":"g","groupStatus":"enabled","members":["a","a"]}'), "g")),
+            ("parse_policy_info", (bootstrap.Result(0, '{"status":"success","policy":"p","policyInfo":[]}'), {}, "p")),
+            ("parse_audit_user_info", (printed_as('{"status":[]}\n200'), "u")),
+            ("parse_audit_refusal", (printed_as("[]\n403"),)),
+            ("parse_location", (printed_as("<Error><Code>NoSuchBucket</Code></Error>\n404"), BUCKET)),
+            ("parse_group_record", ('{"u": "g"}',)),
+        ):
+            with self.subTest(name), self.assertRaises(bootstrap.BootstrapError):
+                getattr(bootstrap, name)(*arguments)
+
+    def test_a_group_named_twice_or_an_error_with_another_status_is_not_the_answer(self) -> None:
+        """From the round 15 plants: a user answer that names one group twice is not whole, and a failed answer whose status is not ``error`` holds no
+        error code that the step may read."""
+        info = {"status": "success", "accessKey": "u", "userStatus": "enabled", "policyName": "p"}
+        once, twice = [{"name": GROUP}], [{"name": GROUP}, {"name": GROUP}]
+        self.assertEqual(("enabled", ["p"], [GROUP]), bootstrap.parse_user_info(json.dumps(info | {"memberOf": once})), "control: one group")
+        with self.assertRaises(bootstrap.BootstrapError):
+            bootstrap.parse_user_info(json.dumps(info | {"memberOf": twice}))
+        self.assertEqual(0, bootstrap.parse_audit_user_info(printed_as(user_body({"status": "enabled", "memberOf": [GROUP]}) + "\n200"), "u").status)
+        with self.assertRaises(bootstrap.BootstrapError):
+            bootstrap.parse_audit_user_info(printed_as(user_body({"status": "enabled", "memberOf": [GROUP, GROUP]}) + "\n200"), "u")
+        error = json.loads(mc_error(bootstrap.NO_SUCH_USER))
+        self.assertEqual(bootstrap.NO_SUCH_USER, bootstrap.error_code(bootstrap.Result(1, json.dumps(error))), "control: an error")
+        self.assertIsNone(bootstrap.parse_json_error(bootstrap.Result(1, json.dumps(error | {"status": "success"}))))
+
+
+# The runs of the sweep: a first bootstrap of the Airbyte account and one of every account, an approved repair of a project user that is disabled or enabled,
+# an ordinary deploy, and each with a group in the group record.
+SCENARIOS = ("first", "first empty", "repair", "repair extra", "repair enabled", "deployed", "first grouped", "repair grouped")
+GROUP = "synthetic-group"
+
+
+def scenario_world(scenario: str) -> World:
+    if scenario == "first empty":
+        return World(airbyte=True)
+    world = first_bootstrap() if scenario.startswith("first") else deployed(airbyte=True)
+    if scenario == "repair enabled":
+        world.server.users[USER]["policies"].append("consoleAdmin")
+    elif scenario.startswith("repair"):
+        world.server.users[USER]["status"] = "disabled"
+    if scenario == "repair extra":
+        world.server.users[USER]["policies"].append("consoleAdmin")
+        world.server.users[USER]["groups"] = ["admins"]
+    if scenario.endswith("grouped"):
+        world.marker.recorded = {USER: [GROUP], AIRBYTE_USER: [GROUP]}
+        world.server.known_groups.add(GROUP)
+    return world.settle()
+
+
+def variants() -> list[tuple[bool, Any]]:
+    """The answers that replace one call's own: failures of each form, and its own whole answer with one field changed, as (from then on, answer)."""
+    failures = [
+        bootstrap.Result(1, NOT_AN_ANSWER),
+        bootstrap.Result(0, "not an answer"),
+        bootstrap.Result(0, "[]"),
+        bootstrap.Result(0, ""),
+        bootstrap.Result(0, '{"status":"error"}\n'),
+        error_answer("AccessDenied"),
+        raw_error("InternalError", 500),
+        printed_as("<a/>\n200"),
+        printed_as(whole_error("<Error><Code>NoSuchKey</Code><Message>m</Message></Error>\n404")),
+        printed_as(whole_error("<Error><Code>NoSuchBucket</Code><Message>m</Message><BucketName>synthetic-other</BucketName></Error>\n404")),
+        xml_error("AccessDenied", 403),
+        bootstrap.Result(1, NO_SUCH_USER),
+        bootstrap.Result(1, NO_SUCH_POLICY),
+    ]
+    refusals = [error_answer("SignatureDoesNotMatch"), raw_error("SignatureDoesNotMatch", 403), xml_error("SignatureDoesNotMatch", 403)]
+    found: list[tuple[bool, Any]] = [(False, answer) for answer in failures] + [(sticky, answer) for answer in refusals for sticky in (False, True)]
+    # A change of the call's own answer (status -1): ``failing`` sets the field in the server's whole JSON answer. Status -2: its first line twice.
+    return found + [(False, bootstrap.Result(-1, json.dumps(change))) for change in CHANGES] + [(False, bootstrap.Result(-2, ""))]
+
+
+# Each change, applied to the call's real answer by ``failing``: a field and its new value.
+CHANGES = (
+    {"userStatus": "disabled"},
+    {"userStatus": "enabled"},
+    {"policyName": "consoleAdmin"},
+    {"memberOf": [{"name": GROUP}]},
+    {"memberOf": [{"name": GROUP}, {"name": GROUP}]},
+    {"memberOf": [{"name": "a group name of another form!"}]},
+    {"accessKey": "synthetic-other"},
+    {"policy": "synthetic-other"},
+    {"policyInfo": {"PolicyName": "synthetic-other", "Policy": {}}},
+    {"groupName": "synthetic-other"},
+    {"members": [USER, AUDIT_USER, AIRBYTE_USER]},
+    {"status": "disabled"},
+    {"raw memberOf": [GROUP]},
+    {"raw memberOf": [GROUP, GROUP]},
+    {"raw policyName": "consoleAdmin"},
+    {"raw status": "disabled"},
+    {"raw error": "a field that user information does not have"},
+    # Round 16, closed schemas: an error beside the success, and a group entry with a field that the entry does not have.
+    {"error": {"message": "synthetic"}},
+    {"memberOf": [{"name": GROUP, "synthetic": 1}]},
+    # Round 17: each write's answer for another user, group or policy.
+    {"user": "synthetic-other"},
+    {"policiesAttached": ["synthetic-other"]},
+    {"policiesDetached": ["synthetic-other"]},
+    {"members": ["synthetic-other"]},
+    {"secretKey": "synthetic-other"},
+    {"isGroup": True},
+)
+
+
+def failing(world: World, target: Any, index: int, answer: Any, *, sticky: bool) -> Callable[[Any], Any]:
+    """A runner that answers the call at ``index`` (and with ``sticky`` every later call of the same kind and arguments) with ``answer``. An answer of
+    status -1 is a change of the call's own answer: the field it names is set in the server's JSON answer (``raw`` names one of the raw body)."""
+    seen: list[int] = []
+
+    def run(call: Any) -> Any:
+        seen.append(1)
+        here = len(seen) == index + 1 or (sticky and len(seen) > index + 1 and (call.kind, call.arguments) == (target.kind, target.arguments))
+        try:
+            real = world.server(call)
+        except ValueError, KeyError:
+            # A write that a changed answer led to and that the stand-in's state cannot take: the server answers it as done and changes nothing.
+            real = bootstrap.Result(0, "")
+        if not here:
+            return real
+        if answer.status == -2:
+            return bootstrap.Result(real.status, real.output.partition("\n")[0] + "\n" + real.output)
+        if answer.status != -1:
+            return answer
+        ((name, value),) = json.loads(answer.output).items()
+        raw = name.startswith("raw ")
+        if raw and not real.raw:
+            return real
+        status, text = curl_reply(real.raw) if raw else (0, real.output)
+        # A list answer has one JSON line for each name: a change is made in its first line (round 16, closed schemas).
+        first, newline, rest = text.partition("\n") if not raw and text.count("\n") > 1 else (text, "", "")
+        try:
+            document = json.loads(first)
+        except ValueError:
+            return real
+        if not isinstance(document, dict) or (name.removeprefix("raw ") not in document and not raw and name not in ("memberOf", "members", "error")):
+            return real
+        document[name.removeprefix("raw ")] = value
+        return printed(status, json.dumps(document)) if raw else bootstrap.Result(real.status, json.dumps(document) + newline + rest)
+
+    return run
+
+
+def raise_lines(error: BaseException | None) -> set[int]:
+    """The lines of the module that raised the error and each error that it was raised in the handling of (its context, which ``from None`` keeps): the
+    last frame of each traceback in the module's file."""
+    lines: set[int] = set()
+    while error is not None:
+        frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename == bootstrap.__file__]
+        lines |= {frames[-1].lineno or 0} if frames else set()
+        error = error.__context__
+    return lines
+
+
+def account_raises() -> set[int]:
+    """The lines of every ``raise`` in the functions that the account steps run."""
+    tree = ast.parse(Path(bootstrap.__file__ or "").read_text())
+    lines: set[int] = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in ACCOUNT_STEPS:
+            lines |= {inner.lineno for inner in ast.walk(node) if isinstance(inner, ast.Raise)}
+    return lines
+
+
+# The functions that run for an account once the names and the files are checked.
+ACCOUNT_STEPS = {
+    "parse_policy_names",
+    "parse_user_info",
+    "verdict",
+    "signed_in",
+    "parse_listing",
+    "location_signed_in",
+    "parse_location",
+    "parse_audit_user_info",
+    "parse_audit_refusal",
+    "audit_signed_in",
+    "release_groups",
+    "write",
+    "parse_policy_created",
+    "parse_user_added",
+    "parse_user_enabled",
+    "parse_user_disabled",
+    "disable_user",
+    "enable_user",
+    "create_read_back_policy",
+    "create_read_back_user",
+    "parse_policy_attached",
+    "parse_policy_detached",
+    "parse_group_removed",
+    "parse_policy_info",
+    "reconcile_root",
+    "inspect_account",
+    "create_only",
+    "checked_root",
+    "recorded_members",
+    "grant_problems",
+    "group_members",
+    "parse_group_info",
+    "settle",
+    "live_differences",
+    "checked",
+    "verify_live",
+    "listed_names",
+    "parse_list",
+    "absent_now",
+}
+# Raises that a failed call cannot reach: the caller parses before it, or the raise needs a whole answer of another kind, which other tests drive.
+UNREACHED_BY_FAULTS: set[int] = set()
+
+
+class FirstBootstrapCreateOnlyTest(unittest.TestCase):
+    """Owner decision Dec 5 2026 13:16 PST ("A"): with no bootstrap marker and no repair, the project user and the audit identity are created only. One
+    that is there and differs from what the step would make (its user or its policy) stops the deploy with that account's fixed notice before any write to
+    it; only ``--aistor-repair`` changes it. Lead rule C10 (c): both members of an account are shown absent before its first write.
+
+    Failure modes: a first bootstrap overwrites an existing policy, enables a disabled user, detaches a policy or removes a group; a partial account (a
+    policy without its user, a user without its policy) is completed; a stale read of the user lets the policy be created over a user that is there."""
+
+    def stopped(self, world: World, runner: Callable[[Any], Any] | None = None) -> bootstrap.BootstrapError:
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=runner)
+        self.assertFalse(world.marker.exists, "the first bootstrap ended")
+        return caught.exception
+
+    def first(self) -> World:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        return world.settle()
+
+    def test_an_existing_wrong_project_or_audit_policy_is_not_overwritten_without_approval(self) -> None:
+        for policy, label in ((POLICY, "the project user"), (AUDIT_POLICY, "the audit user")):
+            with self.subTest(label):
+                world = self.first()
+                wrong = bootstrap.audit_policy_document() if policy == POLICY else bootstrap.policy_document(BUCKET)
+                world.server.policies[policy] = wrong
+                error = self.stopped(world)
+                self.assertEqual(wrong, world.server.policies[policy])
+                self.assertEqual([], world.server.writes())
+                self.assertIn(label, error.notice or "")
+                self.assertIn("--aistor-repair", error.notice or "")
+
+    def test_an_existing_account_in_another_state_is_not_changed_without_approval(self) -> None:
+        changes: tuple[tuple[str, Callable[[World], object]], ...] = (
+            ("disabled project user", lambda world: world.server.users[USER].update(status="disabled")),
+            ("disabled audit user", lambda world: world.server.users[AUDIT_USER].update(status="disabled")),
+            ("project user with another policy", lambda world: world.server.users[USER]["policies"].append(AUDIT_POLICY)),
+            ("audit user without its policy", lambda world: world.server.users[AUDIT_USER].update(policies=[])),
+        )
+        for name, change in changes:
+            with self.subTest(name):
+                world = self.first()
+                change(world)
+                before = json.dumps(world.server.users, sort_keys=True)
+                error = self.stopped(world)
+                self.assertEqual(before, json.dumps(world.server.users, sort_keys=True))
+                self.assertEqual([], world.server.writes())
+                self.assertIsNotNone(error.notice)
+
+    def test_an_existing_user_in_a_group_gives_the_group_notice_and_is_not_removed(self) -> None:
+        world = self.first()
+        world.server.users[USER]["groups"].append(GROUP)
+        error = self.stopped(world)
+        self.assertEqual(bootstrap.GROUP_NOTICE.format(label="the project user"), error.notice)
+        self.assertEqual([], world.server.writes())
+
+    def test_a_partial_account_stops_before_any_write(self) -> None:
+        changes: tuple[tuple[str, Callable[[World], object], str, str], ...] = (
+            ("project policy without its user", lambda world: world.server.users.pop(USER), "the project user", "its policy is there without its user"),
+            ("audit user without its policy", lambda world: world.server.policies.pop(AUDIT_POLICY), "the audit user", "its policy does not exist"),
+        )
+        for name, change, label, found in changes:
+            with self.subTest(name):
+                world = self.first()
+                change(world)
+                error = self.stopped(world)
+                self.assertEqual([], world.server.writes())
+                self.assertEqual(bootstrap.EXISTING_NOTICE.format(label=label, found=found), error.notice, "the notice names the kind of partial state")
+
+    def test_a_stale_read_of_an_existing_project_user_stops_before_its_policy_is_created(self) -> None:
+        world = self.first()
+        world.server.policies.pop(POLICY)
+        world.server.users[USER]["policies"] = []
+        reply, used = stale_once(world, ("admin", "user", "info", "aistor", USER), error_answer(bootstrap.NO_SUCH_USER))
+        error = self.stopped(world, reply)
+        self.assertEqual([1], used)
+        self.assertNotIn(POLICY, world.server.policies)
+        self.assertEqual([], world.server.writes())
+        self.assertIn("the project user", error.notice or "")
+
+    def test_control_an_exact_existing_account_passes_with_no_write_and_ends_the_first_bootstrap(self) -> None:
+        world = self.first()
+        world.run()
+        self.assertTrue(world.marker.exists)
+        self.assertEqual([], world.server.writes())
+
+    def test_control_an_approved_repair_still_makes_the_wrong_policy_right(self) -> None:
+        world = self.first()
+        world.server.policies[POLICY] = bootstrap.audit_policy_document()
+        world.run(repair=True)
+        self.assertEqual(bootstrap.policy_document(BUCKET), world.server.policies[POLICY])
+        self.assertTrue(world.marker.exists)
+
+    def test_control_a_fresh_host_creates_both_accounts(self) -> None:
+        world = World(airbyte=True)
+        world.run()
+        self.assertEqual({USER, AUDIT_USER, AIRBYTE_USER}, set(world.server.users))
+        self.assertTrue(world.marker.exists)
+
+
+# A whole row of ``mc --json ls`` (``contentMessage`` of cmd/ls.go, github.com/minio/mc commit 77f82e18): the fields that the client always prints.
+LISTING_ROW = {"status": "success", "type": "file", "lastModified": "2026-12-05T00:00:00Z", "size": 2, "key": "synthetic.json", "etag": "e"}
+
+
+class ClosedReplyTest(unittest.TestCase):
+    """Lead rule C10 (a), closed schemas (round 16): every parser accepts only the field set of its reply kind, from the pinned client's own message types
+    (github.com/minio/mc commit 77f82e18: ``userMessage``, ``userPolicyMessage``, ``groupMessage``, ``contentMessage``). An unknown or extra field, success
+    beside an error, or a status-only row where a whole row is expected is a parse failure, so the fixed refusal comes before any dependent write.
+
+    Failure modes: a listing row of a status alone signs in and a password is published; an inventory row that holds an error beside its success lets an
+    account be created; the audit identity's own read that names another policy confirms its sign-in; an answer with an added field is read as whole."""
+
+    def test_a_status_only_listing_row_is_no_sign_in_and_publishes_nothing(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        world.bao.stored = None
+        world.server.users[USER]["password"] = OTHER_VALUE
+
+        def reply(call: Any) -> Any:
+            return bootstrap.Result(0, '{"status":"success"}\n') if call.kind == "sign_in" else world.server(call)
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=reply)
+        self.assertIn("the project user", caught.exception.notice or "")
+        self.assertEqual((False, []), (world.marker.exists, world.bao.written))
+
+    def test_a_listing_row_is_whole_only_in_its_own_field_set(self) -> None:
+        optional = {"url": "u", "versionId": "v", "versionOrdinal": 1, "versionIndex": 1, "isDeleteMarker": False, "storageClass": "STANDARD"}
+        for label, row, whole in (
+            ("control: the printed fields", LISTING_ROW, True),
+            ("control: with the fields that the client may add", LISTING_ROW | optional | {"metadata": {}, "tags": {}}, True),
+            ("a status alone", {"status": "success"}, False),
+            ("a field missing", {key: value for key, value in LISTING_ROW.items() if key != "etag"}, False),
+            ("an error beside the success", LISTING_ROW | {"error": {"message": "m"}}, False),
+            ("an unknown field", LISTING_ROW | {"synthetic": 1}, False),
+            ("a size that is text", LISTING_ROW | {"size": "2"}, False),
+        ):
+            with self.subTest(label):
+                self.assertIs(whole, bootstrap.parse_listing(bootstrap.Result(0, json.dumps(row) + "\n")))
+
+    def test_the_audit_identitys_own_read_must_name_exactly_its_policy(self) -> None:
+        seen: list[Any] = []
+        for held in ("synthetic-unexpected-policy", "", f"{AUDIT_POLICY},synthetic-unexpected-policy"):
+            with self.subTest(held=held):
+                world = deployed(airbyte=True)
+                world.marker.exists = False
+                world.audit_bao.stored = None
+
+                def reply(call: Any, world: World = world, held: str = held) -> Any:
+                    if call.kind == "audit_user" and call.arguments == (AUDIT_USER, AUDIT_USER):
+                        seen.append((call.kind, call.arguments))
+                        return printed_as(user_body({"status": "enabled", "policyName": held}) + "\n200")
+                    return world.server(call)
+
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(runner=reply)
+                self.assertIn("the audit user", caught.exception.notice or "")
+                self.assertEqual((False, []), (world.marker.exists, world.audit_bao.written))
+                self.assertIn(("audit_user", (AUDIT_USER, AUDIT_USER)), [(call.kind, call.arguments) for call in world.server.calls] + seen)
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        world.audit_bao.stored = None
+        answered: list[Any] = []
+
+        def exact(call: Any) -> Any:
+            if call.kind == "audit_user" and call.arguments == (AUDIT_USER, AUDIT_USER):
+                answered.append((call.kind, call.arguments))
+                return printed_as(user_body({"status": "enabled", "policyName": AUDIT_POLICY}) + "\n200")
+            return world.server(call)
+
+        world.run(runner=exact)
+        self.assertEqual((True, [("audit_user", (AUDIT_USER, AUDIT_USER))]), (world.marker.exists, answered[:1]), "control: its exact policy signs in")
+
+    def test_an_inventory_row_with_success_and_an_error_stops_before_any_create(self) -> None:
+        world = World(airbyte=True)
+        world.server.users["synthetic-existing"] = {"status": "enabled", "policies": [], "groups": [], "password": OTHER_VALUE}
+
+        def reply(call: Any) -> Any:
+            answer = world.server(call)
+            if (call.kind, call.arguments) == ("read", ("admin", "user", "list", "aistor")) and not world.server.writes():
+                (line,) = answer.output.splitlines()
+                return bootstrap.Result(0, json.dumps(json.loads(line) | {"error": {"message": "synthetic inventory incomplete"}}) + "\n")
+            return answer
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=reply)
+        self.assertIn("the project user", caught.exception.notice or "")
+        self.assertEqual([], world.server.writes())
+
+    def test_each_answer_is_whole_only_in_its_own_field_set(self) -> None:
+        user = {"status": "success", "accessKey": "u", "policyName": "p", "userStatus": "enabled", "memberOf": [{"name": GROUP, "policies": ["p"]}]}
+        policy: dict[str, Any] = {
+            "status": "success",
+            "policy": "p",
+            "isGroup": False,
+            "policyInfo": {"PolicyName": "p", "Policy": {}, "CreateDate": "d", "UpdateDate": "d"},
+        }
+        group = {"status": "success", "groupName": "g", "groupStatus": "enabled", "groupPolicy": "readwrite", "members": ["a"]}
+        user_row = {"status": "success", "accessKey": "u", "policyName": "p", "userStatus": "enabled"}
+        policy_row = {"status": "success", "policy": "p", "policyInfo": EMPTY_POLICY, "isGroup": False}
+
+        def lines(*rows: dict[str, Any]) -> Any:
+            return bootstrap.Result(0, "".join(json.dumps(row) + "\n" for row in rows))
+
+        controls: list[tuple[str, Callable[[], Any]]] = [
+            ("user info", lambda: bootstrap.parse_user_info(json.dumps(user), "u")),
+            ("user info with its authentication", lambda: bootstrap.parse_user_info(json.dumps(user | {"authentication": "builtin"}), "u")),
+            ("policy info", lambda: bootstrap.parse_policy_info(bootstrap.Result(0, json.dumps(policy)), {}, "p")),
+            ("group info", lambda: bootstrap.parse_group_info(bootstrap.Result(0, json.dumps(group)), "g")),
+            ("user list", lambda: bootstrap.parse_list(lines(user_row), "user", ())),
+            ("policy list", lambda: bootstrap.parse_list(lines(policy_row, policy_row | {"policy": "q"}), "policy", ())),
+        ]
+        for label, call in controls:
+            with self.subTest(label):
+                call()
+        refused: list[tuple[str, Callable[[], Any]]] = [
+            ("user info with an unknown field", lambda: bootstrap.parse_user_info(json.dumps(user | {"synthetic": 1}), "u")),
+            ("user info with an error beside it", lambda: bootstrap.parse_user_info(json.dumps(user | {"error": {}}), "u")),
+            ("user info with a secret key", lambda: bootstrap.parse_user_info(json.dumps(user | {"secretKey": "k"}), "u")),
+            ("a group entry with an unknown field", lambda: bootstrap.parse_user_info(json.dumps(user | {"memberOf": [{"name": GROUP, "x": 1}]}), "u")),
+            ("policy info with an unknown field", lambda: bootstrap.parse_policy_info(bootstrap.Result(0, json.dumps(policy | {"x": 1})), {}, "p")),
+            (
+                "policy info whose info holds an unknown field",
+                lambda: bootstrap.parse_policy_info(bootstrap.Result(0, json.dumps(policy | {"policyInfo": policy["policyInfo"] | {"x": 1}})), {}, "p"),
+            ),
+            ("group info with an unknown field", lambda: bootstrap.parse_group_info(bootstrap.Result(0, json.dumps(group | {"x": 1})), "g")),
+            ("group info with an error beside it", lambda: bootstrap.parse_group_info(bootstrap.Result(0, json.dumps(group | {"error": {}})), "g")),
+            ("a user row with an error beside it", lambda: bootstrap.parse_list(lines(user_row | {"error": {}}), "user", ())),
+            ("a user row of a status alone", lambda: bootstrap.parse_list(lines({"status": "success"}), "user", ())),
+            ("a user row with an unknown field", lambda: bootstrap.parse_list(lines(user_row | {"x": 1}), "user", ())),
+            ("a policy row with an unknown field", lambda: bootstrap.parse_list(lines(policy_row | {"x": 1}), "policy", ())),
+            ("a policy row with an error beside it", lambda: bootstrap.parse_list(lines(policy_row | {"error": {}}), "policy", ())),
+            (
+                "a policy row whose info holds an unknown field",
+                lambda: bootstrap.parse_list(lines(policy_row | {"policyInfo": EMPTY_POLICY | {"x": 1}}), "policy", ()),
+            ),
+        ]
+        for label, call in refused:
+            with self.subTest(label), self.assertRaises(bootstrap.BootstrapError):
+                call()
+
+    def test_an_error_answer_with_another_field_holds_no_code(self) -> None:
+        error: dict[str, Any] = json.loads(mc_error(bootstrap.NO_SUCH_USER))
+        self.assertEqual(bootstrap.NO_SUCH_USER, bootstrap.error_code(bootstrap.Result(1, json.dumps(error))), "control: the client's error answer")
+        self.assertIsNone(bootstrap.parse_json_error(bootstrap.Result(1, json.dumps(error | {"accessKey": "u"}))))
+        self.assertIsNone(bootstrap.parse_json_error(bootstrap.Result(1, json.dumps(error | {"error": error["error"] | {"synthetic": 1}}))))
+        cause = error["error"]["cause"] | {"synthetic": 1}
+        self.assertIsNone(bootstrap.parse_json_error(bootstrap.Result(1, json.dumps(error | {"error": error["error"] | {"cause": cause}}))))
+
+
+class SetupReplyRound17Test(unittest.TestCase):
+    """Slice 4b round 17 (Sol's findings H1, M1 and M2 on 2d24b4ed): a reply with a part that it does not have, or a state that only a later account's read
+    shows, stops the step before the write that would follow from it.
+
+    Failure modes: an S3 error with an unknown element signs the Airbyte account in, so its password is published and the first bootstrap is ended; a
+    first bootstrap writes the project and audit accounts and then refuses an Airbyte user that was already there; a list row with a status of another
+    type, a create answered with success beside an error, or an error answer with an unknown field lets the next write follow; two copies of one policy
+    name read as one grant."""
+
+    def refuses(self, world: World, runner: Any, label: str) -> None:
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(runner=runner)
+        self.assertIn(label, caught.exception.notice or "")
+
+    def test_an_s3_error_with_an_unknown_element_is_no_sign_in_and_publishes_nothing(self) -> None:
+        world = deployed(airbyte=True)
+        world.marker.exists = False
+        world.airbyte_bao.stored = None
+        world.server.users[AIRBYTE_USER]["password"] = OTHER_VALUE
+
+        def reply(call: Any) -> Any:
+            if call.kind == "location":
+                answer = xml_error("NoSuchBucket", 404, BUCKET)
+                return bootstrap.Result(0, answer.output.replace("</Error>", "<SyntheticUnexpected/></Error>"))
+            return world.server(call)
+
+        self.refuses(world, reply, "Airbyte")
+        self.assertEqual((False, []), (world.marker.exists, world.airbyte_bao.written))
+
+    def test_a_later_orphan_account_stops_a_first_bootstrap_before_any_account_write(self) -> None:
+        for orphan in ("user", "policy"):
+            with self.subTest(orphan=orphan):
+                world = World(airbyte=True)
+                if orphan == "user":
+                    world.server.users[AIRBYTE_USER] = {"status": "enabled", "policies": [], "groups": [], "password": OTHER_VALUE}
+                else:
+                    world.server.policies[AIRBYTE_POLICY] = {"Version": "2012-10-17", "Statement": []}
+                self.refuses(world, world.server, "Airbyte")
+                self.assertEqual((False, []), (world.marker.exists, world.server.writes()))
+
+    def test_every_proposed_user_and_policy_is_read_absent_by_name_and_in_a_list_before_the_first_write(self) -> None:
+        world = World(airbyte=True)
+        world.run()
+        first = next(index for index, call in enumerate(world.server.calls) if world.server.is_write(call))
+        reads = [call.arguments for call in world.server.calls[:first] if call.kind == "read"]
+        for kind, names in (("user", (USER, AUDIT_USER, AIRBYTE_USER)), ("policy", (POLICY, AUDIT_POLICY, AIRBYTE_POLICY))):
+            for name in names:
+                with self.subTest(name=name):
+                    by_name = ("admin", kind, "info", "aistor", name)
+                    self.assertIn(by_name, reads)
+                    self.assertIn(("admin", kind, "list", "aistor"), reads[reads.index(by_name) + 1 :])
+
+    def test_a_user_list_row_with_a_status_of_another_type_stops_before_any_write(self) -> None:
+        world = World(airbyte=True)
+        world.server.users["synthetic-existing"] = {"status": "enabled", "policies": [], "groups": [], "password": OTHER_VALUE}
+
+        def reply(call: Any) -> Any:
+            answer = world.server(call)
+            if (call.kind, call.arguments) == ("read", ("admin", "user", "list", "aistor")) and not world.server.writes():
+                return bootstrap.Result(0, json.dumps(json.loads(answer.output) | {"userStatus": []}) + "\n")
+            return answer
+
+        self.refuses(world, reply, "the project user")
+        self.assertEqual([], world.server.writes())
+
+    def test_a_create_answered_with_success_beside_an_error_stops_before_the_next_write(self) -> None:
+        for kind, expected in (("policy_create", ["user_add", "admin user disable", "policy_create"]), ("user_add", ["user_add"])):
+            with self.subTest(kind=kind):
+                world = World(airbyte=True)
+
+                def reply(call: Any, world: World = world, kind: str = kind) -> Any:
+                    answer = world.server(call)
+                    if call.kind == kind:
+                        return bootstrap.Result(0, json.dumps({"status": "success", "error": {"message": "synthetic"}}) + "\n")
+                    return answer
+
+                self.refuses(world, reply, "the project user")
+                self.assertEqual(expected, world.server.writes())
+
+    def test_an_absence_error_with_an_unknown_field_creates_nothing(self) -> None:
+        world = World(airbyte=True)
+
+        def reply(call: Any) -> Any:
+            answer = world.server(call)
+            if (call.kind, call.arguments) == ("read", ("admin", "user", "info", "aistor", USER)) and answer.status != 0:
+                payload = json.loads(answer.output)
+                payload["error"]["cause"]["error"]["syntheticUnexpected"] = 1
+                return bootstrap.Result(answer.status, json.dumps(payload))
+            return answer
+
+        self.refuses(world, reply, "the project user")
+        self.assertEqual([], world.server.writes())
+
+    def test_two_copies_of_one_policy_name_are_not_one_grant(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[USER]["policies"] = [POLICY, POLICY]
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run()
+
+    def test_a_write_answered_for_another_account_policy_group_or_password_is_not_done_and_nothing_follows_it(self) -> None:
+        def repaired() -> World:
+            world = deployed(airbyte=True)
+            user = world.server.users[USER]
+            user["status"], user["policies"], user["groups"] = "disabled", [*user["policies"], "consoleAdmin"], ["admins"]
+            return world.settle()
+
+        for label, words, name, value, repair in (
+            ("the policy create", ("policy_create",), "policy", "synthetic-other", False),
+            ("the policy create of a group", ("policy_create",), "isGroup", True, False),
+            ("the user add of another user", ("user_add",), "accessKey", "synthetic-other", False),
+            ("the user add of another password", ("user_add",), "secretKey", OTHER_VALUE, False),
+            ("the attach to another user", ("read", "attach"), "user", "synthetic-other", False),
+            ("the attach of another policy", ("read", "attach"), "policiesAttached", ["synthetic-other"], False),
+            ("the detach of another policy", ("read", "detach"), "policiesDetached", ["synthetic-other"], True),
+            ("the removal from another group", ("read", "remove"), "groupName", "synthetic-other", True),
+            ("the removal of another user", ("read", "remove"), "members", ["synthetic-other"], True),
+            ("the enable of another user", ("read", "enable"), "accessKey", "synthetic-other", True),
+        ):
+            with self.subTest(label):
+                world = repaired() if repair else World(airbyte=True)
+                sent: list[int] = []
+
+                def reply(call: Any, world: World = world, words: tuple[str, ...] = words, name: str = name, value: Any = value, sent: list[int] = sent) -> Any:
+                    answer = world.server(call)
+                    matches = call.kind == words[0] and (len(words) == 1 or call.arguments[2] == words[1])
+                    if not sent and matches and world.server.is_write(call):
+                        sent.append(len(world.server.writes()))
+                        return bootstrap.Result(0, json.dumps(json.loads(answer.output) | {name: value}) + "\n")
+                    return answer
+
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=repair, runner=reply)
+                self.assertIsNotNone(caught.exception.notice)
+                self.assertEqual(sent, [len(world.server.writes())], "no write follows")
+
+    def test_a_repair_sets_no_password_on_a_user_that_a_stale_read_calls_absent(self) -> None:
+        world = deployed(airbyte=True)
+        world.server.users[USER]["password"] = OTHER_VALUE
+        reads: list[int] = []
+
+        def reply(call: Any) -> Any:
+            if (call.kind, call.arguments) == ("read", ("admin", "user", "info", "aistor", USER)):
+                reads.append(1)
+                if len(reads) == 2:
+                    return bootstrap.Result(1, NO_SUCH_USER)
+            return world.server(call)
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True, runner=reply)
+        self.assertEqual((OTHER_VALUE, []), (world.server.users[USER]["password"], world.server.writes()))
+
+    def test_a_raw_read_names_an_absent_user_only_at_the_status_of_that_code(self) -> None:
+        for status, absent in ((404, True), (403, False), (500, False)):
+            with self.subTest(status=status):
+                answer = bootstrap.audit_user_info(lambda call, status=status: raw_error(bootstrap.NO_SUCH_USER, status), AUDIT_USER, AUDIT_VALUE, USER)
+                self.assertIs(absent, bootstrap.is_absent(answer, bootstrap.NO_SUCH_USER))
+
+    def test_a_policy_read_that_calls_the_policy_a_groups_is_not_that_policy(self) -> None:
+        reply = {"status": "success", "policy": "p", "isGroup": False, "policyInfo": {"PolicyName": "p", "Policy": {}}}
+        self.assertIs(True, bootstrap.parse_policy_info(bootstrap.Result(0, json.dumps(reply)), {}, "p"), "control")
+        with self.assertRaises(bootstrap.BootstrapError):
+            bootstrap.parse_policy_info(bootstrap.Result(0, json.dumps(reply | {"isGroup": True})), {}, "p")
+
+
+# The exit statuses of a call that did not end as the client ends a refusal (1): a deadline (124), a usage error, a killed call and a signal.
+CUT_EXITS = (124, 2, 137, -9)
+
+
+class ExitStatusOfALookupTest(unittest.TestCase):
+    """Slice 4b round 18 (H1): the client's own failure exits with status 1. A call that ended any other way gave no whole answer, whatever error code its
+    output holds, so it proves no absence and no refusal.
+
+    Failure modes: a group read that was cut off with NoSuchGroup in its output counts as left, so a repair enables a user that is still in the group and
+    clears the group record; a user or a policy read that was cut off counts as absent, so the step creates over it; a sign-in that was cut off counts as
+    refused, so a repair sets the user's password."""
+
+    def assert_nothing_written(self, world: World) -> None:
+        self.assertEqual([], world.server.writes())
+        self.assertEqual((0, [], []), (world.marker.writes, world.bao.written, world.audit_bao.written))
+
+    def test_a_group_read_that_was_cut_off_keeps_the_user_disabled_and_the_group_record_in_a_repair(self) -> None:
+        for user in (USER, AUDIT_USER):
+            for status in (*CUT_EXITS, 1):
+                with self.subTest(user=user, status=status):
+                    world = deployed()
+                    world.server.users[user]["status"] = "disabled"
+                    world.server.users[user]["groups"] = ["admins"]
+                    world.marker.keep_groups(user, ["admins"])
+                    world.server.omits_groups = True
+                    world.server.group_answer = bootstrap.Result(status, NO_SUCH_GROUP)
+                    if status == 1:
+                        world.run(repair=True)
+                        self.assertEqual(("enabled", {}), (world.server.users[user]["status"], world.marker.recorded), "control: the group is gone")
+                        continue
+                    with self.assertRaises(bootstrap.GroupRefusal):
+                        world.run(repair=True)
+                    self.assertEqual(("disabled", {user: ["admins"]}), (world.server.users[user]["status"], world.marker.recorded))
+                    self.assert_nothing_written(world)
+
+    def test_a_user_or_policy_read_that_was_cut_off_is_no_absence_and_nothing_is_written(self) -> None:
+        reads = ((("admin", "user", "info"), NO_SUCH_USER), (("admin", "policy", "info"), NO_SUCH_POLICY))
+        for words, answer in reads:
+            for status in CUT_EXITS:
+                for repair in (False, True):
+                    with self.subTest(read=words[1], status=status, repair=repair):
+                        world = World()
+
+                        def runner(call: Any, world: World = world, words: Any = words, answer: str = answer, status: int = status) -> Any:
+                            reply = world.server(call)
+                            if call.kind == "read" and call.arguments[:3] == words and reply.status == 1:
+                                return bootstrap.Result(status, answer)
+                            return reply
+
+                        with self.assertRaises(bootstrap.BootstrapError):
+                            world.run(repair=repair, runner=runner)
+                        self.assert_nothing_written(world)
+
+    def test_a_sign_in_that_was_cut_off_is_no_refusal_and_no_password_is_set(self) -> None:
+        for status in CUT_EXITS:
+            with self.subTest(status=status):
+                world = deployed()
+                world.server.sign_in_answer = bootstrap.Result(status, mc_error("SignatureDoesNotMatch", "m"))
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.run(repair=True)
+                self.assert_nothing_written(world)
+
+
+HOST_ERROR = "Error response from daemon: synthetic exec status read failed\n"
+# The replies that the client could give with its own failure status, which Compose gives too: each absence and the refusal of a sign-in.
+EXIT_ONE_REPLIES = (NO_SUCH_USER, NO_SUCH_POLICY, NO_SUCH_GROUP, mc_error("SignatureDoesNotMatch", "m"))
+
+
+def through_compose(world: World, fault: Callable[[Any, Any], tuple[int, str | bytes, str] | None] = lambda *_: None) -> Callable[[Any], Any]:
+    """The module's own runner over the stand-in server: Ansible's command runner gives an exit status, standard output and standard error, and ``fault``
+    replaces what it gives for a call, from the call and the server's reply."""
+
+    def run_command(arguments: list[str], *, data: str | None, **_: Any) -> tuple[int, bytes, bytes]:
+        script_at = arguments.index("-c") + 1
+        kind = next(name for name, script in bootstrap.SCRIPTS.items() if script == arguments[script_at])
+        call = bootstrap.Call(kind, tuple(arguments[script_at + 2 :]), data)
+        reply = world.server(call)
+        status, output, errors = fault(call, reply) or (reply.status, reply.raw or reply.output, "")
+        return status, output if isinstance(output, bytes) else output.encode(), errors.encode()
+
+    runner: Callable[[Any], Any] = bootstrap.module_runner(SimpleNamespace(run_command=run_command), COMPOSE, "aistor")
+    return runner
+
+
+def kept(world: World) -> tuple[Any, ...]:
+    """What the step keeps outside AIStor: the writes to OpenBao, the marker's writes and the group record."""
+    bao = tuple(len(entry.written) for entry in (world.bao, world.audit_bao, world.airbyte_bao))
+    return bao, world.marker.writes, dict(world.marker.recorded)
+
+
+class ComposeErrorTest(unittest.TestCase):
+    """Slice 4b round 19: the client runs through ``docker compose exec``, and Compose's own failure exits with status 1, the client's own. A call for which
+    standard error holds anything gave no answer that the step can use.
+
+    Failure modes: Compose fails with NoSuchGroup on standard output, so a repair enables a user that is still in the group; it fails with a refused sign-in
+    there, so a repair sets the password of a user that signs in and publishes it; any other lookup, sign-in or write goes on to the next write; the text of
+    standard error reaches a message."""
+
+    def test_a_group_read_that_compose_reports_an_error_for_keeps_the_user_disabled_in_a_repair(self) -> None:
+        for user in (USER, AUDIT_USER):
+            with self.subTest(user=user):
+                world = deployed()
+                world.server.users[user].update({"status": "disabled", "groups": ["admins"]})
+                world.server.known_groups.add("admins")
+                world.server.omits_groups = True
+                world.marker.keep_groups(user, ["admins"])
+
+                def fault(call: Any, _: Any) -> tuple[int, str, str] | None:
+                    return (1, NO_SUCH_GROUP, HOST_ERROR) if call.arguments[:3] == ("admin", "group", "info") else None
+
+                with self.assertRaises(bootstrap.GroupRefusal):
+                    world.run(repair=True, runner=through_compose(world, fault))
+                self.assertEqual(("disabled", []), (world.server.users[user]["status"], world.server.writes()))
+                self.assertEqual({user: ["admins"]}, world.marker.recorded)
+
+    def test_a_sign_in_that_compose_reports_an_error_for_sets_and_publishes_no_password(self) -> None:
+        world = deployed()
+
+        def fault(call: Any, _: Any) -> tuple[int, str, str] | None:
+            return (1, mc_error("SignatureDoesNotMatch", "m"), HOST_ERROR) if call.kind == "sign_in" else None
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True, password=OTHER_VALUE, runner=through_compose(world, fault))
+        self.assertEqual(([], PROJECT_VALUE), (world.server.writes(), world.server.users[USER]["password"]))
+        self.assertEqual(((0, 0, 0), 0, {}), kept(world))
+
+    def test_each_call_of_each_kind_of_run_that_compose_reports_an_error_for_is_the_last_call_and_nothing_more_is_kept(self) -> None:
+        seen_kinds: set[str] = set()
+        for scenario in SCENARIOS:
+            repair = scenario.startswith("repair")
+            counted = scenario_world(scenario)
+            counted.run(repair=repair, runner=through_compose(counted))
+            self.assertTrue(counted.server.calls, "control: the run calls the client when standard error is empty")
+            for index, target in enumerate(counted.server.calls):
+                seen_kinds.add(target.kind)
+                for body in (None, *EXIT_ONE_REPLIES):
+                    with self.subTest(scenario=scenario, index=index, kind=target.kind, words=target.arguments[:3], body=body):
+                        self.stops_at(scenario_world(scenario), repair, index, body)
+        self.assertEqual(set(bootstrap.SCRIPTS), seen_kinds, "the runs make every kind of call of the module")
+
+    def stops_at(self, world: World, repair: bool, index: int, body: str | None) -> None:
+        before: list[tuple[Any, ...]] = []
+
+        def fault(_: Any, reply: Any) -> tuple[int, str | bytes, str] | None:
+            if len(world.server.calls) != index + 1:
+                return None
+            before.append(kept(world))
+            return (reply.status, reply.raw or reply.output, HOST_ERROR) if body is None else (1, body, HOST_ERROR)
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=repair, runner=through_compose(world, fault))
+        self.assertEqual(index + 1, len(world.server.calls))
+        self.assertEqual(before, [kept(world)])
+        self.assertIsNotNone(caught.exception.notice)
+        self.assertNotIn("synthetic exec status", f"{caught.exception} {caught.exception.notice}")
 
 
 if __name__ == "__main__":

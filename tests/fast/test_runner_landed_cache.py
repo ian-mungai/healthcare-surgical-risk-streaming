@@ -6,8 +6,8 @@ no AWS call is made.
 
 Failure modes covered here:
 
-- A recording is asked of ``download_key``, which reads only the two keys of ``KEY_READS``, so a cache without the recordings ends in a ``KeyError`` and
-  the run never starts.
+- A recording is asked of ``download_key``, which reads only the keys of ``KEY_READS`` (the checksum list and the two tables), so a cache without the
+  recordings ends in a ``KeyError`` and the run never starts.
 - A case set of a stream plan names a case that the tracked candidate file does not hold.
 - A recording is read with the caller's AWS access, or with no deadline.
 - A file that is already there is downloaded again.
@@ -15,6 +15,8 @@ Failure modes covered here:
 - A folder or a file in the cache, or the cache folder itself, is a link: to a place outside or inside the cache, that is there or not. A recording or a
   table is written through it, a folder is made, a file is read through it, or the downloader runs before the link is seen. A check that only asks where a
   path leads lets a link to a missing file inside the cache pass.
+- A folder above the cache folder is a link, so the development data check reads a table through it, also when it holds the pinned table.
+- The development data check reads the clinical table by its path, so a link put on that path after the cache was filled gives it another file.
 """
 
 from __future__ import annotations
@@ -63,17 +65,21 @@ class Publisher:
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
+def names_of(cases: tuple[int, ...]) -> list[str]:
+    """The paths of the files that a cache of these cases holds, under the release prefix, in order."""
+    return sorted([item.key.removeprefix(publisher.RELEASE_PREFIX) for item in read_candidates(CANDIDATES_FILE) if item.case in cases] + list(TABLES))
+
+
 class CacheCase(unittest.TestCase):
     def setUp(self) -> None:
         self.module: ModuleType = import_runner("stack_replay")
         scratch = tempfile.TemporaryDirectory(prefix="landed_cache_test_")
         self.addCleanup(scratch.cleanup)
-        self.cache = Path(scratch.name) / "cache"
+        # The temporary folder of macOS lies behind a link, which the cache's guard refuses: each case names its folders by their own paths.
+        self.cache = Path(scratch.name).resolve() / "cache"
         self.digested: list[Path] = []
         self.cases = tuple(sorted(set(self.module.FULL.control_cases) | set(self.module.FULL.small_cases)))
-        self.names = sorted(
-            [item.key.removeprefix(publisher.RELEASE_PREFIX) for item in read_candidates(CANDIDATES_FILE) if item.case in self.cases] + list(TABLES)
-        )
+        self.names = names_of(self.cases)
 
     def fill(self, published: Publisher) -> dict[str, Path]:
         expected = pins()
@@ -96,10 +102,12 @@ class LandedCache(CacheCase):
     def test_the_cases_of_both_stream_plans_are_candidates_and_each_plan_fills_an_empty_cache(self) -> None:
         stream = import_runner("stream_host")
         candidates = {item.case for item in read_candidates(CANDIDATES_FILE)}
-        for plans in (stream.FULL, stream.STREAM_ITERATION):
+        for plans in (stream.STREAM_FULL, stream.STREAM_ITERATION):
             cases = set(plans.control_cases) | set(plans.small_cases) | set(stream.ROOMS_CASES)
-            self.assertEqual((len(cases), cases <= candidates), (3, True))
-            self.assertEqual(cases, set(self.cases))
+            self.assertEqual((cases, cases <= candidates), ({908, 1147, 4016, 5754}, True))
+            self.cases = tuple(sorted(cases))
+            shutil.rmtree(self.cache, ignore_errors=True)
+            self.assertEqual(names_of(self.cases), sorted(self.fill(Publisher())))
 
     def test_an_empty_cache_gets_every_recording_and_both_tables(self) -> None:
         published = Publisher()
@@ -225,6 +233,70 @@ class LinksInTheCache(CacheCase):
                     (self.cache.parent / "real_cache").mkdir()
                 self.cache.symlink_to(target, target_is_directory=True)
                 self.refused("the cache folder is a link")
+
+    def test_a_folder_above_the_cache_folder_that_is_a_link_is_refused_before_anything_happens(self) -> None:
+        real = self.cache.parent / "real"
+        alias = self.cache.parent / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        for name, made in (("a missing target", ()), ("an empty target", (real,)), ("a cache that holds the pinned table", (real / "cache",))):
+            with self.subTest(name):
+                for folder in made:
+                    folder.mkdir(parents=True, exist_ok=True)
+                if name.endswith("table"):
+                    (real / "cache" / "clinical_data.csv").write_text(publisher.RELEASE_PREFIX + "clinical_data.csv")
+                for self.cache in (alias / "cache", alias / "later" / "cache"):
+                    self.refused("a folder above the cache folder is a link")
+                self.cache = alias.parent / "cache"
+
+
+class ClinicalCopy(unittest.TestCase):
+    """The table that the development data check reads is a copy in the run's own folder, read relative to a descriptor of the table's folder."""
+
+    def setUp(self) -> None:
+        self.module: ModuleType = import_runner("stack_replay")
+        scratch = tempfile.TemporaryDirectory(prefix="clinical_copy_test_")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.cache = self.root / "real" / "cache"
+        self.cache.mkdir(parents=True)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.table = self.cache / "clinical_data.csv"
+        self.content = b"caseid,subjectid\r\n1,2\r\n"
+        self.table.write_bytes(self.content)
+
+    def test_control_the_copy_holds_the_table_and_lies_in_the_run_s_own_folder(self) -> None:
+        copy = self.module.clinical_for_check(self.table, self.work)
+        self.assertEqual((self.work, self.content), (copy.parent, copy.read_bytes()))
+
+    def refused(self, table: Path) -> None:
+        with self.assertRaises(self.module.Blocked) as caught:
+            self.module.clinical_for_check(table, self.work)
+        self.assertEqual(self.module.CLINICAL_UNOPENED, str(caught.exception))
+        self.assertEqual([], list(self.work.iterdir()), "a copy was made")
+
+    def test_a_link_on_any_folder_of_the_way_is_refused_also_when_it_leads_to_the_table(self) -> None:
+        (self.root / "alias").symlink_to(self.root / "real", target_is_directory=True)
+        (self.root / "real" / "linked_cache").symlink_to(self.cache, target_is_directory=True)
+        for table in (self.root / "alias" / "cache" / "clinical_data.csv", self.root / "real" / "linked_cache" / "clinical_data.csv"):
+            with self.subTest(table=table.parent.name):
+                self.assertEqual(self.content, table.read_bytes())
+                self.refused(table)
+
+    def test_a_table_that_is_a_link_a_pipe_over_its_pinned_size_or_missing_is_refused(self) -> None:
+        held = self.root / "held.csv"
+        self.table.rename(held)
+        pinned = json.loads(RELEASE_FILE.read_text())["tables"][0]["size_bytes"]
+        for name, plant in (
+            ("a link", lambda: self.table.symlink_to(held)),
+            ("a pipe", lambda: os.mkfifo(self.table)),
+            ("over its pinned size", lambda: self.table.write_bytes(b"x" * (pinned + 1))),
+            ("missing", lambda: None),
+        ):
+            with self.subTest(name):
+                plant()
+                self.refused(self.table)
+                self.table.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

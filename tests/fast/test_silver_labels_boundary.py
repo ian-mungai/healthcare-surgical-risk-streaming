@@ -95,7 +95,7 @@ class JobRefusals(unittest.TestCase):
                     job = lake()
                     frame = MagicMock()
                     frame.schema.fields = [MagicMock() for _ in range(columns)]
-                    job.source_frame = MagicMock(return_value=(frame, "t"))  # type: ignore[method-assign]
+                    job.session.table.return_value = frame
                     self.assertEqual(["cases_schema_changed: failed" if method == "cases" else "schema: failed"], refusal(job, method))
 
     def test_an_inherited_cases_table_with_icu_days_as_a_whole_number_is_named_as_a_schema_change(self) -> None:
@@ -104,21 +104,24 @@ class JobRefusals(unittest.TestCase):
                 job = lake()
                 frame = MagicMock()
                 frame.schema.fields = [field(name, kind if name == "icu_days" else column_type) for name, column_type in CASES_NEEDED]
-                job.source_frame = MagicMock(return_value=(frame, "t"))  # type: ignore[method-assign]
+                job.session.table.return_value = frame
                 self.assertEqual(["cases_schema_changed: failed"], refusal(job, "cases"))
 
     def test_a_cases_table_with_the_double_icu_days_is_read(self) -> None:
         job = lake()
         frame = MagicMock()
         frame.schema.fields = [field(name, column_type) for name, column_type in CASES_NEEDED]
-        job.source_frame = MagicMock(return_value=(frame, "t"))  # type: ignore[method-assign]
-        self.assertEqual((frame, "t"), job.cases("h"))
+        job.session.table.return_value = frame
+        pinned = MagicMock(return_value=(frame, 3))
+        job.pinned_frame = pinned  # type: ignore[method-assign]
+        self.assertEqual((frame, 3), job.cases("h"))
+        pinned.assert_called_once_with("h", "silver.cases")
 
     def test_a_missing_source_table_is_a_flag(self) -> None:
         job = lake()
         job.session.catalog.tableExists.return_value = False
         try:
-            job.source_frame("h", "silver.cases")
+            job.table_columns("h", "silver.cases")
         except SilverSignalsError as error:
             self.assertEqual(["source_table: failed"], error.problems)
         else:
@@ -129,10 +132,9 @@ class JobRefusals(unittest.TestCase):
             with self.subTest(missing=missing):
                 job = lake()
                 frame = MagicMock()
-                job.cases = MagicMock(return_value=(frame, "c"))  # type: ignore[method-assign]
-                job.lab = MagicMock(return_value=(frame, "l"))  # type: ignore[method-assign]
-                job.split = MagicMock(return_value=(frame, "s"))  # type: ignore[method-assign]
-                job.snapshot_id = MagicMock(side_effect=[None, None if missing == 2 else 5, 6])  # type: ignore[method-assign]
+                job.cases = MagicMock(return_value=(frame, None))  # type: ignore[method-assign]
+                job.lab = MagicMock(return_value=(frame, None if missing == 2 else 5))  # type: ignore[method-assign]
+                job.split = MagicMock(return_value=(frame, 6))  # type: ignore[method-assign]
                 self.assertEqual(["source_no_snapshot: failed"], refusal(job, "read_input"))
 
 

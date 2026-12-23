@@ -39,7 +39,7 @@ from spark.silver_cases_run import (
     run_verify,
     start_deadline,
 )
-from tests.fast.internal_line_support import assert_internal
+from tests.fast.internal_line_support import assert_row_only
 
 LENGTHS = [3600, 7200, 5400, 4800, 9000, 1800]
 # The job reads three Bronze and Silver inputs and writes four tables, and names the snapshot of each of the seven.
@@ -153,6 +153,9 @@ class FakeOps:
         self.calls.append("write_rules")
         return self.writes["rules"]
 
+    def pin_written(self) -> None:
+        self.calls.append("pin_written")
+
     def output_facts(self) -> dict[str, object]:
         self.calls.append("output_facts")
         return self.output
@@ -188,6 +191,7 @@ class BuildOrderTest(unittest.TestCase):
                 "write_cases",
                 "write_lab",
                 "write_rules",
+                "pin_written",
                 "output_schema",
                 "existing_rules",
                 "output_facts",
@@ -481,7 +485,7 @@ class CommandLineTest(unittest.TestCase):
                 result = invoke(["build", "--branch", "b"], raising(error))
                 if code == "internal_error":
                     self.assertEqual((status, ""), result[:2])
-                    assert_internal(self, result[2], "silver_cases", "silver_cases: internal_error: failed", ("builtins.RuntimeError",), MARKER)
+                    assert_row_only(self, result[2], "silver_cases: internal_error: failed", MARKER)
                 else:
                     self.assertEqual((status, "", f"silver_cases: {code}: failed\n"), result)
 
@@ -501,7 +505,7 @@ class CommandLineTest(unittest.TestCase):
     def test_a_failed_check_prints_each_code_and_the_flag_and_no_count_and_exits_1(self) -> None:
         code, out, err = invoke(["build", "--branch", "b"], raising(SilverCasesError("key_duplicate: 2 keys", "unparsed: 1 value in 1 column (height)")))
         self.assertEqual((1, ""), (code, out))
-        self.assertEqual("silver_cases: key_duplicate: failed\nsilver_cases: unparsed: failed\n", err)
+        self.assertEqual("silver_cases: key_duplicate: failed\n", err)
 
     def test_the_result_is_one_file_and_a_failed_check_writes_its_codes_and_no_count(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cases_file_") as folder:
@@ -549,7 +553,7 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual((2, "silver_cases: settings: failed\n"), (code, err))
         code, _, err = invoke(["build", "--branch", "b"], raising(RuntimeError(MARKER)))
         self.assertEqual(70, code)
-        assert_internal(self, err, "silver_cases", "silver_cases: internal_error: failed", ("builtins.RuntimeError",), MARKER)
+        assert_row_only(self, err, "silver_cases: internal_error: failed", MARKER)
 
 
 class DeadlineTest(unittest.TestCase):

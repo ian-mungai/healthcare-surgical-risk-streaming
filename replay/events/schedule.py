@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,12 +23,19 @@ from replay.events.errors import EventModelError
 from replay.events.event_list import EVENT_LIST_REFUSAL_CODE, EVENT_LIST_VERSION
 from replay.events.identity import Occurrence, check_run_id, occurrence_for
 from replay.events.recording import CaseTimes
+from scripts.ingestion.closed import strict_json
+from scripts.ingestion.notice import FixedTextError, Refusal, RefusalCoded
 
 SCHEDULE_FORMAT = "replay_schedule_1"
 
 
-class ScheduleError(EventModelError):
-    """A plan or a frozen schedule that cannot be used, or a saved schedule that differs from the one asked for."""
+class ScheduleError(RefusalCoded, EventModelError):
+    """A plan or a frozen schedule that cannot be used, or a saved schedule that differs from the one asked for. Its text can hold a value of the saved
+    schedule, so a command shows only its type name and its closed code."""
+
+
+class FixedScheduleError(ScheduleError, FixedTextError):
+    """A schedule refusal whose whole text is fixed advice: constants and the names of the parts of a plan. A command shows it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,13 +50,13 @@ class Plan:
     def __post_init__(self) -> None:
         check_run_id(self.run_id)
         if self.rooms < 1:
-            raise ScheduleError("a plan needs at least one room")
+            raise FixedScheduleError("a plan needs at least one room")
         if not self.cases or len({case.case_id for case in self.cases}) != len(self.cases):
-            raise ScheduleError("a plan needs at least one case, each case once")
+            raise FixedScheduleError("a plan needs at least one case, each case once")
         if self.stagger_us < 0 or self.turnover_us < 0:
-            raise ScheduleError("the stagger and the turnover are zero or more")
+            raise FixedScheduleError("the stagger and the turnover are zero or more")
         if self.window_us <= 0:
-            raise ScheduleError("the window is longer than zero")
+            raise FixedScheduleError("the window is longer than zero")
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,17 +117,19 @@ class FrozenSchedule:
     @classmethod
     def from_json(cls, text: str) -> FrozenSchedule:
         try:
-            document = json.loads(text)
+            document = strict_json(text)
             if document.pop("format") != SCHEDULE_FORMAT:
-                raise ScheduleError("the saved schedule is not of this format")
+                raise FixedScheduleError("the saved schedule is not of this format")
             saved_list = document.pop("event_list", None)
             if saved_list != EVENT_LIST_VERSION:
                 raise ScheduleError(
                     f"{EVENT_LIST_REFUSAL_CODE}: the saved schedule was frozen for "
                     f"{'no event list' if saved_list is None else f'the event list {saved_list}'} and this replay sends {EVENT_LIST_VERSION}: its first due "
                     "instant is not used, start the run again under a new run ID"
-                )
+                ).coded(Refusal.REPLAY_EVENT_LIST_REFUSED)
             claimed = document.pop("sha256")
+            if type(document["first_due_us"]) is not int:
+                raise FixedScheduleError("the saved schedule is not a schedule of this format")
             plan = Plan(
                 document["run_id"],
                 document["rooms"],
@@ -133,9 +142,9 @@ class FrozenSchedule:
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             if isinstance(error, ScheduleError):
                 raise
-            raise ScheduleError("the saved schedule is not a schedule of this format") from None
+            raise FixedScheduleError("the saved schedule is not a schedule of this format") from None
         if claimed != frozen.sha256:
-            raise ScheduleError("the saved schedule does not match its digest: it was edited")
+            raise FixedScheduleError("the saved schedule does not match its digest: it was edited")
         return frozen
 
 
@@ -155,31 +164,31 @@ def first_due_instant(plan: Plan, earliest_due_offset_us: Callable[[int], int]) 
     )
 
 
-def room_chain(plan: Plan, room: int, limit_us: int) -> list[ScheduledOccurrence]:
-    """The occurrences of a room that start before ``limit_us``, back to back from the start of the room."""
+def room_chain(plan: Plan, room: int, limit_us: int) -> Iterator[ScheduledOccurrence]:
+    """The occurrences of a room that start before ``limit_us``, back to back from the start of the room, each made when it is asked for."""
     case_ids = [case.case_id for case in plan.cases]
     times: Mapping[int, CaseTimes] = {case.case_id: case for case in plan.cases}
-    chain: list[ScheduledOccurrence] = []
     start = room_start_us(plan, room)
     position = 0
     while start < limit_us:
         occurrence = occurrence_for(room + position * plan.rooms, case_ids, plan.rooms)
         scheduled = ScheduledOccurrence(occurrence, times[occurrence.case_id], start)
-        chain.append(scheduled)
+        yield scheduled
         start = scheduled.end_us + plan.turnover_us
         position += 1
-    return chain
+
+
+def admitted_by_room(frozen: FrozenSchedule) -> Iterator[ScheduledOccurrence]:
+    """The occurrences whose mapped ``opstart`` falls in the half-open window, room by room, each made when it is asked for."""
+    for room in range(frozen.plan.rooms):
+        for scheduled in room_chain(frozen.plan, room, frozen.window_end_us):
+            if frozen.window_start_us <= scheduled.mapped_opstart_us < frozen.window_end_us:
+                yield scheduled
 
 
 def admitted_occurrences(frozen: FrozenSchedule) -> list[ScheduledOccurrence]:
-    """The occurrences whose mapped ``opstart`` falls in the half-open window, in the order of their start, then of their place in the play order."""
-    chain = [
-        scheduled
-        for room in range(frozen.plan.rooms)
-        for scheduled in room_chain(frozen.plan, room, frozen.window_end_us)
-        if frozen.window_start_us <= scheduled.mapped_opstart_us < frozen.window_end_us
-    ]
-    return sorted(chain, key=lambda scheduled: (scheduled.start_us, scheduled.occurrence.sequence))
+    """The admitted occurrences, whole in memory, in the order of their start, then of their place in the play order."""
+    return sorted(admitted_by_room(frozen), key=lambda scheduled: (scheduled.start_us, scheduled.occurrence.sequence))
 
 
 def ensure_same_schedule(saved: FrozenSchedule, wanted: FrozenSchedule) -> None:
@@ -195,4 +204,4 @@ def ensure_same_schedule(saved: FrozenSchedule, wanted: FrozenSchedule) -> None:
     )
     differing = [label for label, was, now in pairs if was != now]
     if differing:
-        raise ScheduleError("the schedule differs from the frozen one in: " + ", ".join(differing))
+        raise FixedScheduleError("the schedule differs from the frozen one in: " + ", ".join(differing))

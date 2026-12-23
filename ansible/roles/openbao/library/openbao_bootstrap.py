@@ -39,6 +39,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.exact_framing import WholeResponse, whole_reply
 from ansible.module_utils.external_secrets import INTAKE_ROLE, ExternalSecretError, form_ok, parse_external, value_digest
 from ansible.module_utils.secret_files import (
     Entry,
@@ -236,12 +237,14 @@ class Api:
         if token and TOKEN_FORM.fullmatch(token) is None:
             raise BootstrapError("the token that OpenBao gave is not a valid token")
         connection = http.client.HTTPConnection(self.host, self.port, timeout=HTTP_SECONDS)
+        connection.response_class = WholeResponse
         headers = {"X-Vault-Token": token} if token else {}
         failure = None
         try:
             connection.request(method, f"/v1/{path}", json.dumps(body) if body is not None else None, headers)
-            response = connection.getresponse()
-            raw = response.read().decode(errors="replace")
+            with connection.getresponse() as response:
+                status, answer = whole_reply(response)
+            raw = answer.decode(errors="replace")
         except (OSError, http.client.HTTPException, UnicodeError) as error:
             failure = type(error).__name__
         finally:
@@ -253,7 +256,7 @@ class Api:
             document = json.loads(raw) if raw else {}
         except ValueError:
             document = {}
-        return response.status, document if isinstance(document, dict) else {}
+        return status, document if isinstance(document, dict) else {}
 
     def must(self, method: str, path: str, token: str | None = None, body: dict[str, Any] | None = None, shown: str | None = None) -> dict[str, Any]:
         status, document = self.call(method, path, token, body, shown)

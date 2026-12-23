@@ -22,7 +22,6 @@ from tests.e2e.run_record import (
     DROPPED,
     OPEN,
     REFUSED,
-    Record,
     Unread,
     all_closed,
     container_id,
@@ -32,6 +31,9 @@ from tests.e2e.run_record import (
     state_counts,
     tcp_state,
 )
+from tests.fast import data_cache
+from tests.fast.test_runner_failed_reads import added
+from tests.fast.test_runner_failed_reads import record as seeded
 
 GOOD_TIMES = (
     "2026-11-25T00:00:00Z",
@@ -153,30 +155,31 @@ class Counts(unittest.TestCase):
 
 class ScratchFolder(unittest.TestCase):
     def test_a_folder_that_is_removed_passes(self) -> None:
-        run = Record(feature="x", slug="x", rerun="x")
+        run = seeded()
         scratch = Path(tempfile.mkdtemp(prefix="exact_forms_"))
-        (scratch / "inner").mkdir()
+        data_cache.journal_folder(scratch)
+        data_cache.make_folder(scratch / "inner")
         self.assertTrue(remove_scratch(run, scratch))
-        self.assertEqual([(item.case, item.passed) for item in run.observations], [("scratch folder removed", True)])
+        self.assertEqual([(item.case, item.passed) for item in added(run)], [("scratch folder removed", True)])
         self.assertFalse(scratch.exists())
 
     def test_a_folder_that_is_left_fails_the_record(self) -> None:
-        run = Record(feature="x", slug="x", rerun="x")
+        run = seeded()
         scratch = Path(tempfile.mkdtemp(prefix="exact_forms_"))
         with mock.patch("shutil.rmtree"):
             self.assertFalse(remove_scratch(run, scratch))
-        self.assertEqual([(item.case, item.passed) for item in run.observations], [("scratch folder removed", False)])
+        self.assertEqual([(item.case, item.passed) for item in added(run)], [("scratch folder removed", False)])
         scratch.rmdir()
 
     def test_a_broken_link_in_the_place_of_the_folder_is_not_removed(self) -> None:
-        run = Record(feature="x", slug="x", rerun="x")
+        run = seeded()
         with tempfile.TemporaryDirectory() as folder:
             link = Path(folder) / "scratch"
             link.symlink_to(Path(folder) / "missing")
             self.assertFalse(link.exists())
             with mock.patch("shutil.rmtree"):
                 self.assertFalse(remove_scratch(run, link))
-            self.assertEqual([item.passed for item in run.observations], [False])
+            self.assertEqual([item.passed for item in added(run)], [False])
 
 
 if __name__ == "__main__":

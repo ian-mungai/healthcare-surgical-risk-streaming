@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
-from scripts.ingestion.notice import Code, Notice, render
+from scripts import operator_output
+from scripts.ingestion.notice import Code, FixedTextError, Notice, render
+from scripts.stack import admission
 from scripts.stack.admission import (
     COMPOSE_PROJECT,
     EXIT_ADMITTED,
@@ -25,7 +31,9 @@ from scripts.stack.admission import (
     parse_available_mib,
     parse_running,
 )
-from scripts.stack.limits import LIMITS_FILE, Limits, parse_limits
+from scripts.stack.groups import settings_from_environment
+from scripts.stack.limits import LIMITS_FILE, Limits, load_limits, parse_limits
+from scripts.stack.yaml_text import load_yaml
 
 GOOD = """\
 host_reserve_mib: 4096
@@ -64,8 +72,16 @@ SUPPORTING_NEED = 1024 + 256
 ALL_IN = 4096 + SUPPORTING_NEED + HEAVY_NEED
 
 
+UNKNOWN_GROUP = "unknown group: the groups of this project are supporting, ingestion, batch_records, batch_bronze, batch_silver, batch_gold, batch_maintenance"
+STARTING_REFUSED = "a service that is named as starting is neither in the group nor a supporting service, so it would count for nothing"
+
+
 def limits() -> Limits:
     return parse_limits(GOOD)
+
+
+def limits_of(path: Path) -> Limits:
+    return parse_limits(path.read_text())
 
 
 def decided(group: str, available: int, running: frozenset[str] = frozenset(), text: str = GOOD):  # type: ignore[no-untyped-def]
@@ -147,6 +163,109 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual((limits(), frozenset({"postgres"})), (parsed, running))
 
 
+class StreamingJobAdmissionTest(unittest.TestCase):
+    """The tracked limits: the streaming job is a supporting service, counted while it is down, and it never holds the batch Spark slot."""
+
+    def supporting(self, limits: Limits) -> set[str]:
+        return {name for name, entry in limits.services.items() if entry.group == "supporting"}
+
+    def test_a_batch_spark_group_counts_the_stopped_streaming_job_as_a_supporting_service(self) -> None:
+        limits = load_limits(LIMITS_FILE)
+        decision = decide(limits, "batch_bronze", self.supporting(limits) - {"spark_stream"}, 1_000_000)
+        self.assertIn("spark_stream", limits.services)
+        self.assertEqual(limits.services["spark_stream"].memory_limit_mib, decision.supporting_mib)
+
+    def test_a_batch_spark_group_is_admitted_beside_the_running_streaming_job(self) -> None:
+        limits = load_limits(LIMITS_FILE)
+        self.assertIn("spark_stream", self.supporting(limits))
+        for group in ("batch_bronze", "batch_silver", "batch_gold", "batch_maintenance"):
+            with self.subTest(group=group):
+                needed = limits.host_reserve_mib + limits.services[f"spark_{group.removeprefix('batch_')}"].memory_limit_mib
+                decision = decide(limits, group, self.supporting(limits), needed)
+                self.assertEqual(((), True), (decision.slot_holders, decision.admitted))
+
+
+class StartingServiceTest(unittest.TestCase):
+    """A start that names services it will start or replace counts each by its limit, also while its container runs."""
+
+    ALL_RUNNING = frozenset({"postgres", "chart_registry", "heavy_one", "heavy_two"})
+
+    def setUp(self) -> None:
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.limits_path = Path(self.folder.name) / "limits.yml"
+        self.limits_path.write_text(GOOD)
+
+    def command(self, group: str, available: int, starting: str, running: frozenset[str] = ALL_RUNNING) -> tuple[int, str, str]:
+        return run(group, "--limits", str(self.limits_path), "--available-mib", str(available), "--running", ",".join(sorted(running)), "--starting", starting)
+
+    def test_a_running_service_that_the_start_will_replace_is_counted_by_its_limit(self) -> None:
+        running = ",".join(sorted(self.ALL_RUNNING))
+        code, _, _, kept = run_kept(
+            "supporting", "--limits", str(self.limits_path), "--available-mib", str(4096 + 1024 - 1), "--running", running, "--starting", "postgres"
+        )
+        self.assertEqual(EXIT_WAIT, code)
+        self.assertEqual("admission_waits_memory\n", kept)
+        self.assertEqual(EXIT_ADMITTED, self.command("supporting", 4096 + 1024, "postgres")[0])
+
+    def test_a_named_service_that_is_down_is_counted_once(self) -> None:
+        code, out, _ = self.command("supporting", 100000, "postgres", self.ALL_RUNNING - {"postgres"})
+        self.assertEqual(EXIT_ADMITTED, code)
+        self.assertIn("group 1024 MiB", out)
+
+    def test_each_named_service_is_counted_in_its_own_sum(self) -> None:
+        code, out, _ = self.command("heavy", 100000, "postgres,heavy_two")
+        self.assertEqual(EXIT_ADMITTED, code)
+        self.assertIn("supporting services 1024 MiB, group 2048 MiB", out)
+
+    def test_a_name_that_the_check_would_not_count_is_refused_and_not_shown(self) -> None:
+        for group, name in (("supporting", "heavy_one"), ("supporting", "postgress"), ("heavy", "stream_broker"), ("supporting", "Not A Name")):
+            with self.subTest(group=group, name=name):
+                code, out, err = self.command(group, 100000, f"postgres,{name}")
+                self.assertEqual(
+                    (EXIT_REFUSED, "", "a service that is named as starting is neither in the group nor a supporting service, so it would count for nothing\n"),
+                    (code, out, err),
+                )
+                with self.assertRaisesRegex(AdmissionError, "starting") as caught:
+                    decide(limits_of(self.limits_path), group, self.ALL_RUNNING, 100000, starting=frozenset({name}))
+                self.assertNotIn(name, str(caught.exception))
+
+    def test_a_spark_service_that_runs_still_holds_the_slot_when_the_start_names_it(self) -> None:
+        limits = load_limits(LIMITS_FILE)
+        decision = decide(limits, "batch_bronze", frozenset(limits.services), 1_000_000, starting=frozenset({"spark_bronze"}))
+        self.assertEqual((("spark_bronze",), False), (decision.slot_holders[:1], decision.admitted))
+
+
+class DeployProjectTest(unittest.TestCase):
+    """The running services are those of the deploy's Compose project, whose containers carry its name in a label."""
+
+    def looked_up(self, environment: dict[str, str]) -> tuple[list[str], frozenset[str]]:
+        seen: list[str] = []
+
+        def listing(program: str, arguments: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
+            seen.extend(arguments[arguments.index("--filter") + 1 : arguments.index("--filter") + 2])
+            return subprocess.CompletedProcess([program, *arguments], 0, "postgres\n" if seen[-1].endswith("=named") else "", "")
+
+        with mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(admission, "run_command", listing):
+            return seen, admission.read_running()
+
+    def test_a_named_project_is_the_one_that_is_listed(self) -> None:
+        self.assertEqual((["label=com.docker.compose.project=named"], frozenset({"postgres"})), self.looked_up({"COMPOSE_PROJECT_NAME": "named"}))
+
+    def test_with_no_project_name_or_an_empty_one_the_project_of_the_compose_file_is_listed(self) -> None:
+        for environment in ({}, {"COMPOSE_PROJECT_NAME": ""}):
+            with self.subTest(environment=environment):
+                self.assertEqual([f"label=com.docker.compose.project={COMPOSE_PROJECT}"], self.looked_up(environment)[0])
+
+    def test_the_code_location_gets_the_effective_project_name_from_compose(self) -> None:
+        document: Any = load_yaml((LIMITS_FILE.parent / "services" / "dagster_code_location.yml").read_text())
+        self.assertEqual("${COMPOSE_PROJECT_NAME}", document["services"]["dagster_code_location"]["environment"].get("COMPOSE_PROJECT_NAME"))
+
+    def test_the_group_commands_and_the_spark_launches_of_the_code_location_use_the_same_name(self) -> None:
+        with mock.patch.dict(os.environ, {"COMPOSE_PROJECT_NAME": "named"}):
+            self.assertEqual("named", settings_from_environment(LIMITS_FILE.parent).project)
+
+
 class MessageTest(unittest.TestCase):
     def test_a_waiting_message_names_and_gives_the_four_figures_in_mebibytes(self) -> None:
         message = describe(decided("heavy", 7000))
@@ -168,19 +287,18 @@ class MessageTest(unittest.TestCase):
             self.assertIn(f"{figure} MiB", message)
 
 
-class RefusalTest(unittest.TestCase):
-    def test_an_unknown_group_is_refused_and_the_known_groups_are_named(self) -> None:
-        message = refused("batch")
-        self.assertIn("batch", message)
-        self.assertRegex(message, r"heavy.*ingestion.*supporting")
+INVALID_GROUP = "the group name is not valid: it must be lower case letters, digits and underscores, starting with a letter"
 
-    def test_a_group_name_that_cannot_be_a_group_is_refused_apart_from_an_unknown_one(self) -> None:
-        for name in ("", "Heavy", "heavy one", "heavy;"):
+
+class RefusalTest(unittest.TestCase):
+    def test_an_unknown_group_is_refused_with_the_fixed_project_groups_and_never_the_typed_name(self) -> None:
+        self.assertEqual(UNKNOWN_GROUP, refused("planted_marker"))
+
+    def test_a_group_name_that_cannot_be_a_group_is_refused_apart_from_an_unknown_one_and_never_repeated(self) -> None:
+        for name in ("", "Planted_marker", "planted marker", "planted_marker;"):
             with self.subTest(name=name):
-                message = refused(name)
-                self.assertIn("not a valid group name", message)
-                self.assertNotIn("unknown", message)
-        self.assertIn("unknown group", refused("batch"))
+                self.assertEqual(INVALID_GROUP, refused(name))
+        self.assertEqual(UNKNOWN_GROUP, refused("planted_marker"))
 
 
 class HostReadingTest(unittest.TestCase):
@@ -189,6 +307,12 @@ class HostReadingTest(unittest.TestCase):
     def test_the_available_memory_is_read_in_whole_mebibytes_rounded_down(self) -> None:
         self.assertEqual(20480, parse_available_mib(self.MEMINFO))
         self.assertEqual(1, parse_available_mib("MemAvailable:   2047 kB\n"))
+
+    def test_a_memory_report_that_cannot_be_read_is_fixed_advice_without_its_path(self) -> None:
+        with self.assertRaises(AdmissionError) as caught:
+            admission.read_available_mib(Path("/planted_marker/meminfo"))
+        self.assertEqual("cannot read the host's available memory from its memory report; state it with --available-mib", str(caught.exception))
+        self.assertIsInstance(caught.exception, FixedTextError)
 
     def test_a_meminfo_without_the_available_figure_is_refused_and_not_guessed_from_free_memory(self) -> None:
         with self.assertRaisesRegex(AdmissionError, "MemAvailable"):
@@ -207,13 +331,21 @@ class HostReadingTest(unittest.TestCase):
 
 
 def run(*arguments: str) -> tuple[int, str, str]:
+    code, out, err, _ = run_kept(*arguments)
+    return code, out, err
+
+
+def run_kept(*arguments: str) -> tuple[int, str, str, str]:
+    """The command's status, its two streams and the code that a wait keeps in ``runs/local`` (empty when it kept none)."""
     out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            code = main(list(arguments))
-        except SystemExit as stop:
-            code = int(stop.code or 0)
-    return code, out.getvalue(), err.getvalue()
+    with tempfile.TemporaryDirectory(prefix="admission_local_") as local, mock.patch.object(operator_output, "LOCAL_FOLDER", Path(local)):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = main(list(arguments))
+            except SystemExit as stop:
+                code = int(stop.code or 0)
+        kept = Path(local) / "admission_wait.txt"
+        return code, out.getvalue(), err.getvalue(), kept.read_text() if kept.exists() else ""
 
 
 class CommandTest(unittest.TestCase):
@@ -231,32 +363,34 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(EXIT_ADMITTED, code)
         self.assertIn("admitted", out)
 
-    def test_an_admitted_group_exits_zero_and_a_waiting_group_exits_with_the_wait_status_and_a_message_on_standard_output(self) -> None:
+    def test_an_admitted_group_exits_zero_and_a_waiting_group_exits_with_the_wait_status_fixed_text_and_only_its_code_kept(self) -> None:
         self.assertEqual(EXIT_ADMITTED, self.command("heavy", ALL_IN)[0])
-        code, out, err = self.command("heavy", ALL_IN - 1)
-        self.assertEqual((EXIT_WAIT, ""), (code, err))
-        self.assertIn("waits", out)
+        code, out, err, kept = run_kept("heavy", "--limits", str(self.limits_path), "--available-mib", str(ALL_IN - 1), "--running", "")
+        self.assertEqual((EXIT_WAIT, "", "admission: the group does not fit in the available memory\n"), (code, out, err))
+        self.assertIn("waits", kept)
 
     def test_the_three_statuses_differ(self) -> None:
         self.assertEqual(3, len({EXIT_ADMITTED, EXIT_REFUSED, EXIT_WAIT}))
 
     def test_an_unknown_group_exits_with_the_refusal_status_and_not_the_wait_status(self) -> None:
-        code, out, err = self.command("batch", 100000)
+        code, out, err = self.command("planted_marker", 100000)
         self.assertEqual((EXIT_REFUSED, ""), (code, out))
-        self.assertIn("AdmissionError", err)
+        self.assertEqual(
+            "unknown group: the groups of this project are supporting, ingestion, batch_records, batch_bronze, batch_silver, batch_gold, batch_maintenance\n",
+            err,
+        )
+        self.assertNotIn("planted_marker", err)
 
     def test_a_limits_file_that_fails_its_checks_exits_with_the_refusal_status_and_the_loaders_message(self) -> None:
         self.limits_path.write_text(GOOD.replace("memory_limit_mib: 4096", "memory_limit_mib: 0"))
         code, out, err = self.command("heavy", 100000)
         self.assertEqual((EXIT_REFUSED, ""), (code, out))
-        self.assertIn("LimitsError", err)
-        self.assertNotIn("heavy_one", err)
+        self.assertEqual("a service of the limits file: memory_limit_mib must be a positive whole number\n", err)
 
     def test_a_missing_limits_file_exits_with_the_refusal_status(self) -> None:
         code, _, err = run("heavy", "--limits", str(Path(self.folder.name) / "none.yml"), "--available-mib", "1", "--running", "")
         self.assertEqual(EXIT_REFUSED, code)
-        self.assertIn("LimitsError", err)
-        self.assertNotIn("none.yml", err)
+        self.assertEqual("cannot read the limits file: it is missing or not readable\n", err)
 
     def test_the_running_names_are_a_comma_list_and_the_empty_text_is_none(self) -> None:
         code, out, _ = self.command("heavy", 4096 + HEAVY_NEED, "postgres,chart_registry")

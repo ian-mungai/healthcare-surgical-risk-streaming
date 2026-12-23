@@ -9,15 +9,22 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from spark.catalog import add_catalog
 from spark.settings import OVERHEAD_FLOOR_MIB, SettingsError, catalog_options, driver_memory_mib, read_memory_limit_mib
 
-GOOD = {"nessie_uri": "http://nessie:19120/api/v2", "warehouse": "s3://example-bucket/warehouse/", "ref": "proof_ab12cd34", "region": "us-west-2"}
+GOOD = {
+    "nessie_uri": "http://nessie:19120/api/v2",
+    "warehouse": "s3://example-bucket/warehouse/",
+    "ref": "proof_ab12cd34",
+    "region": "us-east-1",
+    "endpoint": "http://aistor:9000",
+}
 
 
-def refused(**changes: str) -> str:
+def refused(**changes: Any) -> str:
     try:
         catalog_options(**{**GOOD, **changes})
     except SettingsError as error:
@@ -95,14 +102,25 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual("proof_ab12cd34", options[f"{prefix}.ref"])
         self.assertEqual("s3://example-bucket/warehouse/", options[f"{prefix}.warehouse"])
         self.assertEqual("org.apache.iceberg.aws.s3.S3FileIO", options[f"{prefix}.io-impl"])
-        self.assertEqual("us-west-2", options[f"{prefix}.client.region"])
+        self.assertEqual("us-east-1", options[f"{prefix}.client.region"])
+        self.assertEqual("http://aistor:9000", options[f"{prefix}.s3.endpoint"])
+        self.assertEqual("true", options[f"{prefix}.s3.path-style-access"])
         self.assertFalse([key for key in options if "access-key" in key or "secret" in key or "token" in key])
 
     def test_a_file_warehouse_differs_only_in_its_location_and_its_file_io(self) -> None:
         s3 = catalog_options(**GOOD)
         local = catalog_options(**{**GOOD, "warehouse": "file:///warehouse/"})
         differing = sorted(key for key in set(s3) | set(local) if s3.get(key) != local.get(key))
-        self.assertEqual(["spark.sql.catalog.lake.client.region", "spark.sql.catalog.lake.io-impl", "spark.sql.catalog.lake.warehouse"], differing)
+        self.assertEqual(
+            [
+                "spark.sql.catalog.lake.client.region",
+                "spark.sql.catalog.lake.io-impl",
+                "spark.sql.catalog.lake.s3.endpoint",
+                "spark.sql.catalog.lake.s3.path-style-access",
+                "spark.sql.catalog.lake.warehouse",
+            ],
+            differing,
+        )
         self.assertEqual("org.apache.iceberg.hadoop.HadoopFileIO", local["spark.sql.catalog.lake.io-impl"])
 
     def test_a_second_catalog_of_another_name_on_a_tag_has_every_option_under_its_own_name_and_none_under_lake(self) -> None:
@@ -142,6 +160,33 @@ class CatalogTest(unittest.TestCase):
     def test_an_s3_warehouse_without_a_region_is_refused_and_a_file_warehouse_needs_none(self) -> None:
         self.assertIn("region", refused(region=""))
         self.assertNotIn("spark.sql.catalog.lake.client.region", catalog_options(**{**GOOD, "warehouse": "file:///warehouse/", "region": ""}))
+
+    def test_an_s3_warehouse_without_the_storage_address_is_refused_and_never_falls_back_to_a_cloud_address(self) -> None:
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIn("AWS_ENDPOINT_URL_S3", refused(endpoint=None))
+            self.assertIn("AWS_ENDPOINT_URL_S3", refused(endpoint=""))
+        self.assertNotIn("spark.sql.catalog.lake.s3.endpoint", catalog_options(**{**GOOD, "warehouse": "file:///warehouse/", "endpoint": ""}))
+
+    def test_the_storage_address_comes_from_the_environment_when_the_caller_gives_none(self) -> None:
+        arguments = {key: value for key, value in GOOD.items() if key != "endpoint"}
+        with mock.patch.dict("os.environ", {"AWS_ENDPOINT_URL_S3": "http://aistor:9000"}, clear=True):
+            self.assertEqual("http://aistor:9000", catalog_options(**arguments)["spark.sql.catalog.lake.s3.endpoint"])
+
+    def test_an_address_that_is_not_a_plain_http_address_of_the_storage_service_is_refused(self) -> None:
+        for endpoint in (
+            "https://aistor:9000",
+            "http://aistor",
+            "http://s3.us-west-2.amazonaws.com:80",
+            "http://bucket.s3.amazonaws.com:80",
+            "http://169.254.169.254:80",
+            "http://user@aistor:9000",
+            "http://aistor:9000/path",
+            "http://aistor:9000?x=1",
+            "aistor:9000",
+            "http://[aistor:9000",
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertIn("AWS_ENDPOINT_URL_S3", refused(endpoint=endpoint))
 
     def test_a_reference_hash_pins_the_catalog_to_that_commit_and_nothing_else_changes(self) -> None:
         plain = catalog_options(**GOOD)

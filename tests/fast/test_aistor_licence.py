@@ -16,16 +16,19 @@ import http.client
 import io
 import json
 import re
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from scripts.infra import aistor_licence, host
+from scripts.infra import aistor_licence, external_intake, host
 from scripts.infra.host import HostError
-from scripts.process import CompletedProcess, TimeoutExpired
+from scripts.ingestion.notice import describe_error
+from scripts.process import CompletedProcess, Deadline, TimeoutExpired
 from scripts.project_config import ROOT
 from tests.fast.ansible_paths import ROLES, group_variables
+from tests.fast.framing_wire import declared, response_of
 
 LICENCE = "marker.licence.text-that-must-not-leak-0123456789"
 SESSION = "hvs.example-owner-token-0123456789"
@@ -50,7 +53,7 @@ class FakeConnection:
 
     def getresponse(self) -> Any:
         status, body = self.answer
-        return mock.Mock(status=status, read=lambda: body)
+        return response_of(declared(status, body))
 
     def close(self) -> None:
         pass
@@ -130,14 +133,17 @@ class ReadTest(unittest.TestCase):
         FakeConnection.answer = (404, b'{"errors":[]}')
         self.assertIsNone(aistor_licence.read_licence())
 
-    def test_every_other_status_is_a_fixed_message_with_the_status_and_no_part_of_the_answer(self) -> None:
-        for status in (400, 403, 500, 503):
+    def test_a_refused_token_gets_the_renewal_advice_and_any_other_status_the_service_advice_with_no_status_and_no_part_of_the_answer(self) -> None:
+        renewal = "this computer's OpenBao refused the read of the AIStor licence: renew the licence token with the setup step in README.md (AIStor's licence)"
+        service = (
+            "this computer's OpenBao could not serve the read of the AIStor licence: check that it runs and is unsealed (bao status), then run the steps again"
+        )
+        for status, advice in ((401, renewal), (403, renewal), (400, service), (429, service), (500, service), (503, service)):
             with self.subTest(status=status):
                 FakeConnection.answer = (status, json.dumps({"errors": [f"echo {LICENCE} {SESSION}"]}).encode())
-                message = self.refused()
-                self.assertIn(f"HTTP {status}", message)
-                self.assertNotIn(LICENCE, message)
-                self.assertNotIn(SESSION, message)
+                self.assertEqual(advice, self.refused())
+                self.assertEqual(advice, describe_error(self.caught))
+                self.assertNotIn(str(status), self.refused())
 
     def test_a_server_that_does_not_answer_is_named_and_the_librarys_text_is_dropped(self) -> None:
         for error in (OSError(f"refused {SESSION}"), http.client.HTTPException(LICENCE)):
@@ -289,17 +295,20 @@ class OwnerSetupStepTest(unittest.TestCase):
 
 
 class PlaceTest(unittest.TestCase):
-    """``place_aistor_licence`` sends the licence on standard input of one SSH command and never in an argument, an environment, an output or a message."""
+    """``place_aistor_licence`` gives the licence to the standard input of one SSH session after its ready line, and never in an argument, an environment, an
+    output or a message. ``test_infra_credential_handshake.py`` runs the real launcher against the real script; these cases map each answer."""
 
     def setUp(self) -> None:
         self.runs: list[tuple[str, list[str], dict[str, Any]]] = []
+        self.sessions: list[tuple[list[str], str, float, bytes | None]] = []
         self.sudoers = ROLES / "compose_stack" / "files" / "aistor_licence_install.sudoers"
-        self.policy_status, self.script_status, self.script_output = 0, 0, "placed\n"
+        self.policy_status, self.script_status, self.script_output, self.ready = 0, 0, "placed\n", True
         self.licence: str | None | Exception = LICENCE
         self.output = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.output))
         for patcher in (
             mock.patch.object(host, "run_command", side_effect=self.run_command),
+            mock.patch.object(host, "secret_session", side_effect=self.secret_session),
             mock.patch.object(aistor_licence, "read_licence", side_effect=self.read_licence),
             mock.patch.object(host, "ssh_arguments", return_value=["-o", "BatchMode=yes"]),
         ):
@@ -313,52 +322,74 @@ class PlaceTest(unittest.TestCase):
 
     def run_command(self, program: str, arguments: list[str], **keywords: Any) -> CompletedProcess[str]:
         self.runs.append((program, arguments, keywords))
-        if "/usr/bin/sha256sum" in arguments:
-            digest = hashlib.sha256(self.sudoers.read_bytes()).hexdigest()
-            return CompletedProcess([program], self.policy_status, f"{digest}  /etc/sudoers.d/aistor_licence_install\n" if self.policy_status == 0 else "", "")
-        return CompletedProcess([program], self.script_status, self.script_output, "")
+        digest = hashlib.sha256(self.sudoers.read_bytes()).hexdigest()
+        return CompletedProcess([program], self.policy_status, f"{digest}  /etc/sudoers.d/aistor_licence_install\n" if self.policy_status == 0 else "", "")
+
+    def secret_session(self, run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float) -> host.Session:
+        given = answer(Deadline(time.monotonic() + 5)) if self.ready else None
+        self.sessions.append((command, ready, seconds, given))
+        return host.Session(self.ready, self.script_status, self.script_output)
 
     def everything(self) -> str:
-        return json.dumps(self.runs, default=str) + self.output.getvalue()
+        return json.dumps([self.runs, self.sessions], default=str) + self.output.getvalue()
 
-    def test_the_licence_goes_on_standard_input_of_one_ssh_command_that_runs_the_fixed_script_and_nowhere_else(self) -> None:
+    def test_the_licence_is_given_to_the_one_session_that_runs_the_fixed_script_after_its_ready_line_and_nowhere_else(self) -> None:
         self.assertEqual("placed", host.place_aistor_licence(RUN_ID, ADDRESS))
-        sent = [run for run in self.runs if "/usr/bin/sha256sum" not in run[1]]
-        self.assertEqual(1, len(sent))
-        program, arguments, keywords = sent[0]
-        self.assertEqual("ssh", program)
-        self.assertEqual(["sudo", "/usr/bin/python3", "-I", "/opt/platform/bin/aistor_licence_install"], arguments[-4:])
-        self.assertEqual(LICENCE, keywords["input_text"].rstrip("\n"))
-        self.assertNotIn(LICENCE, json.dumps([(program, arguments)]))
-        self.assertNotIn(LICENCE, json.dumps({key: value for key, value in keywords.items() if key != "input_text"}, default=str))
+        ((command, ready, seconds, given),) = self.sessions
+        self.assertEqual(["/usr/bin/python3", "-I", "/opt/platform/bin/aistor_licence_install"], command)
+        self.assertEqual("ready_for_licence\n", ready)
+        self.assertEqual(LICENCE, (given or b"").decode())
+        self.assertNotIn(LICENCE, json.dumps([self.runs, command, ready, seconds], default=str))
         self.assertNotIn(LICENCE, self.output.getvalue())
 
-    def test_the_sudo_policy_file_is_checked_by_its_hash_before_the_licence_is_sent(self) -> None:
+    def test_the_sudo_policy_file_is_checked_by_its_hash_before_any_session_and_before_the_licence_is_read(self) -> None:
         self.policy_status = 1
         with self.assertRaises(HostError) as caught:
             host.place_aistor_licence(RUN_ID, ADDRESS)
         self.assertIn("sudo policy", str(caught.exception))
         self.assertEqual(1, len(self.runs))
+        self.assertEqual([], self.sessions)
         self.assertNotIn(LICENCE, self.everything())
 
-    def test_a_licence_that_is_not_in_the_local_openbao_makes_no_ssh_call_prints_no_notice_yet_and_is_not_an_error(self) -> None:
+    def test_a_licence_that_is_not_in_the_local_openbao_gives_the_session_nothing_prints_no_notice_yet_and_is_not_an_error(self) -> None:
         self.licence = None
         self.assertEqual("absent", host.place_aistor_licence(RUN_ID, ADDRESS))
-        self.assertEqual([], self.runs)
+        self.assertEqual([b""], [given for _, _, _, given in self.sessions])
         self.assertEqual("", self.output.getvalue(), "the notice waits until the host has confirmed that it has no licence")
 
-    def test_a_computer_with_no_licence_source_makes_no_ssh_call_prints_no_notice_yet_and_is_not_an_error(self) -> None:
+    def test_a_computer_with_no_licence_source_gives_the_session_nothing_prints_no_notice_yet_and_is_not_an_error(self) -> None:
         self.licence = aistor_licence.NoLicenceSource(aistor_licence.SETUP_MESSAGE)
         self.assertEqual("no_source", host.place_aistor_licence(RUN_ID, ADDRESS))
-        self.assertEqual([], self.runs)
+        self.assertEqual([b""], [given for _, _, _, given in self.sessions])
         self.assertEqual("", self.output.getvalue())
 
     def test_a_failure_to_read_the_licence_still_stops_the_deploy_with_the_fixed_message(self) -> None:
-        self.licence = aistor_licence.LicenceError("this computer's OpenBao refused the read of the AIStor licence (HTTP 403)")
+        self.licence = aistor_licence.FixedLicenceError("this computer's OpenBao did not answer when asked for the AIStor licence")
         with self.assertRaises(HostError) as caught:
             host.place_aistor_licence(RUN_ID, ADDRESS)
-        self.assertIn("HTTP 403", str(caught.exception))
-        self.assertEqual([], self.runs)
+        self.assertEqual("this computer's OpenBao did not answer when asked for the AIStor licence", describe_error(caught.exception))
+        self.assertEqual([b""], [given for _, _, _, given in self.sessions])
+
+    def test_a_licence_error_that_is_not_fixed_advice_stops_the_deploy_with_its_type_name_alone(self) -> None:
+        self.licence = aistor_licence.LicenceError("planted_marker (HTTP 403)")
+        with self.assertRaises(HostError) as caught:
+            host.place_aistor_licence(RUN_ID, ADDRESS)
+        self.assertEqual("LicenceError", describe_error(caught.exception))
+        self.assertEqual([b""], [given for _, _, _, given in self.sessions])
+
+    def test_a_script_that_never_says_it_is_ready_is_a_fixed_message_and_the_licence_is_never_read(self) -> None:
+        self.ready, self.script_status, self.script_output = False, 1, ""
+        with self.assertRaises(HostError) as caught:
+            host.place_aistor_licence(RUN_ID, ADDRESS)
+        self.assertIn("ready", str(caught.exception))
+        self.assertIn("sudo", str(caught.exception))
+        self.assertNotIn(LICENCE, self.everything())
+
+    def test_a_bad_owner_option_is_refused_by_the_script_before_its_ready_line_and_names_that_refusal(self) -> None:
+        self.ready, self.script_status, self.script_output = False, 3, "bad_owner\n"
+        with self.assertRaises(HostError) as caught:
+            host.place_aistor_licence(RUN_ID, ADDRESS)
+        self.assertEqual(host.LICENCE_MESSAGES["script_bad_owner"], str(caught.exception))
 
     def test_the_placement_is_given_to_ansible_as_placed_or_absent_and_nothing_else(self) -> None:
         self.assertEqual("placed", host.licence_fact("placed"))
@@ -382,14 +413,16 @@ class PlaceTest(unittest.TestCase):
         self.script_status = 255
         with self.assertRaises(HostError) as caught:
             host.place_aistor_licence(RUN_ID, ADDRESS)
-        self.assertIn("255", str(caught.exception))
+        self.assertEqual("the licence could not be sent to the host", str(caught.exception))
 
     def test_an_unchanged_licence_is_reported_as_in_place_and_a_timeout_is_a_fixed_message(self) -> None:
         self.script_output = "unchanged\n"
         self.assertEqual("unchanged", host.place_aistor_licence(RUN_ID, ADDRESS))
-        with mock.patch.object(host, "run_command", side_effect=TimeoutExpired(["ssh"], 60)), self.assertRaises(HostError) as caught:
+        self.script_status, self.script_output = external_intake.TIMED_OUT, ""
+        with self.assertRaises(HostError) as caught:
             host.place_aistor_licence(RUN_ID, ADDRESS)
         self.assertNotIn(LICENCE, str(caught.exception))
+        self.assertIn("did not finish", str(caught.exception))
 
     def test_the_sudoers_file_the_launcher_checks_is_the_one_the_role_installs(self) -> None:
         self.assertEqual(self.sudoers, host.LICENCE_POLICY_SOURCE)

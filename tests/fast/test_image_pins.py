@@ -40,12 +40,13 @@ class RenderTest(unittest.TestCase):
                 found = {name: value for name, value in complete().items() if name != missing}
                 with self.assertRaises(PinError) as raised:
                     pins.render_environment(found, NAMES)
-                self.assertEqual(f"the image {missing} has no pin: run make images-push", str(raised.exception))
+                self.assertEqual("an image of compose_stack_built_images has no pin: run make images-push", str(raised.exception))
 
-    def test_a_pin_for_an_image_that_the_list_does_not_name_is_refused(self) -> None:
+    def test_a_pin_for_an_image_that_the_list_does_not_name_is_refused_with_fixed_text(self) -> None:
         found = {**complete(), "extra": entry("extra")}
-        with self.assertRaisesRegex(PinError, "extra"):
+        with self.assertRaises(PinError) as raised:
             pins.render_environment(found, NAMES)
+        self.assertEqual("the pin file holds an image that compose_stack_built_images does not name", str(raised.exception))
 
 
 class ValidateTest(unittest.TestCase):

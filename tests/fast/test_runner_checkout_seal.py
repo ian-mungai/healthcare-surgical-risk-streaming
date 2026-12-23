@@ -9,6 +9,7 @@ Failure modes covered here:
   folder or under ``.git`` is not found.
 - The guard skips a folder, follows a folder link (a loop or a walk out of the checkout), compares only the inode (another device has the same number), or
   accepts a link to a selected input.
+- The guard skips an entry of a folder. Each file system lists a folder in its own order, so only an alias that is alone in its folder shows this on every one.
 - The guard is given an empty list of sources, or the list of the raw settings instead of the resolved real paths.
 - The run goes on after a refusal: the Git state is read, the record is made or a staging or Compose helper runs.
 - A refusal names a path.
@@ -31,6 +32,7 @@ from types import ModuleType
 from typing import Any
 from unittest import mock
 
+from tests.fast import run_minimal
 from tests.fast.runner_import import import_runner, safe_execute
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -105,6 +107,9 @@ def plant(root: Path, kind: str, clinical: Path, track_list: Path, parent: Path)
     }
     if kind in places:
         os.link(places[kind][1], places[kind][0])
+    elif kind == "hard_alone":
+        (root / "alone_dir").mkdir()
+        os.link(clinical, root / "alone_dir" / "alias.csv")
     elif kind == "link_spark":
         (root / "spark" / "alias.csv").symlink_to(clinical)
     elif kind == "relative_link":
@@ -137,6 +142,7 @@ GUARD_CASES: dict[str, tuple[bool, str]] = {
     "a hard link under a Git-ignored folder": (True, "hard_ignored"),
     "a hard link under .git": (True, "hard_git"),
     "a hard link at the top": (True, "hard_top"),
+    "a hard link that is the only entry of its folder": (True, "hard_alone"),
     "a link to an input": (True, "link_spark"),
     "a relative link to an input": (True, "relative_link"),
     "a link to a link to an input": (True, "link_of_link"),
@@ -368,7 +374,7 @@ class RunnerEntry(unittest.TestCase):
     def helpers(self) -> list[str]:
         return [
             name
-            for name in ("recorded_state", "Record", "run_local", "run_prepared", "check_tree_links", "Stack", "preflight", "place_nessie_password", "finish")
+            for name in ("recorded_state", "run_local", "teardown", "read_back", "check_tree_links", "Stack", "preflight", "place_nessie_password", "one_off")
             if hasattr(self.module, name)
         ]
 
@@ -388,6 +394,8 @@ class RunnerEntry(unittest.TestCase):
         patches = [mock.patch.object(self.module, name, failing(name)) for name in names]
         patches += [mock.patch.object(self.module.shutil, name, failing(f"shutil.{name}")) for name in ("copytree", "copyfile", "copy2")]
         patches += [mock.patch.object(self.module, "run_command", failing("run_command"))]
+        # A refused run writes no record, by the shared save either.
+        patches += [mock.patch.object(run_minimal, "save", failing("run_minimal.save"))]
         errors = io.StringIO()
         with contextlib.ExitStack() as stack:
             for patcher in patches:
@@ -407,12 +415,22 @@ class RunnerEntry(unittest.TestCase):
         def reached(*args: Any, **kwargs: Any) -> Any:
             raise Reached
 
+        # The minimal run is stood in, so that an error of the first step reaches this test instead of the run's record. It runs the preflight first, as the
+        # controller does, and goes on only when the preflight gives no refusal.
+        passed: list[object] = []
+
+        def stood_in(run: Any, steps: Any, teardown: Any, read_back: Any, *, preflight: Any) -> Any:
+            passed.append(preflight())
+            self.assertEqual([None], passed)
+            return steps()
+
         with (
             mock.patch.object(self.module, "recorded_state", reached),
-            mock.patch.object(self.module, "Record", mock.MagicMock()),
+            mock.patch.object(run_minimal, "minimal_run", stood_in),
             self.assertRaises(Reached),
         ):
             self.module.main()
+        self.assertEqual([None], passed)
 
 
 @unittest.skipUnless(RUNNER.is_file(), "the temporary acceptance runner is not in this checkout")

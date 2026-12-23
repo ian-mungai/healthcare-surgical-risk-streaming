@@ -249,7 +249,7 @@ class BronzeFile(unittest.TestCase):
             self.assertEqual((0, None), (status, self.problem(document, status, command)), command)
 
     def test_a_run_with_a_failed_check_is_accepted_with_exit_1_and_not_with_exit_0(self) -> None:
-        status, document = bronze_run(duplicates=2)
+        status, document = bronze_run(unique_held=False)
         self.assertEqual((1, None), (status, self.problem(document, 1)))
         self.assertIsNotNone(self.problem(document, 0))
 
@@ -304,7 +304,7 @@ class BronzeFile(unittest.TestCase):
                 self.assertIsNotNone(self.problem(document))
 
     def test_a_failed_run_must_say_checks_failed_and_hold_a_failed_flag(self) -> None:
-        _, document = bronze_run(duplicates=2)
+        _, document = bronze_run(unique_held=False)
         plants: dict[str, Callable[[dict[str, Any]], object]] = {
             "no diagnostic": lambda d: d.update(diagnostics=[]),
             "another code": lambda d: d.update(diagnostics=[{"code": "settings"}]),

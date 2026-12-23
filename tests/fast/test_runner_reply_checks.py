@@ -32,9 +32,11 @@ from spark.profile import checks, grid_rule
 from spark.profile import cli as profile_cli
 from spark.profile import run as profile_run
 from tests.e2e.run_record import Record
+from tests.fast import run_minimal
 from tests.fast.test_runner_gold_profile_sealed import reachable_flag_codes
-from tests.fast.test_runner_gold_sealed import LAB_COUNT, healthy_result, recorder, runner, texts
+from tests.fast.test_runner_gold_sealed import LAB_COUNT, gold_record, healthy_result, recorder, run_registry_stand_in, runner, texts
 from tests.fast.test_runner_setup_builds import stand_in_stack
+from tests.fast.test_runner_verified_merges import checked_decoder
 
 HEX = "0123456789abcdef"
 E2E = Path(__file__).resolve().parents[1] / "e2e"
@@ -95,10 +97,11 @@ class GoldControlSaves(unittest.TestCase):
         self.lab_table = next(item.table for item in self.module.DIMENSIONS if item.sealed)
 
     def run_of(self, answer: dict[str, Any], *, head: str = "b" * 64, snapshot: Any = None) -> tuple[Any, Record]:
-        record = Record(feature="test", slug="test", rerun="none")
+        record = gold_record()
         run = self.module.GoldRun.__new__(self.module.GoldRun)
-        run.record, run.trunk, run.facts = record, "p7_trunk_x1", {}
-        run.gold = SimpleNamespace(gold=lambda *_, **__: (0, answer, "", 0.1))
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.trunk = record, "p7_trunk_x1"
+        run.gold = SimpleNamespace(gold=lambda mode, branch, **__: (0, answer, branch, 0.1), unknown_lines=0, last_codes="")
         run.stack = SimpleNamespace(spark_containers=lambda: [])
         run.nessie = SimpleNamespace(entries=lambda branch: {item.table: 1 for item in self.module.DIMENSIONS})
         run.head = lambda branch: head if branch != "p7_trunk_x1" else "a" * 64
@@ -111,50 +114,42 @@ class GoldControlSaves(unittest.TestCase):
             return run.control()
 
     def saved(self, run: Any, record: Record) -> str:
-        record.environment.update(run.facts)
         return json.dumps(asdict(record), default=str)
 
-    def test_a_confirmed_result_saves_its_hashes_and_snapshot_ids(self) -> None:
+    def test_a_confirmed_result_passes_and_no_hash_or_branch_of_it_reaches_the_record(self) -> None:
         run, record = self.run_of(healthy_result(self.module))
         self.assertTrue(self.control(run))
-        tables = {f"snapshot_{item.table.replace('.', '_')}" for item in self.module.DIMENSIONS}
-        self.assertEqual({"trunk", "branch", "base_hash", "branch_hash", *tables}, set(run.facts))
-        self.assertEqual(("a" * 64, "b" * 64), (run.facts["base_hash"], run.facts["branch_hash"]))
-        self.assertEqual({"7"}, {run.facts[name] for name in tables})
-        self.assertEqual(("p7_trunk_x1", "p7_gold_x1"), (run.facts["trunk"], run.facts["branch"]))
+        self.assertTrue(all(item.passed for item in record.observations), texts(record))
+        for value in ("a" * 64, "b" * 64, "p7_trunk_x1", "p7_gold_x1"):
+            self.assertNotIn(value, self.saved(run, record))
 
     def test_a_snapshot_ID_that_Nessie_does_not_hold_saves_no_fact_and_stops_the_run(self) -> None:
         lab = self.lab_table
         run, record = self.run_of(healthy_result(self.module), snapshot=lambda branch, table: 8 if table == lab else 7)
         self.assertFalse(self.control(run))
-        self.assertEqual({}, run.facts)
         self.assertFalse(record.observations[-1].passed)
         self.assertNotIn("snapshot_ids", self.saved(run, record))
 
     def test_a_branch_hash_that_Nessie_does_not_hold_saves_no_fact_and_stops_the_run(self) -> None:
         run, record = self.run_of(healthy_result(self.module), head="c" * 64)
         self.assertFalse(self.control(run))
-        self.assertEqual({}, run.facts)
         self.assertNotIn("b" * 64, self.saved(run, record))
 
     def test_a_table_that_the_branch_does_not_hold_saves_no_fact_and_stops_the_run(self) -> None:
         run, record = self.run_of(healthy_result(self.module))
         run.nessie = SimpleNamespace(entries=lambda branch: {item.table: 1 for item in self.module.DIMENSIONS if item.table != self.lab_table})
         self.assertFalse(self.control(run))
-        self.assertEqual({}, run.facts)
         self.assertFalse(record.observations[-1].passed)
 
     def test_a_missing_snapshot_in_Nessie_saves_no_fact(self) -> None:
         run, record = self.run_of(healthy_result(self.module), snapshot=lambda branch, table: None)
         self.assertFalse(self.control(run))
-        self.assertEqual({}, run.facts)
 
     def test_a_result_of_the_wrong_format_saves_no_fact_and_never_its_value(self) -> None:
         for edits in ({"branch_hash": LAB_COUNT}, {"base_hash": LAB_COUNT}, {"outcome": [LAB_COUNT]}):
             with self.subTest(edits=edits):
                 run, record = self.run_of({**healthy_result(self.module), **edits})
                 self.assertFalse(self.control(run))
-                self.assertEqual({}, run.facts)
                 self.assertNotIn(str(LAB_COUNT), self.saved(run, record))
                 self.assertNotIn(str(LAB_COUNT), texts(record))
 
@@ -200,8 +195,9 @@ class GoldDumpColumns(unittest.TestCase):
             with self.subTest(name=name):
                 replies = {item.name: self.good(item) for item in self.module.DIMENSIONS}
                 replies[self.lab.name] = {**replies[self.lab.name], name: [*replies[self.lab.name][name][:-1], wrong]}
-                record = Record(feature="test", slug="test", rerun="none")
+                record = gold_record()
                 run = self.module.GoldRun.__new__(self.module.GoldRun)
+                run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
                 run.record, run.dump = record, lambda branch, replies=replies: replies
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
@@ -216,8 +212,9 @@ class GoldDumpColumns(unittest.TestCase):
             for broken, wanted in ((False, True), (True, False)):
                 with self.subTest(item=item.name, broken=broken):
                     edit = {"flags": {**replies[item.name]["flags"], "keys_ok": not broken}}
-                    record = Record(feature="test", slug="test", rerun="none")
+                    record = gold_record()
                     run = self.module.GoldRun.__new__(self.module.GoldRun)
+                    run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
                     run.record, run.dump = record, lambda branch, item=item, edit=edit: {**replies, item.name: {**replies[item.name], **edit}}
                     with contextlib.redirect_stdout(io.StringIO()):
                         self.assertIs(wanted, run.read_dimensions({"branch": "built"}))
@@ -275,9 +272,10 @@ class GoldGates(unittest.TestCase):
 
     def night_run(self, code: int = 0, answer: dict[str, Any] | None = None) -> tuple[Any, Record, list[tuple[Any, ...]]]:
         night = self.module.NIGHTS[0]
-        record = Record(feature="test", slug="test", rerun="none")
+        record = gold_record()
         merged: list[tuple[Any, ...]] = []
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record, run.trunk, run.facts = record, "trunk", {}
         open_facts = {
             "columns_equal": True,
@@ -350,7 +348,7 @@ class GoldSetupMerges(unittest.TestCase):
 
     FLAGS = ("cases_as_expected", "columns_as_expected", "every_column_a_string", "lab_total_ok")
     SPLIT = {"base_hash": "a" * 64, "branch_hash": "b" * 64, "passed": {"patient_split": True}}
-    DECODE = {"tables": {"tracks": {"rows": 3}}}
+    DECODE = {"tables": {"tracks": {"rows": 3}}, **checked_decoder("b" * 64)}
 
     def setUp(self) -> None:
         self.module = runner("gold_dimensions")
@@ -364,25 +362,29 @@ class GoldSetupMerges(unittest.TestCase):
     def merged(self, *, split: tuple[int, Any] | None = None, decode: tuple[int, Any] | None = None, silver: tuple[int, Any] | None = None) -> list[str]:
         merges: list[tuple[Any, ...]] = []
         run = self.module.GoldRun.__new__(self.module.GoldRun)
-        run.record, run.made, run.trunk, run.facts = Record(feature="test", slug="test", rerun="none"), [], "trunk", {}
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.trunk = gold_record(), "trunk"
         run.sources = (self.folder / "clinical.csv", self.folder / "lab.csv")
         run.nessie = SimpleNamespace(create_branch=lambda *_: None)
         loader = {name: True for name in self.FLAGS}
         split, decode, silver = split or (0, self.SPLIT), decode or (0, self.DECODE), silver or (0, self.silver_good)
+        # Each stand-in answers with the branch that it was asked for, as the stack does.
         run.stack = SimpleNamespace(
             write_spec=lambda *_: None,
-            stand_in=lambda *_, **__: (0, loader, "", 0.1),
-            split=lambda *_, **__: (split[0], split[1], "", 0.1),
-            job=lambda *_, **__: (decode[0], decode[1], "", 0.1),
-            silver=lambda *_, **__: (silver[0], silver[1], "", 0.1),
+            stand_in=lambda mode, branch, **__: (0, loader, branch, 0.1),
+            split=lambda branch, source, **__: (split[0], split[1], branch, 0.1),
+            job=lambda arguments, *_, **__: (decode[0], decode[1], arguments[arguments.index("--branch") + 1], 0.1),
+            silver=lambda mode, branch, **__: (silver[0], silver[1], branch, 0.1),
             data_directory=self.folder,
         )
         run.staged = contextlib.nullcontext
         run.name = lambda base: base
         run.merge = recorder(merges)
-        run.recreate = lambda *_: None
-        run.forget = lambda *_: None
-        run.head = lambda branch: "h"
+        # Each branch holds the hash that its job's result names (a decoder answer of another shape gets one too), so that only the gate under test can
+        # refuse a merge.
+        answers = {"split": split[1], "decode": decode[1], "silver": silver[1]}
+        decode = (decode[0], {"branch_hash": "b" * 64, **decode[1]})
+        run.head = lambda branch: answers[branch].get("branch_hash", "b" * 64)
         run.setup()
         return [arguments[2] for arguments in merges]
 
@@ -410,7 +412,8 @@ class GoldSetupMerges(unittest.TestCase):
             ("no tables", {}),
         ):
             with self.subTest(label):
-                self.assertEqual(["stand-in bronze tables", "patient split"], self.merged(decode=(0, answer)))
+                # The checks of each answer passed, so that only its tracks or its shape refuse it.
+                self.assertEqual(["stand-in bronze tables", "patient split"], self.merged(decode=(0, {**checked_decoder("b" * 64), **answer})))
         self.assertEqual(["stand-in bronze tables", "patient split"], self.merged(decode=(1, self.DECODE)))
 
     def test_a_silver_build_that_did_not_write_or_holds_a_false_flag_is_never_merged(self) -> None:
@@ -424,34 +427,6 @@ class GoldSetupMerges(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(["stand-in bronze tables", "patient split", "bronze from the decoder job"], self.merged(silver=(0, answer)))
         self.assertEqual(["stand-in bronze tables", "patient split", "bronze from the decoder job"], self.merged(silver=(1, good)))
-
-
-class GoldUnknownMember(unittest.TestCase):
-    """The adapter keeps only the counts of ``unknown_member`` that the producer can print: any number of rows but one."""
-
-    def setUp(self) -> None:
-        self.module = runner("gold_dimensions")
-
-    def test_a_count_of_one_is_dropped_and_every_other_count_is_kept(self) -> None:
-        self.assertEqual([], self.module.codes("gold_dimensions: unknown_member: dim_track, 1 row\n"))
-        for count in (0, 2, 3, 10):
-            line = f"unknown_member: dim_track, {count} rows"
-            with self.subTest(line=line):
-                self.assertEqual([line], self.module.codes(f"gold_dimensions: {line}\n"))
-        self.assertEqual([], self.module.codes("gold_dimensions: unknown_member: dim_track, 1 rows\n"))
-        self.assertEqual([], self.module.codes("gold_dimensions: unknown_member: dim_lab_test, 2 rows\n"))
-
-    def test_the_producer_never_prints_a_count_of_one_and_the_adapter_keeps_each_line_it_prints(self) -> None:
-        producer = __import__("spark.gold_dimensions", fromlist=["x"])
-        names = (*producer.INPUT_FACTS, *producer.OUTPUT_FACTS)
-        for rows in range(6):
-            facts = {item.name: {name: 0 for name in names} for item in producer.DIMENSIONS}
-            for item in producer.DIMENSIONS:
-                facts[item.name].update(members=1, unknown_rows=rows)
-            for line in producer.output_problems(facts):
-                with self.subTest(rows=rows, line=line):
-                    self.assertEqual([line], self.module.codes(f"gold_dimensions: {line}\n"))
-                    self.assertNotIn("unknown_member: dim_track, 1 row", line)
 
 
 class SilverSampleSetup(unittest.TestCase):
@@ -477,7 +452,8 @@ class SilverSampleSetup(unittest.TestCase):
         merges: list[tuple[Any, ...]] = []
         specs: list[dict[str, Any]] = []
         run = self.module.Run.__new__(self.module.Run)
-        run.record, run.made, run.trunk, run.facts, run.labels = Record(feature="test", slug="test", rerun="none"), [], "trunk", {}, {}
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.made, run.trunk, run.facts, run.labels = gold_record("silver_cases"), [], "trunk", {}, {}
         run.nessie = SimpleNamespace(create_branch=lambda *_: None, entries=lambda *_: {})
         run.staged = contextlib.nullcontext
         run.name = lambda base: base
@@ -492,7 +468,7 @@ class SilverSampleSetup(unittest.TestCase):
             split=lambda *_, **__: (split_code, split, "", 0.1),
             silver=lambda *_, **__: (1, {}, "", 0.1),
         )
-        run.head = lambda branch: "h"
+        run.head = lambda branch: split.get("branch_hash", "")
         run.table_snapshot = lambda *_: 1
         with contextlib.suppress(Exception):
             run.sample_sized()
@@ -687,8 +663,9 @@ class ProfileRefusals(unittest.TestCase):
         self.module = runner("signal_profile")
 
     def run_of(self, dropped: int) -> tuple[Any, Record]:
-        record = Record(feature="test", slug="test", rerun="none")
+        record = run_minimal.MinimalRecord(feature="test", slug="signal_profile", rerun="none", sources=(Path(str(self.module.__file__)),))
         run = self.module.Run.__new__(self.module.Run)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record = record
         run.name = lambda base: base
         run.stack = SimpleNamespace(unknown_lines=dropped, job=lambda *_, **__: (1, {}, "signal_profile: branch_missing\n", 0.1), spark_containers=lambda: [])
@@ -713,7 +690,8 @@ class ProfileRefusals(unittest.TestCase):
 
 
 class ProfileStreams(unittest.TestCase):
-    """The profile runner returns and logs only the known lines of a job's streams: the codes of the profile job, and the fixed lines of its stand-in."""
+    """The profile runner returns only the known lines of a job's streams, which its cases judge in memory: the codes of the profile job, and the fixed lines of
+    its stand-in. Its record holds none of them."""
 
     STREAM = (
         "WARN jvm the value 31337\n"
@@ -731,34 +709,27 @@ class ProfileStreams(unittest.TestCase):
     def job(self, arguments: list[str], err: str, code: int = 1) -> tuple[tuple[int, dict[str, Any], str, float], str]:
         stack, _, _ = stand_in_stack(self, self.module, None, code, out=self.OUT, err=err)
         result = stack.job(arguments)
-        return result, "\n".join(stack.log)
+        return result, json.dumps(asdict(stack.record), default=str)
 
-    def test_the_profile_job_returns_its_known_lines_and_logs_no_raw_stream(self) -> None:
-        (code, document, err, _), log = self.job(["-m", "spark.jobs.signal_profile", "verify", "--branch", "b"], self.STREAM)
+    def test_the_profile_job_returns_its_known_lines_and_keeps_no_raw_stream(self) -> None:
+        (code, document, err, _), kept = self.job(["-m", "spark.jobs.signal_profile", "verify", "--branch", "b"], self.STREAM)
         self.assertEqual((1, {}), (code, document))
         self.assertEqual("signal_profile: counts_rows: 1 row\nsignal_profile: usage\n", err)
         self.assertEqual(["counts_rows: 1 row", "usage"], self.module.codes(err))
         for text in ("31337", "Traceback", "WARN", "INFO", "ValueError", "counts_rows"):
-            self.assertNotIn(text, log)
-        self.assertIn("exit 1", log)
+            self.assertNotIn(text, kept)
 
     def test_the_stand_in_returns_only_its_fixed_lines_and_logs_no_raw_stream(self) -> None:
         stream = (
             "WARN jvm 31337\nSTEP pin_check\nSTEP anything 31337\nlog STEP pin_ok 31337\nSTEP first_read 31337\npin_mismatch: clinical_data\n"
             "pin_mismatch: clinical_data 31337\nx pin_mismatch: track_list\npin_mismatch: 31337\nTraceback (most recent call last):\n"
         )
-        (code, _, err, _), log = self.job(["/data/stand_in.py", "load_clinical", "b"], stream)
+        (code, _, err, _), kept = self.job(["/data/stand_in.py", "load_clinical", "b"], stream)
         self.assertEqual("STEP pin_check\npin_mismatch: clinical_data\n", err)
         self.assertIn("pin_mismatch: clinical_data", err)
         self.assertEqual(["STEP pin_check"], [line for line in err.splitlines() if line.startswith("STEP ")])
         for text in ("31337", "Traceback", "WARN"):
-            self.assertNotIn(text, log)
-
-    def test_the_log_holds_no_size_and_no_content_of_a_stream(self) -> None:
-        _, log = self.job(["-m", "spark.jobs.signal_profile", "verify", "--branch", "b"], self.STREAM)
-        for size in (len(self.OUT.encode()), len(self.STREAM.encode())):
-            self.assertNotIn(str(size), log)
-        self.assertNotIn("bytes", log)
+            self.assertNotIn(text, kept)
 
     def test_a_line_of_the_job_that_is_dropped_is_counted_so_that_a_case_can_refuse_it(self) -> None:
         stack, _, _ = stand_in_stack(self, self.module, None, 1, out=self.OUT, err=self.STREAM)
@@ -767,15 +738,6 @@ class ProfileStreams(unittest.TestCase):
         clean, _, _ = stand_in_stack(self, self.module, None, 1, out=self.OUT, err="signal_profile: usage\nWARN jvm\n")
         clean.job(["-m", "spark.jobs.signal_profile", "verify", "--branch", "b"])
         self.assertEqual(0, clean.unknown_lines)
-
-    def test_the_docker_and_compose_commands_log_their_exit_and_no_output(self) -> None:
-        stack, _, _ = stand_in_stack(self, self.module, None, 1, out=self.OUT, err=self.STREAM)
-        stack.docker("image", "inspect", "--format", "x", "tag")
-        stack.compose_run("up", "--detach", "postgres")
-        log = "\n".join(stack.log)
-        for text in ("31337", "Traceback", "WARN", "INFO", "ValueError"):
-            self.assertNotIn(text, log)
-        self.assertIn("exit 1", log)
 
     def test_no_runner_logs_the_tail_of_an_image_step_that_failed(self) -> None:
         for name in ("signal_profile", "gold_dimensions"):

@@ -106,8 +106,14 @@ class Readable(unittest.TestCase):
 
 class ListedRead(unittest.TestCase):
     def test_a_listing_that_exited_0_is_its_words_and_none_printed_is_an_empty_list(self) -> None:
-        self.assertEqual(listed_words(0, "a\nb c\n"), ["a", "b", "c"])
+        self.assertEqual(listed_words(0, "a\nb\n"), ["a", "b"])
         self.assertEqual(listed_words(0, ""), [])
+
+    def test_a_listing_is_read_only_as_whole_lines_of_one_word_each(self) -> None:
+        # Fix round 9, rule S8: a cut last line (a service name cut mid-word too), a blank line or a line of two words makes the read unproved.
+        for output in ("a\nb c\n", "a\nspar", "spark", "a\n\n", "\n", " a\n", "a \n"):
+            with self.subTest(output=output):
+                self.assertIsInstance(listed_words(0, output), Unread)
 
     def test_a_listing_that_failed_is_a_failure_and_not_an_empty_list(self) -> None:
         for code in (1, 255):

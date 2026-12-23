@@ -47,16 +47,20 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from scripts.held_output import show_error
 from scripts.infra import host, state_bootstrap
 from scripts.infra.host import FixedHostError, HostError
+from scripts.infra.local_state import LocalStateError
 from scripts.infra.runner_imports import LOADED_BY_PATH, OverlaySource, closure, locked_distributions, sibling_problems, unlocked
+from scripts.infra.strict_reply import decode_json, strict_text
 from scripts.infra.terraform_wrapper import WrapperError, load_run, state_json
 from scripts.ingestion.closed import QuietParser
-from scripts.ingestion.notice import describe_error
+from scripts.ingestion.notice import Problem, Refusal
 from scripts.ingestion.output_file import replace_owned_file
-from scripts.process import CompletedProcess, TimeoutExpired, run_command
+from scripts.operator_output import keep_problems, operator_command
+from scripts.process import CompletedProcess, TimeoutExpired, run_bytes, run_command
 from scripts.project_config import ROOT, ConfigurationError, load_configuration
-from scripts.quality.repo_checks import PRIVACY_PATTERNS, env_values, line_privacy
+from scripts.quality.repo_checks import env_values, line_privacy
 from scripts.stack.yaml_text import load_yaml
 
 # The runner folder and marker of the Ansible role runner_checkout (ansible/group_vars/all.yml); a fast test holds them equal.
@@ -97,6 +101,17 @@ MARKER_CHECK = "\n".join(
 )
 MANIFEST_NAME = "runner_manifest.json"
 PLACED_RECORD = "placed_runners.json"
+# The local file of the privacy scan's finding: the file's path, the line number and the kind of data.
+PRIVACY_FILE = "runner_privacy.txt"
+# The kept code of each kind that the privacy scan of one line can find (``scripts.quality.repo_checks.line_privacy``).
+PRIVACY_CODES = {
+    "home-path": Refusal.PRIVACY_HOME_PATH,
+    "temp-path": Refusal.PRIVACY_TEMP_PATH,
+    "email": Refusal.PRIVACY_EMAIL,
+    "phone": Refusal.PRIVACY_PHONE,
+    "aws-account": Refusal.PRIVACY_AWS_ACCOUNT,
+    "env-value": Refusal.PRIVACY_ENV_VALUE,
+}
 RECORD_FILE = "runner_files.json"
 GROUP_VARIABLES = "ansible/group_vars/all.yml"
 # The names that the Makefile passes: the raw text of its variable RUNNERS.
@@ -150,14 +165,15 @@ def git_succeeds(root: Path, env: Mapping[str, str] | None, *arguments: str) -> 
 
 def read_plain_file(path: Path, before: os.stat_result) -> bytes:
     """The bytes of a plain file with one name, read through one descriptor that does not follow a link and that is the file that was looked at: a file
-    that was swapped for a link, a pipe or another file after the look is refused."""
+    that was swapped for a link, a pipe or another file, or changed, after the look is refused. The change time is compared too, because Linux can give a
+    new file the number of one that was just deleted."""
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         raise not_plain() from None
     try:
         after = os.fstat(descriptor)
-        if not stat.S_ISREG(after.st_mode) or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        if not stat.S_ISREG(after.st_mode) or (after.st_dev, after.st_ino, after.st_ctime_ns) != (before.st_dev, before.st_ino, before.st_ctime_ns):
             raise not_plain()
         if after.st_nlink != 1:
             raise FixedHostError("the file just named has more than one name (a hard link): copy it to a file of its own")
@@ -197,14 +213,15 @@ def scan_credentials(data: bytes) -> None:
     if result.returncode == 1:
         raise FixedHostError("the credential scanner found a possible secret in the file just named: take it out of the runner")
     if result.returncode != 0:
-        raise FixedHostError(f"the credential scan failed: exit status {result.returncode}")
+        raise FixedHostError("the credential scan failed: run make tools to install the pinned scanner, then run the command again")
 
 
 def runner_text(relative: str, commit: str, root: Path = ROOT, env: Mapping[str, str] | None = None) -> str:
     """The text of one runner file, after every check: its path form, a plain file with one name in the folder, that Git ignores it and the commit does not hold
-    it, its size and form, the privacy scan and the credential scan, both over the bytes that go. It prints nothing but the privacy scan's finding (a line of
-    its own on standard output, with the kind and the line number only), and a refusal is fixed text (the path, the content and the matched value are never in
-    it). ``place`` prints "checked <path>" after the imports of every file have passed too."""
+    it, its size and form, the privacy scan and the credential scan, both over the bytes that go. It prints nothing, and a refusal is fixed text (the path, the
+    content and the matched value are never in it). The privacy scan's finding, the file's path with the line number and the kind (never the value), goes to
+    ``runs/local`` as ``PRIVACY_FILE`` and never to the screen (lead rule E3). ``place`` prints "checked <path>" after the imports of every file have passed
+    too."""
     require_commit(commit)
     if RUNNER_FORM.fullmatch(relative) is None:
         raise FixedHostError(
@@ -233,15 +250,11 @@ def runner_text(relative: str, commit: str, root: Path = ROOT, env: Mapping[str,
         text = ""
     if not text or b"\0" in data:
         raise FixedHostError("the file just named is not text: an empty file, a file with a NUL byte or a file that is not UTF-8 does not go to the host")
-    names = {kind: description for kind, (description, _) in PRIVACY_PATTERNS.items()} | {"env-value": "a value declared in .env"}
     values = env_values()
-    for number, line in enumerate(text.splitlines(), 1):
-        kinds = line_privacy(line, values)
-        if kinds:
-            sys.stdout.write(f"{relative}:{number}: {', '.join(names[kind] for kind in kinds)}\n")
-            raise FixedHostError(
-                "the file just named holds personal or environment-specific data (the line above says the kind and the line): take it out of the runner"
-            )
+    found = {kind for line in text.splitlines() for kind in line_privacy(line, values)}
+    if found:
+        keep_problems(PRIVACY_FILE, [Problem(PRIVACY_CODES[kind], kind) for kind in found])
+        raise FixedHostError("the file just named holds personal or environment-specific data: take it out of the runner")
     scan_credentials(data)
     return text
 
@@ -255,8 +268,11 @@ class CommitSource:
 
     def read(self, relative: str) -> str | None:
         if relative not in self.found:
-            result = run_command("git", ["cat-file", "blob", f"{self.commit}:{relative}"], cwd=self.root, env=self.env, timeout=GIT_SECONDS, keep_newlines=True)
-            self.found[relative] = os.fsencode(result.stdout).decode("utf-8", "replace") if result.returncode == 0 else None
+            result = run_bytes("git", ["cat-file", "blob", f"{self.commit}:{relative}"], cwd=self.root, env=self.env, timeout=GIT_SECONDS)
+            text = strict_text(result.stdout) if result.returncode == 0 else None
+            if result.returncode == 0 and text is None:
+                raise FixedHostError("a file of the commit that the placement reads is not UTF-8 text")
+            self.found[relative] = text
         return self.found[relative]
 
 
@@ -280,7 +296,9 @@ def check_imports(texts: Mapping[str, str], commit: str, root: Path = ROOT, env:
     The probes (the .py files of PROBE_FOLDER) are followed on their own. Their imports must resolve in the same way, but only the packages that a probe names
     itself are asked of the lock files: the repository's modules that it imports run with the image's packages. A probe runs on its own, so a relative import
     in it is refused. Another probe of this call resolves by its bare name, for the probes only, against the text that is sent: a name that a probe takes from
-    it must be defined or imported at its top level, and it has no submodules. A star import of it is accepted only when it is on no import cycle among the
+    it must be defined or imported at its top level, and it has no submodules. A name that the repository's module or another probe binds only where
+    ``typing.TYPE_CHECKING`` is true counts only for an import that is there too. A ``from`` import of another probe is refused on an import cycle among the
+    probes. A star import of it is accepted only when it is on no import cycle among the
     probes, its one mention of ``__all__`` is a plain top-level list or tuple of string literals and each entry is bound by an unconditional top-level ``def``,
     ``class``, plain assignment or import (``star_problems``). An import from another probe binds an entry only when that probe binds the name in the same way
     (``listed_import_problems``).
@@ -415,7 +433,7 @@ def ssh_call(run: Run, options: Sequence[str], address: str, command: str, input
             "name it in this call to place it again, or run make host-up to build the folder again"
         )
     if result.returncode != 0:
-        raise FixedHostError(f"{what} failed: exit status {result.returncode}")
+        raise FixedHostError(f"{what} failed: check that the host runs and answers over SSH, then run the command again")
     return result.stdout
 
 
@@ -424,10 +442,7 @@ def placed_before(text: str, commit: str) -> dict[str, str]:
     if not text.strip():
         return {}
     not_valid = FixedHostError("the host's placed_runners.json is not valid: remove it on the host and place the runners again")
-    try:
-        document = json.loads(text)
-    except ValueError:
-        raise not_valid from None
+    document = decode_json(text, lambda: not_valid)
     if not isinstance(document, dict) or sorted(document) != ["commit", "files"] or not isinstance(document["files"], dict):
         raise not_valid
     if document["commit"] != commit:
@@ -541,6 +556,7 @@ def runner_names(arguments: argparse.Namespace, environment: Mapping[str, str]) 
     return list(arguments.runners)
 
 
+@operator_command
 def main() -> int:
     """Place the named runner files and return a non-zero code on a refusal, an expired deadline or a failure."""
     parser = QuietParser(description=(__doc__ or "").splitlines()[0])
@@ -556,9 +572,8 @@ def main() -> int:
     arguments = parser.parse_args()
     try:
         return host_runners_place(runner_names(arguments, os.environ), arguments.binding)
-    except (ConfigurationError, WrapperError, HostError) as error:
-        sys.stderr.write(f"{describe_error(error)}\n")
-        return 1
+    except (ConfigurationError, WrapperError, LocalStateError, HostError) as error:
+        return show_error(error)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 DOCKERFILE = Path(__file__).resolve().parents[2] / "orchestration" / "Dockerfile"
-NAMED_CONTEXTS = {"stack_scripts", "stack_compose", "stack_spark", "stack_fixtures"}
+NAMED_CONTEXTS = {"stack_scripts", "stack_compose", "stack_spark", "stack_fixtures", "stack_shared_checks"}
 PINNED = re.compile(r"^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 
 
@@ -125,12 +125,13 @@ AWS_2_42_S3API = {
 
 
 def s3api_calls(path: str) -> dict[str, set[str]]:
-    """The ``s3api`` subcommands that a module gives the AWS caller, as call arguments or as a list that starts with ``s3api``, each with the options that are
-    string constants in that call or list. An option that the module adds to a list later (``--range``) is not found, and is not asserted either."""
+    """The ``s3api`` subcommands that a module gives the AWS caller, as arguments of ``call`` or ``answer`` or as a list that starts with ``s3api``, each with
+    the options that are string constants in that call or list. An option that the module adds to a list later (``--range``) is not found, and is not asserted
+    either."""
     found: dict[str, set[str]] = {}
     tree = ast.parse((ROOT / path).read_text())
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "call":
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("call", "answer"):
             elements: list[ast.expr] = list(node.args)
         elif isinstance(node, ast.List):
             elements = list(node.elts)
@@ -200,6 +201,20 @@ class RecordLoadImageTest(unittest.TestCase):
 
     def test_the_raw_copy_is_copied_into_the_image_as_the_command_that_the_host_runs(self) -> None:
         self.assertIn("scripts/ingestion/raw_copy.py", copied_from(DOCKERFILE.read_text(), "stack_scripts"))
+
+    def test_the_shared_checks_that_the_raw_copys_client_loads_by_path_are_copied_to_where_it_looks(self) -> None:
+        """The client loads the shared strict validator and the Airbyte declarations by their paths under the application folder (lead rule C11), so the
+        image holds each file that it loads at that path; an import of the client in the image fails without them."""
+        source = (ROOT / "scripts" / "ingestion" / "airbyte_api.py").read_text()
+        loaded = re.findall(r'shared_module\("([a-z_]+)"\)', source)
+        self.assertEqual(["reply_schema", "airbyte_replies"], loaded)
+        self.assertIn("scripts/exact_framing.py", copied_from(DOCKERFILE.read_text(), "stack_scripts"), "the rule of a whole reply, which the client imports")
+        folder = re.search(r'^SHARED_CHECKS = ROOT / "ansible" / "roles" / "secret_files" / "module_utils"$', source, re.MULTILINE)
+        self.assertIsNotNone(folder, "the client looks for the shared checks under the role's module_utils")
+        line = f"COPY --from=stack_shared_checks {' '.join(f'{name}.py' for name in loaded)} {IMAGE_APP}ansible/roles/secret_files/module_utils/"
+        self.assertIn(line, DOCKERFILE.read_text())
+        for name in loaded:
+            self.assertTrue((ROOT / "ansible" / "roles" / "secret_files" / "module_utils" / f"{name}.py").is_file(), name)
 
     def test_a_missing_module_is_named_by_the_check(self) -> None:
         text = DOCKERFILE.read_text().replace("ingestion/record_state.py", "")

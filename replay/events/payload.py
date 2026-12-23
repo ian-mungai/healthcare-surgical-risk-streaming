@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
+
+DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 def canonical_value(value: Any) -> Any:
@@ -26,6 +29,11 @@ def canonical_value(value: Any) -> Any:
 def canonical_bytes(payload: Mapping[str, Any]) -> bytes:
     """The canonical bytes of a payload: its fields in name order, floats in exact form, no spaces."""
     return json.dumps({name: canonical_value(value) for name, value in payload.items()}, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def is_digest(value: object) -> bool:
+    """Whether ``value`` has the form of a ``payload_digest``: 64 lower-case hex digits."""
+    return isinstance(value, str) and DIGEST.fullmatch(value) is not None
 
 
 def payload_digest(payload: Mapping[str, Any]) -> str:

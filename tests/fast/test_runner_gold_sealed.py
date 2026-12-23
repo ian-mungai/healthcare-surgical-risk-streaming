@@ -44,13 +44,12 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from scripts.process import TimeoutExpired
 from spark import split_table
-from spark.internal_diagnostic import internal_error_line
 from spark.profile.counts import BY_NAME
 from spark.settings import SettingsError
-from tests.e2e.run_record import Record
-from tests.fast.internal_line_support import ENTRY_FRAME
+from tests.fast import run_minimal
 from tests.fast.runner_import import import_runner
 from tests.fast.test_heldout_figures import FIGURE, figure_derivable
 
@@ -61,7 +60,17 @@ def runner(name: str) -> ModuleType:
     return import_runner(name)
 
 
-def texts(record: Record) -> str:
+def gold_record(slug: str = "gold_dimensions") -> run_minimal.MinimalRecord:
+    """A record of the minimal form whose fixed texts are those of the runner ``slug``."""
+    return run_minimal.MinimalRecord(feature="test", slug=slug, rerun="none", sources=(Path(str(runner(slug).__file__)),))
+
+
+def run_registry_stand_in() -> Any:
+    """A stand-in for the registry of a run, which holds the run's token and takes every name."""
+    return SimpleNamespace(run="x1", add=lambda *_: None)
+
+
+def texts(record: Any) -> str:
     return json.dumps([item.observed for item in record.observations], sort_keys=True, default=str)
 
 
@@ -100,10 +109,11 @@ class SetupLoad(unittest.TestCase):
         self.lab_rows = len(cases) + 2
         self.merges: list[tuple[Any, ...]] = []
 
-    def setup_of(self, answer: dict[str, Any], code: int = 0) -> tuple[Record, list[dict[str, Any]]]:
-        record = Record(feature="test", slug="test", rerun="none")
+    def setup_of(self, answer: dict[str, Any], code: int = 0) -> tuple[Any, list[dict[str, Any]]]:
+        record = gold_record()
         specs: list[dict[str, Any]] = []
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record, run.made, run.trunk, run.sources = record, [], "trunk", (self.folder / "clinical.csv", self.folder / "lab.csv")
         run.nessie = SimpleNamespace(create_branch=lambda *_: None)
         run.stack = SimpleNamespace(write_spec=specs.append, stand_in=lambda *_, **__: (code, answer, "", 0.1), split=lambda *_, **__: (1, {}, "", 0.0))
@@ -188,13 +198,13 @@ class Refusals(unittest.TestCase):
     """The Gold adapter: the codes of the Gold job's stream, known codes only."""
 
     LINES = {
-        "empty_source: failed": "gold_dimensions: empty_source: failed",
-        "key_rule: dim_case, 1 member": "gold_dimensions: key_rule: dim_case, 1 member",
-        "unknown_member: dim_track, 2 rows": "gold_dimensions: unknown_member: dim_track, 2 rows",
+        "empty_source": "gold_dimensions: empty_source: failed",
+        "key_rule": "gold_dimensions: key_rule: failed",
+        "unknown_member": "gold_dimensions: unknown_member: failed",
         "branch_missing": "gold_dimensions: branch_missing",
         "usage": "gold_dimensions: usage",
         "timeout": "gold_dimensions: timeout",
-        "output_schema: 1 table": "gold_dimensions: output_schema: 1 table",
+        "output_schema": "gold_dimensions: output_schema: failed",
     }
 
     def setUp(self) -> None:
@@ -203,7 +213,7 @@ class Refusals(unittest.TestCase):
     def test_a_known_code_is_kept_in_each_of_its_forms(self) -> None:
         for wanted, line in self.LINES.items():
             with self.subTest(wanted):
-                self.assertEqual([wanted], self.module.codes(line + "\n"))
+                self.assertEqual([wanted], self.module.codes(line + "\n", results.TABLE[f"gold_dimensions_{wanted}"].status))
 
     def test_everything_else_is_dropped(self) -> None:
         unknown = [
@@ -223,16 +233,19 @@ class Refusals(unittest.TestCase):
         ]
         for line in unknown:
             with self.subTest(line=line):
-                self.assertEqual([], self.module.codes(line + "\n"))
+                self.assertEqual([], self.module.codes(line + "\n", 1))
 
-    def test_a_mixed_stream_gives_the_known_codes_in_order(self) -> None:
-        stream = "WARN spark 4417\ngold_dimensions: key_null: dim_case, 1 row\ngold_dimensions: nothing\ngold_dimensions: empty_source: failed\n"
-        self.assertEqual(["key_null: dim_case, 1 row", "empty_source: failed"], self.module.codes(stream))
+    def test_a_stream_gives_the_code_of_its_one_terminal_row_and_none_beside_another_row(self) -> None:
+        last = "gold_dimensions: empty_source: failed\n"
+        self.assertEqual(["empty_source"], self.module.codes(last, 1))
+        self.assertEqual([], self.module.codes("WARN spark 4417\ngold_dimensions: nothing\n" + last, 1), "a line that is no row makes the reply no reply")
+        self.assertEqual([], self.module.codes("gold_dimensions: key_null: failed\n" + last, 1))
+        self.assertEqual([], self.module.codes(last, 0), "a row of the status 1 beside the exit status 0 is no result")
 
     def stack(self, streams: list[Any]) -> Any:
-        record, log = Record(feature="test", slug="test", rerun="none"), list[str]()
+        record = gold_record()
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gold_stack_")))
-        stack = self.module.GoldStack(Path("compose"), "proj_x1", directory, record, log)
+        stack = self.module.GoldStack(Path("compose"), "proj_x1", directory, record)
         answers = iter(streams)
 
         def answer(program: str, arguments: list[str], **_: Any) -> Any:
@@ -247,16 +260,19 @@ class Refusals(unittest.TestCase):
         return stack
 
     def test_the_job_returns_the_known_codes_of_its_stream_as_its_error_text(self) -> None:
-        stack = self.stack([(1, "", "WARN 4417\ngold_dimensions: empty_source: failed\nTraceback 4417\n")])
-        code, _, err, _ = stack.gold("build", "branch", base_branch="trunk")
+        stack = self.stack([(1, "", "gold_dimensions: empty_source: failed\n")])
+        code, _, _, _ = stack.gold("build", "branch", base_branch="trunk")
         self.assertEqual(1, code)
-        self.assertEqual(["empty_source: failed"], self.module.codes(err))
-        self.assertNotIn("4417", err)
+        self.assertEqual(["empty_source"], self.module.codes(stack.last_codes, 1))
+        noisy = self.stack([(1, "", "WARN 4417\nTraceback 4417\ngold_dimensions: empty_source: failed\n")])
+        noisy.gold("build", "branch", base_branch="trunk")
+        self.assertEqual(([], ""), (self.module.codes(noisy.last_codes, 1), noisy.last_codes))
 
     def test_the_empty_lab_refusal_is_accepted_through_the_gold_launcher(self) -> None:
         stack = self.stack([(1, "", "gold_dimensions: empty_source: failed\n")])
-        record = Record(feature="test", slug="test", rerun="none")
+        record = gold_record()
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record, run.gold, run.trunk = record, stack, "trunk"
         run.stack = SimpleNamespace(spark_containers=lambda: [])
         run.head = lambda branch: "h"
@@ -268,9 +284,7 @@ class Refusals(unittest.TestCase):
 
     def test_a_line_of_the_job_prefix_that_the_adapter_drops_is_counted_across_the_attempts_and_reset_by_each_job(self) -> None:
         command = ["docker", "compose", "run", "--entrypoint", "python", "spark"]
-        stack = self.stack(
-            [(1, "", self.LAB_PAIR), (1, "", "WARN 4417\ngold_dimensions: empty_source: failed\n"), (1, "", "gold_dimensions: empty_source: failed\n")]
-        )
+        stack = self.stack([(1, "", self.LAB_PAIR), (1, "", "gold_dimensions: empty_source: failed\n"), (1, "", "gold_dimensions: empty_source: failed\n")])
         self.assertEqual(0, stack.unknown_lines)
         stack.run(command)
         self.assertEqual(1, stack.unknown_lines)
@@ -292,17 +306,19 @@ class Refusals(unittest.TestCase):
         stack.gold("build", "branch", base_branch="trunk")
         self.assertEqual(0, stack.unknown_lines)
 
-    def test_a_stream_of_lines_that_do_not_begin_with_the_prefix_drops_nothing_that_is_counted(self) -> None:
-        stack = self.stack([(1, "", "WARN 4417\nTraceback 4417\ngold_dimensions: key_null: dim_case, 1 row\n")])
+    def test_a_stream_with_a_line_that_is_no_row_is_no_reply_and_is_counted_once(self) -> None:
+        stack = self.stack([(1, "", "WARN 4417\nTraceback 4417\ngold_dimensions: key_null: failed\n")])
         stack.run(["docker", "compose", "run", "--entrypoint", "python", "spark"])
-        self.assertEqual(0, stack.unknown_lines)
+        self.assertEqual(1, stack.unknown_lines)
+        self.assertEqual("", stack.last_codes)
 
     def test_the_lab_refusal_that_also_prints_a_sealed_count_fails_the_case_end_to_end(self) -> None:
         for stream, wanted in (("gold_dimensions: empty_source: failed\n", True), (self.LAB_PAIR, False)):
             with self.subTest(stream=stream[-40:]):
                 stack = self.stack([(1, "", stream)])
-                record = Record(feature="test", slug="test", rerun="none")
+                record = gold_record()
                 run = self.module.GoldRun.__new__(self.module.GoldRun)
+                run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
                 run.record, run.gold, run.trunk = record, stack, "trunk"
                 run.stack = SimpleNamespace(spark_containers=lambda: [])
                 run.head = lambda branch: "h"
@@ -313,9 +329,9 @@ class Refusals(unittest.TestCase):
                 self.assertNotIn("2 members", texts(record))
 
     def test_the_stream_of_a_stopped_attempt_is_not_kept_for_the_next_job(self) -> None:
-        stack = self.stack([(1, "", "gold_dimensions: key_null: dim_case, 1 row\n"), TimeoutExpired(["x"], 1.0)])
+        stack = self.stack([(1, "", "gold_dimensions: key_null: failed\n"), TimeoutExpired(["x"], 1.0)])
         command = ["docker", "compose", "run", "--entrypoint", "python", "spark"]
-        self.assertEqual((1, "", "gold_dimensions: key_null: dim_case, 1 row\n"), stack.run(command))
+        self.assertEqual((1, "", "gold_dimensions: key_null: failed\n"), stack.run(command))
         with self.assertRaises(TimeoutExpired):
             stack.run(command)
         self.assertEqual("", stack.last_codes)
@@ -334,20 +350,19 @@ class Refusals(unittest.TestCase):
         stack = self.stack([])
 
         def answer(program: str, arguments: list[str], **_: Any) -> Any:
-            return SimpleNamespace(returncode=1, stdout="RESULT {}\nout 4417", stderr="gold_dimensions: empty_source: failed\nerr 4417")
+            return SimpleNamespace(returncode=1, stdout="RESULT {}\nout 4417", stderr="err 4417\ngold_dimensions: empty_source: failed\n")
 
         with mock.patch.object(self.module.base, "run_command", side_effect=answer):
             code, out, err = stack.run(["docker", "compose", "run", "--entrypoint", "python", "spark"])
-        self.assertEqual((1, "gold_dimensions: empty_source: failed\n"), (code, err))
+        self.assertEqual((1, ""), (code, err), "a reply with a line that is no row, and a product beside a failure, gives no code")
         self.assertIn("out 4417", out)
 
-    def test_the_diagnostic_line_of_an_internal_error_is_not_returned_and_not_counted_as_unknown(self) -> None:
-        classes = "builtins.RuntimeError <- builtins.OSError"
-        lines = f"gold_dimensions: internal_error\ngold_dimensions: internal_error class={classes} frames={ENTRY_FRAME} | {ENTRY_FRAME}\n"
-        stack = self.stack([(70, "", lines)])
-        code, _, err = stack.run(["docker", "compose", "run", "--entrypoint", "python", "spark"])
-        self.assertEqual((70, "gold_dimensions: internal_error\n"), (code, err))
-        self.assertEqual(0, stack.unknown_lines)
+    def test_a_line_of_the_old_diagnostic_shape_is_unknown_on_every_exit_code(self) -> None:
+        # The job prints no diagnostic line any more (the output boundary shows one row of the result table), so the runner accepts none.
+        diagnostic = "internal_error class=builtins.KeyError frames=spark/result_file.py:ending"
+        for code in (0, 1, 2, 70):
+            with self.subTest(code=code):
+                self.assertEqual(1, self.counted(code, "internal_error", diagnostic))
 
     def counted(self, code: int, *lines: str) -> int:
         """The unknown lines of one run of the Gold command that ended with exit code ``code`` and wrote ``lines`` (each with the prefix of the job)."""
@@ -355,61 +370,17 @@ class Refusals(unittest.TestCase):
         stack.run(["docker", "compose", "run", "--entrypoint", "python", "spark"])
         return int(stack.unknown_lines)
 
-    def test_a_line_that_is_shaped_like_the_diagnostic_line_but_holds_text_is_counted_as_unknown(self) -> None:
-        for text in (
-            f"internal_error class=builtins.RuntimeError frames={ENTRY_FRAME} message",
-            "internal_error class=builtins.RuntimeError: boom frames=",
-            "internal_error class=a frames=",
-            "internal_error class=builtins.RuntimeError frames=/x/a.py:1:f",
-            "internal_error class=" + "C" * 121 + " frames=",
-            "internal_error class=builtins.NotAClass frames=",
-            "internal_error class=builtins.RuntimeError frames=a-b.py:1:f",
-            "internal_error class=builtins.RuntimeError frames=other | other",
-        ):
-            with self.subTest(text=text[:60]):
-                self.assertEqual(1, self.counted(70, "internal_error", text))
-
-    def test_a_diagnostic_line_is_unknown_on_any_exit_code_but_70(self) -> None:
-        diagnostic = f"internal_error class=builtins.KeyError frames={ENTRY_FRAME}"
-        for code, first in ((1, "branch_missing"), (1, "internal_error"), (2, "internal_error"), (0, "internal_error")):
-            with self.subTest(code=code, first=first):
-                self.assertEqual(1, self.counted(code, first, diagnostic))
-        self.assertEqual(0, self.counted(70, "internal_error", diagnostic))
-
-    def test_a_line_number_in_any_form_a_generated_file_and_a_second_pair_are_unknown(self) -> None:
-        good = f"internal_error class=builtins.KeyError frames={ENTRY_FRAME}"
-        generated = good.replace("spark/result_file.py", "spark/generated_by_data.py")
-        for number in ("2", "02", "7316254", "0"):  # the older format had a line number: the runners refuse it
-            with self.subTest(number=number):
-                self.assertEqual(1, self.counted(70, "internal_error", good.replace(".py:", f".py:{number}:")))
-        self.assertEqual(1, self.counted(70, "internal_error", generated))
-        self.assertEqual(
-            2, self.counted(70, "internal_error", good, "internal_error", good)
-        )  # a second pair makes both diagnostics unknown (the code lines are known)
-        self.assertEqual(0, self.counted(70, "internal_error", good))
-
-    def test_two_diagnostic_lines_on_one_internal_error_are_one_unknown_and_so_is_one_that_follows_another_code(self) -> None:
-        diagnostic = f"internal_error class=builtins.KeyError frames={ENTRY_FRAME}"
-        self.assertEqual(1, self.counted(70, "internal_error", diagnostic, diagnostic))
-        self.assertEqual(1, self.counted(70, "settings", diagnostic))
-        self.assertEqual(1, self.counted(70, diagnostic))
-
-    def test_every_line_that_the_producer_prints_for_an_error_is_known_even_with_a_hyphen_in_a_name(self) -> None:
-        for name, module in (("A-b", "m-n"), ("C" * 500, "m"), ("has space", "")):
-            with self.subTest(name=name[:10]):
-                error = type(name, (Exception,), {"__module__": module})("MARKER_4417")
-                self.assertEqual(0, self.counted(70, "internal_error", internal_error_line(error)))
-
-    def test_a_sealed_job_still_returns_no_error_text(self) -> None:
+    def test_a_job_gives_back_its_branch_and_never_its_codes_and_a_failed_one_no_reply(self) -> None:
         stack = self.stack([])
 
-        def sealed_job(self: Any, *arguments: Any, **keywords: Any) -> tuple[int, dict[str, Any], str, float]:
-            self.last_codes = "gold_dimensions: key_null: dim_case, 1 row\n"
-            return 1, {"x": 1}, "", 0.1
+        def failed_job(self: Any, *arguments: Any, **keywords: Any) -> tuple[int, dict[str, Any], str, float]:
+            self.last_codes = "gold_dimensions: key_null: failed\n"
+            return 1, {"x": 1}, "b_x1", 0.1
 
-        with mock.patch.object(self.module.base.Stack, "job", sealed_job):
-            self.assertEqual("", stack.job(["-m", "x"], sealed=("cases", "build", "b"))[2])
-            self.assertEqual("gold_dimensions: key_null: dim_case, 1 row\n", stack.job(["-m", "x"])[2])
+        with mock.patch.object(self.module.base.Stack, "job", failed_job):
+            for sealed in (("cases", "build", "b_x1"), None):
+                with self.subTest(sealed=sealed is not None):
+                    self.assertEqual((1, {}, "b_x1", 0.1), stack.job(["-m", "x"], sealed=sealed))
 
 
 class SilverLoaderFlags(unittest.TestCase):
@@ -420,10 +391,11 @@ class SilverLoaderFlags(unittest.TestCase):
     def setUp(self) -> None:
         self.module = runner("silver_cases")
 
-    def setup_of(self, answer: dict[str, Any], code: int = 0) -> tuple[Record, list[tuple[Any, ...]]]:
-        record = Record(feature="test", slug="test", rerun="none")
+    def setup_of(self, answer: dict[str, Any], code: int = 0) -> tuple[Any, list[tuple[Any, ...]]]:
+        record = gold_record("silver_cases")
         merges: list[tuple[Any, ...]] = []
         run = self.module.Run.__new__(self.module.Run)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record, run.made, run.trunk, run.facts = record, [], "trunk", {}
         run.nessie = SimpleNamespace(create_branch=lambda *_: None, entries=lambda *_: {})
         run.stack = SimpleNamespace(write_spec=lambda *_: None, stand_in=lambda *_, **__: (code, answer, "", 0.1))
@@ -472,18 +444,22 @@ class SilverMergeOrder(unittest.TestCase):
     def run_of(self) -> tuple[Any, list[tuple[Any, ...]]]:
         merges: list[tuple[Any, ...]] = []
         run = self.module.Run.__new__(self.module.Run)
-        run.record, run.made, run.trunk, run.facts, run.labels = Record(feature="test", slug="test", rerun="none"), [], "trunk", {}, {}
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.made, run.trunk, run.facts, run.labels = gold_record("silver_cases"), [], "trunk", {}, {}
         run.nessie = SimpleNamespace(create_branch=lambda *_: None, entries=lambda *_: {"bronze.clinical_cases": 1, "bronze.lab_results": 1})
         run.staged = contextlib.nullcontext
         run.name = lambda base: base
         run.recreate = lambda *_: None
         run.fork = lambda base, label: label
         run.merge = recorder(merges)
+        run.head = lambda branch: self.named
         run.candidates = []
         run.known = SimpleNamespace(cases_as_expected=True, patients_as_expected=True, counts_as_frozen=True, lab_total_is_published=True)
         return run, merges
 
     def patient_split(self, split: dict[str, Any], code: int = 0) -> list[str]:
+        # The branch holds the hash that the split's result names, so that only the gate of the answer can refuse the merge.
+        self.named = split.get("branch_hash", "")
         run, merges = self.run_of()
         loader = {name: True for name in ("cases_as_expected", "columns_as_expected", "every_column_a_string", "lab_total_ok")}
         run.stack = SimpleNamespace(
@@ -602,11 +578,12 @@ class SealedResult(unittest.TestCase):
         found["written"] = {item.name: False for item in self.module.DIMENSIONS if not item.sealed}
         self.assertEqual([], self.module.sealed_result_problems(found))
 
-    def run_of(self, answer: dict[str, Any], code: int = 0) -> tuple[Any, Record]:
-        record = Record(feature="test", slug="test", rerun="none")
+    def run_of(self, answer: dict[str, Any], code: int = 0) -> tuple[Any, Any]:
+        record = gold_record()
         run = self.module.GoldRun.__new__(self.module.GoldRun)
-        run.record, run.trunk, run.facts = record, "p7_trunk_x1", {}
-        run.gold = SimpleNamespace(gold=lambda *_, **__: (code, answer, "", 0.1))
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        run.record, run.trunk = record, "p7_trunk_x1"
+        run.gold = SimpleNamespace(gold=lambda mode, branch, **__: (code, answer, branch, 0.1), unknown_lines=0, last_codes="")
         run.stack = SimpleNamespace(spark_containers=lambda: [])
         run.nessie = SimpleNamespace(entries=lambda branch: {item.table: 1 for item in self.module.DIMENSIONS})
         run.head = lambda branch: "b" * 64 if branch != "p7_trunk_x1" else "a" * 64
@@ -615,7 +592,7 @@ class SealedResult(unittest.TestCase):
         run.merge = lambda *_, **__: "merged"
         return run, record
 
-    def assert_sealed(self, record: Record, out: str) -> None:
+    def assert_sealed(self, record: Any, out: str) -> None:
         for text in (texts(record), out, json.dumps([item.__dict__ for item in record.observations], default=str)):
             self.assertNotIn(str(LAB_COUNT), text)
             self.assertNotIn(self.lab, text)
@@ -651,7 +628,7 @@ class SealedResult(unittest.TestCase):
                     run.control()
                 self.assertFalse(record.observations[0].passed)
                 self.assert_sealed(record, out.getvalue())
-                self.assertIn("the result has the sealed shape False", record.observations[0].observed)
+                self.assertIn("the result has the sealed shape: False", record.observations[0].observed)
 
     def test_the_verify_the_rebuild_and_the_nights_record_a_pre_seal_result_as_a_fixed_error(self) -> None:
         pre = pre_seal_result(self.module)
@@ -759,9 +736,10 @@ class DumpShape(unittest.TestCase):
                 self.assertTrue(self.module.dump_problems(case, {key: value for key, value in open_good.items() if key != name}))
                 self.assertTrue(self.module.dump_problems(case, {**open_good, name: "3"}))
 
-    def run_of(self, replies: dict[str, Any]) -> tuple[Record, str]:
-        record = Record(feature="test", slug="test", rerun="none")
+    def run_of(self, replies: dict[str, Any]) -> tuple[Any, str]:
+        record = gold_record()
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.record = record
         run.dump = lambda branch: replies
         out = io.StringIO()
@@ -784,6 +762,7 @@ class DumpShape(unittest.TestCase):
         replies = {item.name: self.good(item) for item in self.module.DIMENSIONS}
         replies[self.lab.name] = {**replies[self.lab.name], "members": LAB_COUNT}
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.stack = SimpleNamespace(write_spec=lambda *_: None, stand_in=lambda *_: (0, replies, "", 0.1))
         kept = run.dump("branch")
         self.assertEqual({item.name for item in self.module.DIMENSIONS} - {self.lab.name}, set(kept))
@@ -822,12 +801,10 @@ class DumpShape(unittest.TestCase):
 
 
 class ProducerLines(unittest.TestCase):
-    """Every line that the real Gold command line can print goes through the adapter, and nothing else does (fix round 5).
+    """Every ending of the real Gold command line is one row of the result table, which the adapter reads by its code; every other line is dropped.
 
-    The lines come from the producer itself: ``spark/gold_dimensions.py`` (the checks), ``spark/gold_dimensions_run.py`` (the command line and the schema
-    checks) and ``spark/jobs/gold_dimensions.py`` (the source and inherited schema checks). The adapter keeps the code and the detail that the producer
-    can print for it and drops every other combination: an unknown dimension, a count after a code that takes no dimension, a code with a dimension that has
-    no such count, a count of the lab dimension (its failures print as ``<code>: failed``) and a noun or a number that the producer never writes.
+    The endings come from the producer itself: ``spark/gold_dimensions.py`` (the checks), ``spark/gold_dimensions_run.py`` (the command line and the schema
+    checks) and ``spark/jobs/gold_dimensions.py`` (the source and inherited schema checks).
     """
 
     COUNTS = (1, 2, 7)
@@ -870,7 +847,9 @@ class ProducerLines(unittest.TestCase):
             self.producer.output_problems(empty),
             self.producer.frozen_problems(held),
         ):
-            lines += self.printed(self.producer.GoldDimensionsError(*problems))
+            # Each problem alone: the job ends with the row of its first problem.
+            for item in problems:
+                lines += self.printed(self.producer.GoldDimensionsError(item))
         return lines
 
     def table_lines(self) -> list[str]:
@@ -929,19 +908,8 @@ class ProducerLines(unittest.TestCase):
         self.fail("the producer raised nothing")
         return []
 
-    @staticmethod
-    def without_diagnostic(lines: list[str]) -> list[str]:
-        """The lines of a run without the diagnostic line of classes and frames, which the adapter drops (``test_the_diagnostic_line_...``)."""
-        return [line for line in lines if " internal_error class=" not in line]
-
-    def test_the_diagnostic_line_of_the_real_job_is_not_a_code(self) -> None:
-        printed = self.printed(RuntimeError("x"))
-        self.assertEqual(["gold_dimensions: internal_error"], printed[:1])
-        self.assertEqual(2, len(printed))
-        self.assertEqual(["internal_error"], self.module.codes("\n".join(printed) + "\n"))
-
     def generic_lines(self) -> list[str]:
-        lines = self.printed(argv=["nothing"]) + self.printed(SettingsError("x")) + self.without_diagnostic(self.printed(RuntimeError("x")))
+        lines = self.printed(argv=["nothing"]) + self.printed(SettingsError("x")) + self.printed(RuntimeError("x"))
         lines += self.printed(self.run_module.NessieError("x", status=404, error_code=self.run_module.REFERENCE_NOT_FOUND))
         lines += self.printed(self.run_module.NessieError("x", status=500))
         start = importlib.import_module("spark.split_cli")
@@ -954,9 +922,21 @@ class ProducerLines(unittest.TestCase):
         lines = [line for count in self.COUNTS for line in self.check_lines(count)]
         return [*lines, *self.table_lines(), *self.fixed_lines(), *self.generic_lines()]
 
-    def test_the_producer_prints_every_form_that_the_adapter_must_keep(self) -> None:
+    def read(self, line: str) -> list[str]:
+        row = results.code_of(line)
+        found: list[str] = self.module.codes(f"{line}\n", results.TABLE[row].status if row else 1)
+        return found
+
+    def test_every_ending_of_the_producer_is_one_row_that_the_adapter_reads(self) -> None:
         lines = self.every_line()
-        stripped = {line.removeprefix(self.module.JOB_PREFIX) for line in lines}
+        self.assertGreater(len(lines), 100)
+        for line in lines:
+            with self.subTest(line=line):
+                code = results.code_of(line) or ""
+                self.assertEqual([code.removeprefix("gold_dimensions_")], self.read(line))
+
+    def test_the_producer_ends_with_each_row_that_the_cases_want(self) -> None:
+        found = {code for line in self.every_line() for code in self.read(line)}
         for wanted in (
             "usage",
             "settings",
@@ -964,97 +944,39 @@ class ProducerLines(unittest.TestCase):
             "catalog_error",
             "internal_error",
             "timeout",
-            "empty_source: failed",
-            "empty_source: dim_case, 0 members",
-            "key_null: dim_patient, 7 rows",
-            "unknown_member: dim_track, 0 rows",
-            "unknown_member: dim_track, 8 rows",
-            "member_removed: dim_department, 1 member",
-            "version_date_not_after: dim_surgery_type, 2 members",
-            "version_chain: dim_case, 1 version",
-            "key_duplicate: dim_track, 2 keys",
-            "source_missing: 1 table",
-            "source_missing: 3 tables",
-            "source_schema: 2 tables",
-            "output_schema: 6 tables",
-            "table_missing: 1 table",
-            "inherited_schema: 1 table",
-            "branch_moved: failed",
-        ):
-            self.assertIn(wanted, stripped)
-
-    def test_every_line_that_the_producer_prints_goes_through_the_adapter_unchanged(self) -> None:
-        lines = self.every_line()
-        self.assertGreater(len(lines), 100)
-        for line in lines:
-            with self.subTest(line=line):
-                self.assertTrue(line.startswith(self.module.JOB_PREFIX), line)
-                self.assertEqual([line.removeprefix(self.module.JOB_PREFIX)], self.module.codes(line + "\n"))
-
-    def test_the_source_refusals_of_the_real_command_line_are_kept(self) -> None:
-        stream = "gold_dimensions: source_missing: 1 table\ngold_dimensions: source_schema: 2 tables\n"
-        self.assertEqual(["source_missing: 1 table", "source_schema: 2 tables"], self.module.codes(stream))
-
-    def test_a_count_after_an_unknown_dimension_or_after_a_code_without_a_dimension_is_dropped(self) -> None:
-        dropped = [
-            "key_rule: dim_nothing, 1 member",
-            "key_rule: dim_, 1 member",
-            "key_rule: 1 member",
-            "key_rule: dim_case 1 member",
-            "empty_source: 1 member",
-            "version_chain: 3 versions",
-            "source_missing: dim_case, 1 table",
-            "source_schema: dim_lab_test, 1 table",
-            "output_schema: dim_case, 1 table",
-            "inherited_schema: dim_case, 1 table",
-            "table_missing: 1 member",
-        ]
-        for line in dropped:
-            with self.subTest(line=line):
-                self.assertEqual([], self.module.codes(f"gold_dimensions: {line}\n"))
-
-    def test_a_count_of_the_lab_dimension_is_dropped_whatever_the_code(self) -> None:
-        for code in self.module.DIMENSION_NOUNS:
-            for detail in ("0 members", "1 member", "2 rows", "1 key", "3 versions"):
-                with self.subTest(code=code, detail=detail):
-                    self.assertEqual([], self.module.codes(f"gold_dimensions: {code}: dim_lab_test, {detail}\n"))
-
-    def test_a_form_that_the_producer_never_writes_is_dropped(self) -> None:
-        dropped = [
-            "key_rule: dim_case, 1 members",
-            "key_rule: dim_case, 2 member",
-            "key_rule: dim_case, 1 row",
-            "key_rule: dim_case, 1 key",
-            "key_rule: dim_case, 0 members",
-            "key_rule: dim_case, 01 member",
-            "key_rule: dim_case, -1 member",
-            "empty_source: dim_case, 3 members",
-            "no_members: dim_track, 1 member",
-            "key_null: dim_track, 1 row",
-            "key_null: dim_department, 1 row",
-            "key_null: failed",
-            "output_schema: failed",
-            "source_missing: failed",
-            "table_missing: 0 tables",
-            "source_missing: 4 tables",
-            "source_schema: 1 tables",
-            "output_schema: 7 tables",
-            "inherited_schema: 2 tables",
-            "inherited_schema: 1 tables",
-            "branch_moved: dim_case, 1 row",
+            "empty_source",
+            "key_null",
+            "unknown_member",
+            "member_removed",
+            "version_date_not_after",
+            "version_chain",
+            "key_duplicate",
+            "source_missing",
+            "source_schema",
+            "output_schema",
+            "table_missing",
+            "inherited_schema",
             "branch_moved",
-            "bad_fact: a count",
-            "bad_date: a date",
-            "usage: dim_case, 1 row",
+        ):
+            with self.subTest(wanted=wanted):
+                self.assertIn(wanted, found)
+        self.assertEqual(set(), set(self.module.PLANTED_LAB_CODES) - found)
+
+    def test_every_code_of_the_adapter_is_a_row_of_the_table(self) -> None:
+        self.assertEqual([], [code for code in self.module.GOLD_ROWS if code not in results.TABLE])
+
+    def test_a_line_that_is_no_row_of_the_job_is_dropped(self) -> None:
+        dropped = [
+            "gold_dimensions: key_rule: dim_case, 1 member",
+            "gold_dimensions: source_missing: 1 table",
+            "gold_dimensions: empty_source: dim_lab_test, 4719238 members",
+            "gold_dimensions: branch_moved",
+            results.TABLE["silver_labels_usage"].advice,
+            "a library line",
         ]
         for line in dropped:
             with self.subTest(line=line):
-                self.assertEqual([], self.module.codes(f"gold_dimensions: {line}\n"))
-
-    def test_the_known_codes_are_the_codes_that_the_producer_can_print(self) -> None:
-        printed = {line.removeprefix(self.module.JOB_PREFIX).split(":")[0] for line in self.every_line()}
-        known = {*self.module.GENERIC_CODES, *self.module.DIMENSION_NOUNS, *self.module.TABLE_CODES, *self.module.FIXED_LINES_CODES}
-        self.assertEqual(printed, known)
+                self.assertEqual([], self.read(line))
 
 
 class HistoryFlags(unittest.TestCase):
@@ -1130,6 +1052,7 @@ class HistoryFlags(unittest.TestCase):
     def test_the_run_asks_spark_with_the_expectation_of_each_dimension(self) -> None:
         specs: list[dict[str, Any]] = []
         run = self.module.GoldRun.__new__(self.module.GoldRun)
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
         run.stack = SimpleNamespace(write_spec=specs.append, stand_in=lambda *_: (0, self.sealed_facts(), "", 0.1))
         expect = self.module.expectations({"dim_case"}, {"dim_case"}, set(), {"dim_case"})
         run.history("branch", {item.name: 1 for item in self.module.DIMENSIONS}, "2026-11-24", expect)
@@ -1239,7 +1162,8 @@ class DumpFlags(unittest.TestCase):
 
     def test_the_first_night_needs_no_count_of_the_sealed_dimension(self) -> None:
         run = self.module.GoldRun.__new__(self.module.GoldRun)
-        record = Record(feature="test", slug="test", rerun="none")
+        run.registry, run.labels, run.taken = run_registry_stand_in(), {}, set()
+        record = gold_record()
         run.record, run.trunk, run.facts = record, "trunk", {}
         names = [item.name for item in self.module.DIMENSIONS]
 
@@ -1282,7 +1206,7 @@ class DumpFlags(unittest.TestCase):
         self.assertTrue(record.observations[0].passed, texts(record))
         for name in names:
             with self.subTest(keys_not_the_rule=name):
-                damaged = Record(feature="test", slug="test", rerun="none")
+                damaged = gold_record()
                 run.record = damaged
                 run.dump = lambda branch, name=name: {
                     **dump(branch),

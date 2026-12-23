@@ -36,13 +36,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from scripts import results
 from scripts.ingestion.closed import ClosedInputError, QuietParser
 from scripts.ingestion.output_file import write_new_file
 from scripts.stack.nessie import NessieError
 from spark import result_file
 from spark.result_file import FILE_MODE, Once, SealedError, add_result_option, release_reserved, reserve, result_path, run_sealed, write_reserved
 from spark.settings import SettingsError
-from tests.fast.internal_line_support import ENTRY, ENTRY_FRAME, LINE_MARKER, OWN_FILE, assert_internal, error_with_marked_line, error_with_raising_loader
+from tests.fast.internal_line_support import ENTRY, ENTRY_FRAME, LINE_MARKER, OWN_FILE, assert_row_only, error_with_marked_line, error_with_raising_loader
 from tests.fast.pyspark_recovery import message_naming, recover_python_exception
 
 DOCUMENT = {"job": "j", "passed": True, "diagnostics": []}
@@ -209,7 +210,8 @@ class Writing(unittest.TestCase):
                 release_reserved()
 
 
-JOB = "toy_job"
+# A job of the table: its rows are the family rows of a sealed job (``silver_cases: <code>: failed``).
+JOB = "silver_cases"
 MARKER = "MARKER_4417"
 
 
@@ -266,7 +268,7 @@ class Sealed(unittest.TestCase):
         self.assertEqual({"mode": "verify", "branch": "b", "passed": {"t": True}, "diagnostics": []}, self.written())
         self.assertEqual(["result.json"], os.listdir(self.folder))
 
-    def test_a_failed_check_writes_each_cause_as_a_code_and_no_count_and_prints_the_lines(self) -> None:
+    def test_a_failed_check_writes_each_cause_as_a_code_and_no_count_and_prints_one_row(self) -> None:
         error = SealedError("two_sets: failed", "source_table: failed", "pinned_counts: failed")
         code, out, err = sealed(self.argv, raising(error))
         self.assertEqual((1, ""), (code, out))
@@ -274,12 +276,14 @@ class Sealed(unittest.TestCase):
             {"mode": "verify", "branch": "b", "job": JOB, "diagnostics": [{"code": "two_sets"}, {"code": "source_table"}, {"code": "pinned_counts"}]},
             self.written(),
         )
-        self.assertEqual(f"{JOB}: two_sets: failed\n{JOB}: source_table: failed\n{JOB}: pinned_counts: failed\n", err)
+        # The failed checks are in the file; standard error holds only the job's one row of the table.
+        self.assertEqual(f"{JOB}: refused: failed\n", err)
 
-    def test_a_problem_that_holds_more_than_its_code_is_printed_as_its_code_and_a_flag(self) -> None:
+    def test_a_problem_that_holds_more_than_its_code_prints_only_the_job_s_row(self) -> None:
         code, out, err = sealed(self.argv, raising(SealedError("source_table: 2 tables", "bare_code", "x: 7 rows")))
         self.assertEqual((1, ""), (code, out))
-        self.assertEqual(f"{JOB}: source_table: failed\n{JOB}: bare_code: failed\n{JOB}: x: failed\n", err)
+        # The row of the first problem's code, when the job has one, and nothing of the problems' text.
+        self.assertEqual(results.line(f"{JOB}_source_table"), err)
 
     def test_every_other_ending_is_one_code_in_the_file_and_the_text_of_the_error_is_in_no_output(self) -> None:
         missing = NessieError(f"{MARKER} not found", status=404, error_code="REFERENCE_NOT_FOUND")
@@ -296,7 +300,7 @@ class Sealed(unittest.TestCase):
                 code, out, err = sealed(self.argv, raising(error))
                 if expected == "internal_error":
                     self.assertEqual((status, ""), (code, out))
-                    assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", ("builtins.RuntimeError",), MARKER)
+                    assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
                 else:
                     self.assertEqual((status, "", f"{JOB}: {expected}: failed\n"), (code, out, err))
                 self.assertEqual({"mode": "verify", "branch": "b", "job": JOB, "diagnostics": [{"code": expected}]}, self.written())
@@ -357,19 +361,17 @@ class Sealed(unittest.TestCase):
             run_sealed(toy_parser(), self.argv, execute, JOB)
         self.assertEqual([], os.listdir(self.folder))
 
-    def test_an_error_whose_source_loader_raises_is_still_exit_70_with_the_result_written_and_the_line_of_its_frames(self) -> None:
+    def test_an_error_whose_source_loader_raises_is_still_exit_70_with_the_result_written_and_one_row(self) -> None:
         error = error_with_raising_loader(self)
         code, out, err = sealed(self.argv, raising(error))
         self.assertEqual((70, ""), (code, out))
-        frames = assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", ("builtins.KeyError",), "the loader failed")
-        self.assertEqual(ENTRY_FRAME, frames[-1])
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", "the loader failed")
         self.assertEqual({"mode": "verify", "branch": "b", "job": JOB, "diagnostics": [{"code": "internal_error"}]}, self.written())
 
     def test_a_line_number_on_a_tracked_frame_is_not_in_standard_error_or_the_result_file(self) -> None:
         code, out, err = sealed(self.argv, raising(error_with_marked_line(self)))
         self.assertEqual((70, ""), (code, out))
-        frames = assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", ("builtins.KeyError",), LINE_MARKER)
-        self.assertEqual(ENTRY_FRAME, frames[-1])
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", LINE_MARKER)
         self.assertNotIn(LINE_MARKER, Path(self.path).read_text())
         self.assertEqual(["result.json"], os.listdir(self.folder))
 
@@ -378,9 +380,7 @@ class Sealed(unittest.TestCase):
         error = recover_python_exception(RuntimeError(message_naming(OWN_FILE, ENTRY, int(LINE_MARKER), MARKER)))
         code, out, err = sealed(self.argv, raising(error))
         self.assertEqual((70, ""), (code, out))
-        frames = assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", ("builtins.RuntimeError",), MARKER)
-        self.assertEqual("other", frames[-1])  # the frame of the message is the innermost, and no frame names what the message says
-        self.assertNotIn(ENTRY_FRAME, frames)
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
         for text in (MARKER, LINE_MARKER, ENTRY_FRAME, "Traceback"):
             self.assertNotIn(text, err)
             self.assertNotIn(text, Path(self.path).read_text())
@@ -397,7 +397,7 @@ class Sealed(unittest.TestCase):
         with mock.patch("os.link", refuse):
             code, out, err = sealed(self.argv, lambda arguments: {"mode": "verify"})
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", (), MARKER)
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
         self.assertIs(result_file.INTERNAL_EXIT_CODE, 70)
         self.assertEqual([], os.listdir(self.folder))
 
@@ -412,7 +412,7 @@ class Sealed(unittest.TestCase):
         with mock.patch("os.unlink", unlink):
             code, out, err = sealed(self.argv, lambda arguments: {"mode": "verify"})
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", (), MARKER)
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
         self.assertEqual(["result.json", "result.json.part"], sorted(os.listdir(self.folder)))
 
     def test_a_link_that_fails_and_a_part_name_that_cannot_be_removed_leave_the_part_file_in_both_writers(self) -> None:
@@ -457,7 +457,7 @@ class Sealed(unittest.TestCase):
         with mock.patch("os.link", refuse_link), mock.patch("os.unlink", unlink_once):
             code, out, err = sealed(self.argv, lambda arguments: {"mode": "verify"})
         self.assertEqual((70, ""), (code, out))
-        assert_internal(self, err, JOB, f"{JOB}: internal_error: failed", (), MARKER)
+        assert_row_only(self, err, f"{JOB}: internal_error: failed", MARKER)
         self.assertEqual(1, len(refused))
         self.assertEqual([], os.listdir(self.folder))
 

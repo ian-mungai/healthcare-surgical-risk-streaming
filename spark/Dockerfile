@@ -147,11 +147,14 @@ RUN pip install --no-cache-dir --require-hashes --only-binary :all: --no-deps --
     && python -m pip uninstall --yes pip && rm /usr/local/lib/python3.14/ensurepip/_bundled/pip-*.whl
 COPY spark /opt/jobs/spark
 COPY scripts/__init__.py /opt/jobs/scripts/__init__.py
+COPY scripts/deadline.py /opt/jobs/scripts/deadline.py
+COPY scripts/exact_framing.py /opt/jobs/scripts/exact_framing.py
 COPY scripts/stack/__init__.py /opt/jobs/scripts/stack/__init__.py
 # The launcher (spark/launcher.py) refuses a job that is not mapped to the service's workload, from this map.
 COPY scripts/stack/job_workloads.py /opt/jobs/scripts/stack/job_workloads.py
 COPY scripts/stack/nessie.py /opt/jobs/scripts/stack/nessie.py
 COPY scripts/stack/tags.py /opt/jobs/scripts/stack/tags.py
+COPY scripts/stack/wire.py /opt/jobs/scripts/stack/wire.py
 # The Silver jobs call the one definition of validity, of the pressure series, of the events and of the labels that the feature code shares (standard library only).
 COPY features/__init__.py /opt/jobs/features/__init__.py
 COPY features/signal_validity.py /opt/jobs/features/signal_validity.py
@@ -195,8 +198,13 @@ COPY replay/events/waveform.py /opt/jobs/replay/events/waveform.py
 COPY replay/service/__init__.py /opt/jobs/replay/service/__init__.py
 COPY replay/service/registry.py /opt/jobs/replay/service/registry.py
 COPY replay/service/wire_codec.py /opt/jobs/replay/service/wire_codec.py
+COPY scripts/cleanup_engine.py /opt/jobs/scripts/cleanup_engine.py
 COPY scripts/process.py /opt/jobs/scripts/process.py
 COPY scripts/project_config.py /opt/jobs/scripts/project_config.py
+# The one holding boundary of the output of the operator commands and the launcher (standard library only).
+COPY scripts/held_output.py /opt/jobs/scripts/held_output.py
+COPY scripts/results.py /opt/jobs/scripts/results.py
+COPY scripts/operator_output.py /opt/jobs/scripts/operator_output.py
 COPY scripts/ingestion /opt/jobs/scripts/ingestion
 COPY scripts/sample /opt/jobs/scripts/sample
 COPY tests/fixtures/vitaldb/release.json /opt/jobs/tests/fixtures/vitaldb/release.json
