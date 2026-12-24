@@ -16,7 +16,7 @@ from pathlib import Path
 
 from scripts.process import run_command
 from tests.fast.git_fixture import ROOT, TIMEOUT_SECONDS
-from tests.fast.test_headroom import GUARDS_LEG, run_of
+from tests.fast.test_headroom import EXPECTED, GUARDS_LEG, run_of
 
 
 class ProgramTest(unittest.TestCase):
@@ -52,9 +52,10 @@ class ProgramTest(unittest.TestCase):
         self.assertEqual(arguments, ["api --paginate repos/owner/repository/actions/runs/4242/jobs?filter=latest&per_page=100"])
 
     def test_a_job_over_its_limit_fails_the_program_and_is_named(self) -> None:
-        code, text, _ = self.run_program(json.dumps({"jobs": run_of({GUARDS_LEG: 80.0})}))
+        used = float(EXPECTED[GUARDS_LEG] or 0)
+        code, text, _ = self.run_program(json.dumps({"jobs": run_of({GUARDS_LEG: used})}))
         self.assertEqual(code, 1)
-        self.assertIn(f"{GUARDS_LEG}: took 80.0 minutes", text)
+        self.assertIn(f"{GUARDS_LEG}: took {used:.1f} minutes", text)
 
     def test_a_missing_shard_fails_the_program_and_is_named(self) -> None:
         code, text, _ = self.run_program(json.dumps({"jobs": [job for job in run_of() if job["name"] != GUARDS_LEG]}))
