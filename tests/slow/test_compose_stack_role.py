@@ -326,13 +326,13 @@ class StepOrderTest(unittest.TestCase):
 
 
 class OrchestrationStartTest(unittest.TestCase):
-    def test_the_orchestration_start_starts_the_lake_services_then_those_services_gives_nessie_its_first_commit_then_starts_the_streaming_job(self) -> None:
+    def test_the_orchestration_start_starts_the_streaming_job_after_nessie_s_first_commit_and_the_message_formats(self) -> None:
         tasks: Any = load_yaml((ROLE / "tasks" / "start_orchestration.yml").read_text())
         included = [task for task in tasks if "ansible.builtin.include_tasks" in task]
-        self.assertEqual(["start.yml", "start.yml", "nessie.yml", "start.yml"], [task["ansible.builtin.include_tasks"] for task in included])
+        self.assertEqual(["start.yml", "start.yml", "nessie.yml", "formats.yml", "start.yml"], [task["ansible.builtin.include_tasks"] for task in included])
         self.assertEqual("{{ compose_stack_lake_services }}", included[0]["vars"]["compose_stack_start_services"])
         self.assertEqual("{{ compose_stack_orchestration_services }}", included[1]["vars"]["compose_stack_start_services"])
-        self.assertEqual("{{ compose_stack_stream_services }}", included[3]["vars"]["compose_stack_start_services"])
+        self.assertEqual("{{ compose_stack_stream_services }}", included[4]["vars"]["compose_stack_start_services"])
 
     def test_the_host_playbook_does_not_start_them_and_the_connection_playbook_does_after_the_raw_connection(self) -> None:
         host_document: Any = load_yaml((staged_ansible() / "host.yml").read_text())
