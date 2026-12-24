@@ -1,12 +1,13 @@
 """The read audit of the tools that the checks run on an extracted snapshot: the boundary gate (``tests/fast/snapshot_gate.py``) refuses the paths that
 the staged files name before a tool runs, and this audit shows what the gate misses.
 
-On Linux with a working ``strace``, each tool runs under it (``TRACE_OPTIONS``), and every file that the tool or a process it
-started opened is compared with the places that the call may read, and with nothing else: the snapshot and the call's own folders (``places``); the
-tool's own install (``tool_installs``: the exact folder of the program's real path and this run's Python install folders, never a folder beside them
-or above them); each named shared library (``LIBRARY_NAMES``) as the file that its name gives in the interpreter's and the system's library folders
-(``shared_library``); the exact system files that the interpreter and the tools open read-only (``SYSTEM_FILES``, each by its name and by its real
-path, never a file beside one, for a read-only open only) and the null device for any open (``DEVICE_FILES``), the active virtual environment's
+On Linux with a working ``strace``, each tool runs under it (``TRACE_OPTIONS``), and every file that the tool or a process it started opened is
+compared with the places that the call may read, and with nothing else: the snapshot and the call's own folders (``places``); the tool's own install
+(``tool_installs``: the exact folder of the program's real path, this run's Python install folders and the interpreter's own file, never a folder
+beside them or above them); each named shared library (``LIBRARY_NAMES``) as the file that its name gives in the interpreter's and the system's
+library folders (``shared_library``); the exact system files that the interpreter and the tools open read-only (``SYSTEM_FILES``, each by its name and
+by its real path, never a file beside one, for a read-only open only) and the null device for any open (``DEVICE_FILES``), the active virtual
+environment's
 ``pyvenv.cfg``, the program and exact files of each command that the tools start themselves (``COMMAND_FILES``), only for a read-only open that the
 trace issued after it shows that command started from a system program folder (a call that another process splits counts where it was issued), the
 file of a new semaphore that the
@@ -293,12 +294,13 @@ def executed_files(trace: str) -> list[str]:
 
 
 def python_installs() -> set[Path]:
-    """This run's Python install folders, each by its real path: the standard library and its platform part (of the environment and of the base
-    install), the environment's packages and commands and the interpreter's own folder."""
+    """This run's Python install, each by its real path: the folders of the standard library and its platform part (of the environment and of the base
+    install) and of the environment's packages and commands, and the interpreter's own file. Never the interpreter's folder: a system's Python lies
+    beside every other program (``/usr/bin``)."""
     venv = sysconfig.get_paths()
     base = sysconfig.get_paths(vars={"base": sys.base_prefix, "platbase": sys.base_exec_prefix})
     folders = [venv[name] for name in ("stdlib", "platstdlib", "purelib", "platlib", "scripts")] + [base["stdlib"], base["platstdlib"]]
-    return {Path(folder).resolve() for folder in [*folders, str(Path(sys.executable).resolve().parent)]}
+    return {Path(folder).resolve() for folder in [*folders, sys.executable]}
 
 
 def library_folders() -> set[Path]:
@@ -374,7 +376,7 @@ def kernel_file(name: str, pids: set[str], cgroup: str) -> bool:
 
 
 def tool_installs(program: str) -> list[Path]:
-    """The folders of the tool's own install: the exact folder of the program's real path and this run's Python install folders (``python_installs``),
+    """The folders of the tool's own install: the exact folder of the program's real path and this run's Python install (``python_installs``),
     whose interpreter runs the Python tools. Never the folder above the program's or a share folder beside it."""
     return sorted({Path(program).resolve().parent, *python_installs()})
 

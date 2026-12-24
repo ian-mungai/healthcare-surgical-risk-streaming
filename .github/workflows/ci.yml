@@ -29,7 +29,7 @@ jobs:
   hooks:
     name: Hooks on every file and the commit messages
     runs-on: ubuntu-24.04
-    timeout-minutes: 20 # measured 8.5 min: hosted, run 46026844484 on Nov 27 2026 (make setup 19 s, make check 483 s, its fast group 454 s)
+    timeout-minutes: 50 # measured 21 min: estimate, no run has ended since the fast group grew: the 20 minutes of the earlier limit ended run 51575857538 on Dec 24 2026 inside make check; the first full hosted run replaces it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,6 +41,17 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
+      - name: Install the Docker Compose version of the project's host
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
+          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+          found="$(docker compose version --short)"
+          test "${found}" = "${COMPOSE_VERSION}"
+        env:
+          COMPOSE_VERSION: "5.8.0"
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
       - run: make check
       - name: Check the commit messages of the pushed range
         env:
@@ -86,7 +97,7 @@ jobs:
   guards:
     name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8
     runs-on: ubuntu-24.04
-    timeout-minutes: 90 # measured 41 min: estimate, no shard has ended since the fast group grew: 5 commits that run every hook, each up to the 483 s of make check, and 40 s of setup; the first hosted run replaces it
+    timeout-minutes: 300 # measured 148 min: estimate, no shard has ended since the fast group grew: up to 7 commits that run every hook, each about 21 min (the fast group alone took 1,104 s in run 51575857538 on Dec 24 2026), and 40 s of setup; the first full hosted run replaces it
     outputs:
       shard_1: ${{ steps.leg.outputs.shard_1 }}
       shard_2: ${{ steps.leg.outputs.shard_2 }}
@@ -110,6 +121,17 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
+      - name: Install the Docker Compose version of the project's host
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
+          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+          found="$(docker compose version --short)"
+          test "${found}" = "${COMPOSE_VERSION}"
+        env:
+          COMPOSE_VERSION: "5.8.0"
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
       - run: make test-guards SHARD="${SHARD}/8"
         env:
           SHARD: ${{ matrix.shard }}
@@ -217,6 +239,17 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
+      - name: Install the Docker Compose version of the project's host
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
+          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+          found="$(docker compose version --short)"
+          test "${found}" = "${COMPOSE_VERSION}"
+        env:
+          COMPOSE_VERSION: "5.8.0"
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
       # It also installs the pinned Terraform providers, which the slow tests that run Terraform read from .tools/terraform/static.
       - run: make check-terraform
       - run: make test-slow SHARD="${SHARD}/2"

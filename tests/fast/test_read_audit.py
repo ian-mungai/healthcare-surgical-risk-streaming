@@ -702,6 +702,14 @@ class TraceFormTest(unittest.TestCase):
 
 
 class ToolSetupTest(unittest.TestCase):
+    def test_the_interpreter_is_allowed_by_its_own_file_and_never_by_the_folder_that_holds_it(self) -> None:
+        """A system's Python lies beside every other program (``/usr/bin``), so its folder would allow each program that a tool starts there, and refuse
+        the same program where Python has a folder of its own, as on GitHub's runner."""
+        interpreter = Path(sys.executable).resolve()
+        found = read_audit.python_installs()
+        self.assertIn(interpreter, found)
+        self.assertNotIn(interpreter.parent, found)
+
     def test_the_ansible_programs_are_the_running_interpreter_s_own_entry_points_and_never_a_checkout_s_environment_folder(self) -> None:
         scripts = Path(sysconfig.get_path("scripts"))
         for module in (tool_answers, ansible_support):

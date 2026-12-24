@@ -507,10 +507,10 @@ class FixtureTemporaryFolderTest(unittest.TestCase):
 
 
 class CommitDeadlineTest(unittest.TestCase):
-    """Each commit of a fixture runs every commit hook, the whole fast group included. The same hooks on every file (``make check``) took up to 483 seconds in
-    the hosted runs of commit 52fc950, and a deadline of 300 seconds stopped the first commit of all eight guard shards."""
+    """Each commit of a fixture runs every commit hook, the whole fast group included. In the hosted runs of commit
+    745b4f3 (Dec 24 2026) the group alone took 1,074 and 1,104 seconds, and a deadline of 1,200 seconds stopped the baseline commit of the other shards."""
 
-    HOSTED_COMMIT_SECONDS = 483
+    HOSTED_COMMIT_SECONDS = 1200
 
     def test_no_commit_of_a_shard_is_stopped_within_twice_a_hosted_commit_and_a_stop_waits_for_a_running_commit(self) -> None:
         given: list[tuple[str, float]] = []

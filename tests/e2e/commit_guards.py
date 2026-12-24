@@ -56,9 +56,9 @@ from tests.fast.run_save import finalization
 ROOT = Path(__file__).resolve().parents[2]
 RERUN = ".venv/bin/python -m tests.e2e.commit_guards"
 COMMAND_TIMEOUT_SECONDS = 300
-# A commit in a fixture runs every commit hook, the whole fast group included, so it has a deadline of its own: more than twice the 483 seconds that the same
-# hooks on every file (make check) took on a hosted runner (CI run 46026844484, Nov 27 2026).
-COMMIT_TIMEOUT_SECONDS = 1200
+# A commit in a fixture runs every commit hook, the whole fast group included, so it has a deadline of its own: more than twice a hosted
+# commit. In CI run 51575857538 (Dec 24 2026) the fast group alone took up to 1,104 seconds there, and a deadline of 1,200 seconds stopped most baseline commits.
+COMMIT_TIMEOUT_SECONDS = 3000
 # An estimate, not a measurement, of the memory that one worker's commits use. It caps the workers by free memory.
 WORKER_MIB = 2048
 MEMINFO = Path("/proc/meminfo")

@@ -45,6 +45,8 @@ PLAYBOOK_SECONDS = 120
 NAMED_FILES = 5
 # The line that Ansible's ``-v`` output gives a failed task: the whole result of the task as one JSON object.
 FAILED_TASK = re.compile(r"^fatal: \[[^\]]*\]: FAILED! => (\{.*\})$", re.MULTILINE)
+# The value that the play of ``load_variable`` prints: the text that ``debug`` gives as its message.
+LOADED_VALUE = re.compile(r'^    "msg": "loaded:([A-Za-z0-9+/=]*)"$', re.MULTILINE)
 QUOTES_A_FILE = "Ansible's messages are not shown, because they can quote a file"
 # Declared without a value: ``__getattr__`` makes it when a test takes it.
 ROLES: Path
@@ -213,19 +215,21 @@ def in_snapshot(path: Path) -> Path:
 
 
 def load_variable(variables_file: Path, name: str) -> object:
-    """The named variable of a variables file of the snapshot (``in_snapshot``), as Ansible loads it."""
+    """The named variable of a variables file of the snapshot (``in_snapshot``), as Ansible loads it. The play only prints it (``debug``, which runs in
+    Ansible's own process): a module such as ``copy`` would start a shell and other programs of the system, which the checker form does not allow."""
     variables_file = in_snapshot(variables_file)
     with tempfile.TemporaryDirectory() as scratch:
         folder = Path(scratch)
         playbook = folder / "load.yml"
         playbook.write_text(
             f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  vars_files: [{variables_file}]\n  tasks:\n"
-            f'    - ansible.builtin.copy:\n        content: "{{{{ {name} | to_json | b64encode }}}}"\n        dest: {folder / "value.json"}\n'
+            f'    - ansible.builtin.debug:\n        msg: "loaded:{{{{ {name} | to_json | b64encode }}}}"\n'
         )
         result = run_playbook(folder, playbook, ["-i", "localhost,"], executes=False)
-        if result.returncode != 0:
+        printed = LOADED_VALUE.findall(result.stdout)
+        if result.returncode != 0 or len(printed) != 1:
             raise ScanRefusal(f"{variables_file}: a variables file that Ansible does not load; {QUOTES_A_FILE}")
-        return json.loads(base64.b64decode((folder / "value.json").read_text()))
+        return json.loads(base64.b64decode(printed[0], validate=True))
 
 
 def included_roles(playbook: str) -> list[tuple[str, str]]:
