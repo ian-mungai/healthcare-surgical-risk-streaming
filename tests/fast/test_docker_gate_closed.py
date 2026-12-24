@@ -25,7 +25,7 @@ import unittest
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from typing import Any, cast
 from unittest import mock
 
@@ -44,7 +44,7 @@ from tests.fast.test_run_registry import Engine
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = str(ROOT / ".venv" / "bin" / "python")
 PLAYBOOK = str(ROOT / ".venv" / "bin" / "ansible-playbook")
-LAST_VALUES = ["--extra-vars", '{"compose_stack_environment_unset": []}']
+LAST_VALUES = ["--extra-vars", json.dumps({"compose_stack_docker_host": HOST})]
 
 
 class GoldenWords(OwnProject):
@@ -63,6 +63,8 @@ class GoldenWords(OwnProject):
             "ANSIBLE_LOCAL_TEMP": str(scratch / "ansible_tmp"),
             "ANSIBLE_REMOTE_TMP": str(scratch / "ansible_remote_tmp"),
             "ANSIBLE_ROLES_PATH": str(ROOT / "ansible" / "roles"),
+            # The gate's own: the name chooses the code that checks a start, so no runner gives it.
+            "ANSIBLE_MODULE_UTILS": str(ROOT / "scripts" / "stack" / "guard"),
             "ANSIBLE_PYTHON_INTERPRETER": sys.executable,
             "ANSIBLE_NOCOLOR": "1",
         }
@@ -141,6 +143,44 @@ class GoldenWords(OwnProject):
         environments = [environment for program, _, environment in self.launcher.started if program == PYTHON]
         self.assertEqual([{"PATH": context.path, "HOME": context.home, "DOCKER_HOST": HOST, **declared}] * 2, environments)
 
+    def test_the_words_of_the_host_starter_with_the_folders_of_the_run_s_own_settings(self) -> None:
+        """The two folders are the last lines of the settings file of the run's Compose folder, never a word of the caller."""
+        requests, results = self.root / "start_requests", self.root / "start_results"
+        written = f"START_REQUESTS_ACCESS_DIR=/earlier\nSTART_RESULTS_ACCESS_DIR={results}\nSTART_REQUESTS_ACCESS_DIR={requests}\n"
+        (self.root / "host.env").write_text(written)
+        declared = {"STACK_COMPOSE_DIRECTORY": str(self.root), docker_gate.PROJECT_VARIABLE: PROJECT, docker_gate.LOCAL_FOLDER: str(self.root / "local")}
+        self.gate.starter(declared=declared, timeout=5)
+        context = run_registry.CONTEXT
+        words = ["-m", "scripts.stack.host_starter", "--requests", str(requests), "--results", str(results)]
+        environment = {"PATH": context.path, "HOME": context.home, "DOCKER_HOST": HOST, **declared}
+        self.assertEqual([(PYTHON, words, environment)], [entry for entry in self.launcher.started if entry[0] != "docker"])
+
+    def test_the_ownership_reads_of_the_host_starter_count_against_its_limit(self) -> None:
+        """The reads before the start take part of the caller's time: the starter gets what is left, and it does not start when nothing is left."""
+        folders = "START_REQUESTS_ACCESS_DIR=/synthetic/requests\nSTART_RESULTS_ACCESS_DIR=/synthetic/results\n"
+        (self.root / "host.env").write_text(folders)
+        declared = {"STACK_COMPOSE_DIRECTORY": str(self.root), docker_gate.PROJECT_VARIABLE: PROJECT, docker_gate.LOCAL_FOLDER: str(self.root / "local")}
+        clock, given = [100.0], []
+
+        def read(_gate: object, project: str, verb: str, services: object) -> list[run_registry.Entry]:
+            clock[0] += 0.75
+            return []
+
+        def started(_gate: object, _program: str, _words: object, _environment: object, *, timeout: float, cwd: Path) -> CompletedProcess[str]:
+            given.append(timeout)
+            return CompletedProcess([], 0, "", "")
+
+        with (
+            mock.patch("time.monotonic", lambda: clock[0]),
+            mock.patch.object(docker_gate.Gate, "touched", read),
+            mock.patch.object(docker_gate.Gate, "_started", started),
+        ):
+            self.gate.starter(declared=declared, timeout=5)
+            self.assertEqual([3.5], given)
+            with self.assertRaises(TimeoutExpired):
+                self.gate.starter(declared=declared, timeout=1)
+            self.assertEqual([3.5], given)
+
     def test_the_words_of_the_capacity_sampler_s_two_starts(self) -> None:
         runner: Any = import_runner("capacity_probe")
         output = self.root / "samples.jsonl"
@@ -160,7 +200,7 @@ class GoldenWords(OwnProject):
         written = (
             f"{PYTHON} -B -m scripts.stack.capacity_sampler --output {output} --interval-seconds 5 --max-seconds 300 "
             f"> {self.root}/out.txt 2> {self.root}/err.txt & pid=$!; "
-            f'i=0; until [ "$(wc -l < {output} 2>/dev/null || echo 0)" -ge 5 ] || [ $i -ge 600 ]; do i=$((i+1)); sleep 0.2; done; '
+            f'i=0; until [ "$({{ wc -l < {output}; }} 2>/dev/null || echo 0)" -ge 5 ] || [ $i -ge 600 ]; do i=$((i+1)); sleep 0.2; done; '
             "kill -INT $pid; wait $pid; echo $?"
         )
         # The runner of round 8 wrote its own interpreter's path (``sys.executable``), which is the same program by another path of the project's environment.
@@ -548,8 +588,12 @@ class WhatACommandTouches(OwnProject):
         self.assertEqual({"up": "up", "down": "stop"}, docker_gate.GROUP_ACTIONS)
         stops = (ROOT / "scripts" / "stack" / "groups.py").read_text()
         self.assertIn('compose_arguments(settings, group, "stop", "--timeout"', stops)
-        # The other place of the word is the command line's rule that only a ``down`` takes ``--only``.
-        self.assertNotIn('"down"', stops.replace('("up", "down")', "").replace('arguments.action != "down"', ""))
+        # The other places of the word are the command line's rule that only a ``down`` takes ``--only`` and the action of a request to the host starter, whose
+        # own stop is that of a group command.
+        for other in ('("up", "down")', 'arguments.action != "down"', 'ask_starter(settings.starter, "down"'):
+            stops = stops.replace(other, "")
+        self.assertNotIn('"down"', stops)
+        self.assertIn("stop_compose(settings, limits, group, keep, log)", (ROOT / "scripts" / "stack" / "host_starter.py").read_text())
 
     def test_each_effect_row_is_proved_for_each_kind(self) -> None:
         for name, (kinds, attempt) in self.rows().items():
@@ -997,8 +1041,59 @@ class TheTypedStarts(OwnProject):
         )
         self.refused(attempts)
 
+    def test_a_guarded_start_needs_the_trial_project_in_the_run_record_too(self) -> None:
+        """The start guard creates the services in a trial project first, so what it can leave there is the run's to remove and to read back."""
+        alone = run_registry.launch_name(self.registry, "synthetic-alone")
+        self.registry.add("container", f"{alone}-web-1", f"{run_registry.COMPOSE_LABEL}={alone}")
+        play, values = self.root / "play.yml", self.root / "values.json"
+
+        def deploy(project: object) -> object:
+            values.write_text(json.dumps({"compose_stack_project": project}))
+            return self.gate.playbook(play, values, cwd=self.root, declared={}, timeout=5)
+
+        attempts: dict[str, Callable[[], object]] = {
+            f"up by {'make' if make else 'module'}": partial(
+                self.gate.group, "up", "synthetic", make=make, declared={docker_gate.PROJECT_VARIABLE: alone}, timeout=5
+            )
+            for make in (True, False)
+        }
+        attempts |= {f"a deploy of {project!r}": partial(deploy, project) for project in (alone, "another-project", None, [PROJECT])}
+        self.refused(attempts)
+        self.assertEqual({docker_gate.PROJECT_REFUSED}, set(self.registry.state.refusals))
+        deploy(PROJECT)
+        self.gate.group("up", "synthetic", make=True, declared=self.declared, timeout=5)
+        self.assertEqual([PLAYBOOK, "make"], [program for program, _, _ in self.launcher.started if program != "docker"])
+
+    def test_a_host_starter_starts_only_for_the_run_s_own_projects_and_with_the_folders_of_its_settings(self) -> None:
+        alone = run_registry.launch_name(self.registry, "synthetic-alone")
+        self.registry.add("container", f"{alone}-web-1", f"{run_registry.COMPOSE_LABEL}={alone}")
+        whole = "START_REQUESTS_ACCESS_DIR=/synthetic/requests\nSTART_RESULTS_ACCESS_DIR=/synthetic/results\n"
+        own = {**self.declared, "STACK_COMPOSE_DIRECTORY": str(self.root)}
+
+        def starter(text: str, declared: dict[str, str]) -> Callable[[], object]:
+            def call() -> object:
+                (self.root / "host.env").write_text(text)
+                return self.gate.starter(declared=declared, timeout=5)
+
+            return call
+
+        attempts = {
+            "a project without its trial project": starter(whole, {**own, docker_gate.PROJECT_VARIABLE: alone}),
+            "no project": starter(whole, {"STACK_COMPOSE_DIRECTORY": str(self.root)}),
+            "no Compose folder": starter(whole, self.declared),
+            "a Compose folder without settings": starter(whole, {**own, "STACK_COMPOSE_DIRECTORY": str(self.root / "elsewhere")}),
+            "no result folder": starter(whole.splitlines()[0], own),
+            "a folder that is no whole path": starter(whole.replace("/synthetic/results", "results"), own),
+            "a folder that is an option": starter(whole.replace("/synthetic/results", "--one-offs"), own),
+            "another variable": starter(whole, {**own, "STACK_START_REQUESTS": "/synthetic"}),
+        }
+        self.refused(attempts)
+        worker = self.registry.add("container", WORKER, LABEL)
+        self.registry.refuse(worker)
+        self.refused({"a project with a refused name": starter(whole, own)})
+
     def test_no_typed_start_takes_words_that_it_does_not_name(self) -> None:
-        for name in ("group", "playbook", "admission", "sampler", "stop", "kill", "destroy", "restart", "create", "attach"):
+        for name in ("group", "starter", "playbook", "admission", "sampler", "stop", "kill", "destroy", "restart", "create", "attach"):
             kinds = {one.kind for one in inspect.signature(getattr(docker_gate.Gate, name)).parameters.values()}
             with self.subTest(start=name):
                 self.assertEqual(set(), kinds & {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD})
@@ -1474,20 +1569,24 @@ class TheTablesAgainstTheSources(unittest.TestCase):
 
 class TheSources(unittest.TestCase):
     def test_the_deploys_own_command_variables_start_docker_by_its_bare_word(self) -> None:
-        """The deploy keeps its own three command variables, without the wrapper that the gate takes out: they start the bare word ``docker``, and no file of a
-        runner may name one (``command_problems``)."""
+        """The deploy keeps its own command variables, which start the bare word ``docker`` in an environment that they clear themselves, and no file of a
+        runner may name one (``command_problems``). The one value that the gate gives is the daemon of the guarded start, which reads no environment."""
         deploys = yaml.safe_load((ROOT / "ansible" / "group_vars" / "all.yml").read_text())
-        self.assertEqual({"compose_stack_command", "compose_stack_docker_command", "compose_stack_environment_unset"}, docker_gate.COMMAND_VARIABLES)
+        own = {"command", "docker_command", "clean_environment", "docker", "docker_host"}
+        self.assertEqual({f"compose_stack_{name}" for name in own}, docker_gate.COMMAND_VARIABLES)
+        self.assertLessEqual(docker_gate.COMMAND_VARIABLES, set(deploys), "a command variable that the deploys no longer have")
         self.assertEqual("docker", deploys["compose_stack_docker_command"])
         self.assertEqual(["docker", "compose"], deploys["compose_stack_command"][:2])
         self.assertFalse(any(docker_gate.daemon_word(word) for word in deploys["compose_stack_command"]))
-        self.assertEqual("env", deploys["compose_stack_environment_unset"][0], "the deploys' Compose command is wrapped in env, which the gate takes out")
-        self.assertEqual({"compose_stack_environment_unset": []}, docker_gate.ANSIBLE_OVERRIDES)
-        self.assertEqual(sorted(docker_gate.COMMAND_VARIABLES), docker_gate.command_problems(deploys), "another variable of the deploys starts Docker")
+        self.assertIn("exec env -i ", deploys["compose_stack_clean_environment"][2], "the deploys' Compose command clears its environment itself")
+        self.assertEqual({"compose_stack_docker_host": HOST}, docker_gate.last_values(HOST))
+        # The plays' own endpoint is where the deploy's daemon comes from: a file that names it is refused by its value.
+        expected = sorted({*docker_gate.COMMAND_VARIABLES, "docker_endpoint_environment"})
+        self.assertEqual(expected, docker_gate.command_problems(deploys), "another variable of the deploys starts Docker")
         for name in launch_scan.GATE_RUNNERS:
             if present(name):
                 text = (E2E / f"{name}.py").read_text()
-                self.assertEqual([], [variable for variable in docker_gate.COMMAND_VARIABLES if variable in text], name)
+                self.assertEqual([], [variable for variable in docker_gate.COMMAND_VARIABLES if re.search(rf"\b{variable}\b", text)], name)
 
     def test_another_variable_that_starts_docker_is_a_problem(self) -> None:
         others: tuple[object, ...] = (

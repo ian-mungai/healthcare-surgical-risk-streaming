@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import os
 import re
 import secrets
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -157,12 +159,27 @@ def scan_text(data: str | bytes, markers: Iterable[Marker]) -> list[Hit]:
     return hits
 
 
+def raise_error(error: OSError) -> None:
+    raise error
+
+
+def paths_under(root: Path) -> list[Path]:
+    """Every folder and file under ``root``, sorted; a link is listed and not followed. A folder that cannot be listed raises its ``OSError``, and so does a
+    path whose type cannot be read (a folder with mode 0400 gives its names and nothing below them): the search of ``Path.rglob`` and the questions of
+    ``Path.is_file`` leave such a path out without a word, so what it holds would count as searched."""
+    found = sorted(Path(folder) / name for folder, folders, files in os.walk(root, onerror=raise_error) for name in (*folders, *files))
+    for path in found:
+        path.lstat()
+    return found
+
+
 def scan_tree(root: Path, markers: list[Marker], allowed: Iterable[Path] = ()) -> list[Hit]:
-    """Each marker found in a file under ``root``, with the file's path relative to ``root``. Links are not followed and the ``allowed`` files are skipped."""
+    """Each marker found in a file under ``root``, with the file's path relative to ``root``. Links are not followed and the ``allowed`` files are skipped.
+    A folder that cannot be listed and a file whose type or content cannot be read raise their ``OSError``."""
     skipped = {path.resolve() for path in allowed}
     hits: list[Hit] = []
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink() or not path.is_file() or path.resolve() in skipped:
+    for path in paths_under(root):
+        if not stat.S_ISREG(path.lstat().st_mode) or path.resolve() in skipped:
             continue
         relative = path.relative_to(root).as_posix()
         hits += [Hit(hit.label, hit.form, relative) for hit in scan_text(path.read_bytes(), markers)]
@@ -204,7 +221,9 @@ def compose_secret_files(root: Path) -> set[str]:
 
 
 def derived_files(root: Path = ROOT) -> set[str]:
-    """Every secret file or input that the code names: a path under the secrets folder, ``config/<KEY>`` or ``workload_access/credentials.json``."""
+    """Every secret file or input that the code names: a path under the secrets folder, ``config/<KEY>`` or ``workload_access/credentials.json``.
+
+    A container mounts the whole folder of the AIStor step's record, so its Compose entry names a folder; the group variables name the file in it."""
     roles = root / "ansible" / "roles"
     files = compose_secret_files(root)
     files |= {f"postgres/{tool}.password" for tool in listed_names(root / "compose" / "postgres_tools.txt")}
@@ -214,6 +233,8 @@ def derived_files(root: Path = ROOT) -> set[str]:
     if isinstance(variables, dict):
         folder = "{{ compose_stack_secrets_directory }}/"
         files |= {str(variables[name]).removeprefix(folder) for name in ("compose_stack_aistor_airbyte_id_file", "compose_stack_aistor_airbyte_password_file")}
+        state = str(variables["compose_stack_aistor_container_state_file"]).removeprefix(folder)
+        files = (files - {state.rpartition("/")[0]}) | {state}
     files |= {f"airbyte_api/{name}" for name in re.findall(r"\{name: (\w+), value:", (roles / "airbyte" / "tasks" / "record_client_files.yml").read_text())}
     files |= {f"k3s/{name}" for name in re.findall(r"\{name: ([\w.]+), value:", (roles / "airbyte" / "tasks" / "group_access.yml").read_text())}
     credentials = roles / "workload_access" / "files" / "workload_credentials.py"
@@ -421,6 +442,6 @@ NOT_SECRET: dict[str, str] = {
     "airbyte_api/api_url": "an address on the bridge network",
     "airbyte_api/aistor_endpoint": "the address and port of the route to AIStor on the bridge network",
     "airbyte_api/publisher_endpoint": "the address and port of the publisher proxy on the bridge network",
-    "aistor_state": "the folder of the AIStor step's record, started or skipped, for the code location container",
+    "aistor_state/state": "the AIStor step's record, started or skipped, which the code location container reads in its mounted folder",
     "airbyte/access_key_id": "the name of Airbyte's AIStor account, which is the key's ID",
 }

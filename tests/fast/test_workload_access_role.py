@@ -253,9 +253,10 @@ class CutoverCheckTest(unittest.TestCase):
 
     def test_the_check_is_the_first_task_of_the_host_playbook_after_the_platform_check_so_nothing_starts_before_it(self) -> None:
         names = [task["name"] for task in self.host_play()]
-        self.assertEqual(self.check()["name"], names[1])
+        # The two marker tasks of an existing machine come first; they only read and refuse.
+        first = ["Read the ownership marker of an existing machine", "Refuse an existing machine that this deploy does not own"]
+        self.assertEqual([*first, "Refuse a host that is not x86-64 Ubuntu 24.04", self.check()["name"]], names[:4])
         document: Any = load_yaml((ROOT / "ansible" / "host.yml").read_text())
-        self.assertEqual("Refuse a host that is not x86-64 Ubuntu 24.04", names[0])
         self.assertIn("roles", document[0])
 
     def test_the_joined_destination_holds_with_the_port_as_a_number_or_as_text(self) -> None:

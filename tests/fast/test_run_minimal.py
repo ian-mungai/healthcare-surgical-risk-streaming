@@ -25,7 +25,7 @@ from scripts import cleanup_engine
 from scripts.process import ProcessGroupSurvived, run_command
 from tests.e2e import run_record
 from tests.e2e.run_record import ROOT, Record
-from tests.fast import admitted_launch, run_data, run_minimal, run_registry
+from tests.fast import admitted_launch, run_data, run_minimal, run_registry, run_save
 from tests.fast.test_run_registry import Engine, one_short_write
 
 SOURCES = (Path(__file__),)
@@ -477,6 +477,21 @@ class Finalizing(MinimalCase):
                 seen: list[bool] = []
                 self.run_it(steps_of_run, functools.partial(asked, seen, number=number))
                 self.assertEqual([expected], seen)
+
+    def test_a_waiting_stop_that_another_thread_takes_between_the_two_reads_is_not_passing(self) -> None:
+        """Another thread of the process can take a stop that the main thread holds back: then it no longer waits, and it has arrived."""
+        arrived, seen = [], []
+
+        def taken() -> set[signal.Signals]:
+            arrived.append(True)
+            return set()
+
+        def asked(run: run_minimal.MinimalRun, _steps: run_minimal.Teardown) -> None:
+            with mock.patch.object(signal, "sigpending", taken), mock.patch.object(run_save, "stop_arrived", lambda: bool(arrived)):
+                seen.append(run_minimal.passing_so_far(run))
+
+        self.run_it(held, asked)
+        self.assertEqual([False], seen)
 
     def test_a_stop_that_cut_the_steps_short_is_not_passing(self) -> None:
         seen: list[bool] = []

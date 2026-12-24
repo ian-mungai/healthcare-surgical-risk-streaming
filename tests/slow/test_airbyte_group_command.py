@@ -23,10 +23,9 @@ from typing import Any
 
 import yaml
 
-from scripts.process import run_command
 from scripts.project_config import ROOT
 from tests.fast.ansible_paths import group_variables
-from tests.slow.ansible_support import PLAYBOOK_SECONDS, ROLES, environment
+from tests.slow.ansible_support import PLAYBOOK_SECONDS, ansible_command, environment, staged_ansible
 
 MARKER = "synthetic-marker-in-a-stream-of-the-group-command-0123456789"
 STARTED_LINE = "groups: group ingestion is up: started airbyte_server, airbyte_workload_launcher"
@@ -53,7 +52,8 @@ if arguments[0] == "compose" and "run" in arguments:
         sys.exit(125)
     container.touch()
     if mode.get("hang"):
-        (work / "hanging_process").write_text(str(os.getpid()))
+        (work / "hanging_part").write_text(str(os.getpid()))
+        (work / "hanging_part").rename(work / "hanging_process")
         time.sleep(300)
     if not mode.get("keep"):
         container.unlink()
@@ -103,7 +103,7 @@ class DockerStandIn:
 
     def variables(self) -> dict[str, object]:
         names = (
-            "compose_stack_environment_unset",
+            "compose_stack_clean_environment",
             "compose_stack_command",
             "compose_stack_docker",
             "compose_stack_docker_command",
@@ -129,19 +129,20 @@ class Play(unittest.TestCase):
         (self.work / "k3s_status").write_text(str(status))
 
     def play(self, tasks_from: str, **chosen: object) -> tuple[int, str]:
-        include = {"ansible.builtin.include_role": {"name": str(ROLES / "airbyte"), "tasks_from": tasks_from}}
+        include = {"ansible.builtin.include_role": {"name": str(staged_ansible() / "roles" / "airbyte"), "tasks_from": tasks_from}}
         playbook = self.work / "play.yml"
         playbook.write_text(yaml.safe_dump([{"hosts": "localhost", "connection": "local", "gather_facts": False, "tasks": [include]}], sort_keys=False))
         values: dict[str, Any] = {"airbyte_namespace": "airbyte", "airbyte_owner": getpass.getuser(), "airbyte_group": grp.getgrgid(os.getgid()).gr_name}
         values |= self.docker.variables() | chosen
         env = environment(self.work)
         env |= {"PATH": f"{self.work / 'bin'}:{ROOT / '.venv' / 'bin'}:/usr/bin:/bin", "HOME": str(self.work)}
-        result = run_command(
-            str(ROOT / ".venv" / "bin" / "ansible-playbook"),
+        result = ansible_command(
+            "ansible-playbook",
             ["-v", "-i", "localhost,", "--extra-vars", json.dumps(values), str(playbook)],
             cwd=self.work,
             env=env,
             timeout=PLAYBOOK_SECONDS,
+            executes=True,
         )
         return result.returncode, result.stdout + result.stderr
 

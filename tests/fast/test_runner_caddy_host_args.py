@@ -25,9 +25,11 @@ from unittest import mock
 
 from scripts.stack.caddy import load_routes
 from tests.e2e.run_record import Record
+from tests.fast import host_target
 from tests.fast.docker_host_stand_in import DockerHost
 from tests.fast.test_runner_host_state import host_at, runner
 
+MACHINE = host_target.Machine("192.0.2.1", "synthetic")
 BAD_ADDRESSES = (
     "",
     "host.example.com",
@@ -52,6 +54,7 @@ def entered(module: ModuleType, *arguments: str) -> Iterator[SimpleNamespace]:
         mock.patch("sys.argv", ["stack_caddy", *arguments]),
         mock.patch.object(module, "Remote", calls.remote),
         mock.patch.object(module, "run_host", calls.host),
+        mock.patch.object(host_target.HostTarget, "machine", return_value=None),
         mock.patch.object(module, "run_command", lambda *a, **k: calls.commands.append(a) or SimpleNamespace(returncode=0, stdout="", stderr="")),
         # The run's own end is not under test here: only whether the arguments let the steps of the mode start.
         mock.patch.object(module.run_minimal, "minimal_run", lambda run, steps, teardown, read_back: steps() or 0),
@@ -134,15 +137,31 @@ class RunningFlag(unittest.TestCase):
         self.assertIn("airbyte", calls.errors.getvalue())
         self.assertNotIn("grafana is", calls.errors.getvalue())
 
+    def test_a_connection_mode_without_a_word_that_it_needs_stops_with_exit_2_before_the_run(self) -> None:
+        module = runner("stack_caddy")
+        for words in (
+            ("reach", "--name", "n"),
+            ("reach", "--name", "n", "--expect", "refused"),
+            ("outsider",),
+            ("outsider", "--address"),
+            ("reach", "--address", "100.64.0.1"),
+            ("reach", "--name=", "--address", "100.64.0.1"),
+        ):
+            with self.subTest(words=words), entered(module, *words) as calls, mock.patch.object(module.run_minimal, "MinimalRun") as run:
+                self.assertEqual(2, main_code(module))
+                run.assert_not_called()
+                self.assertNotEqual("", calls.errors.getvalue())
+                self.assertNotIn("100.64.0.1", calls.errors.getvalue())
+
     def test_the_reach_mode_keeps_taking_the_whole_list(self) -> None:
         module = runner("stack_caddy")
-        with (
-            entered(module, "reach", "--name", "n", "--address", "100.64.0.1", "--running", "grafana,openbao") as calls,
-            mock.patch.object(module, "reach_checks") as reach,
-        ):
-            self.assertEqual(main_code(module), 0)
-            reach.assert_called_once()
-            calls.host.assert_not_called()
+        options = ("--name", "n", "--address", "100.64.0.1", "--running", "grafana,openbao")
+        for words in (("reach", *options), (*options, "reach")):
+            with self.subTest(first=words[0]), entered(module, *words) as calls, mock.patch.object(module, "reach_checks") as reach:
+                self.assertEqual(main_code(module), 0)
+                reach.assert_called_once()
+                self.assertEqual("100.64.0.1", reach.call_args.args[2])
+                calls.host.assert_not_called()
 
 
 def no_network(module: ModuleType) -> contextlib.AbstractContextManager[Any]:
@@ -166,7 +185,7 @@ class FailingPs(DockerHost):
 
 class Discovery(unittest.TestCase):
     def stack(self, module: ModuleType, host: DockerHost) -> Any:
-        return module.Stack(module.Remote(), Record(feature="x", slug="x", rerun="x"), ["docker", "compose"])
+        return module.Stack(module.Remote(MACHINE), Record(feature="x", slug="x", rerun="x"), ["docker", "compose"])
 
     def test_a_docker_error_is_not_an_empty_list_of_running_interfaces(self) -> None:
         module = runner("stack_caddy")
@@ -185,7 +204,7 @@ class Discovery(unittest.TestCase):
         record = Record(feature="x", slug="x", rerun="x")
         arguments = SimpleNamespace(running="", public_address="192.0.2.7")
         with host_at(module, FailingPs()), mock.patch.object(module, "host_facts", return_value=("host-a.ts.net", "100.64.0.1")), no_network(module):
-            module.run_host(record, arguments)
+            module.run_host(record, arguments, MACHINE)
         self.assertEqual([(item.case, item.step, item.passed) for item in record.observations], [("interfaces that run", "setup", False)])
 
     def test_the_host_mode_with_a_working_docker_reads_the_interfaces(self) -> None:
@@ -198,7 +217,7 @@ class Discovery(unittest.TestCase):
             mock.patch.object(module.Stack, "health", return_value="unhealthy"),
             no_network(module),
         ):
-            module.run_host(record, arguments)
+            module.run_host(record, arguments, MACHINE)
         first = record.observations[0]
         self.assertEqual((first.case, first.passed), ("interfaces that run", True))
         self.assertIn("some run: True", first.observed)

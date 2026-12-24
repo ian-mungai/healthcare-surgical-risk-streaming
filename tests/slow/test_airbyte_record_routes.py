@@ -21,7 +21,7 @@ from typing import Any
 
 from scripts.process import run_command
 from scripts.stack.yaml_text import load_yaml
-from tests.slow.ansible_support import environment
+from tests.slow.ansible_support import ansible_command, environment
 from tests.slow.test_airbyte_role import BRIDGE, CHANGED_NONE, ROLE, flatten, run_tasks, values
 
 ROLE_TASKS = ROLE / "tasks"
@@ -368,12 +368,14 @@ class ReadFailureTest(unittest.TestCase):
         playbook = folder / "check.yml"
         include = f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: record_client_read.yml\n"
         playbook.write_text(f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n{include}")
-        result = run_command(
-            str(Path(__file__).resolve().parents[2] / ".venv/bin/ansible-playbook"),
+        result = ansible_command(
+            "ansible-playbook",
             ["-v", "-i", "localhost,", "--extra-vars", json.dumps(variables), str(playbook)],
             cwd=folder,
             env=env,
             timeout=120,
+            places=(folder,),
+            executes=True,
         )
         return result.returncode, result.stdout + result.stderr
 

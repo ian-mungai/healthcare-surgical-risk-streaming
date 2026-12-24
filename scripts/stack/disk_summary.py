@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.held_output import show_error
-from scripts.ingestion.closed import ClosedInputError, QuietParser
+from scripts.ingestion.closed import ClosedInputError, QuietParser, reject_repeats
 from scripts.ingestion.output_file import write_new_file
 from scripts.operator_output import operator_command
 from scripts.stack.capacity_sampler import SCHEMA, SamplerError, parse_staging
@@ -52,7 +52,7 @@ def sampler_lines(phase: str, path: Path) -> tuple[dict[str, Any], list[dict[str
     if lines.pop() != "":
         raise SummaryError(f"the {phase} file has an incomplete last line: it was cut off")
     try:
-        found = [json.loads(line) for line in lines]
+        found = [json.loads(line, object_pairs_hook=reject_repeats) for line in lines]
     except ValueError:
         raise SummaryError(f"the {phase} file has a line that is not JSON") from None
     kinds = [line.get("kind") if isinstance(line, dict) else None for line in found]
@@ -111,6 +111,8 @@ def phase_summary(phase: str, path: Path, limits: Mapping[str, int]) -> dict[str
         for row in line["staging"]["rows"] if "staging" in line else ():
             if row["name"] not in peaks:
                 raise SummaryError(f"the {phase} file has a staging name that is not in the header")
+            if not finite_number(row["apparent_bytes"]) or not finite_number(row["allocated_bytes"]):
+                raise SummaryError(f"the {phase} file holds a figure that is not a finite number or a whole sample number")
             peak = peaks[row["name"]]
             peak["readings"] += 1
             if row["apparent_bytes"] > peak["apparent"]:

@@ -222,6 +222,7 @@ import yaml
 
 from scripts.process import TimeoutExpired
 from scripts.stack.groups_k3s import Asked, bound_deletion, bound_object, list_problem
+from scripts.stack.guard.compose_guard import TRIAL_SUFFIX
 from scripts.stack.nessie import NessieError
 from scripts.stack.tags import reference_items
 from tests.e2e.run_record import output_lines, proven_absent, strict_document, whole_line
@@ -1686,6 +1687,24 @@ def names_a_version(value: object) -> bool:
     return isinstance(value, str) and value not in NO_VERSIONS and VERSION.fullmatch(value) is not None
 
 
+def listed_versions(document: Mapping[str, Any], key: str) -> dict[str, bool] | None:
+    """The versions of exactly ``key`` in S3's page of versions ``document``, each with whether it is a delete marker, or ``None`` when the page is not whole:
+    each version has its key and its ID, and no version is named twice, in one list or as an object and as a marker."""
+    found: dict[tuple[str, str], bool] = {}
+    for part, marker in (("Versions", False), ("DeleteMarkers", True)):
+        listed = document.get(part, [])
+        if not isinstance(listed, list):
+            return None
+        for item in listed:
+            if not isinstance(item, dict) or not isinstance(item.get("Key"), str) or not names_a_version(item.get("VersionId")):
+                return None
+            version = (item["Key"], item["VersionId"])
+            if version in found:
+                return None
+            found[version] = marker
+    return {version: marker for (name, version), marker in found.items() if name == key}
+
+
 def labels_of(entry: Entry) -> tuple[str, str]:
     key, _, value = entry.label.partition("=")
     return key, value
@@ -2642,33 +2661,56 @@ class Cleaner:
 TRACKED_COMPOSE = (Path(__file__).resolve().parents[2] / "compose" / "compose.yml",)
 
 
+def guarded_projects(project: str) -> tuple[str, str]:
+    """The two Compose projects in which a start of ``project`` through the start guard (``scripts/stack/guard/compose_guard.py``) creates: its own and its
+    trial project."""
+    return project, f"{project}{TRIAL_SUFFIX}"
+
+
 def register_resources(
-    registry: Registry, project: str, definitions: Mapping[str, Any], services: Collection[str], others: Sequence[tuple[str, str]]
+    registry: Registry,
+    project: str,
+    definitions: Mapping[str, Any],
+    services: Collection[str],
+    others: Sequence[tuple[str, str]],
+    *,
+    guarded: bool = False,
 ) -> list[Entry]:
     """Record the Compose project ``project`` for a start of ``services``: in the run record the effective name of each container that the start can make and
     what each service brings up (failure mode 32), and an entry for each of those containers and for each of ``others``, the (kind, name) of its volumes and
-    networks. Every name is checked before anything is recorded, so a refused one records nothing."""
-    containers = effective_containers(project, definitions, services)
-    wanted = [*[("container", name) for name in containers.values()], *others]
-    label = f"{COMPOSE_LABEL}={project}"
-    held = {(entry.kind, entry.name) for entry in registry.entries()}
-    if len(set(wanted)) != len(wanted) or held & set(wanted):
+    networks. ``guarded``: the start goes through the start guard, so the same is recorded for its trial project (``guarded_projects``). Every name is checked
+    before anything is recorded, so a refused one records nothing."""
+    projects = guarded_projects(project) if guarded else (project,)
+    containers = {one: effective_containers(one, definitions, services) for one in projects}
+    wanted: list[tuple[str, str, str]] = []
+    for one in projects:
+        wanted += [("container", name, one) for name in containers[one].values()]
+        wanted += [(kind, f"{one}{name.removeprefix(project)}", one) for kind, name in others]
+    names = {(kind, name) for kind, name, _ in wanted}
+    if len(names) != len(wanted) or names & {(entry.kind, entry.name) for entry in registry.entries()}:
         raise ValueError("a name of the project is held by an entry of the registry already, or twice by the project")
-    if any(registry.run not in name or NAME.fullmatch(name) is None for _, name in wanted):
+    if any(registry.run not in name or NAME.fullmatch(name) is None for _, name in names):
         raise ValueError("a name of the project does not hold the run's token, so it is not the run's to launch or remove")
-    registry.project(project, {service: {"container": name, "waits": waited_for(definitions[service] or {})} for service, name in containers.items()})
-    return [registry.add(kind, name, label) for kind, name in wanted]
+    for one in projects:
+        registry.project(one, {service: {"container": name, "waits": waited_for(definitions[service] or {})} for service, name in containers[one].items()})
+    return [registry.add(kind, name, f"{COMPOSE_LABEL}={one}") for kind, name, one in wanted]
 
 
 def register_compose(
-    registry: Registry, project: str, services: Collection[str], volumes: Collection[str], *, files: Sequence[Path] = TRACKED_COMPOSE
+    registry: Registry,
+    project: str,
+    services: Collection[str],
+    volumes: Collection[str],
+    *,
+    files: Sequence[Path] = TRACKED_COMPOSE,
+    guarded: bool = False,
 ) -> list[Entry]:
     """Record, before the first command of the Compose project ``project``, the container of each service that ``up`` of ``services`` starts, under its
     effective name as the Compose files ``files`` declare it (by default the repository's own), each of the named volumes ``volumes`` and the project's
-    network, each with the project's own label."""
+    network, each with the project's own label. ``guarded``: the same names of its trial project too (``register_resources``)."""
     declared = compose_declarations(files)
     others = [("volume", f"{project}_{volume}") for volume in volumes]
-    return register_resources(registry, project, declared["services"], services, [*others, ("network", f"{project}_default")])
+    return register_resources(registry, project, declared["services"], services, [*others, ("network", f"{project}_default")], guarded=guarded)
 
 
 def compose_declarations(paths: Sequence[Path]) -> dict[str, dict[str, Any]]:
@@ -2721,13 +2763,21 @@ def own_resource(declared: Mapping[str, Any], kind: str, name: str) -> bool:
 
 
 def register_project(
-    registry: Registry, directory: Path, project: str, services: Collection[str], *, files: Sequence[str] = ("compose.yml",), one_offs: Collection[str] = ()
+    registry: Registry,
+    directory: Path,
+    project: str,
+    services: Collection[str],
+    *,
+    files: Sequence[str] = ("compose.yml",),
+    one_offs: Collection[str] = (),
+    guarded: bool = False,
 ) -> list[Entry]:
     """Record, before the first command of the Compose project ``project``, what its commands can make, as the project's own Compose files declare it (rule
     M4.2): the container of each of ``services`` and of each service that they wait for (``waited_for``), since an ``up`` of them starts those too, and the
     named volumes and networks of all these services and of ``one_offs``, the services that it runs as one-offs (a one-off's
     container has a launch name of its own, which its launch registers).
-    ``files`` are the project's files in ``directory``. Declarations that do not decide a name are a ``ValueError`` before anything is recorded."""
+    ``files`` are the project's files in ``directory``. ``guarded``: the same names of its trial project too (``register_resources``). Declarations that do not
+    decide a name are a ``ValueError`` before anything is recorded."""
     declared = compose_declarations([directory / name for name in files])
     wanted = set(effective_containers(project, declared["services"], services))
     if not set(one_offs) <= set(declared["services"]):
@@ -2741,10 +2791,8 @@ def register_project(
         joined = set(definition["networks"]) or {"default"}
         # The default network needs no declaration.
         networks |= {name for name in joined if (name == "default" and name not in declared["networks"]) or own_resource(declared["networks"], "network", name)}
-    others = [("volume", f"{project}_{volume}") for volume in sorted(volumes)]
-    return register_resources(
-        registry, project, declared["services"], services, [*others, *[("network", f"{project}_{network}") for network in sorted(networks)]]
-    )
+    others = [*[("volume", f"{project}_{volume}") for volume in sorted(volumes)], *[("network", f"{project}_{network}") for network in sorted(networks)]]
+    return register_resources(registry, project, declared["services"], services, others, guarded=guarded)
 
 
 def scratch_folder(registry: Registry, prefix: str, *, within: Path | None = None) -> Path:

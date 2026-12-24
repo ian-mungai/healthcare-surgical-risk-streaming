@@ -11,16 +11,17 @@ and a control:
 - A job group has no unconditional step list: a step behind a condition other than the guards' log tail, the two record checks and the two record
   uploads (each check fails unless every run folder holds the record and its retention label as regular files, and each upload keeps them unless the
   run is cancelled), a dropped, added, moved or changed step.
-- A guard shard is missing, runs twice, runs another shard's cases or is excluded through ``matrix.exclude``.
+- A guard shard or a part of the slow tests is missing, runs twice, runs another one's cases or is excluded through ``matrix.exclude``.
 - A check command changes in the workflow: a dry-run flag, a dropped or reordered command, another Python or tool version.
 - The required job leaves a group out of ``needs``, does not always run, has its step disabled or under another shell, or its script differs
   from the approved one by a character, holds an expression, or passes when a needed job failed, was cancelled or was skipped. The step sets
-  ``shell: bash``, so GitHub runs it with ``-eo pipefail``; its script runs here the same way, exactly as parsed, for all 256 combinations of the
-  needed jobs' results.
+  ``shell: bash``, so GitHub runs it with ``-eo pipefail``; its script runs here the same way, exactly as parsed, for all 1,024 combinations of
+  the needed jobs' results.
 - A trigger is missing or narrowed: a work-branch push, a pull request, the push of the squash-merge commit on main, a weekly schedule or a manual run.
 - A superseded work-branch or pull-request run is not cancelled, or a main, scheduled or manual run is cancelled or replaced: the concurrency group and
   the cancel condition are evaluated for each kind of run, as GitHub's expression syntax reads them.
-- A guard leg that never ran is counted as a success: each leg sets its own output as its last step, and the required job fails unless all eight are set.
+- A guard shard or a part of the slow tests that never ran is counted as a success: each leg sets its own output as its last step, and the required job fails
+  unless all ten are set.
 - The headroom job joins the required check, runs with more than read permission, skips a job or drops its limit comparison.
 - A job's timeout is less than twice its recorded duration, or has none recorded beside it.
 """
@@ -34,10 +35,15 @@ import json
 import os
 import platform
 import re
+import shlex
+import shutil
 import tempfile
+import time
 import unittest
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from subprocess import CalledProcessError
 from typing import Any
 
 import yaml
@@ -47,13 +53,15 @@ from tests.fast.git_fixture import ROOT, TIMEOUT_SECONDS, TemporaryRepository
 
 WORKFLOW_TEXT = (ROOT / ".github/workflows/ci.yml").read_text()
 RUNNER = "ubuntu-24.04"
-PYTHON = "3.14.10"
+PYTHON = "3.14.11"
 SHARDS = 8
+SLOW_SHARDS = 2
 REQUIRED_NAME = "Every job of this run passed"
 GROUPS = ("hooks", "infrastructure", "slow", "guards", "deadline")
 HEADROOM = "headroom"
 HEADROOM_NAME = "No job of this run is near its time limit"
 LEGS = tuple(range(1, SHARDS + 1))
+SLOW_LEGS = tuple(range(1, SLOW_SHARDS + 1))
 # The headroom job fails any job that took more than this share of its timeout.
 HEADROOM_SHARE = 0.8
 # The timeout of every job is at least this many times the duration that the workflow records beside it.
@@ -62,7 +70,17 @@ EXPRESSION = re.compile(r"\$\{\{ ([^}]+?) \}\}")
 RESULTS = ("success", "failure", "cancelled", "skipped")
 # The command that GitHub runs a `run` script with under the shell `bash`.
 GITHUB_BASH = ("--noprofile", "--norc", "-eo", "pipefail")
+# The deadline of all runs of one script together (script_exits): about 4 seconds on the test VM.
+ALL_RUNS_SECONDS = 300
+# The longest that one run may take. It is shorter than the time that a stop waits for a program's processes to end (KILL_WAIT_SECONDS).
+RUN_SECONDS = 8
+RAN = re.compile(r"ran \d+")
 SHARD_COMMAND = f'make test-guards SHARD="${{SHARD}}/{SHARDS}"'
+SLOW_COMMAND = f'make test-slow SHARD="${{SHARD}}/{SLOW_SHARDS}"'
+# The jobs that run as a matrix of shards, with the shards and the command of each.
+SPLIT_JOBS = {"guards": (LEGS, SHARD_COMMAND), "slow": (SLOW_LEGS, SLOW_COMMAND)}
+# Every shard of the run: the required job checks the success output of each.
+ALL_LEGS = tuple((name, leg) for name, (legs, _) in SPLIT_JOBS.items() for leg in legs)
 DEADLINE_COMMAND = "make test-deadline"
 COMMIT_RANGE_SCRIPT = "\n".join(
     [
@@ -90,10 +108,10 @@ SETUP_TERRAFORM = "hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc
 PYTHON_STEP = {"uses": SETUP_PYTHON, "with": {"python-version": PYTHON, "cache": "pip", "cache-dependency-path": "requirements.txt"}}
 CHECKOUT_STEP = {"uses": CHECKOUT, "with": {"persist-credentials": False}}
 TAIL_STEP = {"name": "Show the end of the run's log after a failure", "if": "failure()", "run": "tail -n 150 runs/*/log.txt"}
-# The last step of a guard leg runs only when every step before it succeeded, so a leg that never ran, failed or was cancelled sets no output.
+# The last step of a leg runs only when every step before it succeeded, so a leg that never ran, failed or was cancelled sets no output.
 LEG_SCRIPT = 'echo "shard_${SHARD}=success" >> "${GITHUB_OUTPUT}"'
 LEG_STEP = {"id": "leg", "name": "Set this shard's own success output", "run": LEG_SCRIPT, "env": {"SHARD": "${{ matrix.shard }}"}}
-GUARD_OUTPUTS = {f"shard_{leg}": f"${{{{ steps.leg.outputs.shard_{leg} }}}}" for leg in LEGS}
+LEG_OUTPUTS = {name: {f"shard_{leg}": f"${{{{ steps.leg.outputs.shard_{leg} }}}}" for leg in legs} for name, (legs, _) in SPLIT_JOBS.items()}
 
 
 def record_step(artifact: str) -> dict[str, Any]:
@@ -207,14 +225,22 @@ PINNED_JOBS: dict[str, dict[str, Any]] = {
         ],
     },
     "slow": {
-        "name": "The slow tests: Ansible roles, local servers and stand-ins, and planted workflow faults",
-        "timeout-minutes": 100,
-        "steps": [CHECKOUT_STEP, PYTHON_STEP, {"run": "make setup"}, {"run": "make test-slow"}],
+        "name": "The slow tests, part ${{ matrix.shard }} of 2: Ansible roles, local servers and stand-ins, and planted workflow faults",
+        "timeout-minutes": 200,
+        "outputs": LEG_OUTPUTS["slow"],
+        "steps": [
+            CHECKOUT_STEP,
+            PYTHON_STEP,
+            {"run": "make setup"},
+            {"run": "make check-terraform"},
+            {"run": SLOW_COMMAND, "env": {"SHARD": "${{ matrix.shard }}"}},
+            LEG_STEP,
+        ],
     },
     "guards": {
         "name": "Planted faults through the real commit path, shard ${{ matrix.shard }} of 8",
         "timeout-minutes": 90,
-        "outputs": GUARD_OUTPUTS,
+        "outputs": LEG_OUTPUTS["guards"],
         "steps": [
             CHECKOUT_STEP,
             PYTHON_STEP,
@@ -252,6 +278,7 @@ REQUIRED_ENV_VALUES = {
     "GUARDS": "${{ needs.guards.result }}",
     "DEADLINE": "${{ needs.deadline.result }}",
     **{f"GUARD_{leg}": f"${{{{ needs.guards.outputs.shard_{leg} }}}}" for leg in LEGS},
+    **{f"SLOW_{leg}": f"${{{{ needs.slow.outputs.shard_{leg} }}}}" for leg in SLOW_LEGS},
 }
 # With `shell: bash` GitHub runs the script as `bash --noprofile --norc -eo pipefail {0}`; without a shell it runs `bash -e {0}`, without pipefail.
 REQUIRED_STEP = {"name": "Check that every needed job succeeded", "shell": "bash", "env": REQUIRED_ENV_VALUES}
@@ -282,6 +309,14 @@ check_leg 5 "${GUARD_5}"
 check_leg 6 "${GUARD_6}"
 check_leg 7 "${GUARD_7}"
 check_leg 8 "${GUARD_8}"
+check_part() {
+  if [ "$2" != success ]; then
+    printf 'The part %s of the slow tests did not set its success output.\n' "$1" | tee -a "${GITHUB_STEP_SUMMARY}"
+    failed=1
+  fi
+}
+check_part 1 "${SLOW_1}"
+check_part 2 "${SLOW_2}"
 exit "${failed}"
 """
 
@@ -478,7 +513,7 @@ def job_problems(name: str, job: dict[str, Any]) -> list[str]:
         problems.append(f"{name}: it waits for {job['needs']}, and a failed or skipped job before it would skip it")
     if "continue-on-error" in job:
         problems.append(f"{name}: continue-on-error is set on the job, so a failed check can pass")
-    for key in sorted(set(job) - JOB_KEYS - {"if", "needs", "continue-on-error"} - ({"strategy", "outputs"} if name == "guards" else set())):
+    for key in sorted(set(job) - JOB_KEYS - {"if", "needs", "continue-on-error"} - ({"strategy", "outputs"} if name in SPLIT_JOBS else set())):
         problems.append(f"{name}: it has the key {key!r}, which the contract does not know")
     if job.get("runs-on") != RUNNER:
         problems.append(f"{name}: it runs on {job.get('runs-on')}, not {RUNNER}")
@@ -499,34 +534,38 @@ def job_problems(name: str, job: dict[str, Any]) -> list[str]:
     return problems
 
 
-def matrix_problems(job: dict[str, Any]) -> list[str]:
-    """The effective guard matrix: every shard once, none excluded, each entry running its own shard, and one failed shard cancels no other."""
+def matrix_problems(name: str, job: dict[str, Any]) -> list[str]:
+    """The effective matrix of a job that runs in shards: every shard once, none excluded, each entry running its own shard, and one failed shard
+    cancels no other."""
+    legs, command = SPLIT_JOBS[name]
     strategy = job.get("strategy") or {}
     matrix = strategy.get("matrix") or {}
     problems = []
     if strategy.get("fail-fast") is not False:
-        problems.append("guards: one failed shard cancels the others")
+        problems.append(f"{name}: one failed shard cancels the others")
     if set(strategy) - {"fail-fast", "matrix"}:
-        problems.append(f"guards: the strategy has {sorted(set(strategy) - {'fail-fast', 'matrix'})}, which the contract does not know")
+        problems.append(f"{name}: the strategy has {sorted(set(strategy) - {'fail-fast', 'matrix'})}, which the contract does not know")
     for key in sorted(set(matrix) - {"shard"}):
-        problems.append(f"guards: the matrix uses {key}, which changes the shards that run")
+        problems.append(f"{name}: the matrix uses {key}, which changes the shards that run")
     shards = matrix.get("shard")
     if not isinstance(shards, list):
-        return [*problems, f"guards: the matrix's shards are {shards!r}, not a list"]
+        return [*problems, f"{name}: the matrix's shards are {shards!r}, not a list"]
     excluded = [entry.get("shard") for entry in matrix.get("exclude") or [] if isinstance(entry, dict)]
-    suite = [step for step in job.get("steps") or [] if str(step.get("run", "")).startswith("make test-guards")]
-    if len(suite) != 1 or suite[0]["run"] != SHARD_COMMAND:
-        return [*problems, f"guards: the suite runs {[step.get('run') for step in suite]}"]
+    suite = [step for step in job.get("steps") or [] if str(step.get("run", "")).startswith(command.split(" SHARD=")[0])]
+    if len(suite) != 1 or suite[0]["run"] != command:
+        return [*problems, f"{name}: the suite runs {[step.get('run') for step in suite]}"]
     counts = Counter(
-        f"{str((suite[0].get('env') or {}).get('SHARD', '')).replace('${{ matrix.shard }}', str(value))}/{SHARDS}" for value in shards if value not in excluded
+        f"{str((suite[0].get('env') or {}).get('SHARD', '')).replace('${{ matrix.shard }}', str(value))}/{len(legs)}"
+        for value in shards
+        if value not in excluded
     )
-    expected = [f"{shard}/{SHARDS}" for shard in range(1, SHARDS + 1)]
+    expected = [f"{shard}/{len(legs)}" for shard in legs]
     if [shard for shard in expected if shard not in counts]:
-        problems.append(f"guards: the shards {[shard for shard in expected if shard not in counts]} never run")
+        problems.append(f"{name}: the shards {[shard for shard in expected if shard not in counts]} never run")
     if [shard for shard, count in counts.items() if count > 1]:
-        problems.append(f"guards: the shards {[shard for shard, count in counts.items() if count > 1]} run more than once")
+        problems.append(f"{name}: the shards {[shard for shard, count in counts.items() if count > 1]} run more than once")
     if [shard for shard in counts if shard not in expected]:
-        problems.append(f"guards: the matrix runs shards {[shard for shard in counts if shard not in expected]} that do not exist")
+        problems.append(f"{name}: the matrix runs shards {[shard for shard in counts if shard not in expected]} that do not exist")
     return problems
 
 
@@ -684,10 +723,10 @@ def headroom_problems(job: Any) -> list[str]:
 
 
 @functools.cache
-def leg_script_problems(script: str) -> tuple[str, ...]:
-    """Each guard leg's last step sets the leg's own output name to success: it is run for every shard, as GitHub runs a step without a shell."""
+def leg_script_problems(name: str, script: str) -> tuple[str, ...]:
+    """The last step of each leg of a job sets the leg's own output name to success: it is run for every shard, as GitHub runs a step without a shell."""
     problems = []
-    for leg in LEGS:
+    for leg in SPLIT_JOBS[name][0]:
         with tempfile.TemporaryDirectory(prefix="ci_leg_step_") as folder:
             (Path(folder) / "step.sh").write_text(script)
             output = Path(folder) / "output"
@@ -695,20 +734,21 @@ def leg_script_problems(script: str) -> tuple[str, ...]:
             env = {"PATH": os.environ["PATH"], "SHARD": str(leg), "GITHUB_OUTPUT": str(output)}
             run_command("bash", ["--noprofile", "--norc", "-e", "step.sh"], env=env, cwd=Path(folder), timeout=TIMEOUT_SECONDS)
             if output.read_text() != f"shard_{leg}=success\n":
-                problems.append(f"guards: its last step writes {output.read_text()!r} for shard {leg}, not 'shard_{leg}=success'")
+                problems.append(f"{name}: its last step writes {output.read_text()!r} for shard {leg}, not 'shard_{leg}=success'")
     return tuple(problems)
 
 
-def leg_problems(job: dict[str, Any]) -> list[str]:
-    """The guard job's outputs are the eight leg names and its last step sets the running leg's own name, so no leg can count as passed when it never ran."""
+def leg_problems(name: str, job: dict[str, Any]) -> list[str]:
+    """The outputs of a job that runs in shards are its leg names and its last step sets the running leg's own name, so no leg can count as passed when it
+    never ran."""
     problems = []
-    if job.get("outputs") != GUARD_OUTPUTS:
-        problems.append(f"guards: its outputs are {job.get('outputs')!r}, not one steps.leg output for each of the shards {list(LEGS)}")
+    if job.get("outputs") != LEG_OUTPUTS[name]:
+        problems.append(f"{name}: its outputs are {job.get('outputs')!r}, not one steps.leg output for each of the shards {list(SPLIT_JOBS[name][0])}")
     steps = [step for step in job.get("steps") or [] if isinstance(step, dict)]
     if not steps or steps[-1].get("id") != "leg" or "run" not in steps[-1]:
-        problems.append("guards: its last step is not the one with the id leg")
+        problems.append(f"{name}: its last step is not the one with the id leg")
     else:
-        problems += leg_script_problems(str(steps[-1]["run"]))
+        problems += leg_script_problems(name, str(steps[-1]["run"]))
     return problems
 
 
@@ -739,23 +779,46 @@ def duration_problems(text: str) -> list[str]:
 
 
 def required_scenarios() -> list[tuple[tuple[str, ...], tuple[bool, ...]]]:
-    """Every combination of the five jobs' results with every guard leg's output set, and the legs' outputs on their own with every job a success:
+    """Every combination of the five jobs' results with the output of every leg set, and the legs' outputs on their own with every job a success:
     all legs set, each leg unset, each leg alone set and no leg set."""
-    ok_legs = (True,) * len(LEGS)
+    ok_legs = (True,) * len(ALL_LEGS)
     scenarios = [(combination, ok_legs) for combination in itertools.product(RESULTS, repeat=len(GROUPS))]
     ok_results = ("success",) * len(GROUPS)
-    scenarios += [(ok_results, tuple(leg != unset for leg in LEGS)) for unset in LEGS]
-    scenarios += [(ok_results, tuple(leg == only for leg in LEGS)) for only in LEGS]
-    scenarios.append((ok_results, (False,) * len(LEGS)))
+    scenarios += [(ok_results, tuple(leg != unset for leg in ALL_LEGS)) for unset in ALL_LEGS]
+    scenarios += [(ok_results, tuple(leg == only for leg in ALL_LEGS)) for only in ALL_LEGS]
+    scenarios.append((ok_results, (False,) * len(ALL_LEGS)))
     return scenarios
+
+
+def script_exits(script: Path, environments: Sequence[Mapping[str, str]]) -> list[int]:
+    """The exit status of ``script`` in each of the ``environments``, each in a shell of its own that has that environment and no other, as GitHub starts a step
+    under ``bash``. One outer shell starts them one after another: a start from Python takes ten times as long, and there are more than a thousand.
+
+    The shell that runs the script writes ``ran`` itself just before the script's first command, so a script that did not start is an error here and never
+    its own refusal. That shell also carries its own alarm, which Perl sets before it becomes the shell: the stop at a deadline reaches the outer shell
+    alone, so without the alarm a script that waits would live on."""
+    proof = script.with_name("proof.sh")
+    proof.write_text("unset BASH_ENV\ntrap 'trap - DEBUG; printf \"ran \" >&3; exec 3>&-' DEBUG\n")
+    shell = shlex.join(["perl", "-e", "alarm shift; exec @ARGV or exit 127", str(RUN_SECONDS), "bash", *GITHUB_BASH, str(script)])
+    lines = []
+    for environment in environments:
+        given = shlex.join(f"{name}={value}" for name, value in {**environment, "BASH_ENV": str(proof)}.items())
+        lines.append(f"env -i {given} {shell} 3>&1 < /dev/null > /dev/null 2>&1; code=$?; echo $code; [ $code -lt 128 ] || exit $code")
+    path = {"PATH": os.environ["PATH"]}
+    run = run_command("bash", ["--noprofile", "--norc"], env=path, cwd=script.parent, input_text="\n".join(lines) + "\n", timeout=ALL_RUNS_SECONDS, check=True)
+    replies = run.stdout.splitlines()
+    exits = [int(reply.removeprefix("ran ")) for reply in replies if RAN.fullmatch(reply)]
+    if not len(exits) == len(replies) == len(environments):
+        raise AssertionError(f"the script ran {len(exits)} times, not {len(environments)}")
+    return exits
 
 
 @functools.cache
 def script_problems(script: str, variables: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
-    """What is wrong with the required job's ``script`` as it passes only when every needed job succeeded and every guard leg set its own output.
+    """What is wrong with the required job's ``script`` as it passes only when every needed job succeeded and every leg set its own output.
 
     The script is written to a file exactly as PyYAML returned it and run with the shell and options that GitHub uses for ``bash``, for every
-    combination of the results of the needed jobs and for the guard legs' outputs set or unset one by one. ``variables`` are the step's
+    combination of the results of the needed jobs and for the legs' outputs set or unset one by one. ``variables`` are the step's
     environment; each value may name an expression of the workflow. Cached: the variants of the contract test share most scripts.
     """
     wrong: list[tuple[tuple[str, ...], tuple[bool, ...]]] = []
@@ -763,29 +826,26 @@ def script_problems(script: str, variables: tuple[tuple[str, str], ...]) -> tupl
     with tempfile.TemporaryDirectory(prefix="ci_required_script_") as folder:
         path = Path(folder) / "step.sh"
         path.write_text(script)
+        environments = []
         for combination, legs in scenarios:
             values = {f"needs.{name}.result": result for name, result in zip(GROUPS, combination, strict=True)}
-            values |= {f"needs.guards.outputs.shard_{leg}": "success" if set_ else "" for leg, set_ in zip(LEGS, legs, strict=True)}
+            values |= {f"needs.{name}.outputs.shard_{leg}": "success" if set_ else "" for (name, leg), set_ in zip(ALL_LEGS, legs, strict=True)}
             try:
                 environment = {name: substituted(text, values) for name, text in variables}
             except KeyError as error:
                 return (f"required: its step reads {error}, which no needed job gives",)
-            run = run_command(
-                "bash",
-                [*GITHUB_BASH, str(path)],
-                env={"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": os.devnull, **environment},
-                cwd=Path(folder),
-                timeout=TIMEOUT_SECONDS,
-            )
-            if (run.returncode == 0) != (set(combination) == {"success"} and all(legs)):
+            environments.append({"PATH": os.environ["PATH"], "GITHUB_STEP_SUMMARY": os.devnull, **environment})
+        for (combination, legs), code in zip(scenarios, script_exits(path, environments), strict=True):
+            if (code == 0) != (set(combination) == {"success"} and all(legs)):
                 wrong.append((combination, legs))
     if not wrong:
         return ()
     wrong.sort(key=lambda case: sum(result != "success" for result in case[0]) + sum(not set_ for set_ in case[1]))
     results, legs = wrong[0]
     example = ", ".join(f"{name}={result}" for name, result in zip(GROUPS, results, strict=True))
-    if not all(legs):
-        example += f", guards shards without their output: {[leg for leg, set_ in zip(LEGS, legs, strict=True) if not set_]}"
+    for name in SPLIT_JOBS:
+        if unset := [leg for (job, leg), set_ in zip(ALL_LEGS, legs, strict=True) if job == name and not set_]:
+            example += f", {name} shards without their output: {unset}"
     verdict = (
         "passes when a needed job did not succeed"
         if any(not (set(case[0]) == {"success"} and all(case[1])) for case in wrong)
@@ -856,7 +916,7 @@ def first_difference(actual: str, wanted: str) -> str:
 
 def contract_problems(text: str) -> list[str]:
     """What the workflow fails to do: run every group job on every push, pull request, schedule and manual run, each shard once, with the pinned commands,
-    and fail the one required job unless every group job succeeded and every guard leg set its own output."""
+    and fail the one required job unless every group job succeeded and every leg set its own output."""
     problems: list[str] = []
     try:
         problems += source_problems(text)
@@ -871,8 +931,9 @@ def contract_problems(text: str) -> list[str]:
             problems.append(f"the workflow's jobs are {sorted(workflow['jobs'])}, not {sorted({*GROUPS, HEADROOM, 'required'})}")
         for name in GROUPS:
             problems += job_problems(name, workflow["jobs"][name])
-        problems += matrix_problems(workflow["jobs"]["guards"])
-        problems += leg_problems(workflow["jobs"]["guards"])
+        for name in SPLIT_JOBS:
+            problems += matrix_problems(name, workflow["jobs"][name])
+            problems += leg_problems(name, workflow["jobs"][name])
         problems += headroom_problems(workflow["jobs"][HEADROOM])
         for name in ("guards", "deadline"):
             problems += record_check_problems(name, workflow["jobs"][name])
@@ -889,6 +950,10 @@ def as_tuple(value: str | tuple[str, ...]) -> tuple[str, ...]:
 
 TERRAFORM = "      - run: make check-terraform\n"
 ANSIBLE = "      - run: make check-ansible\n"
+SLOW_RUN = '      - run: make test-slow SHARD="${SHARD}/2"\n'
+SLOW_STRATEGY = "    strategy:\n      fail-fast: false\n      matrix:\n        shard: [1, 2]\n"
+SLOW_END = SLOW_RUN + "        env:\n          SHARD: ${{ matrix.shard }}\n"
+SLOW_OUTPUT_2 = "      shard_2: ${{ steps.leg.outputs.shard_2 }}\n" + SLOW_STRATEGY
 GUARDS = '      - run: make test-guards SHARD="${SHARD}/8"\n'
 DEADLINE_RUN = "      - run: make test-deadline\n"
 UPLOAD_ACTION = f"      - name: Keep the run record and its retention label\n        if: ${{{{ !cancelled() }}}}\n        uses: {UPLOAD_ARTIFACT} # v7.0.2\n"
@@ -919,6 +984,7 @@ INFRASTRUCTURE_HEAD = "    name: Static checks of the Terraform and Ansible code
 GUARD_RUNS = "    runs-on: ubuntu-24.04\n    timeout-minutes: 90"
 HEADROOM_TOP = "    needs: [hooks, infrastructure, slow, guards, deadline, required]\n    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10"
 HEADROOM_RUN = "      - run: make headroom\n"
+PART_FUNCTION_END = "              failed=1\n            fi\n          }\n          check_part 1"
 LEG_FUNCTION_END = "              failed=1\n            fi\n          }\n          check_leg 1"
 GUARD_UPLOAD = UPLOAD_ACTION + "        with:\n          name: guard-record-shard-${{ matrix.shard }}\n" + UPLOAD_FILES
 DEADLINE_UPLOAD = UPLOAD_ACTION + "        with:\n          name: deadline-record\n" + UPLOAD_FILES
@@ -1067,17 +1133,17 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the required job's exit masked by a pipe under bash -e (the reviewer's first plant)": (
         ("        shell: bash\n", '          exit "${failed}"\n'),
         ("", '          ( exit "${failed}" ) | true\n'),
-        ("required: its step's shell is None, not 'bash'", "required: its script differs from the approved one at line 27"),
+        ("required: its step's shell is None, not 'bash'", "required: its script differs from the approved one at line 35"),
     ),
     "the required job's exit masked by a pipe under the approved shell": (
         '          exit "${failed}"\n',
         '          ( exit "${failed}" ) | true\n',
-        "required: its script differs from the approved one at line 27",
+        "required: its script differs from the approved one at line 35",
     ),
     "the required job's script holds a context in a comment (the reviewer's second plant)": (
         '          exit "${failed}"\n',
         '          exit "${failed}" # ${{ github.event_name }}\n',
-        ("required: its script holds an expression", "required: its script differs from the approved one at line 27"),
+        ("required: its script holds an expression", "required: its script differs from the approved one at line 35"),
     ),
     "the required job's script reads a context": (
         'check hooks "${HOOKS}"',
@@ -1092,12 +1158,12 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the required job's script without its final newline": (
         "        run: |\n          failed=0\n",
         "        run: |-\n          failed=0\n",
-        "required: its script differs from the approved one at line 27",
+        "required: its script differs from the approved one at line 35",
     ),
     "the required job's script with a trailing space": (
         '          exit "${failed}"\n',
         '          exit "${failed}" \n',
-        "required: its script differs from the approved one at line 27",
+        "required: its script differs from the approved one at line 35",
     ),
     "the required job's env given an extra key with no value (the reviewer's low plant)": (
         "          GUARDS: ${{ needs.guards.result }}\n",
@@ -1178,6 +1244,48 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         ANSIBLE + TERRAFORM,
         "infrastructure: it runs ['make setup', 'make check-ansible', 'make check-terraform']",
     ),
+    "the providers of the slow tests not installed": (TERRAFORM + SLOW_RUN, SLOW_RUN, "slow: it runs ['make setup', 'make test-slow SHARD="),
+    "the providers installed after the slow tests": (
+        TERRAFORM + SLOW_END,
+        SLOW_END + TERRAFORM,
+        "slow: it runs ['make setup', 'make test-slow SHARD=\"${SHARD}/2\"', 'make check-terraform'",
+    ),
+    "a part of the slow tests dropped": (SLOW_STRATEGY, SLOW_STRATEGY.replace("[1, 2]", "[1]"), "slow: the shards ['2/2'] never run"),
+    "a part of the slow tests twice": (
+        SLOW_STRATEGY,
+        SLOW_STRATEGY.replace("[1, 2]", "[1, 1]"),
+        ("slow: the shards ['2/2'] never run", "slow: the shards ['1/2'] run more than once"),
+    ),
+    "a part of the slow tests excluded": (
+        SLOW_STRATEGY,
+        SLOW_STRATEGY + "        exclude:\n          - shard: 2\n",
+        ("slow: the matrix uses exclude", "slow: the shards ['2/2'] never run"),
+    ),
+    "a part of the slow tests cancels the other": (SLOW_STRATEGY, SLOW_STRATEGY.replace("false", "true"), "slow: one failed shard cancels the others"),
+    "the whole slow group in each part": (SLOW_RUN, "      - run: make test-slow\n", "slow: the suite runs ['make test-slow']"),
+    "part 1 of the slow tests in each part": (SLOW_END, SLOW_END.replace("${{ matrix.shard }}", '"1"'), "slow: the shards ['2/2'] never run"),
+    "the parts of the slow tests without their success output": (
+        SLOW_END + LEG_YAML,
+        SLOW_END,
+        ("slow: it runs", "slow: its last step is not the one with the id leg"),
+    ),
+    "a success output of the slow tests missing": (SLOW_OUTPUT_2, SLOW_STRATEGY, "slow: its outputs are"),
+    "the required job does not check part 2 of the slow tests": (
+        '          check_part 2 "${SLOW_2}"\n',
+        "",
+        NOT_SUCCESS + ", for 1 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, "
+        "deadline=success, slow shards without their output: [2]",
+    ),
+    "the required job reads part 1's output for part 2 of the slow tests": (
+        "SLOW_2: ${{ needs.slow.outputs.shard_2 }}",
+        "SLOW_2: ${{ needs.slow.outputs.shard_1 }}",
+        "required: its env entry SLOW_2 is '${{ needs.slow.outputs.shard_1 }}', not '${{ needs.slow.outputs.shard_2 }}'",
+    ),
+    "the required job's check of the slow parts never fails": (
+        PART_FUNCTION_END,
+        PART_FUNCTION_END.replace("failed=1", ":"),
+        NOT_SUCCESS + ", for 2 of 1045",
+    ),
     "the hooks failure ignored": ("      - run: make check\n", "      - run: make check || true\n", "hooks: it runs ['make setup', 'make check || true'"),
     "the commit messages not checked": ("commit-range", "commit-range-skipped", "hooks: it runs"),
     "the guard suite removed": (GUARDS, "", "guards: the suite runs []"),
@@ -1187,7 +1295,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         "guards: it runs ['make test-guards",
     ),
     "another Python in one job": (
-        'python-version: "3.14.10"\n          cache',
+        'python-version: "3.14.11"\n          cache',
         'python-version: "3.14"\n          cache',
         "hooks: step 2 differs from the pinned one",
     ),
@@ -1227,7 +1335,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         '          check slow "${SLOW}"\n',
         "",
         NOT_SUCCESS
-        + ", for 3 of 1041 combinations of results, for example hooks=success, infrastructure=success, slow=failure, guards=success, deadline=success",
+        + ", for 3 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=failure, guards=success, deadline=success",
     ),
     "the required job without the deadline job in its needs": (
         NEEDS_LINE,
@@ -1238,7 +1346,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         '          check deadline "${DEADLINE}"\n',
         "",
         NOT_SUCCESS
-        + ", for 3 of 1041 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, deadline=failure",
+        + ", for 3 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, deadline=failure",
     ),
     "the required job reads the wrong result for the deadline job": (
         "DEADLINE: ${{ needs.deadline.result }}",
@@ -1415,24 +1523,24 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         "          failed=1\n          check() {",
         "required: its script fails when every job succeeded",
     ),
-    "the required job passes a failure": ("          failed=1\n", "", NOT_SUCCESS + ", for 1023 of 1041"),
+    "the required job passes a failure": ("          failed=1\n", "", NOT_SUCCESS + ", for 1023 of 1045"),
     "the required job passes a skipped job": (
         ACCEPTS,
         'if [ "$2" != success ] && [ "$2" != skipped ]; then',
         NOT_SUCCESS
-        + ", for 31 of 1041 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, deadline=skipped",
+        + ", for 31 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, deadline=skipped",
     ),
     "the required job passes a cancelled job": (
         ACCEPTS,
         'if [ "$2" != success ] && [ "$2" != cancelled ]; then',
         NOT_SUCCESS
-        + ", for 31 of 1041 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, deadline=cancelled",
+        + ", for 31 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, deadline=cancelled",
     ),
     "the required job does not check the guards": (
         '          check guards "${GUARDS}"\n',
         "",
         NOT_SUCCESS
-        + ", for 3 of 1041 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=failure, deadline=success",
+        + ", for 3 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=failure, deadline=success",
     ),
     "the required job reads the wrong result": (
         "INFRASTRUCTURE: ${{ needs.infrastructure.result }}",
@@ -1559,7 +1667,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the required job does not check the output of guard leg 3": (
         '          check_leg 3 "${GUARD_3}"\n',
         "",
-        NOT_SUCCESS + ", for 1 of 1041 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, "
+        NOT_SUCCESS + ", for 1 of 1045 combinations of results, for example hooks=success, infrastructure=success, slow=success, guards=success, "
         "deadline=success, guards shards without their output: [3]",
     ),
     "the required job reads another shard's output for guard leg 3": (
@@ -1570,9 +1678,9 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the required job gives guard leg 8 a fixed success": (
         'check_leg 8 "${GUARD_8}"',
         "check_leg 8 success",
-        (NOT_SUCCESS + ", for 1 of 1041", "required: its script differs from the approved one at line 26"),
+        (NOT_SUCCESS + ", for 1 of 1045", "required: its script differs from the approved one at line 26"),
     ),
-    "the required job's leg check never fails": (LEG_FUNCTION_END, LEG_FUNCTION_END.replace("failed=1", ":"), NOT_SUCCESS + ", for 17 of 1041"),
+    "the required job's leg check never fails": (LEG_FUNCTION_END, LEG_FUNCTION_END.replace("failed=1", ":"), NOT_SUCCESS + ", for 8 of 1045"),
     "the headroom job in the required job's needs": (NEEDS_LINE, "needs: [hooks, infrastructure, slow, guards, deadline, headroom]", "required: it waits for"),
     "the headroom job allowed to write to the actions": ("      actions: read\n", "      actions: write\n", "headroom: its permissions is"),
     "the headroom job allowed to write to the contents": (
@@ -1686,6 +1794,51 @@ class WorkflowContractTest(unittest.TestCase):
                 problems = script_problems(script, ())
                 self.assertEqual(len(problems), 1)
                 self.assertIn("fails when every job succeeded", problems[0])
+
+    def test_each_run_of_the_script_probe_has_its_own_environment_and_its_own_exit(self) -> None:
+        """The runs share one outer shell: no value, exit or changed folder of one run reaches another, and a value is one word whatever it holds."""
+        text = "a 'b' \"c\" $(exit 9) ; exit 8 #"
+        path = {"PATH": os.environ["PATH"]}
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "step.sh"
+            script.write_text('cat > /dev/null; cd /; echo noise; [ "$(env | grep -c "^GIVEN=")" = "${COUNT}" ]; exit "${CODE}"\n')
+            runs = [{"GIVEN": text, "COUNT": "1", "CODE": "7"}, {"COUNT": "0", "CODE": "0"}, {"GIVEN": text, "COUNT": "0", "CODE": "0"}]
+            self.assertEqual(script_exits(script, [path | run for run in runs]), [7, 0, 1])
+
+    def test_a_run_that_did_not_start_is_an_error_and_not_the_script_s_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "step.sh"
+            script.write_text("exit 0\n")
+            broken = Path(folder) / "broken"
+            broken.mkdir()
+            empty = Path(folder) / "empty"
+            empty.mkdir()
+            (broken / "perl").symlink_to(str(shutil.which("perl")))
+            path = os.environ["PATH"]
+            for label, runs in {
+                "no program on the path": [{"PATH": path}, {"PATH": str(empty)}],
+                "no shell on the path": [{"PATH": str(broken)}],
+            }.items():
+                with self.subTest(label=label), self.assertRaises(AssertionError):
+                    script_exits(script, runs)
+            with self.subTest(label="a script that the second run cannot read"), self.assertRaises(AssertionError):
+                script.write_text('mv "$0" "$0.gone"\n')
+                script_exits(script, [{"PATH": path}, {"PATH": path}])
+
+    def test_a_script_that_never_ends_is_an_error_and_leaves_no_process(self) -> None:
+        """The script waits in a builtin, so its own shell is the process to stop; what it would do after the wait never happens, and no later run starts."""
+        with tempfile.TemporaryDirectory() as folder:
+            script, pipe, after = (Path(folder) / name for name in ("step.sh", "pipe", "after"))
+            os.mkfifo(pipe)
+            script.write_text(f"read -r line < '{pipe}'\n: > '{after}'\n")
+            path = {"PATH": os.environ["PATH"]}
+            started = time.monotonic()
+            with self.assertRaises(CalledProcessError):
+                script_exits(script, [path, path])
+            self.assertLess(time.monotonic() - started, 2 * RUN_SECONDS)
+            with self.assertRaises(OSError):
+                os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+            self.assertFalse(after.exists())
 
     def test_the_record_check_runs_in_every_run_folder_tree_as_github_runs_it(self) -> None:
         """The control of the record check's plants: the approved script passes with the record and its label and fails in every other tree."""

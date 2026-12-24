@@ -2133,6 +2133,24 @@ class Helpers(RegistryCase):
         )
         self.assertEqual([], self.engine.commands)
 
+    def test_a_guarded_compose_project_registers_the_same_names_of_its_trial_project(self) -> None:
+        entries = run_registry.register_compose(self.registry, PROJECT, ("postgres",), ("lake",), guarded=True)
+        trial = f"{PROJECT}-guardtrial"
+        self.assertEqual((PROJECT, trial), run_registry.guarded_projects(PROJECT))
+        expected = [
+            (kind, f"{project}{name}", f"{run_registry.COMPOSE_LABEL}={project}")
+            for project in (PROJECT, trial)
+            for kind, name in (("container", "-postgres-1"), ("volume", "_lake"), ("network", "_default"))
+        ]
+        self.assertEqual(expected, [(entry.kind, entry.name, entry.label) for entry in entries])
+
+    def test_a_guarded_project_with_a_name_of_its_trial_project_taken_registers_nothing(self) -> None:
+        self.registry.add("volume", f"{PROJECT}-guardtrial_lake", COMPOSE)
+        with self.assertRaises(ValueError):
+            run_registry.register_compose(self.registry, PROJECT, ("nessie",), ("lake",), guarded=True)
+        self.assertEqual(1, len(self.registry.entries()))
+        self.assertIsNone(self.registry.waits_of(PROJECT))
+
     def test_a_scratch_folder_is_registered_before_it_is_made_and_a_taken_path_is_not_taken(self) -> None:
         path = run_registry.scratch_folder(self.registry, "split", within=self.folder)
         self.assertTrue(path.is_dir())

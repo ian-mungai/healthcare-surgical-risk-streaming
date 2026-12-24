@@ -42,7 +42,7 @@ from scripts.process import run_command
 from scripts.stack.caddy import load_routes
 from scripts.stack.limits import load_limits
 from tests.e2e.run_record import Record
-from tests.fast import admitted_launch, data_cache, docker_gate, run_data, run_minimal, run_registry, run_save
+from tests.fast import admitted_launch, data_cache, docker_gate, host_target, run_data, run_minimal, run_registry, run_save
 from tests.fast.docker_host_stand_in import DockerHost
 from tests.fast.gate_stand_in import bare
 from tests.fast.launch_stand_in import launched
@@ -305,10 +305,7 @@ class HostModeOnlyReads(unittest.TestCase):
             mock.patch.object(runner.Stack, "wait_healthy", return_value=1.0),
             mock.patch.multiple(runner, reach_checks=mock.Mock(return_value={"one"}), public_address_cases=mock.Mock(), memory_case=mock.Mock()),
         ):
-            if "log" in runner.run_host.__code__.co_varnames[: runner.run_host.__code__.co_argcount]:
-                runner.run_host(record, [], arguments)
-            else:
-                runner.run_host(record, arguments)
+            runner.run_host(record, arguments, host_target.Machine("192.0.2.1", "synthetic"))
         self.assertTrue(any("ss -H" in command for command in host.commands), "the control: the run read the host")
         self.assertEqual([], [command for command in host.commands if any(word in command.split() for word in ("restart", "stop", "rm", "up", "down"))])
 

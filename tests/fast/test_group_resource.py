@@ -131,10 +131,14 @@ class Docker:
         if arguments[0] == "inspect":
             rows = [f"{container_id(name)}|stack_project|False|{name}|{state}|healthy|0|false|0\n" for name, state in sorted(self.states.items())]
             return "".join(rows)[: self.cut]
-        if "up" in arguments:
-            for name in arguments[arguments.index("--no-recreate") + 1 :]:
-                self.states[name] = "running"
         return ""
+
+    def start(self, run: Any, request: Any, save: Any = None) -> list[str]:
+        """The guard's start of a group (scripts/stack/guard/compose_guard.py), which the group command runs in place of its own Compose ``up``."""
+        del run, save
+        self.commands.append(["up", "--detach", "--no-recreate", "--", *request.services])
+        self.states |= dict.fromkeys(request.services, "running")
+        return list(request.services)
 
     def stops(self) -> list[list[str]]:
         return [command for command in self.commands if "stop" in command]
@@ -156,7 +160,12 @@ class GroupResourceTest(unittest.TestCase):
         """The resource of a group as a job holds it while its steps run."""
         kubernetes, _ = control(cluster)
         settings = Settings(compose_directory=folder, project="stack_project", available_mib=60000, k3s=kubernetes)
-        with mock.patch.object(self.module, "current_settings", return_value=settings), mock.patch("scripts.stack.groups.docker", docker or Docker()):
+        docker = docker or Docker()
+        with (
+            mock.patch.object(self.module, "current_settings", return_value=settings),
+            mock.patch("scripts.stack.groups.docker", docker),
+            mock.patch("scripts.stack.groups.start", docker.start),
+        ):
             resource = self.module.GroupResource(group=group, stop_deadline_seconds=5)
             with resource.yield_for_execution(run) as held:
                 yield held

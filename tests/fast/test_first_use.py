@@ -79,9 +79,13 @@ class FirstUseTest(unittest.TestCase):
     def verified_binding(self) -> RunBinding:
         return RunBinding(**json.loads(self.binding_file.read_text()))
 
-    def seal_a_first_state(self) -> None:
+    def seal_a_first_state(self, resources: int = 0) -> None:
         local_state.ensure_folder(self.folder)
-        (self.folder / local_state.STATE_NAME).write_text(json.dumps({"version": 4, "serial": 1, "lineage": "line", "resources": []}))
+        held: list[dict[str, Any]] = [
+            {"mode": "managed", "type": "aws_iam_role", "name": f"role_{number}", "instances": [{"attributes": {"id": f"example_{number}"}}]}
+            for number in range(resources)
+        ]
+        (self.folder / local_state.STATE_NAME).write_text(json.dumps({"version": 4, "serial": 1, "lineage": "line", "resources": held}))
         local_state.seal(self.folder)
         local_state.back_up(self.folder)
 
@@ -179,6 +183,60 @@ class FirstUseTest(unittest.TestCase):
         code, error = self.migrate()
         self.assertEqual(1, code)
         self.assertIn("is not bound to the S3 backend", error)
+
+    def test_the_migration_is_refused_while_the_state_holds_resources_and_the_run_has_no_creation_record(self) -> None:
+        self.binding_file.write_text(json.dumps(self.old_binding()))
+        self.seal_a_first_state(resources=2)
+        expected = (
+            "the state holds resources and the run's creation record created.json is not in this checkout, so nothing would count as created by the run: copy "
+            "the run's files from the checkout that made it, as step 5 of the README's state migration lists them; a run that never applied has none, so bind "
+            "the run again\n"
+        )
+        self.assertEqual((1, expected), self.migrate())
+        self.assertEqual("s3", json.loads(self.binding_file.read_text())["backend"])
+        record = self.root / "runs" / self.fresh.run_id / "created.json"
+        record.parent.mkdir()
+        record.write_text("[]")
+        self.assertEqual((0, ""), self.migrate())
+        self.assertEqual("environment", json.loads(self.binding_file.read_text())["backend"])
+
+    def older_record(self, content: str) -> None:
+        """The creation record of the S3 release, which lay in the run's folder and named no run."""
+        record = self.root / "runs" / self.fresh.run_id / "created.json"
+        record.parent.mkdir(exist_ok=True)
+        record.write_text(content)
+
+    def test_the_migration_brings_the_entries_of_the_older_record_that_the_state_holds_into_the_record_beside_the_state(self) -> None:
+        self.binding_file.write_text(json.dumps(self.old_binding()))
+        self.seal_a_first_state(resources=2)
+        entries = [
+            {"address": "aws_iam_role.role_0", "type": "aws_iam_role", "service_id": "example_0"},
+            {"address": "aws_iam_role.role_0 root volume", "type": "aws_ebs_volume", "service_id": "vol-0aaa"},
+            {"address": "aws_iam_role.role_1", "type": "aws_iam_role", "service_id": "another_name"},
+        ]
+        self.older_record(json.dumps(entries))
+        self.assertEqual((0, ""), self.migrate())
+        record = self.folder / "creation_record.json"
+        self.assertEqual({"created": [entries[0] | {"run_id": self.fresh.run_id}], "intent": None}, json.loads(record.read_text()))
+        self.assertEqual(0o600, stat.S_IMODE(record.stat().st_mode))
+        self.assertEqual("environment", json.loads(self.binding_file.read_text())["backend"])
+
+    def test_an_older_record_or_a_record_of_another_form_stops_the_migration_and_nothing_is_written(self) -> None:
+        self.seal_a_first_state(resources=1)
+        expected = (
+            "the run's older creation record created.json or the creation record beside the state is not strict UTF-8 JSON of its expected form, so the "
+            "binding was not moved: restore the file from your own backup\n"
+        )
+        entry = {"address": "aws_iam_role.role_0", "type": "aws_iam_role", "service_id": "example_0"}
+        for older, beside in (("{}", None), ("not json", None), (json.dumps([entry | {"type": 7}]), None), (json.dumps([["a"]]), None), ("[]", "[]")):
+            with self.subTest(older=older, beside=beside):
+                self.binding_file.write_text(json.dumps(self.old_binding()))
+                self.older_record(older)
+                if beside is not None:
+                    (self.folder / "creation_record.json").write_text(beside)
+                self.assertEqual((1, expected), self.migrate())
+                self.assertEqual("s3", json.loads(self.binding_file.read_text())["backend"])
+                self.assertEqual(beside is not None, (self.folder / "creation_record.json").exists())
 
     def test_the_migration_is_refused_when_the_folder_holds_only_the_first_use_approval(self) -> None:
         self.binding_file.write_text(json.dumps(self.old_binding()))

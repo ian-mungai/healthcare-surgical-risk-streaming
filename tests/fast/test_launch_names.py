@@ -351,6 +351,11 @@ class SourceScan(unittest.TestCase):
             "compose": 'def go(stack):\n    stack.compose_run("up", "--detach")\n',
             "kubectl": 'def go(host):\n    host.run(["k3s", "kubectl", "apply", "-f", "-"])\n',
             "build": 'def go(tag):\n    run_command("docker", ["build", "--tag", tag, "."])\n',
+            "kubectl after its options": 'def go(host, name):\n    host.kubectl("--namespace", "data", "run", name, "--image", IMAGE)\n',
+            "docker after its options": 'def go(name):\n    return ["docker", "--context", "default", "run", name]\n',
+            "a namespace named as a program": 'def go(name):\n    return ["kubectl", "-n", "compose", "run", name, "--image", IMAGE]\n',
+            "compose after an option of docker": 'def go():\n    return ["docker", "--debug", "compose", "up"]\n',
+            "container run": 'def go(name):\n    return ["docker", "container", "run", name]\n',
             "compose after its options": (
                 'def go(command, project):\n    words = [*command, "--project-name", project, "--profile", "x", "run", "job"]\n    one_off(words)\n'
             ),

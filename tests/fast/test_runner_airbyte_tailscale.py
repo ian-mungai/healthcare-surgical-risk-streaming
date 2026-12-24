@@ -26,6 +26,7 @@ from unittest import mock
 from scripts.infra.host import HostError
 from scripts.process import CompletedProcess
 from tests.e2e.run_record import Record
+from tests.fast import host_target
 from tests.fast.runner_import import ABSENT, import_runner, present
 
 ADDRESS = "100.101.0.7"
@@ -71,11 +72,11 @@ class TailscaleBlockCase(unittest.TestCase):
 
     def run_case(self, ssh: Ssh) -> Any:
         host = object.__new__(self.runner.Host)
-        host.run_id, host.address = "20260101t0000-abcdef", "platform-dev.example.ts.net"
+        host.machine = host_target.Machine("platform-dev.example.ts.net", "20260101t0000-abcdef")
         host.record = Record(feature="fast test", slug="fast_test", rerun="none")
         host.evidence = self.runner.Evidence(self.runner.LABELS)
         host.log, host.outputs, host.unverified, host.quiet = ["an earlier case's log"], ["an earlier case's output"], [], 0
-        with mock.patch.object(self.runner, "run_command", ssh), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+        with mock.patch.object(self.runner, "run_command", ssh), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             self.runner.case_tailscale_block(host)
         return host
 
@@ -132,7 +133,7 @@ class TailscaleBlockCase(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         with mock.patch.object(self.runner, "Host", return_value=host):
-            self.runner.run_cases(record, [], only_tailscale_block=only)
+            self.runner.run_cases(record, [], mock.Mock(), only_tailscale_block=only)
         for patch in patches:
             patch.stop()
         return ran
@@ -169,10 +170,10 @@ class TailscaleBlockCase(unittest.TestCase):
 
         with (
             mock.patch.object(self.runner, "run_command", run),
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
-            mock.patch.object(self.runner, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
-            mock.patch.object(self.runner, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
-            mock.patch.object(self.runner, "host_peer", peer or mock.Mock(return_value=mock.Mock(address="platform-dev.example.ts.net"))),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
+            mock.patch.object(host_target, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
+            mock.patch.object(host_target, "host_peer", peer or mock.Mock(return_value=mock.Mock(address="platform-dev.example.ts.net"))),
             mock.patch.object(Record, "close", autospec=True, return_value=0) as close,
         ):
             self.runner.main(["tailscale_block"])

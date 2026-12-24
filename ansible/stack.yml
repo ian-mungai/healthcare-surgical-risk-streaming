@@ -5,6 +5,7 @@
   hosts: platform
   become: true
   gather_facts: true
+  environment: "{{ docker_endpoint_environment }}"
 
   tasks:
     - name: Pull the images, start the stack and make its topics and rules

@@ -1,9 +1,11 @@
 """Ansible module: the services that run with an older copy of a configuration or secret file than the one placed on the host.
 
 Compose compares a service's definition when it starts the stack, not the content of the files that its ``configs`` and its ``secrets`` name, so a changed or
-replaced file leaves the running container on the old copy. The module reads the files that each service mounts from ``docker compose config`` and the start
-time of each container, and names the services that have a container and a file newer than that container's start. A service with no container yet is not
-named, because its first start reads the file. The module changes nothing. It uses only the standard library and runs on the host's Python.
+replaced file leaves the running container on the old copy. The module reads the files that each service mounts from the resolved Compose file, the same
+file that the start checked and started from (``compose_start``), and the start time of each container, and names the services that have a container and
+a file newer than that container's start. A service with no container yet is not named, because its first start reads the file. The module
+changes nothing, writes nothing to the system log (whatever the task's no_log) and names no path in a message or a result. It uses only the
+standard library and runs on the host's Python.
 """
 
 from __future__ import annotations
@@ -25,6 +27,21 @@ REASONS = (
 )
 
 
+# The one message of a resolved file or a mounted file that cannot be read: the error of the system names the path.
+UNREADABLE = "the resolved Compose file or a file that a service mounts could not be read"
+NO_DOCKER = "the docker program was not found"
+
+
+class QuietModule(AnsibleModule):
+    """An AnsibleModule that writes nothing to the system log, whatever the task's no_log: its arguments hold the host's paths."""
+
+    def _log_invocation(self) -> None:
+        return None
+
+    def log(self, msg: str, log_args: Any = None) -> None:
+        del msg, log_args
+
+
 class StaleError(RuntimeError):
     """The output of Docker is not what the module reads. The message holds no file content and no text of docker."""
 
@@ -32,7 +49,7 @@ class StaleError(RuntimeError):
 def service_files(config: Any) -> dict[str, list[Path]]:
     """The files of the ``configs`` and then of the ``secrets`` of each service in a ``docker compose config`` document. One with no file is not watched."""
     if not isinstance(config, dict) or not isinstance(config.get("services"), dict):
-        raise StaleError("the compose configuration holds no services")
+        raise StaleError("the resolved Compose file holds no services")
     files: dict[str, list[Path]] = {}
     for name, service in config["services"].items():
         files[name] = []
@@ -89,8 +106,8 @@ def stale_services(files: dict[str, list[Path]], started: dict[str, float], modi
             continue
         try:
             times = [modified(path) for path in paths]
-        except FileNotFoundError as error:
-            raise StaleError(f"service {name} mounts a file that is not there: {error.filename}") from None
+        except FileNotFoundError:
+            raise StaleError(f"service {name} mounts a file that is not there") from None
         if any(moment > started[name] for moment in times):
             found.append(name)
     return found
@@ -110,19 +127,27 @@ def run(module: AnsibleModule, arguments: list[str]) -> str:
 
 
 def main() -> None:
-    module = AnsibleModule(
+    module = QuietModule(
         argument_spec={
             "compose_command": {"type": "list", "elements": "str", "required": True},
             "docker_command": {"type": "str", "required": True},
             "services": {"type": "list", "elements": "str", "default": []},
+            "resolved_file": {"type": "path", "required": True},
         },
         supports_check_mode=True,
+        no_log=True,
     )
+    # The result shows only the arguments that hold no path, in place of every argument that Ansible would otherwise add to it.
+    shown = {"module_args": {"services": module.params["services"]}}
     command: list[str] = module.params["compose_command"]
-    docker: str = module.params["docker_command"]
+    docker = module.get_bin_path(module.params["docker_command"]) or ""
     targets: list[str] = module.params["services"]
     try:
-        files = service_files(json.loads(run(module, [*command, "config", "--format", "json"])))
+        # Ansible's run_command fails a missing program with its path and arguments in the result, so both programs are found first.
+        wrapper, *_ = command or [""]
+        if not docker or not module.get_bin_path(wrapper):
+            raise StaleError(NO_DOCKER)
+        files = service_files(json.loads(Path(module.params["resolved_file"]).read_text(encoding="utf-8")))
         containers = parse_containers(run(module, [*command, "ps", "--all", "--format", "json"]))
         started: dict[str, float] = {}
         if containers:
@@ -133,9 +158,11 @@ def main() -> None:
                 if moment is not None:
                     started[service] = parse_started(moment)
         names = stale_services(files, started, lambda path: os.stat(path).st_mtime, targets)
-    except (StaleError, ValueError, OSError) as error:
-        module.fail_json(msg=str(error))
-    module.exit_json(changed=False, stale=names)
+    except StaleError as error:
+        module.fail_json(msg=str(error), invocation=shown)
+    except (ValueError, OSError):
+        module.fail_json(msg=UNREADABLE, invocation=shown)
+    module.exit_json(changed=False, stale=names, invocation=shown)
 
 
 if __name__ == "__main__":

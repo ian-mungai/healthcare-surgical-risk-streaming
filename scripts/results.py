@@ -212,6 +212,7 @@ ROWS: tuple[Result, ...] = (
     Result("available_us_of_each_fact_must", "available_us of each fact must be a whole number or null", 1),
     Result("aws_endpoint_url_s3_must_be", "AWS_ENDPOINT_URL_S3 must be exactly the address of the AIStor service, http://aistor:9000", 2),
     Result("aws_error", "refused: aws error", 1),
+    Result("aws_s3api_head_bucket_gave_a", "aws s3api head-bucket gave a reply of another form", 1),
     Result("bad_date_a_build_has_no", "bad_date: a build has no version date", 1),
     Result("bad_date_a_version_date_is", "bad_date: a version date is not a date written as YYYY-MM-DD", 1),
     Result("bad_dimension_a_dimension_name_is", "bad_dimension: a dimension name is not one of the six", 1),
@@ -729,6 +730,16 @@ ROWS: tuple[Result, ...] = (
         "no confirmation code: a variable file, a TF_VAR variable or a -var overrode a heavy input; the plan is refused",
         1,
     ),
+    Result(
+        "no_confirmation_code_the_json",
+        "no confirmation code: the JSON of the saved plan does not show the whole plan, so it was not used: save the plan again",
+        1,
+    ),
+    Result(
+        "no_confirmation_code_the_json_storage",
+        "no confirmation code: the JSON of the saved plan does not show the whole plan for the storage state, so it was not used: run the command again",
+        1,
+    ),
     Result("no_declaration", "no_declaration", 1),
     Result("no_development_cases_0_cases", "no_development_cases: 0 cases", 1),
     Result("no_export_to_verify_run_make", "no export to verify: run make evidence-export first", 1),
@@ -1191,19 +1202,71 @@ ROWS: tuple[Result, ...] = (
     Result("record_load_settings_refused", "record_load: settings_refused", 2),
     Result("record_load_source_differs", "record_load: source_differs", 3),
     Result("record_load_timeout", "record_load: timeout", 124),
+    Result(
+        "no_confirmation_code_the_plan_creates",
+        (
+            "no confirmation code: the plan creates a resource while the state holds a resource that another run created, or deletes, replaces or drops a "
+            "resource that another run created, and no run deletes what another run created: use that run's binding, or destroy that run first with its "
+            "binding (make teardown-plan, then make host-destroy), then save a new plan"
+        ),
+        1,
+    ),
     Result("record_load_usage", "record_load: usage", 2),
     Result("record_not_published", "refused: record not published", 1),
     Result("record_other_run", "refused: record other run", 1),
     Result("record_rules_error", "refused: record rules error", 1),
     Result("refusal", "refused: refusal", 1),
-    Result("refused_before_any_change_the_json", "refused before any change: the JSON of the saved plan cannot be read, so its heavy inputs are unknown", 1),
+    Result(
+        "refused_before_any_change_the_json",
+        "refused before any change: the JSON of the saved plan does not show the whole plan, so it was not used: save a new plan",
+        1,
+    ),
     Result("refused_before_any_change_the_limits", "refused before any change: the limits changed after this plan was saved; save a new plan", 1),
     Result(
         "refused_before_any_change_the_plan", "refused before any change: the plan was made for another region than the run is bound to; save a new plan", 1
     ),
+    Result(
+        "refused_before_any_change_the_plan_creates",
+        (
+            "refused before any change: the plan creates a resource while the state holds a resource that another run created, or deletes, replaces or drops a "
+            "resource that another run created, and no run deletes what another run created: use that run's binding, or destroy that run first with its "
+            "binding (make teardown-plan, then make host-destroy), then save a new plan"
+        ),
+        1,
+    ),
     Result("refused_before_any_change_the_ubuntu", "refused before any change: the Ubuntu pin changed after this plan was saved; save a new plan", 1),
     Result(
         "refused_before_any_deletion_the_inventory", "refused before any deletion: the inventory lists a Tailscale device and not exactly one host instance", 1
+    ),
+    Result(
+        "refused_before_any_deletion_stopped_apply",
+        (
+            "refused before any deletion: an apply on this state was stopped before its creation record was complete: run make inventory, then make "
+            "teardown-plan again"
+        ),
+        1,
+    ),
+    Result(
+        "refused_before_any_deletion_the_json",
+        ("refused before any deletion: the JSON of the saved destroy plan does not show the whole plan, so it was not used: run make teardown-plan again"),
+        1,
+    ),
+    Result(
+        "refused_before_any_deletion_the_plan_creates",
+        (
+            "refused before any deletion: the plan creates a resource while the state holds a resource that another run created, or deletes, replaces or drops "
+            "a resource that another run created, and no run deletes what another run created: use that run's binding, or destroy that run first with its "
+            "binding (make teardown-plan, then make host-destroy), then save a new plan"
+        ),
+        1,
+    ),
+    Result(
+        "refused_before_any_deletion_this_teardown",
+        (
+            "refused before any deletion: this teardown is past its apply and is finished only with the code that it started with, which progress.json in "
+            "the removal folder of the run records: run make host-destroy with that code"
+        ),
+        1,
     ),
     Result(
         "refused_before_any_plan_or_change",
@@ -1667,6 +1730,7 @@ ROWS: tuple[Result, ...] = (
     Result("target_host_not_created", "refused: target host not created", 1),
     Result("target_outside_inventory", "refused: target outside inventory", 1),
     Result("target_pre_provisioned", "refused: target pre provisioned", 1),
+    Result("target_unfinished", "refused: target unfinished", 1),
     Result("teardown_code_differs", "refused: teardown code differs", 1),
     Result("teardown_refused", "refused: teardown refused", 1),
     Result("text_error", "refused: text error", 1),
@@ -1701,11 +1765,6 @@ ROWS: tuple[Result, ...] = (
     Result("the_branch_is_no_longer_at_2", "the branch is no longer at the head that was read: it is refused and not deleted", 1),
     Result("the_branch_was_not_made_at", "the branch was not made at the hash that was asked for", 1),
     Result("the_bucket_from_this_run_s", "the bucket from this run's interrupted creation is not an empty bucket of this account", 1),
-    Result(
-        "the_bucket_is_kept_the_run_s",
-        "the bucket is kept: the run's binding holds no identity of it from its create call's own reply; the owner deletes it by hand once it is empty",
-        1,
-    ),
     Result("the_bucket_is_not_owned_by", "the bucket is not owned by this account any more; it is kept", 1),
     Result("the_bucket_is_not_owned_by_2", "the bucket is not owned by the account in AWS_ACCOUNT_ID", 1),
     Result(
@@ -1719,7 +1778,7 @@ ROWS: tuple[Result, ...] = (
         1,
     ),
     Result("the_bucket_tags_differ_from_the", "the bucket tags differ from the required tags", 1),
-    Result("the_bucket_which_this_run_did", "the bucket, which this run did not create, no longer exists", 1),
+    Result("the_bucket_which_this_teardown_keeps", "the bucket, which this teardown keeps, no longer exists", 1),
     Result("the_call_names_no_runner_file", "the call names no runner file", 1),
     Result("the_case_file_declares_no_track", "the case file declares no track", 1),
     Result("the_case_file_is_cut_off", "the case file is cut off", 1),
@@ -1760,6 +1819,14 @@ ROWS: tuple[Result, ...] = (
     Result("the_copy_call_gave_no_version", "the copy call gave no version ID for the copy", 1),
     Result("the_copy_is_not_in_the", "the copy is not in the listing of its key", 1),
     Result("the_cpu_report_holds_no_cpu", "the CPU report holds no cpu line", 1),
+    Result(
+        "the_creation_record_beside_the_state",
+        (
+            "the creation record beside the state is not strict UTF-8 JSON of its expected form, so it was not used: restore creation_record.json from "
+            "your own backup of the state folder"
+        ),
+        1,
+    ),
     Result("the_credential_scan_did_not_finish", "the credential scan did not finish within its deadline of 60 seconds", 1),
     Result("the_credential_scan_failed_run_make", "the credential scan failed: run make tools to install the pinned scanner, then run the command again", 1),
     Result("the_credential_scanner_cannot_be_started", "the credential scanner cannot be started: run make setup to install the pinned one again", 1),
@@ -1833,6 +1900,7 @@ ROWS: tuple[Result, ...] = (
     ),
     Result("the_file_just_named_is_too", "the file just named is too large: at most 1 MiB goes to the host", 1),
     Result("the_file_named_by_airbyte_api", "the file named by AIRBYTE_API_URL_FILE cannot be read", 1),
+    Result("the_first_use_of_the_state", "the first use of the state folder is approved and nothing is applied yet: there is no state file", 1),
     Result("the_global_options_hold_an_address", "the global options hold an address literal", 1),
     Result("the_scale_to_zero_was_not", "the scale to zero of a k3s workload of the group was not confirmed", 1),
     Result("the_group_holds_k3s_workloads_and", "the group holds k3s workloads and no k3s control is configured", 1),
@@ -2057,8 +2125,21 @@ ROWS: tuple[Result, ...] = (
     Result(
         "the_run_record_s_plan_differs_2", "the run record's plan differs from the frozen schedule on the volume; start a new run ID or restore the record", 2
     ),
+    Result(
+        "terraform_s_reply_does_not_show",
+        "Terraform's reply does not show the whole state that the state file holds, so it was not used: run the command again",
+        1,
+    ),
     Result("the_run_s_bucket_does_not", "the run's bucket does not answer versioning Enabled", 1),
     Result("the_run_s_bucket_is_not", "the run's bucket is not verified: run the state bootstrap step", 1),
+    Result(
+        "the_run_s_older_creation_record",
+        (
+            "the run's older creation record created.json or the creation record beside the state is not strict UTF-8 JSON of its expected form, so the "
+            "binding was not moved: restore the file from your own backup"
+        ),
+        1,
+    ),
     Result("the_run_s_state_does_not", "the run's state does not hold exactly one host instance: run make host-up first", 1),
     Result(
         "the_run_s_state_has_no",
@@ -2146,6 +2227,23 @@ ROWS: tuple[Result, ...] = (
         1,
     ),
     Result("the_state_format_marker_cannot_be", "the state format marker cannot be written to the checkpoint folder", 1),
+    Result(
+        "the_state_holds_a_resource_with",
+        (
+            "the state holds a resource with no service ID, which a failed create left: save a new plan and apply it, so that Terraform finishes or replaces "
+            "the resource, then run make inventory and make teardown-plan again"
+        ),
+        1,
+    ),
+    Result(
+        "the_state_holds_resources_and_the",
+        (
+            "the state holds resources and the run's creation record created.json is not in this checkout, so nothing would count as created by the run: copy "
+            "the run's files from the checkout that made it, as step 5 of the README's state migration lists them; a run that never applied has none, so bind "
+            "the run again"
+        ),
+        1,
+    ),
     Result("the_stream_of_the_raw_copy", "the stream of the raw copy has no list of globs", 1),
     Result(
         "the_table_checks_job_s_result",
@@ -2160,6 +2258,11 @@ ROWS: tuple[Result, ...] = (
         "the_tailscale_client_on_this_computer", "the Tailscale client on this computer is not running and connected, so the host's device cannot be checked", 1
     ),
     Result("the_tailscale_status_of_this_computer", "the Tailscale status of this computer is not a JSON object that this program reads", 1),
+    Result(
+        "the_tailscale_status_of_this_computer_2",
+        "the Tailscale status of this computer holds no list of peers that this program reads, so the host's device cannot be checked",
+        1,
+    ),
     Result("the_test_bucket_name_would_be", "the test bucket name would be longer than 63 characters; shorten S3_BUCKET", 1),
     Result("the_token_of_a_scratch_branch", "the token of a scratch branch is 8 lower case hexadecimal digits", 1),
     Result("the_track_list_s_pin_is", "the track list's pin is not a positive row count and a SHA-256", 1),
@@ -2548,6 +2651,334 @@ ROWS = (
     ),
 )
 
+# The variables of an environment that hold or select an AWS credential: the deploy to a machine without AWS (``scripts/infra/vm_deploy.py``) refuses each.
+CLOUD_VARIABLES = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_PROFILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+)
+# The rows of the guarded start (scripts/stack/guard/compose_guard.py), of the host starter and its client (scripts/stack/start_requests.py) and of the deploy
+# to a machine without AWS (scripts/infra/vm_deploy.py), whose findings and variables are warnings: each is shown before the row of the refusal.
+ROWS = (
+    *ROWS,
+    Result("ansible_no_host", "a play of the Ansible run matched no host: nothing was deployed, check the inventory and the host's name", 1),
+    Result("ansible_no_recap", "the Ansible run shows no recap of the host with a passed task: nothing was deployed", 1),
+    Result("guard_create", "Compose did not create the containers, so no service starts. (refusal create)", 1),
+    Result("guard_docker", "The docker program or the program that clears its environment was not found, so no service starts. (refusal docker)", 1),
+    Result(
+        "guard_environment",
+        (
+            "A created container holds an environment entry that is not a line of the deploy's settings files, of its image or of its service's "
+            "own Compose file with values from host.env and limits.env, so no service starts. (refusal environment)"
+        ),
+        1,
+    ),
+    Result(
+        "guard_exists",
+        "A container of the job's service exists already and this start did not create it, so no job starts; remove it by hand. (refusal exists)",
+        1,
+    ),
+    Result("guard_interpolated", "The rendered model holds a $ that Compose would read as a setting, so no service starts. (refusal interpolated)", 1),
+    Result(
+        "guard_labels",
+        (
+            "A created container is labelled for another project, service or one-off, or holds a label that is neither Compose's nor its image's,"
+            " so no service starts. (refusal labels)"
+        ),
+        1,
+    ),
+    Result(
+        "guard_late",
+        "The checks of the created containers took all of the start's time, so the containers of this start were removed and no service starts. (refusal late)",
+        1,
+    ),
+    Result(
+        "guard_mount",
+        (
+            "A created container mounts a source that is missing, is a link, lies outside the project's allowed roots, is not of its expected "
+            "kind or is a secret file that is not for the service's user alone with mode 0400, so no service starts. (refusal mount)"
+        ),
+        1,
+    ),
+    Result(
+        "guard_no_yaml",
+        "The host's Python has no YAML reader (PyYAML), so the start cannot read a service's own environment, and no service starts. (refusal no_yaml)",
+        1,
+    ),
+    Result(
+        "guard_nothing_left",
+        (
+            "Every service is left out of this start, and Compose starts every service for an up that names none, those left out too, so no "
+            "service starts. Read the answer of the Compose command config --services on the host. (refusal nothing_left)"
+        ),
+        1,
+    ),
+    Result("guard_read", "Docker's reply to a read of the containers, their images or their volumes is not whole, so no service starts. (refusal read)", 1),
+    Result(
+        "guard_removal",
+        (
+            "A created container that failed the check could not be removed; remove the project's created containers by hand. No service started."
+            " (refusal removal)"
+        ),
+        1,
+    ),
+    Result("guard_render", "Compose refused to render the project or its reply is not the model it renders, so no service starts. (refusal render)", 1),
+    Result(
+        "guard_request",
+        (
+            "The docker program is not an executable file named by an absolute path, the daemon is not a unix socket, or a name is not plain, so "
+            "no service starts. (refusal request)"
+        ),
+        1,
+    ),
+    Result(
+        "guard_settings",
+        (
+            "A settings file that Compose or a container reads (host.env, limits.env, caddy/host.env or heavy.env) is missing, is a link, is not "
+            "a regular file, holds a line that is not a plain NAME=value or differs from its render, so no service starts. (refusal settings)"
+        ),
+        1,
+    ),
+    Result(
+        "guard_start",
+        "Compose exited with an error while it started the checked containers; its output is not shown, because it can hold a path. (refusal start)",
+        1,
+    ),
+    Result("guard_unknown", "A service to start is not in the Compose files, so no service starts. (refusal unknown)", 1),
+    Result(
+        "guard_volume",
+        (
+            "A created container mounts a volume of another driver, of another project, with other options than a bind of a workload folder, or "
+            "takes the mounts of another container, so no service starts. (refusal volume)"
+        ),
+        1,
+    ),
+    Result("guard_write", "The rendered Compose file could not be written or given its owner, so no service starts. (refusal write)", 1),
+    Result("host_starter_asks_itself", "the host starter never sends requests to itself: unset the request folder settings", 1),
+    Result(
+        "host_starter_folder_unreadable",
+        "the host starter cannot read its request folder or write its result folder: check the two folders and their owners on the host",
+        1,
+    ),
+    Result("starter_job_no_exit_status", "the wait for the job gave no exit status", 1),
+    Result("starter_job_no_input_volume", "the job's container does not mount the project's own input volume read-only at the folder that the volume names", 1),
+    Result("starter_job_no_output", "the job's output could not be read or is too large", 1),
+    Result("starter_job_no_slot", "the job's container could not take the Spark slot", 1),
+    Result("starter_job_request", "the job request is not a job name, its arguments and a deadline within bounds, so it was not sent to the host starter", 1),
+    Result("starter_lock_held", "another start held the guard's lock past its deadline", 1),
+    Result("starter_not_taken", "the host starter did not take the request before the deadline; the request was taken back and nothing ran", 1),
+    Result(
+        "starter_refused_always_on", "the host starter did not do what was asked and gave the result always_on: read the host-starter unit's log on the host", 1
+    ),
+    Result(
+        "starter_refused_deadline", "the host starter did not do what was asked and gave the result deadline: read the host-starter unit's log on the host", 1
+    ),
+    Result("starter_refused_failed", "the host starter did not do what was asked and gave the result failed: read the host-starter unit's log on the host", 1),
+    Result(
+        "starter_refused_not_removed",
+        "the host starter did not do what was asked and gave the result not_removed: read the host-starter unit's log on the host",
+        1,
+    ),
+    Result(
+        "starter_refused_request", "the host starter did not do what was asked and gave the result request: read the host-starter unit's log on the host", 1
+    ),
+    Result(
+        "starter_refused_slot_busy", "the host starter did not do what was asked and gave the result slot_busy: read the host-starter unit's log on the host", 1
+    ),
+    Result(
+        "starter_refused_spark_group",
+        "the host starter did not do what was asked and gave the result spark_group: read the host-starter unit's log on the host",
+        1,
+    ),
+    Result("starter_refused_stale", "the host starter did not do what was asked and gave the result stale: read the host-starter unit's log on the host", 1),
+    Result("starter_refused_stop", "the host starter did not do what was asked and gave the result stop: read the host-starter unit's log on the host", 1),
+    Result(
+        "starter_refused_unknown_group",
+        "the host starter did not do what was asked and gave the result unknown_group: read the host-starter unit's log on the host",
+        1,
+    ),
+    Result(
+        "starter_refused_unknown_job",
+        "the host starter did not do what was asked and gave the result unknown_job: read the host-starter unit's log on the host",
+        1,
+    ),
+    Result(
+        "starter_request",
+        "the start request is not an action, a group and services of that group to start or to keep, so it was not sent to the host starter",
+        1,
+    ),
+    Result("starter_result", "the host starter's result is not a whole result of the closed list, so the outcome of the request is unknown", 1),
+    Result("starter_settings_not_both", "set both STACK_START_REQUESTS and STACK_START_RESULTS, or neither", 1),
+    Result("starter_unknown", "the host starter took the request and gave no result before the deadline; its outcome is unknown", 1),
+    Result("starter_write", "the start request could not be written to the request folder, so the host starter was not asked", 1),
+    Result(
+        "vm_deploy_aws_credentials",
+        (
+            "credential files under /run/workload_access or /etc/workload_access that are not the AIStor sessions of a machine with this deploy's"
+            " marker: the owner removes the files"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_aws_environment",
+        (
+            "AWS settings in /etc/environment, /etc/environment.d, /etc/profile.d or the credentials or config file of the .aws folder of the "
+            "login user or of root: the owner removes them"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_aws_key",
+        "an AWS access key or its secret under /opt/platform/secrets/airbyte or the retired /opt/platform/secrets/airbyte_api: the owner removes the files",
+        1,
+    ),
+    Result("vm_deploy_aws_metadata", "a reachable instance-metadata address 169.254.169.254: the owner blocks it on the machine or uses another machine", 1),
+    Result(
+        "vm_deploy_aws_renewal",
+        (
+            "a workload-credentials service or timer that is not the AIStor renewal of a machine with this deploy's marker: the owner stops, "
+            "disables and removes the units"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_aws_state", "the machine holds AWS state that this deploy never makes or uses and removes nothing of: the lines above name each thing", 1
+    ),
+    Result("vm_deploy_bad_host_key", "the machine presents an SSH host key that is not valid: nothing was started", 1),
+    Result(
+        "vm_deploy_cloud_environment",
+        (
+            "this computer's environment holds an AWS credential or another AWS profile or file: the VM deploy refuses to start; unset the "
+            "variables that the lines above name"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_docker", "the machine's Docker is not the deploy's own to restart and the deploy changes nothing on the machine: the line above says why", 1
+    ),
+    Result(
+        "vm_deploy_docker_foreign",
+        (
+            "Docker containers that are not of the Compose project surgical_risk (the deploy would change the daemon's configuration and restart "
+            "it, and with it every container)"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_docker_ours_without_marker",
+        (
+            "Docker containers of the Compose project surgical_risk on a machine without this deploy's marker (a label alone does not show that "
+            "this deploy made them, and the first deploy claims only a machine with no container)"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_docker_stopped",
+        (
+            "Docker that is installed but whose service is not running: its containers cannot be read without starting it, and the deploy would "
+            "start it and with it every container set to restart (the owner starts Docker and removes the containers that are not this deploy's, "
+            "or uses another machine)"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_docker_unreadable",
+        (
+            "Docker that the deploy cannot read in full as root (no confirmed absence of the client, no complete list of its containers or a row "
+            "that is not an ID and a label), so it cannot tell whether a container is there that it did not make"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_foreign",
+        (
+            "the machine holds what this deploy did not make and has no ownership marker: the lines above name each thing; the deploy changes "
+            "nothing on it; the owner removes these, or uses a clean machine"
+        ),
+        1,
+    ),
+    Result(
+        "vm_deploy_foreign_airbyte",
+        "an Airbyte folder or a TCP listener on port 8000 (the deploy would cancel its jobs and delete its connections, sources and destinations)",
+        1,
+    ),
+    Result("vm_deploy_foreign_forwarder", "the forwarder units airbyte-nessie-route of an earlier release (the deploy would stop and remove them)", 1),
+    Result("vm_deploy_foreign_k3s", "k3s (the deploy would write its configuration and restart it)", 1),
+    Result("vm_deploy_host_key_late", "the machine did not present an SSH host key within 20 seconds", 1),
+    Result("vm_deploy_marker_late", "the machine did not take the ownership marker within 60 seconds", 1),
+    Result("vm_deploy_marker_refused", "the machine did not take the ownership marker: nothing was changed", 1),
+    Result("vm_deploy_marker_unreadable", "the machine's ownership marker is not readable: nothing was started", 1),
+    Result("vm_deploy_no_disk_kib", "the machine's disk figure is missing or not a positive whole number: nothing was started", 1),
+    Result("vm_deploy_no_group", "the machine reports no login group in a usual form: nothing was started", 1),
+    Result("vm_deploy_no_host_key", "the machine presents no single ed25519 SSH host key: nothing was started", 1),
+    Result("vm_deploy_no_machine_id", "the machine reports no opaque machine ID of 12 hexadecimal digits: nothing was started", 1),
+    Result(
+        "vm_deploy_no_memory",
+        (
+            "the machine's memory, less the reserve, the always-on limits and one Spark job's limit, leaves no memory for a heavy job: give the "
+            "machine more memory or lower the limits in compose/limits.yml"
+        ),
+        1,
+    ),
+    Result("vm_deploy_no_memory_kib", "the machine's memory figure is missing or not a positive whole number: nothing was started", 1),
+    Result("vm_deploy_no_peer", "no online peer in the Tailscale network has the name that --address gives", 1),
+    Result("vm_deploy_no_pin", "the file that pins the approved SSH host key could not be made: nothing was started", 1),
+    Result(
+        "vm_deploy_no_sudo", "the machine's login user has no passwordless sudo: the owner's one-time step is in the README, Deploy to a machine without AWS", 1
+    ),
+    Result("vm_deploy_not_ubuntu", "the machine is not Ubuntu 24.04: the platform supports Ubuntu 24.04 only", 1),
+    Result("vm_deploy_not_x86_64", "the machine is not x86-64: the platform supports x86-64 only", 1),
+    Result("vm_deploy_other_host_key", "the machine presents another SSH host key than the one the owner gave: nothing was started", 1),
+    Result("vm_deploy_other_marker", "the machine holds an ownership marker file with other content than this deploy's: the deploy changes nothing on it", 1),
+    Result("vm_deploy_other_user", "SSH to the machine logs in as another user than the one given", 1),
+    Result("vm_deploy_owner_starts", "this deploy does not start or stop the machine: the owner starts and stops this machine", 1),
+    Result("vm_deploy_probe_stopped", "the machine's probe stopped with a failure before it read the machine in full: nothing was started", 1),
+    Result(
+        "vm_deploy_ssh_failed",
+        "SSH to the machine failed (exit status 255): check the SSH access of the machine's user and that its host key is the approved one",
+        1,
+    ),
+    Result("vm_deploy_ssh_late", "the machine did not answer over SSH within 60 seconds", 1),
+    Result(
+        "vm_deploy_two_peers",
+        "more than one online peer has the name that --address gives: remove the extra devices in the Tailscale console, then run the command again",
+        1,
+    ),
+    Result("vm_deploy_usage_fingerprint", "--host-key-fingerprint is not in the form SHA256:<43 characters>: nothing was started", 1),
+    Result(
+        "vm_deploy_usage_machine",
+        "--address (the machine's Tailscale name) and --user (its login user) are needed, each in a usual form: nothing was started",
+        1,
+    ),
+    Result("vm_deploy_usage_up", "up needs --host-key-fingerprint, the machine's SSH host key that the owner read on the machine; run check to see it", 1),
+    *(Result(f"vm_deploy_unset_{name.lower()}", f"this computer's environment sets {name}: unset it before the VM deploy", 1) for name in CLOUD_VARIABLES),
+)
+VM_DEPLOY_FINDINGS = (
+    "vm_deploy_aws_credentials",
+    "vm_deploy_aws_environment",
+    "vm_deploy_aws_key",
+    "vm_deploy_aws_metadata",
+    "vm_deploy_aws_renewal",
+    "vm_deploy_docker_foreign",
+    "vm_deploy_docker_ours_without_marker",
+    "vm_deploy_docker_stopped",
+    "vm_deploy_docker_unreadable",
+    "vm_deploy_foreign_airbyte",
+    "vm_deploy_foreign_forwarder",
+    "vm_deploy_foreign_k3s",
+)
+
 TABLE: dict[str, Result] = {row.code: row for row in ROWS}
 BY_ADVICE: dict[str, Result] = {row.advice: row for row in ROWS}
 
@@ -2557,6 +2988,8 @@ WARNINGS: frozenset[str] = frozenset(
         "catalog_proof_branch_created",
         "groups_record_written",
         *(row.code for row in GROUP_WARNINGS),
+        *VM_DEPLOY_FINDINGS,
+        *(f"vm_deploy_unset_{name.lower()}" for name in CLOUD_VARIABLES),
         "spark_slot_left",
         # The kinds of the failed table checks, which the controller reads from the job's standard error (part E1).
         "check_failed_columns",
@@ -2716,6 +3149,7 @@ RAISED: dict[str, str] = {
     "StagingRefused": "staging_refused",
     "StaleBaseError": "stale_base_error",
     "StateError": "state_error",
+    "StarterError": "group_error",
     "StorageError": "storage_error",
     "StoreError": "store_error",
     "StreamEventError": "stream_event_error",

@@ -35,7 +35,7 @@ from typing import Any
 from unittest import mock
 
 from scripts import process
-from tests.fast import inherited_workloads, run_minimal, run_registry
+from tests.fast import host_target, inherited_workloads, run_minimal, run_registry
 from tests.fast import proven_gate as gate
 from tests.fast import test_runner_exact_reads as exact_reads
 from tests.fast.engine_one_off import OneOffEngine, docker_words, reply
@@ -43,6 +43,7 @@ from tests.fast.gate_stand_in import by_the_gate_alone, launched_container
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.runner_import import import_runner
 from tests.fast.test_run_registry import Engine, inspect_reply
+from tests.fast.workload_storage import SERVICE_ERROR_EXIT
 
 RUN_HEX = "abcd0123"
 FIRST = "1" * 64
@@ -100,6 +101,11 @@ class Effects(unittest.TestCase):
         self.enterContext(mock.patch.object(module, "ssh_arguments", return_value=["-o", "BatchMode=yes"]))
         return target
 
+    def nessie_remote(self) -> Any:
+        """The Nessie runner's live host, whose address and SSH words come from the shared helper."""
+        self.enterContext(mock.patch.object(host_target, "ssh_arguments", return_value=["-o", "BatchMode=yes"]))
+        return self.nessie_runner.Remote(host_target.Machine("192.0.2.1", RUN_HEX))
+
     @contextmanager
     def launching(self, docker: Callable[..., Any]) -> Iterator[None]:
         """``docker`` as the launcher of the proof gate and as the Nessie runner's own, which the Docker step gate alone may start (``by_the_gate_alone``)."""
@@ -122,7 +128,7 @@ class Effects(unittest.TestCase):
         calls: tuple[tuple[str, Callable[[], str], bool], ...] = (
             ("Nessie local read", lambda: nessie_local.read(["docker", "ps"])[1], False),
             ("Nessie local run", lambda: nessie_local.run(["docker", "ps"])[1], False),
-            ("Nessie remote read", lambda: self.remote(self.nessie_runner).read(["docker", "ps"])[1], True),
+            ("Nessie remote read", lambda: self.nessie_remote().read(["docker", "ps"])[1], True),
             ("catalog local run", lambda: catalog_local.run(["docker", "ps"])[1], False),
             ("catalog remote run", lambda: self.remote(self.catalog).run(["docker", "ps"])[1], True),
         )
@@ -283,7 +289,7 @@ class Effects(unittest.TestCase):
             with self.subTest(shown=shown):
                 engine = OneOffEngine(lambda _words, _stdin: (0, "ok\n", ""), shown=lambda _code, shown=shown: shown)  # type: ignore[misc]
                 with mock.patch.object(gate, "run_command", engine):
-                    code, out, _ = self.catalog.workload_aws(stack, registry, "synthetic-workload", "sts", "get-caller-identity")
+                    code, out, _ = self.catalog.workload_aws(stack, registry, "synthetic-workload", "s3api", "list-buckets")
                 entry = registry.entries("container")[-1]
                 self.assertEqual((shown, "ok\n", owned), (code, out, registry.owns(entry)))
                 self.assertTrue(all(engine.over_ssh))
@@ -371,13 +377,13 @@ class Effects(unittest.TestCase):
                 self.assertEqual((False, None, False), (registry.owns(entry), registry.version_of(entry), registry.ended(entry)))
 
     def test_g2_a_refused_probe_write_ends_only_when_the_read_after_it_lists_no_new_version(self) -> None:
-        denied = "An error occurred (AccessDenied) when calling the PutObject operation: Access Denied\n"
-        registry, entry, answered = self.probe({}, lambda _versions: (self.catalog.SERVICE_ERROR_EXIT, "", denied))
-        self.assertEqual((False, True, self.catalog.SERVICE_ERROR_EXIT), (registry.owns(entry), registry.ended(entry), answered[0]))
+        denied = "\naws: [ERROR]: An error occurred (AccessDenied) when calling the PutObject operation: Access Denied.\n"
+        registry, entry, answered = self.probe({}, lambda _versions: (SERVICE_ERROR_EXIT, "", denied))
+        self.assertEqual((False, True, SERVICE_ERROR_EXIT), (registry.owns(entry), registry.ended(entry), answered[0]))
 
         def refused_but_written(versions: dict[str, bytes]) -> tuple[int, str, str]:
             versions["new-version"] = b"probe"
-            return self.catalog.SERVICE_ERROR_EXIT, "", denied
+            return SERVICE_ERROR_EXIT, "", denied
 
         registry, entry, _ = self.probe({}, refused_but_written)
         self.assertEqual((True, False), (registry.owns(entry), registry.ended(entry)))

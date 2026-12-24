@@ -4,8 +4,10 @@ The limits file (``compose/limits.yml``) is the one place that gives a service i
 fast test holds the two together. The always-on group (``supporting``) has no profile, so a plain ``docker compose up`` starts it and nothing else.
 
 ``up`` asks the admission check (``check_group`` of ``scripts.stack.admission``) with the services that run now, Compose and k3s together. A group that does
-not fit waits and is admitted when memory frees, or fails at its deadline with one row, no figure. It then starts the group's services that do not run, with
-``--no-recreate`` so that a shared service is never replaced, and waits until each reports healthy or its deadline passes. ``down`` stops the group's
+not fit waits and is admitted when memory frees, or fails at its deadline with one row, no figure. It then starts the group's services that do not run
+through the guard of every Compose start (``scripts/stack/guard/compose_guard.py``, the deploy's own checks: Compose creates the containers without starting
+them, and only containers whose mounts, environment and labels match the deploy's settings and files start), with ``--no-recreate`` so that a shared service is
+never replaced, and waits until each reports healthy or its deadline passes. ``down`` stops the group's
 services and leaves every other service running. In k3s it scales every workload of the group that wants a replica to zero, ready or not, and succeeds only
 once a check within its deadline shows that each wants none and that none of their pods, or with the launcher no pod of a sync, runs or waits
 (``scripts.stack.groups_k3s``). Both are safe to repeat: a group that is up is not started again, and a group that is down is not stopped again. A stop
@@ -14,6 +16,11 @@ that leaves Airbyte's workload launcher down then deletes Airbyte's finished and
 stop. A message holds the service's name and a closed list of fields of its state (state, health, exit code, out-of-memory flag, restarts), never a
 container's own text, so no secret can reach it. A read of Docker counts only when it exited 0 with nothing on standard error, and a start waits for the
 regular container of each service: a one-off container of Compose never stands for its service.
+
+Where the request folders are set (``STACK_START_REQUESTS`` and ``STACK_START_RESULTS``, which the code location sets), the command starts and stops no
+Compose service itself: it asks the host starter (``scripts/stack/start_requests.py``, ``scripts/stack/host_starter.py``) to run the guarded start or the
+stop on the host, and waits for its result within the deadline, which is then ``STARTER_MARGIN_SECONDS`` longer (owner decision of Dec 5 2026: guarded
+starts run on the host, not inside Dagster). The admission check, the wait for health, the read that confirms a stop and the k3s workloads stay here.
 
 ``up`` leaves AIStor out of its group unless the AIStor step recorded that it started the server (``aistor.state`` in the compose folder), because the
 server needs its licence, which the deploy places only when the owner holds one. The admission check still counts AIStor's memory.
@@ -54,6 +61,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -80,8 +88,11 @@ from scripts.stack.admission import (
 from scripts.stack.group_errors import FixedGroupError as FixedGroupError
 from scripts.stack.group_errors import GroupError as GroupError
 from scripts.stack.group_errors import StartRefused
+from scripts.stack.guard.compose_guard import Refusal as GuardRefusal
+from scripts.stack.guard.compose_guard import Request, refusal, start
 from scripts.stack.job_workloads import SPARK_GROUPS
 from scripts.stack.limits import SERVICE_NAME, Limits, LimitsError, load_limits, render_environment
+from scripts.stack.start_requests import StarterClient, StarterError, client_from_environment, refused_text
 from scripts.stack.yaml_text import YamlError, load_yaml
 
 SPARK_REFUSAL = (
@@ -111,11 +122,16 @@ HOST_SETTINGS_FILE = "host.env"
 # The digest settings of the project's three images (the five services that use them). They come from the rendered host settings file and from nothing else.
 PROJECT_IMAGE_SETTINGS = frozenset({"IMAGE_DAGSTER", "IMAGE_REPLAY", "IMAGE_SPARK"})
 COMPOSE_FILE = "compose.yml"
+DOCKER_PROGRAM = "docker"
+# The daemon that a group's start reaches when DOCKER_HOST names none: Docker's own default socket.
+LOCAL_DAEMON = "unix:///var/run/docker.sock"
 LIMITS_FILE_NAME = "limits.yml"
 COMMAND_SECONDS = 60
 STOP_SECONDS = 30
 START_DEADLINE_SECONDS = 300
 STOP_DEADLINE_SECONDS = 120
+# The time that a request to the host starter may take beyond its step's own deadline: the starter's start and its pass over the ready folder.
+STARTER_MARGIN_SECONDS = 60
 POLL_SECONDS = 3
 ADMISSION_POLL_SECONDS = 15
 STATES = frozenset({"created", "running", "paused", "restarting", "removing", "exited", "dead"})
@@ -137,6 +153,11 @@ Log = Callable[[str], None]
 
 class SparkGroupRefused(GroupError):
     """``group-up`` was asked to start a Spark group, which it never does."""
+
+
+class GuardRefused(GroupError, FixedTextError):
+    """The start guard refused the group's start. The message is the guard's fixed text of the refusal (``REFUSALS`` of
+    scripts/stack/guard/compose_guard.py), a row of the result table that names no path, setting, service or Compose's own output."""
 
 
 class GroupWaits(GroupError, FixedTextError):
@@ -215,6 +236,8 @@ class Settings:
     host_env: Path | None = None
     available_mib: int | None = None
     k3s: WorkloadControl | None = field(default=None, compare=False)
+    # The host starter that runs the starts and stops of Compose services, where the request folders are set (the code location).
+    starter: StarterClient | None = field(default=None, compare=False)
 
     @property
     def limits_file(self) -> Path:
@@ -286,11 +309,6 @@ def compose_arguments(settings: Settings, group: str, *tail: str) -> list[str]:
     ]
 
 
-def up_arguments(settings: Settings, group: Group) -> list[str]:
-    """The command that starts a group: its own services only, detached, and never replacing a container that exists (a shared service is not replaced)."""
-    return compose_arguments(settings, group.name, "up", "--detach", "--no-recreate", *group.compose)
-
-
 def stop_arguments(settings: Settings, group: str, names: Sequence[str]) -> list[str]:
     """The command that stops the named services of a group, with a time for each to stop by itself."""
     return compose_arguments(settings, group, "stop", "--timeout", str(STOP_SECONDS), *names)
@@ -320,12 +338,17 @@ def settings_from_environment(
     directory = compose_directory or Path(os.environ.get(COMPOSE_DIRECTORY_VARIABLE) or ROOT / "compose")
     host_env = directory / HOST_SETTINGS_FILE
     stated = os.environ.get(AVAILABLE_VARIABLE)
+    try:
+        starter = client_from_environment(os.environ)
+    except ValueError as error:
+        raise FixedGroupError(str(error)) from None
     return Settings(
         compose_directory=directory,
         project=project or os.environ.get(PROJECT_VARIABLE) or project_name(directory),
         host_env=host_env if host_env.is_file() else None,
         available_mib=available_mib if available_mib is not None else (whole_number(stated) if stated else None),
         k3s=k3s,
+        starter=starter,
     )
 
 
@@ -516,18 +539,78 @@ def wait_ready(settings: Settings, group: Group, deadline_seconds: float, log: L
         time.sleep(min(POLL_SECONDS, pause))
 
 
-def start_compose(settings: Settings, limits: Limits, group: Group, deadline_seconds: float, log: Log) -> None:
-    """Start the group's Compose services that do not run and wait until each is ready. One deadline of ``deadline_seconds``, fixed here, bounds the first
-    read, ``up`` and every readiness read: each gets only the time left."""
-    if not group.compose:
-        return
-    started = time.monotonic()
-    ends = started + deadline_seconds
+def guarded_compose(arguments: list[str], data: str | None, seconds: float) -> tuple[int, str, str]:
+    """Run a Docker or Compose command of the guard with an empty environment: the guard names the program by its path and the daemon by --host."""
+    try:
+        result = run_command(arguments[0], arguments[1:], timeout=seconds, env={}, input_text=data)
+    except FileNotFoundError, TimeoutExpired:
+        return 1, "", "the command did not run"
+    return result.returncode, result.stdout, result.stderr
+
+
+def start_request(settings: Settings, limits: Limits, group: Group, deadline_seconds: float) -> Request:
+    """The guard's request for a group: its services and every dependency that Compose starts, none replaced, with the deploy's settings files."""
+    return Request(
+        step="group",
+        compose_directory=settings.compose_directory,
+        project=settings.project,
+        docker=shutil.which(DOCKER_PROGRAM) or "",
+        docker_host=os.environ.get("DOCKER_HOST") or LOCAL_DAEMON,
+        limits_text=render_environment(limits),
+        services=group.compose,
+        start_seconds=deadline_seconds,
+    )
+
+
+def guarded_start(settings: Settings, limits: Limits, group: Group, deadline_seconds: float) -> None:
+    """Start the group's Compose services on this machine through the guard, the same checks and start as the deploy's, unless every one already runs. A
+    refusal of the guard raises its ``Refusal``. The host starter runs this for the code location. One deadline of ``deadline_seconds`` bounds the read and
+    the guard's creates and start."""
+    ends = time.monotonic() + deadline_seconds
     label = "starting the group"
     states = read_states(settings, min(time_left(ends, label), COMMAND_SECONDS), regular=True)
     if not all(name in states and states[name].state == "running" for name in group.compose):
-        docker(up_arguments(settings, group), timeout=time_left(ends, label), label=label, env=rendered_environment(settings, limits))
-    wait_ready(settings, group, deadline_seconds, log, started=started)
+        start(guarded_compose, start_request(settings, limits, group, time_left(ends, label)))
+
+
+def starter_margin(settings: Settings) -> float:
+    """What the deadline of a start or a stop gains where the host starter runs it: the starter's own start and its pass over the ready folder."""
+    return STARTER_MARGIN_SECONDS if settings.starter is not None else 0
+
+
+def ask_starter(starter: StarterClient, action: str, group: Group, services: Sequence[str], wait_seconds: float) -> None:
+    """Have the host starter start ``services`` of the group, or stop the group but ``services``, wait at most ``wait_seconds`` for its result, and raise a
+    fixed ``GroupError`` for each result but ``done``. A stop that the starter sent and could not confirm ends as one of this machine does."""
+    try:
+        code = starter.ask(action, group.name, services, wait_seconds)
+    except StarterError as error:
+        raise FixedGroupError(str(error)) from None
+    if code == "done":
+        return
+    if code.startswith("guard_"):
+        raise GuardRefused(str(refusal(code.removeprefix("guard_"))))
+    if code == "spark_group":
+        raise SparkGroupRefused(f"the group {group.name} is a Spark group: {SPARK_REFUSAL}")
+    if code == "stop_not_confirmed":
+        raise GroupError(f"group {group.name}: the host starter sent the stop and could not confirm it").coded(Refusal.GROUP_SERVICE_NOT_STOPPED)
+    raise FixedGroupError(refused_text(code))
+
+
+def start_compose(settings: Settings, limits: Limits, group: Group, deadline_seconds: float, log: Log) -> None:
+    """Start the group's Compose services that do not run through the guard, here or through the host starter, and wait until each is ready. One deadline of
+    ``deadline_seconds`` (and ``starter_margin``), fixed here, bounds the first read, the start and every readiness read: each gets only the time left."""
+    if not group.compose:
+        return
+    started = time.monotonic()
+    seconds = deadline_seconds + starter_margin(settings)
+    if settings.starter is not None:
+        ask_starter(settings.starter, "up", group, group.compose, time_left(started + seconds, "starting the group"))
+    else:
+        try:
+            guarded_start(settings, limits, group, seconds)
+        except GuardRefusal as error:
+            raise GuardRefused(str(error)) from None
+    wait_ready(settings, group, seconds, log, started=started)
 
 
 def stop_compose(
@@ -540,16 +623,20 @@ def stop_compose(
     deadline_seconds: float = STOP_DEADLINE_SECONDS,
     ends: float | None = None,
 ) -> tuple[str, ...]:
-    """Stop the group's Compose services that are alive and not in ``keep``, and return their names. Nothing alive means nothing to do. One deadline,
-    ``ends`` (a time of ``time.monotonic``, the end of the stop that calls this) or ``deadline_seconds`` from now, bounds the read, the stop and the read-back:
-    each gets only the time left."""
-    ends = time.monotonic() + deadline_seconds if ends is None else ends
+    """Stop the group's Compose services that are alive and not in ``keep``, here or through the host starter, and return their names. Nothing alive means
+    nothing to do. One deadline, ``ends`` (a time of ``time.monotonic``, the end of the stop that calls this) or ``deadline_seconds`` (and
+    ``starter_margin``) from now, bounds the read, the stop and the read-back: each gets only the time left. The read-back here confirms the stop also
+    after the starter's own."""
+    ends = time.monotonic() + deadline_seconds + starter_margin(settings) if ends is None else ends
     label = "stopping the group"
     states = read_states(settings, min(time_left(ends, label), COMMAND_SECONDS))
     alive = tuple(name for name in group.compose if name not in keep and name in states and states[name].state in ALIVE_STATES)
     if not alive:
         return ()
-    docker(stop_arguments(settings, group.name, alive), timeout=time_left(ends, label), label=label, env=rendered_environment(settings, limits))
+    if settings.starter is not None:
+        ask_starter(settings.starter, "down", group, tuple(name for name in group.compose if name in keep), time_left(ends, label))
+    else:
+        docker(stop_arguments(settings, group.name, alive), timeout=time_left(ends, label), label=label, env=rendered_environment(settings, limits))
     after = read_states(settings, min(time_left(ends, label), COMMAND_SECONDS))
     left = [after[name] for name in alive if name in after and after[name].state in ALIVE_STATES]
     if left:
@@ -649,7 +736,7 @@ def start_group(
     before = running_services(settings, limits)
     decision = admit(settings, limits, group, wait_seconds, log)
     log(f"admission: {describe(decision)}")
-    ends = time.monotonic() + deadline_seconds
+    ends = time.monotonic() + deadline_seconds + starter_margin(settings)
     start_compose(settings, limits, group, deadline_seconds, log)
     brought_up: list[str] = scaled if scaled is not None else []
     unsure: list[str] = unconfirmed if unconfirmed is not None else []
@@ -677,7 +764,7 @@ def stop_group(
     limits = load_limits(settings.limits_file)
     group = find_group(limits, group_name)
     require_control(settings, group)
-    ends = time.monotonic() + deadline_seconds
+    ends = time.monotonic() + deadline_seconds + (starter_margin(settings) if group.compose else 0)
     stopped = list(stop_compose(settings, limits, group, keep, log, deadline_seconds=deadline_seconds, ends=ends))
     if group.k3s and settings.k3s is not None:
         workloads = tuple(name for name in group.k3s if name not in keep)

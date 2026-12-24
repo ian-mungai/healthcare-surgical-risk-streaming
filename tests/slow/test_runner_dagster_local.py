@@ -40,7 +40,7 @@ import yaml
 from scripts.process import CompletedProcess
 from tests.e2e import run_record
 from tests.e2e.run_record import ROOT
-from tests.fast import admitted_launch, data_cache, local_secrets, run_minimal, run_registry, run_save
+from tests.fast import admitted_launch, data_cache, host_target, local_secrets, run_minimal, run_registry, run_save
 from tests.fast.dagster_state_support import launches_bytes
 from tests.fast.gate_stand_in import bare, with_images
 from tests.fast.gate_stand_in import record as gate_record
@@ -494,7 +494,7 @@ class PublishedWebPortOnTheRealTargets(unittest.TestCase):
 
     def host(self) -> Any:
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address = "synthetic", "192.0.2.1"
+        remote.machine = host_target.Machine("192.0.2.1", "synthetic")
         remote.compose_directory, remote.secrets_directory, remote.project = "/opt/platform/compose", "/opt/platform/secrets", ""
         return self.runner.Stack(remote, SimpleNamespace(commands=[]), [])
 
@@ -516,7 +516,7 @@ class PublishedWebPortOnTheRealTargets(unittest.TestCase):
         for label, out, err, port in self.REPLIES:
             with (
                 self.subTest(label),
-                mock.patch.object(self.runner, "ssh_arguments", lambda _id: []),
+                mock.patch.object(host_target, "ssh_arguments", lambda *_: []),
                 mock.patch.object(self.runner, "run_bytes", self.ssh_that_answers(out, err)),
             ):
                 self.assertEqual(port, self.runner.published_web_port(self.host()))
@@ -556,7 +556,7 @@ class EveryReplyIsDecodedOnceFromItsBytes(unittest.TestCase):
 
     def host(self) -> Any:
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address = "synthetic", "192.0.2.1"
+        remote.machine = host_target.Machine("192.0.2.1", "synthetic")
         remote.compose_directory, remote.secrets_directory, remote.project = "/opt/platform/compose", "/opt/platform/secrets", ""
         return self.runner.Stack(remote, SimpleNamespace(commands=[]), [])
 
@@ -579,7 +579,7 @@ class EveryReplyIsDecodedOnceFromItsBytes(unittest.TestCase):
         if target == "local":
             return stack, lambda: reader(["docker", "inspect", "synthetic"])
         patches: tuple[Any, ...] = (
-            mock.patch.object(self.runner, "ssh_arguments", lambda _id: []),
+            mock.patch.object(host_target, "ssh_arguments", lambda *_: []),
             mock.patch.object(self.runner, "run_bytes", self.ssh_that_answers(out, err)),
         )
 

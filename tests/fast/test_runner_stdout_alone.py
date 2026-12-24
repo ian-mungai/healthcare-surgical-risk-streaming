@@ -29,7 +29,7 @@ from typing import Any
 from unittest import mock
 
 from tests.e2e.run_record import Record
-from tests.fast import docker_gate, run_minimal, run_registry
+from tests.fast import docker_gate, host_target, run_minimal, run_registry
 from tests.fast import proven_gate as gate
 from tests.fast.framing_wire import curl_printed
 from tests.fast.runner_import import import_runner
@@ -105,7 +105,8 @@ def patched(module: ModuleType, stdout: str, code: int = 0) -> Iterator[None]:
     its commands through the gate's one launcher (``proven_gate.launch``) gets the answer there."""
     answer = SimpleNamespace(returncode=code, stdout=stdout, stderr=WARNING)
     with (
-        mock.patch.multiple(module, ssh_arguments=lambda run_id: [], run_command=lambda *a, **k: answer),
+        mock.patch.object(host_target, "ssh_arguments", return_value=[]),
+        mock.patch.object(module, "run_command", lambda *a, **k: answer),
         mock.patch.object(gate, "run_command", lambda *a, **k: answer),
     ):
         yield
@@ -113,7 +114,8 @@ def patched(module: ModuleType, stdout: str, code: int = 0) -> Iterator[None]:
 
 def new_remote(module: ModuleType) -> Any:
     remote = module.Remote.__new__(module.Remote)
-    remote.run_id, remote.address, remote.port, remote.errors = "run", "host", 8200, []
+    remote.machine = host_target.Machine("host", "run")
+    remote.port, remote.errors = 8200, []
     return remote
 
 
@@ -204,7 +206,11 @@ class RemoteReadsStandardOutput(unittest.TestCase):
             def late(*arguments: Any, error: Any = module.TimeoutExpired, **keywords: Any) -> Any:
                 raise error("ssh", 1)
 
-            with self.subTest(runner=name), mock.patch.multiple(module, ssh_arguments=lambda run_id: [], run_command=late):
+            with (
+                self.subTest(runner=name),
+                mock.patch.object(host_target, "ssh_arguments", return_value=[]),
+                mock.patch.object(module, "run_command", late),
+            ):
                 code, output = new_remote(module).read(["docker", "ps"])
                 self.assertEqual((code, output), (255, ""))
 

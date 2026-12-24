@@ -1,0 +1,25 @@
+# Reads nothing from the host. The one render of limits.env, the memory limits that Compose reads: the limits file (compose/limits.yml) through its loader
+# (scripts/stack/limits.py) on the computer that runs Ansible. render_environment.yml writes limits.env from it, and the start (start.yml) renders it
+# again and hands it to the start module's render, which compares limits.env with it, so the file can only set the limits' own names (MEM_LIMIT_<SERVICE>).
+# Both tasks hide their result (no_log), so no run prints the text. The YAML escape \n in the set_fact is a real line break inside Jinja's string; Jinja's
+# own \\n escape would stay as two characters.
+- name: Render the memory limits from the limits file
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -m
+      - scripts.stack.limits
+      - render
+    chdir: "{{ role_path }}/../../.."
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+  register: compose_stack_limits
+  no_log: true
+  timeout: 60
+
+- name: Keep the text of limits.env as rendered
+  ansible.builtin.set_fact:
+    compose_stack_limits_text: "{{ compose_stack_limits.stdout ~ '\n' }}"
+  no_log: true

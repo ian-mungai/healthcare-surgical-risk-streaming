@@ -19,7 +19,7 @@ from typing import Any, overload
 
 from scripts.aws_cli import AWS_TIMEOUT_SECONDS
 from scripts.infra.host import RELEASE_DEADLINE_SECONDS
-from scripts.infra.state_bootstrap import location_names
+from scripts.infra.state_bootstrap import removal_proven
 from scripts.infra.teardown import GONE_DEADLINE_SECONDS
 from scripts.infra.terraform_wrapper import APPLY_TIMEOUT_SECONDS, INIT_TIMEOUT_SECONDS, PLAN_TIMEOUT_SECONDS
 from scripts.process import CompletedProcess, TimeoutExpired, run_command, timeout_text
@@ -73,7 +73,6 @@ class StopRun(Exception):
 CREATE_STEP = "scripts.infra.state_bootstrap create"
 CREATE_ATTEMPTED = "attempted"
 CREATE_NONE = "none"
-CREATE_CREATED = "created"
 MARGIN_SECONDS = 10 * AWS_TIMEOUT_SECONDS
 # The S3 requests of the teardown's data cleanup, each of which can take ``AWS_TIMEOUT_SECONDS`` (a drift check in the fast tests counts them again
 # in ``scripts/infra/teardown.py``): the requests that do not depend on the bucket's contents (the listings, the owner checks, the bucket's deletion), and the
@@ -81,16 +80,17 @@ MARGIN_SECONDS = 10 * AWS_TIMEOUT_SECONDS
 S3_FIXED_CALLS = 8
 S3_CALLS_PER_VERSION = 1
 # The seconds that a command's own bounded steps can take in all, counted from the commands' Terraform calls (a drift check in the fast tests counts them
-# again): the wrapper's plan is the init, the workspace check, the plan and two shows; its apply is two shows and the apply; the inventory is the init, the
-# workspace check and a show; the teardown's plan is a wrapper plan (its state reads are of the local file); its destroy is a show, the apply, the Tailscale
-# release and the waits for the bucket and for the removal checks, and the S3 requests that do not depend on the bucket's contents. The requests for each
-# version in the bucket come on top (``command_deadline``).
+# again): the wrapper's plan is the init, the workspace check, the plan, two shows and the show that completes the creation record; its apply is three
+# shows (one of the plan, and one before and one after the apply to complete the creation record) and the apply; the inventory is the init, the workspace
+# check and a show; the teardown's plan is an inventory and a wrapper plan (its state reads are of the local file); its destroy is two shows (the plan and
+# the whole state that the plan is read against), the apply, the Tailscale release and the waits for the bucket and for the removal checks, and the S3
+# requests that do not depend on the bucket's contents. The requests for each version in the bucket come on top (``command_deadline``).
 STEP_SECONDS: dict[tuple[str, str], int] = {
-    ("scripts.infra.terraform_wrapper", "plan"): INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS,
-    ("scripts.infra.terraform_wrapper", "apply"): 2 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS,
+    ("scripts.infra.terraform_wrapper", "plan"): INIT_TIMEOUT_SECONDS + 5 * PLAN_TIMEOUT_SECONDS,
+    ("scripts.infra.terraform_wrapper", "apply"): 3 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS,
     ("scripts.infra.inventory", ""): INIT_TIMEOUT_SECONDS + 2 * PLAN_TIMEOUT_SECONDS,
-    ("scripts.infra.teardown", "plan"): INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS,
-    ("scripts.infra.teardown", "destroy"): PLAN_TIMEOUT_SECONDS
+    ("scripts.infra.teardown", "plan"): 2 * INIT_TIMEOUT_SECONDS + 7 * PLAN_TIMEOUT_SECONDS,
+    ("scripts.infra.teardown", "destroy"): 2 * PLAN_TIMEOUT_SECONDS
     + APPLY_TIMEOUT_SECONDS
     + RELEASE_DEADLINE_SECONDS
     + 2 * GONE_DEADLINE_SECONDS
@@ -220,8 +220,8 @@ def settle_binding(
     binding (the commands write the binding before they create anything), the binding says that this run created nothing (``bucket_creation`` is ``none``:
     the create step refused a bucket that already existed, so no bucket and no object is removed, because none is this run's), or ``remove`` (the runner's
     removal of the bucket named by the binding, returning its text and whether S3 reported the bucket gone) confirmed it. ``remove`` is called only for a
-    binding whose ``bucket_creation`` is ``created`` and whose ``bucket_location`` is the Location that the run's own create call answered for that bucket
-    (``location_names``): the bucket's creation identity from the create's own reply. Every other path keeps the binding
+    binding that proves its bucket may be removed (``removal_proven``, the teardown's own rule): the bucket is short-lived, this run created it and the
+    Location that the run's own create call answered names it. Every other path keeps the binding
     and says that resources may remain: a create step that timed out, because a child of it may still be creating the bucket, so no removal is tried; a
     binding whose ``bucket_creation`` is ``attempted``, because the create call was sent and its outcome is not known (it may have timed out and still
     land), so a later answer that S3 has no such bucket proves nothing and no removal is tried; a binding that cannot be read for any reason or names a
@@ -247,12 +247,10 @@ def settle_binding(
         return f"the binding {name} names no short-lived test bucket that can be read: nothing was removed and resources may remain; binding kept", False
     if binding.get("bucket_creation") == CREATE_NONE:
         return "no bucket was created by this run: the create step refused a bucket that already existed, so no bucket and no object was removed", True
-    if binding.get("bucket_creation") != CREATE_CREATED or not location_names(binding.get("bucket_location"), named):
-        # The bucket goes only by its creation record: the Location that this run's own create call answered for it (``location_names``). A field that
-        # says "created" with no such reply proves nothing, so nothing is removed.
+    if not removal_proven(binding):
         return (
-            f"the binding {name} holds no identity of the bucket from its create call's own reply, so no removal was tried: the test bucket may remain; "
-            "binding kept",
+            f"the binding {name} is not that of a short-lived bucket that this run is proven to have created, so no removal was tried: the test bucket may "
+            "remain; binding kept",
             False,
         )
     text, gone = remove(named)

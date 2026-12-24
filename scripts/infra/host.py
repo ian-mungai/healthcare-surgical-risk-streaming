@@ -14,29 +14,31 @@ that host's old services start at boot. For that host's first boot, ``.venv/bin/
 project access key which the host holds is deactivated; ``make host-start`` never says so (README, "Cut a host over from the Airbyte record load"). A
 deploy whose every playbook passed marks the run's host as cut over.
 ``make host-runners-place RUNNERS="..."`` (``scripts/infra/runner_place.py``) places named Git-ignored runner files in the runner folder that the deploy made.
-``host check --host-name <NAME> --instance-id <ID>`` is the deploy workflow's check: the peer with that name and tag must answer over
-SSH as the instance with that ID.
+``host check --host-name <NAME> --instance-id <ID>`` is the check that ``.github/workflows/deploy.yml`` runs, which deploys nothing: the peer
+with that name and tag must answer over SSH as the instance with that ID.
 
 Every wait has a deadline and fails with a message that names what did not happen.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from scripts.aws_cli import Aws, AwsError
 from scripts.held_output import show_advice, show_error
 from scripts.infra import aistor_licence, external_intake, state_bootstrap, strict_reply
-from scripts.infra.created import DEVICE_FILE, module_resources
+from scripts.infra.created import DEVICE_FILE, identifier, managed_resources
 from scripts.infra.inventory import write_inventory
 from scripts.infra.local_state import LocalStateError
 from scripts.infra.terraform_wrapper import STALE_LIMITS, WrapperError, apply_plan, kept_note, load_run, save_plan, stale_inputs_problem, state_json
@@ -66,8 +68,8 @@ SSH_ATTEMPT_SECONDS = 30
 # (ansible/storage.yml: the licence check, the start of AIStor and its project user) and the connection step (ansible/connection.yml: the Airbyte connection
 # step, the stop of Airbyte's ingestion group and the starts of Trino, the replay, the orchestration services and the streaming job) each have their own budget
 # from the same sum.
-HOST_SETUP_TIMEOUT_SECONDS = 12000
-STACK_TIMEOUT_SECONDS = 21900
+HOST_SETUP_TIMEOUT_SECONDS = 12600
+STACK_TIMEOUT_SECONDS = 22200
 CONNECTION_TIMEOUT_SECONDS = 12900
 STORAGE_TIMEOUT_SECONDS = 3600
 PLAYBOOKS = {
@@ -243,10 +245,10 @@ def select_peer(status: dict[str, Any], host_name: str, tag: str) -> Peer:
     return Peer(str(peers[0]["DNSName"]).rstrip("."), str(peers[0]["ID"]))
 
 
-def tailscale_status(timeout: float) -> dict[str, Any]:
+def tailscale_status(timeout: float, environment: Mapping[str, str] | None = None) -> dict[str, Any]:
     program = "tailscale" if shutil.which("tailscale") else TAILSCALE_APP
     try:
-        result = run_bytes(program, ["status", "--json"], timeout=min(timeout, SSH_ATTEMPT_SECONDS))
+        result = run_bytes(program, ["status", "--json"], env=environment, timeout=min(timeout, SSH_ATTEMPT_SECONDS))
     except FileNotFoundError:
         raise FixedHostError("the Tailscale client is not installed on this computer") from None
     except TimeoutExpired:
@@ -280,10 +282,23 @@ def record_tailscale_device(run_id: str, host_name: str, device_id: str) -> Path
     return target
 
 
+def names_itself(peer: object) -> bool:
+    """Whether a peer of the status holds what tells it from the host's device: its ID and its host name as text, and its tags as a list of text or none."""
+    if not isinstance(peer, dict):
+        return False
+    device, tags = peer.get("ID"), peer.get("Tags")
+    named = isinstance(device, str) and device != "" and isinstance(peer.get("HostName"), str)
+    return named and (tags is None or (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)))
+
+
 def require_connected(status: dict[str, Any]) -> None:
-    """Refuse a status from a client that is not running and connected: its peer list says nothing about the host's device."""
+    """Refuse a status that says nothing about the host's device: from a client that is not running and connected, with no peer list, or with a peer that
+    does not name itself. Tailscale prints ``"Peer": null`` when there is no peer, so that is an empty list, and leaves ``Tags`` out of a peer with none."""
     if status.get("BackendState") != "Running":
         raise FixedHostError("the Tailscale client on this computer is not running and connected, so the host's device cannot be checked")
+    peers = status.get("Peer", "absent")
+    if peers is not None and not (isinstance(peers, dict) and all(names_itself(peer) for peer in peers.values())):
+        raise FixedHostError("the Tailscale status of this computer holds no list of peers that this program reads, so the host's device cannot be checked")
 
 
 def device_gone(status: dict[str, Any], host_name: str, device_id: str) -> bool:
@@ -334,7 +349,61 @@ def peer_online(host_name: str, timeout: float) -> bool:
     return True
 
 
-def ssh_arguments(run_id: str) -> list[str]:
+class Connection(NamedTuple):
+    """How a deploy reaches a machine that is no EC2 host: the login user, the file that holds the one approved SSH host key, the Ansible inventory and the
+    environment settings that its Ansible runs take over this computer's.
+
+    Every SSH and Ansible call with a connection trusts that one key and nothing else, so an approved fingerprint binds the connection itself. A call without a
+    connection (the EC2 host's) behaves as before."""
+
+    user: str
+    pinned_known_hosts: Path
+    inventory: str
+    environment: Mapping[str, str]
+
+
+def login_user(connection: Connection | None) -> str:
+    return HOST_USER if connection is None else connection.user
+
+
+def child_environment(connection: Connection | None) -> dict[str, str] | None:
+    """The environment of a program that a call starts: this computer's environment with the connection's settings over it, or None (this process's own)
+    without a connection, as the EC2 host's calls have it."""
+    return None if connection is None else dict(os.environ) | dict(connection.environment)
+
+
+def ssh_arguments(run_id: str, connection: Connection | None = None) -> list[str]:
+    if connection is not None:
+        return [
+            "-F",
+            "/dev/null",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "NoHostAuthenticationForLocalhost=no",
+            "-o",
+            f"UserKnownHostsFile={connection.pinned_known_hosts}",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "HostKeyAlgorithms=ssh-ed25519",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "VerifyHostKeyDNS=no",
+            "-o",
+            "KnownHostsCommand=none",
+            "-o",
+            "CheckHostIP=no",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+        ]
     known_hosts = ROOT / "runs" / run_id / "known_hosts"
     known_hosts.parent.mkdir(parents=True, exist_ok=True)
     # LogLevel=ERROR keeps SSH's host-key note and any banner off standard error, which a reader of the host takes as part of the command's answer; a real
@@ -357,32 +426,28 @@ def keep_host_keys_of(run_id: str, instance: str) -> None:
     # A replaced host answers at the same Tailscale name with new host keys, and OpenSSH refuses a name whose saved key changed.
     folder = ROOT / "runs" / run_id
     owner = folder / "known_hosts_instance"
-    if owner.is_file() and owner.read_text().strip() == instance:
+    if strict_reply.is_file(owner) and owner.read_text().strip() == instance:
         return
     (folder / "known_hosts").unlink(missing_ok=True)
     folder.mkdir(parents=True, exist_ok=True)
     replace_owned_file(owner, f"{instance}\n", state_root=folder, mode=0o644)
 
 
-def ssh_output(run_id: str, address: str, command: str, timeout: float, *, keep_newlines: bool = False) -> str | None:
+def ssh_output(run_id: str, address: str, command: str, timeout: float, *, keep_newlines: bool = False, connection: Connection | None = None) -> str | None:
     """The output of one command on the host over SSH, or None when SSH does not answer. ``keep_newlines`` keeps its line ends as they came (a CR too)."""
     try:
-        target = [*ssh_arguments(run_id), f"{HOST_USER}@{address}", command]
-        result = run_command("ssh", target, timeout=min(timeout, SSH_ATTEMPT_SECONDS), keep_newlines=keep_newlines)
+        target = [*ssh_arguments(run_id, connection), f"{login_user(connection)}@{address}", command]
+        result = run_command("ssh", target, env=child_environment(connection), timeout=min(timeout, SSH_ATTEMPT_SECONDS), keep_newlines=keep_newlines)
     except TimeoutExpired:
         return None
     return result.stdout if result.returncode == 0 else None
 
 
 def instance_id(state: dict[str, Any]) -> str:
-    found = [
-        item["values"]["id"]
-        for item in module_resources(state.get("values", {}).get("root_module", {}))
-        if item["mode"] == "managed" and item["type"] == "aws_instance"
-    ]
+    found = [identifier(item) for item in managed_resources(state) if item["type"] == "aws_instance" and identifier(item)]
     if len(found) != 1:
         raise FixedHostError("the run's state does not hold exactly one host instance: run make host-up first")
-    return str(found[0])
+    return found[0]
 
 
 def instance_state(aws: Aws, instance: str, timeout: float) -> str:
@@ -436,7 +501,7 @@ def saved_plan(run_id: str, *, applied: bool) -> dict[str, Any]:
     first plan and ``apply_check.json`` for a later one.
     """
     folder = ROOT / "runs" / run_id / "plans"
-    found = [folder / name for name in (("apply.json",) if applied else ("apply.json", "apply_check.json")) if (folder / name).is_file()]
+    found = [folder / name for name in (("apply.json",) if applied else ("apply.json", "apply_check.json")) if strict_reply.is_file(folder / name)]
     if not found:
         raise FixedHostError("no saved plan JSON of the run gives the planned heavy_memory_mib: run make host-up again to plan first")
     unreadable = FixedHostError("the saved plan JSON of the run is not strict UTF-8 JSON of an object: run make host-up again to plan first")
@@ -487,9 +552,9 @@ def heavy_memory_variables(run_id: str, state: dict[str, Any], planned: object) 
     return {"compose_stack_heavy_memory_mib": figure}
 
 
-def platform_commit() -> str:
+def platform_commit(environment: Mapping[str, str] | None = None) -> str:
     """The commit of the checkout that the deploy places on the host."""
-    return run_command("git", ["rev-parse", "HEAD"], cwd=ROOT, timeout=GIT_TIMEOUT_SECONDS, check=True).stdout.strip()
+    return run_command("git", ["rev-parse", "HEAD"], cwd=ROOT, env=environment, timeout=GIT_TIMEOUT_SECONDS, check=True).stdout.strip()
 
 
 def registry_user(configuration: dict[str, str]) -> str:
@@ -525,17 +590,38 @@ def ansible_recap(stdout: str) -> str:
     return "".join(f"{line.strip()}\n" for line in recap if RECAP_LINE.fullmatch(line.strip()))
 
 
-def run_ansible(run_id: str, address: str, variables: dict[str, Any], playbook: str = "host.yml") -> None:
-    """Run one playbook on the host and keep its whole output privately. Only the recap counts of a playbook that passed are printed, because task output can
-    hold variable values; a failure prints nothing of it."""
-    label, output_name, budget = PLAYBOOKS[playbook]
+def ansible_environment(run_id: str, address: str, connection: Connection | None) -> dict[str, str]:
+    """The environment of one playbook run. A connection's run starts from this computer's environment without any ``ANSIBLE_`` setting, so an inherited
+    inventory, plugin list or other setting cannot change which machine or which plays run, and it names its login user and inventory itself."""
     home = ROOT / ".tools" / "ansible"
     settings = {"ANSIBLE_CONFIG": "ansible.cfg", "ANSIBLE_HOME": str(home), "ANSIBLE_LOCAL_TEMP": str(home / "tmp")}
-    environment = os.environ | settings | {"PLATFORM_HOST": address, "ANSIBLE_SSH_COMMON_ARGS": " ".join(ssh_arguments(run_id))}
+    if connection is None:
+        return dict(os.environ) | settings | {"PLATFORM_HOST": address, "ANSIBLE_SSH_COMMON_ARGS": " ".join(ssh_arguments(run_id))}
+    common = {"PLATFORM_HOST": address, "ANSIBLE_SSH_COMMON_ARGS": shlex.join(ssh_arguments(run_id, connection))}
+    inherited = {name: value for name, value in os.environ.items() if not name.startswith("ANSIBLE_")}
+    return inherited | settings | common | dict(connection.environment) | {"PLATFORM_USER": connection.user}
+
+
+def require_recap(stdout: str, stderr: str) -> None:
+    """Positive evidence that a playbook ran on the machine: a recap line of the host that counts a task and no failed or unreachable one, and no warning that
+    a play matched no host. A playbook that matched no host exits with status 0, and that is no deploy."""
+    if "no hosts matched" in stdout + stderr or "Could not match supplied host pattern" in stdout + stderr:
+        raise FixedHostError("a play of the Ansible run matched no host: nothing was deployed, check the inventory and the host's name")
+    lines = ansible_recap(stdout).splitlines()
+    if not lines or any(re.search(r"(?:failed|unreachable)=[1-9]", line) for line in lines) or not any(re.search(r"ok=[1-9]", line) for line in lines):
+        raise FixedHostError("the Ansible run shows no recap of the host with a passed task: nothing was deployed")
+
+
+def run_ansible(run_id: str, address: str, variables: dict[str, Any], playbook: str = "host.yml", connection: Connection | None = None) -> None:
+    """Run one playbook on the host and keep its whole output privately. Only the recap counts of a playbook that passed are printed, because task output can
+    hold variable values; a failure prints nothing of it. With a connection, a run without a passed task of the host is a failure too."""
+    label, output_name, budget = PLAYBOOKS[playbook]
+    environment = ansible_environment(run_id, address, connection)
+    inventory = [] if connection is None else ["--inventory", connection.inventory]
     try:
         result = run_command(
             str(ROOT / ".venv" / "bin" / "ansible-playbook"),
-            [playbook, "--extra-vars", json.dumps(variables)],
+            [*inventory, playbook, "--extra-vars", json.dumps(variables)],
             cwd=ROOT / "ansible",
             env=environment,
             timeout=budget,
@@ -547,6 +633,8 @@ def run_ansible(run_id: str, address: str, variables: dict[str, Any], playbook: 
     kept = kept_note(run_id, output_name, result.stdout + result.stderr, "full output")
     if result.returncode != 0:
         raise FixedHostError(f"the Ansible {label} failed; {kept}")
+    if connection is not None:
+        require_recap(result.stdout, result.stderr)
     # The recap's counts are shown only for a playbook that passed: a failure shows fixed text (lead rule E3), and the kept output holds the recap.
     sys.stdout.write(ansible_recap(result.stdout))
     sys.stdout.write(f"the Ansible {label} passed; {kept}\n")
@@ -560,7 +648,9 @@ class Session(NamedTuple):
     output: str
 
 
-def secret_session(run_id: str, address: str, command: list[str], ready: str, answer: Callable[[Deadline], bytes], seconds: float) -> Session:
+def secret_session(
+    run_id: str, address: str, command: list[str], ready: str, answer: Callable[[Deadline], bytes], seconds: float, connection: Connection | None = None
+) -> Session:
     """Run ``sudo <command>`` on the host over SSH and give ``answer(deadline)`` to its standard input only after its first line is exactly ``ready``.
 
     Nothing is written at the start of the session: a login startup file that reads standard input finds it empty, and a sudo that refuses the command (so
@@ -570,7 +660,8 @@ def secret_session(run_id: str, address: str, command: list[str], ready: str, an
     try:
         answered, result = run_after_ready(
             "ssh",
-            [*ssh_arguments(run_id), f"{HOST_USER}@{address}", "sudo", *command],
+            [*ssh_arguments(run_id, connection), f"{login_user(connection)}@{address}", "sudo", *command],
+            env=child_environment(connection),
             ready=ready.encode(),
             answer=answer,
             ready_timeout=READY_SECONDS,
@@ -585,14 +676,19 @@ def secret_session(run_id: str, address: str, command: list[str], ready: str, an
     return Session(answered, result.returncode, output)
 
 
-def sudo_policy_problem(run_id: str, address: str, source: Path, target: str, seconds: float) -> str | None:
+def sudo_policy_problem(run_id: str, address: str, source: Path, target: str, seconds: float, connection: Connection | None = None) -> str | None:
     """The code of a problem with a sudo drop-in on the host, or None when the host's file is the repository's file.
 
     The check reads the file's SHA-256 with one remote call (``sudo -n sha256sum <file>``). The codes are ``ssh_timeout``, ``ssh_failed``,
     ``policy_missing`` and ``policy_differs``."""
     expected = hashlib.sha256(source.read_bytes()).hexdigest()
     try:
-        result = run_command("ssh", [*ssh_arguments(run_id), f"{HOST_USER}@{address}", "sudo", "-n", "/usr/bin/sha256sum", target], timeout=seconds)
+        result = run_command(
+            "ssh",
+            [*ssh_arguments(run_id, connection), f"{login_user(connection)}@{address}", "sudo", "-n", "/usr/bin/sha256sum", target],
+            env=child_environment(connection),
+            timeout=seconds,
+        )
     except TimeoutExpired:
         return "ssh_timeout"
     if result.returncode == 255:
@@ -610,7 +706,7 @@ def licence_fact(code: str) -> str:
     return PLACEMENT_FACTS[code]
 
 
-def place_aistor_licence(run_id: str, address: str) -> str:
+def place_aistor_licence(run_id: str, address: str, connection: Connection | None = None) -> str:
     """Read AIStor's licence from this computer's OpenBao and place it on the host through one SSH session.
 
     Return ``placed``, ``unchanged``, ``absent`` or ``no_source``.
@@ -621,14 +717,14 @@ def place_aistor_licence(run_id: str, address: str) -> str:
     computer, an output or an error text; every failure is a fixed message. A licence that this computer's OpenBao does not hold (its 404) is ``absent``, and a
     computer with no Keychain item for the licence token or no ``security`` command is ``no_source``: neither is a failure, the script gets no input and no
     notice is printed here, because only the host can confirm that it has no licence (``report_aistor_state``)."""
-    problem = sudo_policy_problem(run_id, address, LICENCE_POLICY_SOURCE, LICENCE_SUDOERS_FILE, POLICY_CHECK_SECONDS)
+    problem = sudo_policy_problem(run_id, address, LICENCE_POLICY_SOURCE, LICENCE_SUDOERS_FILE, POLICY_CHECK_SECONDS, connection)
     if problem is not None:
         raise FixedHostError(LICENCE_MESSAGES[problem].format(seconds=POLICY_CHECK_SECONDS))
     outcome: dict[str, Any] = {}
 
     def read_licence(deadline: Deadline) -> bytes:
         try:
-            licence = aistor_licence.read_licence()
+            licence = aistor_licence.read_licence(environment=child_environment(connection))
         except aistor_licence.NoLicenceSource:
             outcome["placement"] = "no_source"
             return b""
@@ -640,7 +736,7 @@ def place_aistor_licence(run_id: str, address: str) -> str:
             return b""
         return licence.encode("ascii")
 
-    sent = secret_session(run_id, address, LICENCE_COMMAND, LICENCE_READY, read_licence, LICENCE_SEND_SECONDS)
+    sent = secret_session(run_id, address, LICENCE_COMMAND, LICENCE_READY, read_licence, LICENCE_SEND_SECONDS, connection)
     # A session that ran out of time says so first: the end of its time also stops the licence read, whose failure is then no cause.
     if sent.returncode == external_intake.TIMED_OUT:
         raise FixedHostError(LICENCE_MESSAGES["ssh_timeout"].format(seconds=LICENCE_SEND_SECONDS))
@@ -663,14 +759,14 @@ def place_aistor_licence(run_id: str, address: str) -> str:
     raise FixedHostError(LICENCE_MESSAGES["script_unknown"])
 
 
-def report_aistor_state(run_id: str, address: str, placement: str) -> None:
+def report_aistor_state(run_id: str, address: str, placement: str, connection: Connection | None = None) -> None:
     """After the AIStor playbook: say whether AIStor was skipped, only when this computer sent no licence and the host's own record confirms the skip.
 
     The record is the file that the playbook writes (``skipped: ...`` or ``started``), read with one fixed read-only command. When it cannot be read or is not a
     known record, the notice says that the state is unconfirmed and claims no skip."""
     if licence_fact(placement) == "placed":
         return
-    state = ssh_output(run_id, address, f"cat {AISTOR_STATE_FILE}", SSH_ATTEMPT_SECONDS)
+    state = ssh_output(run_id, address, f"cat {AISTOR_STATE_FILE}", SSH_ATTEMPT_SECONDS, connection=connection)
     record = state.strip() if state else ""
     if record.startswith("skipped:"):
         sys.stdout.write(f"{LICENCE_NO_SOURCE_NOTICE if placement == 'no_source' else LICENCE_ABSENT_NOTICE}\n")
@@ -680,14 +776,14 @@ def report_aistor_state(run_id: str, address: str, placement: str) -> None:
         sys.stdout.write(f"{LICENCE_UNCONFIRMED_NOTICE}\n")
 
 
-def place_external_secrets(run_id: str, address: str, configuration: dict[str, str]) -> None:
+def place_external_secrets(run_id: str, address: str, configuration: dict[str, str], connection: Connection | None = None) -> None:
     """Give the host's OpenBao each external secret that is still empty there (``scripts/infra/external_intake.py``), through one SSH session for each call.
 
     A value travels on standard input of ``ssh <host> sudo /usr/bin/python3 -I <the intake script>`` and nowhere else, and only after that script's ready line:
     the value is read from the source only then. The source on this computer is the kind that ``EXTERNAL_SECRETS_SOURCE`` names in ``.env`` (``openbao``, or the
     default ``prompt``). Every failure is a fixed message that names the secret and never a value; the command shows fixed text and keeps that message in the
     run's raw folder."""
-    problem = sudo_policy_problem(run_id, address, INTAKE_POLICY_SOURCE, INTAKE_SUDOERS, INTAKE_SEND_SECONDS)
+    problem = sudo_policy_problem(run_id, address, INTAKE_POLICY_SOURCE, INTAKE_SUDOERS, INTAKE_SEND_SECONDS, connection)
     if problem is not None:
         raise FixedHostError(INTAKE_POLICY_MESSAGES[problem].format(seconds=INTAKE_SEND_SECONDS))
 
@@ -701,7 +797,7 @@ def place_external_secrets(run_id: str, address: str, configuration: dict[str, s
                 refused.append(error)
                 return b""
 
-        sent = secret_session(run_id, address, INTAKE_COMMAND, INTAKE_READY, give, seconds)
+        sent = secret_session(run_id, address, INTAKE_COMMAND, INTAKE_READY, give, seconds, connection)
         # A session that ran out of time is a timeout, whatever its stopped source then said.
         if refused and sent.returncode != external_intake.TIMED_OUT:
             raise refused[0]
@@ -715,7 +811,10 @@ def place_external_secrets(run_id: str, address: str, configuration: dict[str, s
     def send_value(name: str, document: Callable[[Deadline], str]) -> tuple[int, str]:
         return session(name, document, INTAKE_VALUE_SECONDS)
 
-    source = external_intake.openbao_within() if configuration.get("EXTERNAL_SECRETS_SOURCE") == "openbao" else external_intake.timed_prompt_source()
+    keychain = functools.partial(external_intake.keychain_token, child_environment(connection))
+    source = (
+        external_intake.openbao_within(token=keychain) if configuration.get("EXTERNAL_SECRETS_SOURCE") == "openbao" else external_intake.timed_prompt_source()
+    )
     # Each secret's line names it, so the lines are written only after the whole intake passed; a refused intake keeps them with its reason (lead rule E3).
     lines: list[str] = []
     try:
@@ -747,7 +846,7 @@ def host_up(
     aistor_workload_repair: bool = False,
     new_state: bool = False,
 ) -> int:
-    existing = load_run(binding) if binding.is_file() else None
+    existing = load_run(binding) if strict_reply.is_file(binding) else None
     backend, provision_host = (existing.backend, existing.provision_host) if existing else ("environment", True)
     if backend != "local" and provision_host:
         registry_user(configuration)
@@ -761,7 +860,7 @@ def host_up(
         return 0
     host_name = f"platform-{configuration['ENVIRONMENT']}"
     if run.backend == "local" or not run.provision_host:
-        sys.stdout.write(f"run {run.run_id}: the host already exists and Terraform does not touch it; deploy to it with the deploy workflow\n")
+        sys.stdout.write(f"run {run.run_id}: the host already exists and Terraform does not touch it, so this run deploys nothing to it\n")
         write_inventory(binding)
         return 0
     state = state_json(run, configuration)
@@ -803,7 +902,7 @@ def host_stop(aws: Aws, configuration: dict[str, str], binding: Path) -> int:
 
 def host_start(aws: Aws, configuration: dict[str, str], binding: Path, *, legacy_key_retired: bool = False) -> int:
     run = load_run(binding)
-    if not legacy_key_retired and not (ROOT / "runs" / run.run_id / CUTOVER_MARKER).is_file():
+    if not legacy_key_retired and not strict_reply.is_file(ROOT / "runs" / run.run_id / CUTOVER_MARKER):
         raise FixedHostError(
             "this host has not been cut over from the Airbyte record load, and its old services start at boot, where an interrupted record sync can write"
             " Nessie main before any deploy step runs: first deactivate the project access key that the host holds, as the README section"

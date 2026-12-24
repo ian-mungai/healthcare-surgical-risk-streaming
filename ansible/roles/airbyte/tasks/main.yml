@@ -65,6 +65,9 @@
 - name: Confirm that Airbyte is ready and answers on the local address
   ansible.builtin.include_tasks: verify.yml
 
+- name: Confirm that the proxy of the publisher's public bucket starts and answers
+  ansible.builtin.include_tasks: verify_publisher_route.yml
+
 - name: Check that Airbyte holds no object of the earlier record load and no AWS destination
   ansible.builtin.include_tasks: check_earlier_objects.yml
 

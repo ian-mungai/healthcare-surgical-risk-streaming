@@ -25,7 +25,7 @@ Failure modes, each with the invariant that closes it.
    table and recorded services; a caller's variable is in ``DECLARED``; another program is in ``PROGRAMS`` with its words; an option before the subcommand
    (``leading_problem``) and a daemon option anywhere (``daemon_word``) are refused. Every refusal is one fixed text that holds no word of the caller.
 6. A program that starts Docker itself gets a word that changes what it does. Invariant 6: the typed starts (``group``, ``playbook``, ``admission``,
-   ``sampler``) build every word; a caller gives only plain names, whole numbers and absolute paths.
+   ``sampler``, ``starter``) build every word; a caller gives only plain names, whole numbers and absolute paths.
 
 What starts: ``docker --host <endpoint> <words>`` (under sudo ``sudo -n docker --host <endpoint> <words>``) with the endpoint of the run record, read back at
 each command (``Registry.require_record``), and with the child's whole environment, that of the run context with the declared variables, nothing inherited. A
@@ -33,7 +33,7 @@ each command (``Registry.require_record``), and with the child's whole environme
 ``launch_scan.gate_bypasses`` flags every process start of a gate runner that is not this module's (rule G5).
 
 Limits, stated in ``README.md`` too: the gate does not read the task text of a playbook, the text that ``ssh`` runs on a host, what a command inside a
-container (``exec``, ``run``) does, the values of role variables other than the three of ``COMMAND_VARIABLES`` (beyond a word that starts Docker) or what a
+container (``exec``, ``run``) does, the values of role variables other than the ones of ``COMMAND_VARIABLES`` (beyond a word that starts Docker) or what a
 program that ``other`` starts does. A runner that is not on the gate (``launch_scan.OFF_GATE``) keeps the guard of round 6. Words that no runner writes are
 refused by the tables and are no further promise.
 
@@ -56,7 +56,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
-from scripts.process import CompletedProcess
+from scripts.process import CompletedProcess, TimeoutExpired
 from tests.fast import run_registry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -175,13 +175,21 @@ PLAYBOOK_VARIABLES = frozenset(
 HOST_OPTIONS = ("--host", "-H")
 DAEMON_WORDS = frozenset({*HOST_OPTIONS, "--builder", "--context"})
 DAEMON_PREFIXES = ("--builder=", "--host=", "--context=", "-H")
-# The values that the gate gives every deploy last (F6 of round 7): the deploys' Compose command is wrapped in ``env -u`` to drop inherited image settings
-# (``compose_stack_environment_unset`` of ``ansible/group_vars/all.yml``), which the gate's closed environment never holds, so the wrapper is taken out and
-# the role starts ``docker`` itself, with the gate's environment.
-ANSIBLE_OVERRIDES: dict[str, Any] = {"compose_stack_environment_unset": []}
 # The Ansible variables that make the deploys' Docker command. No runner's file names one (``command_problems``): the deploy keeps its own, which start with
-# the bare word ``docker``. Any other variable is flagged when it starts a program of ``DOCKER_NAMES`` or a wrapper.
-COMMAND_VARIABLES = frozenset({"compose_stack_command", "compose_stack_docker_command", "compose_stack_environment_unset"})
+# the bare word ``docker``, and the gate gives the daemon (``last_values``). Any other variable is flagged when it starts a program of ``DOCKER_NAMES`` or a
+# wrapper.
+COMMAND_VARIABLES = frozenset(
+    {
+        "compose_stack_clean_environment",
+        "compose_stack_command",
+        "compose_stack_docker",
+        "compose_stack_docker_command",
+        "compose_stack_docker_host",
+    }
+)
+# The Ansible variable that names the Compose project of a deploy, and the folder of the start guard's code, which the deploy's start module imports.
+DEPLOY_PROJECT = "compose_stack_project"
+GUARD_FOLDER = ROOT / "scripts" / "stack" / "guard"
 DOCKER_NAMES = frozenset({"docker", "docker-compose"})
 WRAPPERS = frozenset({"env", "sudo", "sh", "bash", "dash", "zsh", "su", "doas", "nsenter", "xargs"})
 
@@ -283,6 +291,12 @@ def checked_variables(registry: run_registry.Registry, declared: Mapping[str, st
         if name == PROJECT_VARIABLE and not recorded_project(registry, value):
             raise refuse(registry, PROJECT_REFUSED)
     return found
+
+
+def last_values(endpoint: str) -> dict[str, str]:
+    """The value that the gate gives every deploy last (F6 of round 7): the daemon of the run record. The start module gives Docker its daemon as an option,
+    because the start guard runs Compose with an empty environment, so the gate's own ``DOCKER_HOST`` does not reach it."""
+    return {"compose_stack_docker_host": endpoint}
 
 
 def recorded_project(registry: run_registry.Registry, project: str) -> bool:
@@ -692,25 +706,38 @@ class Gate:
             return launcher_of(self.module)("sudo", ["-n", *assigned, path, *words], env=environment, timeout=timeout, **given)
         return launcher_of(self.module)(path, list(words), env=environment, timeout=timeout, **given)
 
+    def guarded(self, project: object) -> None:
+        """Refuse a start of ``project`` through the start guard unless the run record holds the project and its trial project (``guarded_projects``): the
+        guard creates in both, and the cleanup and its read-back cover only what is registered."""
+        projects = run_registry.guarded_projects(project) if isinstance(project, str) else ()
+        if not projects or not all(recorded_project(self.registry, one) for one in projects):
+            raise refuse(self.registry, PROJECT_REFUSED)
+
+    def project_environment(self, declared: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+        """The project that a group command or the host starter works on and the command's whole environment, from the caller's variables of
+        ``GROUP_VARIABLES``. The project is the one Compose variable of a command, so it is the gate's own: a run declares none (``RunContext``)."""
+        variables = checked_variables(self.registry, declared, GROUP_VARIABLES)
+        project = variables.pop(PROJECT_VARIABLE, None)
+        if project is None:
+            raise refuse(self.registry, PROJECT_REFUSED)
+        return project, {**self.environment(self.endpoint(), variables, GROUP_VARIABLES), PROJECT_VARIABLE: project}
+
     def group(
         self, action: str, group: str, *, make: bool, declared: Mapping[str, str], timeout: float, only: Sequence[str] | None = None
     ) -> CompletedProcess[str]:
         """The group command of the run's own project, by ``make group-<action>`` or by its module. Every word is the gate's own but the group's plain name
         and, for a ``down``, the plain names of ``only``: the services that the run's ledger recorded that it started, at least one. It is started only when
-        all of the project that it can reach is proved the run's own (``touched``)."""
+        all of the project that it can reach is proved the run's own (``touched``), and an ``up`` only when the run record holds its trial project too."""
         named = list(only or ())
         plain = isinstance(group, str) and all(isinstance(name, str) and GROUP.fullmatch(name) is not None for name in (group, *named))
         if action not in GROUP_ACTIONS or not plain or (action == "down") is not bool(named):
             raise refuse(self.registry, WORDS_REFUSED)
-        variables = checked_variables(self.registry, declared, GROUP_VARIABLES)
-        # The project is the one Compose variable of a command, so it is the gate's own: a run declares none (``RunContext``).
-        project = variables.pop(PROJECT_VARIABLE, None)
-        if project is None:
-            raise refuse(self.registry, PROJECT_REFUSED)
-        environment = {**self.environment(self.endpoint(), variables, GROUP_VARIABLES), PROJECT_VARIABLE: project}
+        project, environment = self.project_environment(declared)
         if any("$" in value for value in declared.values()):
             # ``make`` expands a variable of its environment.
             raise refuse(self.registry, VARIABLES_REFUSED)
+        if action == "up":
+            self.guarded(project)
         self.touched(project, GROUP_ACTIONS[action], ())
         if make:
             # ``ONLY`` is always on the command line of a stop: there it wins over any variable of an environment.
@@ -718,6 +745,31 @@ class Gate:
             return self._started("make", ["--no-print-directory", "-C", str(ROOT), f"group-{action}", f"GROUP={group}", *chosen], environment, timeout=timeout)
         chosen = [word for name in named for word in ("--only", name)]
         return self._started("python", ["-m", GROUPS, action, group, *chosen], environment, timeout=timeout, cwd=ROOT)
+
+    def starter(self, *, declared: Mapping[str, str], timeout: float) -> CompletedProcess[str]:
+        """One call of the host starter, which runs each waiting request of the code location and ends, as the host's one-shot unit does. No word is the
+        caller's: the folders of the requests and of the results are those of ``host.env`` in the declared Compose folder, where the last line of a name
+        holds. It can start and stop, so it is started only when all of the project that it can reach is proved the run's own (``touched``) and the run
+        record holds the trial project too (``guarded``). Those reads take part of ``timeout``: the call gets what is left, and none is made with nothing
+        left."""
+        deadline = time.monotonic() + timeout
+        project, environment = self.project_environment(declared)
+        self.guarded(project)
+        try:
+            lines = (Path(environment.get("STACK_COMPOSE_DIRECTORY", "")) / "host.env").read_text().splitlines()
+        except (OSError, ValueError) as error:
+            raise refuse(self.registry, WORDS_REFUSED) from error
+        settings = dict(line.split("=", 1) for line in lines if "=" in line)
+        folders = [settings.get(name, "") for name in STARTER_FOLDERS]
+        if not all(Path(folder).is_absolute() for folder in folders):
+            raise refuse(self.registry, WORDS_REFUSED)
+        for action in GROUP_ACTIONS.values():
+            self.touched(project, action, ())
+        words = ["-m", HOST_STARTER, "--requests", folders[0], "--results", folders[1]]
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutExpired("python", timeout)
+        return self._started("python", words, environment, timeout=left, cwd=ROOT)
 
     def playbook(
         self,
@@ -730,10 +782,12 @@ class Gate:
         path_first: Path | None = None,
         timeout: float,
     ) -> CompletedProcess[str]:
-        """A deploy of ``playbook`` on this computer with the extra variables of the JSON file ``variables`` and the gate's own values last
-        (``ANSIBLE_OVERRIDES``). A file that can change the deploy's Docker command is refused (``command_problems``). ``path_first`` is a folder
-        of the run's stand-ins of host tools that the path searches first: it holds nothing but the names of ``STAND_INS``."""
-        environment = self.environment(self.endpoint(), declared, PLAYBOOK_VARIABLES)
+        """A deploy of ``playbook`` on this computer with the extra variables of the JSON file ``variables`` and the gate's own value last (``last_values``).
+        A file that can change the deploy's Docker command is refused (``command_problems``), and so is one that names a project that the run record does not
+        hold with its trial project (``guarded``). ``path_first`` is a folder of the run's stand-ins of host tools that the path searches first: it holds
+        nothing but the names of ``STAND_INS``. The folder of the start guard's code is the gate's own value: it holds what checks a start."""
+        endpoint = self.endpoint()
+        environment = {**self.environment(endpoint, declared, PLAYBOOK_VARIABLES), "ANSIBLE_MODULE_UTILS": str(GUARD_FOLDER)}
         if not playbook.is_absolute() or not variables.is_absolute():
             raise refuse(self.registry, WORDS_REFUSED)
         try:
@@ -743,11 +797,13 @@ class Gate:
             raise refuse(self.registry, PROGRAM_REFUSED) from error
         if not isinstance(given, dict) or command_problems(given) or not held <= STAND_INS:
             raise refuse(self.registry, PROGRAM_REFUSED)
+        if DEPLOY_PROJECT in given:
+            self.guarded(given[DEPLOY_PROJECT])
         if path_first is not None:
             if not path_first.is_absolute() or ":" in str(path_first):
                 raise refuse(self.registry, PROGRAM_REFUSED)
             environment["PATH"] = f"{path_first}:{environment['PATH']}"
-        last = json.dumps(ANSIBLE_OVERRIDES, sort_keys=True)
+        last = json.dumps(last_values(endpoint), sort_keys=True)
         words = ["-v", *(["--diff"] if diff else []), "-i", "localhost,", "--extra-vars", f"@{variables}", str(playbook), "--extra-vars", last]
         return self._started("ansible-playbook", words, environment, timeout=timeout, cwd=cwd)
 
@@ -777,10 +833,19 @@ class Gate:
         return self._started("python", words, environment, timeout=timeout, cwd=ROOT, sudo=sudo)
 
     def sampler(
-        self, output: Path, *, max_seconds: int, interval_seconds: int | None = None, interrupted_in: Path | None = None, timeout: float
+        self,
+        output: Path,
+        *,
+        max_seconds: int,
+        interval_seconds: int | None = None,
+        interrupted_in: Path | None = None,
+        sudo: bool = False,
+        timeout: float,
     ) -> CompletedProcess[str]:
         """The capacity sampler, which reads Docker itself, with its samples in ``output``. With ``interrupted_in`` a shell of the gate's own text keeps its
-        output in that folder (``out.txt``, ``err.txt``), interrupts it once the file holds 5 lines and prints its exit code, one number."""
+        output in that folder (``out.txt``, ``err.txt``), interrupts it once the file holds 5 lines and prints its exit code, one number. The count's braces
+        keep away the shell's own error for a file that is not there yet: a shell opens ``< file`` before it applies a ``2>`` that stands after it. Under
+        ``sudo`` that shell and the sampler are root's, and so is each file that they make."""
         numbers = [max_seconds] if interval_seconds is None else [max_seconds, interval_seconds]
         folder = output if interrupted_in is None else interrupted_in
         if not all(whole_number(number) for number in numbers) or not output.is_absolute() or not folder.is_absolute():
@@ -790,14 +855,14 @@ class Gate:
         words += [] if interval_seconds is None else ["--interval-seconds", str(interval_seconds)]
         words += ["--max-seconds", str(max_seconds)]
         if interrupted_in is None:
-            return self._started("python", words, environment, timeout=timeout, cwd=ROOT)
+            return self._started("python", words, environment, timeout=timeout, cwd=ROOT, sudo=sudo)
         kept = [shlex.quote(str(interrupted_in / name)) for name in ("out.txt", "err.txt")]
         text = (
             f"{shlex.join([STARTERS['python'], *words])} > {kept[0]} 2> {kept[1]} & pid=$!; "
-            f'i=0; until [ "$(wc -l < {shlex.quote(str(output))} 2>/dev/null || echo 0)" -ge 5 ] || [ $i -ge 600 ]; do i=$((i+1)); sleep 0.2; done; '
+            f'i=0; until [ "$({{ wc -l < {shlex.quote(str(output))}; }} 2>/dev/null || echo 0)" -ge 5 ] || [ $i -ge 600 ]; do i=$((i+1)); sleep 0.2; done; '
             "kill -INT $pid; wait $pid; echo $?"
         )
-        return self._started("sh", ["-c", text], environment, timeout=timeout, cwd=ROOT)
+        return self._started("sh", ["-c", text], environment, timeout=timeout, cwd=ROOT, sudo=sudo)
 
     def command(
         self,
@@ -838,8 +903,8 @@ class Gate:
         return GateReader(self, timeout, sudo=sudo)
 
 
-# The programs that start Docker themselves, each by its fixed path: this project's Python (the admission dispatcher, the group commands, the capacity
-# sampler), make (the group targets), the shell of the sampler's interrupted run and a deploy's playbook. Only the gate's typed starts use them.
+# The programs that start Docker themselves, each by its fixed path: this project's Python (the admission dispatcher, the group commands, the host starter,
+# the capacity sampler), make (the group targets), the shell of the sampler's interrupted run and a deploy's playbook. Only the gate's typed starts use them.
 STARTERS = {
     "python": str(ROOT / ".venv" / "bin" / "python"),
     "make": "make",
@@ -847,7 +912,10 @@ STARTERS = {
     "ansible-playbook": str(ROOT / ".venv" / "bin" / "ansible-playbook"),
 }
 ADMISSION, SAMPLER, GROUPS = "scripts.stack.admission", "scripts.stack.capacity_sampler", "scripts.stack.groups"
-STARTING_MODULES = (ADMISSION, SAMPLER, GROUPS)
+HOST_STARTER = "scripts.stack.host_starter"
+STARTING_MODULES = (ADMISSION, SAMPLER, GROUPS, HOST_STARTER)
+# The settings of ``host.env`` that name the folders of the host starter's requests and results.
+STARTER_FOLDERS = ("START_REQUESTS_ACCESS_DIR", "START_RESULTS_ACCESS_DIR")
 GROUP = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 # What the folder of a deploy's stand-ins of host tools holds: the stand-in of ``tailscale`` and the status that it prints.
 STAND_INS = frozenset({"tailscale", "status.json"})
@@ -929,15 +997,29 @@ PROGRAMS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 # The settings that ``ssh`` may have before its host (``scripts.infra.host.ssh_arguments``): none starts a program here.
 SSH_SETTINGS = frozenset({"BatchMode", "ConnectTimeout", "LogLevel", "StrictHostKeyChecking", "UserKnownHostsFile"})
+# The further settings of a connection that trusts one approved host key (``scripts.infra.host.ssh_arguments`` with a connection), each at its one value: none
+# of them starts a program or reads a file that holds a setting. Such a connection reads no settings file (``-F /dev/null``, before every setting).
+PINNED_SETTINGS = {
+    "NoHostAuthenticationForLocalhost": "no",
+    "GlobalKnownHostsFile": "/dev/null",
+    "HostKeyAlgorithms": "ssh-ed25519",
+    "UpdateHostKeys": "no",
+    "VerifyHostKeyDNS": "no",
+    "KnownHostsCommand": "none",
+    "CheckHostIP": "no",
+    "ControlMaster": "no",
+    "ControlPath": "none",
+}
+NO_SETTINGS_FILE = ("-F", "/dev/null")
 
 
 def ssh_words(words: Sequence[str]) -> bool:
-    """Whether ``words`` are settings of ``SSH_SETTINGS``, each as ``-o <name>=<value>``, then the host and then the command that runs on it. OpenSSH reads an
-    option after the host as its own too, so the first word there is none."""
-    index = 0
+    """Whether ``words`` are settings of ``SSH_SETTINGS`` or ``PINNED_SETTINGS``, each as ``-o <name>=<value>``, after ``NO_SETTINGS_FILE`` or nothing, then the
+    host and then the command that runs on it. OpenSSH reads an option after the host as its own too, so the first word there is none."""
+    index = len(NO_SETTINGS_FILE) if tuple(words[: len(NO_SETTINGS_FILE)]) == NO_SETTINGS_FILE else 0
     while index + 1 < len(words) and words[index] == "-o":
-        name, equals, _ = words[index + 1].partition("=")
-        if name not in SSH_SETTINGS or not equals:
+        name, equals, value = words[index + 1].partition("=")
+        if not equals or (name not in SSH_SETTINGS and PINNED_SETTINGS.get(name) != value):
             return False
         index += 2
     return index < len(words) and not any(word.startswith("-") for word in words[index : index + 2])

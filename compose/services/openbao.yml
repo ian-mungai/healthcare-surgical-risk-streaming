@@ -34,7 +34,7 @@ configs:
 
 secrets:
   openbao_unlock_key_file:
-    file: ${OPENBAO_UNLOCK_KEY_FILE:-/opt/platform/.env}
+    file: ${OPENBAO_UNLOCK_KEY_FILE:?render the host settings first}
   openbao_bootstrap_secret_id:
     file: ${SECRETS_DIR:?render the host settings first}/openbao/bootstrap.secret_id
 

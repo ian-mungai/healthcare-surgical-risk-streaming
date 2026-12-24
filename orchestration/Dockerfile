@@ -6,12 +6,12 @@
 # The Compose plugin, built from the source of the release with fixed Go modules: the plugin that Docker publishes (docker/compose-bin v5.8.0, the newest release on
 # Nov 25 2026) links modules with published fixes. The Go image compiles for linux/amd64 on the builder's own platform. The source archive is checked against its
 # SHA-256, and each module that go get raises is checked against Go's checksum database. Drop this stage when a Compose release holds these versions.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS compose_build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS compose_build
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
 ADD --checksum=sha256:1836019594ad054f8459cea7efc1d52eae7d05c64217c4efffe02d0d2930c44b https://github.com/docker/compose/archive/refs/tags/v5.8.0.tar.gz /tmp/compose.tar.gz
 WORKDIR /src
 RUN tar -xzf /tmp/compose.tar.gz --strip-components=1 \
-    && go get golang.org/x/net@v0.62.0 golang.org/x/crypto@v0.59.0 github.com/klauspost/compress@v1.20.2 \
+    && go get golang.org/x/net@v0.64.0 golang.org/x/crypto@v0.60.0 github.com/klauspost/compress@v1.20.2 \
         go.opentelemetry.io/otel@v1.47.0 go.opentelemetry.io/otel/sdk@v1.47.0 go.opentelemetry.io/otel/trace@v1.47.0 \
     && go build -trimpath -ldflags "-w -X github.com/docker/compose/v5/internal.Version=v5.8.0" -o /out/docker-compose ./cmd
 
@@ -31,7 +31,7 @@ ENV PYTHONUNBUFFERED=1 \
 # indexes that it names are those three at the snapshot. The base image holds the CA certificates, so apt reads the snapshot over HTTPS and verifies the server:
 # a signed index alone could be an older one, because a snapshot keeps the old Valid-Until date of its index files and apt does not check that date (it still
 # checks their signatures). apt-get update exits with 0 when a download fails, so --error-on=any stops the build there.
-ARG DEBIAN_SNAPSHOT=20261125T230000Z
+ARG DEBIAN_SNAPSHOT=20261223T150000Z
 RUN list=/etc/apt/sources.list.d/debian.sources archive=https://snapshot.debian.org/archive \
     && stanza() { printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "$1" "$2"; } \
     && test ! -e /etc/apt/sources.list && test ! -L /etc/apt/sources.list \
@@ -57,7 +57,7 @@ RUN pip install --require-hashes --only-binary :all: --no-deps --requirement /op
     && python -m pip uninstall --yes pip && rm /usr/local/lib/python3.14/ensurepip/_bundled/pip-*.whl
 
 # The Docker command line, pinned by version and by the digest of the official image that holds it, and the Compose plugin that the first stage built.
-COPY --from=docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:29.10.2-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=compose_build /out/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 
 # The AWS command line, which the S3 store of the record load runs as the program aws: the bundle of the official image, pinned by version and by the digest of its
@@ -66,8 +66,11 @@ COPY --from=amazon/aws-cli:2.42.1@sha256:b0102d2269f87d8531d931c1a59e248101ace58
 RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws
 
 COPY --from=stack_scripts __init__.py aws_cli.py cleanup_engine.py deadline.py exact_framing.py held_output.py operator_output.py process.py project_config.py reply_reader.py results.py /opt/dagster/app/scripts/
-COPY --from=stack_scripts stack/__init__.py stack/admission.py stack/group_errors.py stack/groups.py stack/groups_k3s.py stack/job_workloads.py stack/limits.py stack/nessie.py stack/spark_run.py stack/spark_slot.py stack/tags.py stack/wire.py stack/yaml_text.py \
+COPY --from=stack_scripts stack/__init__.py stack/admission.py stack/group_errors.py stack/groups.py stack/groups_k3s.py stack/job_workloads.py stack/limits.py stack/nessie.py stack/spark_run.py stack/spark_slot.py stack/start_requests.py stack/tags.py stack/wire.py stack/yaml_text.py \
     /opt/dagster/app/scripts/stack/
+# The guard of every Compose start. Here the group command and the start requests read only its fixed refusals: a group's start runs on the host, where the
+# host starter runs the guard (scripts/stack/host_starter.py).
+COPY --from=stack_scripts stack/guard/__init__.py stack/guard/compose_guard.py /opt/dagster/app/scripts/stack/guard/
 # The table checks, the record load and the raw copy: the ingestion package (gate, manifest, table checks, copy, catalog, load, record job launch and the
 # Airbyte client of the raw copy), the pinned publisher files they read, the rules of the two Spark jobs that the controller also holds their results to, and
 # the tracked release pin that the manifest

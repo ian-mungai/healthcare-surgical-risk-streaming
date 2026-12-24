@@ -52,7 +52,7 @@ from scripts.infra import host, state_bootstrap
 from scripts.infra.host import FixedHostError, HostError
 from scripts.infra.local_state import LocalStateError
 from scripts.infra.runner_imports import LOADED_BY_PATH, OverlaySource, closure, locked_distributions, sibling_problems, unlocked
-from scripts.infra.strict_reply import decode_json, strict_text
+from scripts.infra.strict_reply import decode_json, is_file, strict_text
 from scripts.infra.terraform_wrapper import WrapperError, load_run, state_json
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.notice import Problem, Refusal
@@ -199,7 +199,7 @@ def scan_credentials(data: bytes) -> None:
     own that holds no other file, an environment of only a search path, that folder and the configuration, and no way to skip a finding by a comment in the
     file (``--ignore-gitleaks-allow``), so a variable such as ``GITLEAKS_CONFIG``, a ``.gitleaks.toml`` or ``.gitleaksignore`` in the working folder and a
     ``gitleaks:allow`` comment change nothing (the precedence of its configuration is in ``gitleaks stdin --help``)."""
-    if not GITLEAKS.is_file():
+    if not is_file(GITLEAKS):
         raise FixedHostError("the pinned credential scanner is not installed (.tools/bin/gitleaks): run make setup")
     try:
         with tempfile.TemporaryDirectory(prefix="gitleaks_") as folder:

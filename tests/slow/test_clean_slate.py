@@ -877,6 +877,7 @@ class GateRefusesEveryBypassTest(MutantHarness):
                 return (0, "unset\n", "") if args[2:3] == [module.RECORD_DIRECTORY_SCRIPT] else in_code(args, **options)
 
             host.run, host.in_code, host.instance, host.compose = run, code_location, INSTANCE, ["docker", "compose"]
+            host.pinned = False
             context.configuration = {"ENVIRONMENT": "dev"}
             context.store = mock.Mock(list_versions=lambda _prefix: [])
             context.nessie = nessie

@@ -2,9 +2,10 @@
 
 Ansible's ``stat`` computes a SHA-1 of a readable file unless ``get_checksum`` is false, and the joined stack runner runs the deploy with ``-v``. The rule is
 closed: every ``stat`` task of every tracked playbook and task file (``.yml`` and ``.yaml``) sets both options to false, except the ones listed here, each of
-which reads no secret. A new ``stat`` task therefore sets both options or is added here by a change that a review sees. A task names the module as its key or
-through ``action`` or ``local_action``; its options count only as a mapping, so a ``stat`` that gives them as a text never passes. That name must be plain
-text in every task: a template could name ``stat``, which no read of the file can tell, so a templated name there is refused.
+which reads no secret or hides its result (``no_log``), as every task that uses that result does. A new ``stat`` task therefore sets both options or is added
+here by a change that a review sees. A task names the module as its key or through ``action`` or ``local_action``; its options count only as a mapping, so a
+``stat`` that gives them as a text never passes. That name must be plain text in every task: a template could name ``stat``, which no read of the file can
+tell, so a templated name there is refused.
 The name is read as Ansible's own ``split_args`` reads it (a split at a space or a newline only, a quoted or templated stretch kept whole), not at any
 white space, so a template after a tab or inside a quoted, continued name is refused too. What a ``set_fact`` holds is facts, not tasks: a fact named
 ``action`` is no task key, but an ``action`` key beside it in the task or in any other task is still read.
@@ -47,7 +48,6 @@ COMPUTING = ("get_checksum", "get_mime")
 NO_SECRET = {
     ("roles/airbyte/tasks/release.yml", "Read the checksum of each values file"),
     ("roles/compose_stack/tasks/render_environment.yml", "Read the group of the Docker socket"),
-    ("roles/docker/tasks/main.yml", "Read when the log settings file was written"),
     ("roles/runner_checkout/tasks/archive.yml", "Look at the new folder without following a link"),
     ("roles/runner_checkout/tasks/finish.yml", "Look at the folder itself and the Git folder"),
     ("roles/runner_checkout/tasks/folders.yml", "Look at the runner folder without following a link"),
@@ -59,6 +59,9 @@ NO_SECRET = {
     ("roles/runner_checkout/tasks/python.yml", "Look at the folder of the interpreters without following a link"),
 }
 
+
+# The stat task that needs the digest of a file that can hold a secret, and the name of its result: every task of its file that uses the result hides it.
+HIDDEN = {("roles/unit_start/tasks/main.yml", "Read the files that the unit starts with"): "unit_start_state"}
 
 # The names beside ``get_mime`` that Ansible 2.22.0 reads as it, even when ``get_mime`` is also there.
 MIME_ALIASES = ("mime", "mime_type", "mime-type")
@@ -211,7 +214,7 @@ class SecretStatTest(unittest.TestCase):
 
     def refused(self, folder: Path = ANSIBLE) -> list[tuple[str, str]]:
         """What the rule refuses in the files of a folder, each as (file under the folder, name)."""
-        tasks = [key for key, runs in self.found(folder).items() if key not in NO_SECRET and not all(map(computes_nothing, runs))]
+        tasks = [key for key, runs in self.found(folder).items() if key not in NO_SECRET | HIDDEN.keys() and not all(map(computes_nothing, runs))]
         nodes = [(file, node) for file, text in task_files(folder) for node in mappings(load_yaml(text))]
         defaults = [(file, f"module_defaults: {entry}") for file, node in nodes for entry in reaching_defaults(node)]
         templated = [(file, f"templated {key}: {node.get('name')}") for file, node in nodes for key in templated_names(node)]
@@ -228,7 +231,17 @@ class SecretStatTest(unittest.TestCase):
 
     def test_each_listed_exception_is_one_stat_task_that_is_still_there(self) -> None:
         found = self.found()
-        self.assertEqual([], sorted(key for key in NO_SECRET if len(found.get(key, [])) != 1))
+        self.assertEqual([], sorted(key for key in NO_SECRET | HIDDEN.keys() if len(found.get(key, [])) != 1))
+
+    def test_each_task_that_makes_or_uses_the_digest_of_a_file_that_can_hold_a_secret_hides_it(self) -> None:
+        for (file, name), result in HIDDEN.items():
+            text = (ANSIBLE / file).read_text()
+            tasks = {str(task["name"]): task for task in mappings(load_yaml(text)) if "name" in task and "block" not in task}
+            facts = {key for node in mappings(load_yaml(text)) for key, value in node.items() if result in str(value) and key.startswith("unit_start_")}
+            uses = {title for title, task in tasks.items() if any(word in str(task) for word in {result, *facts})}
+            self.assertIn(name, uses)
+            self.assertGreater(len(uses), 1)
+            self.assertEqual([], sorted(title for title in uses if tasks[title].get("no_log") is not True))
 
     def test_each_secret_check_is_among_the_tasks_that_the_rule_reads(self) -> None:
         files = {file for file, _ in self.found()}

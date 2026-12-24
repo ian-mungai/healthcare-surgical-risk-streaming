@@ -18,6 +18,7 @@ import json
 import re
 import time
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -315,7 +316,7 @@ class PlaceTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def read_licence(self) -> str | None:
+    def read_licence(self, environment: Mapping[str, str] | None = None) -> str | None:
         if isinstance(self.licence, Exception):
             raise self.licence
         return self.licence
@@ -325,7 +326,7 @@ class PlaceTest(unittest.TestCase):
         digest = hashlib.sha256(self.sudoers.read_bytes()).hexdigest()
         return CompletedProcess([program], self.policy_status, f"{digest}  /etc/sudoers.d/aistor_licence_install\n" if self.policy_status == 0 else "", "")
 
-    def secret_session(self, run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float) -> host.Session:
+    def secret_session(self, run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float, connection: object = None) -> host.Session:
         given = answer(Deadline(time.monotonic() + 5)) if self.ready else None
         self.sessions.append((command, ready, seconds, given))
         return host.Session(self.ready, self.script_status, self.script_output)

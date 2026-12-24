@@ -151,10 +151,10 @@ class TargetsTest(unittest.TestCase):
             stale.stale_services(self.FILES, self.STARTED, self.modified(looked), [])
         self.assertIn(Path("/s/airbyte_api/client_id"), looked)
 
-    def test_a_named_service_with_a_container_whose_file_is_not_there_is_a_refusal_that_names_the_service_and_the_file(self) -> None:
+    def test_a_named_service_with_a_container_whose_file_is_not_there_is_a_refusal_that_names_the_service_and_no_path(self) -> None:
         with self.assertRaises(stale.StaleError) as raised:
             stale.stale_services(self.FILES, self.STARTED, self.modified([]), ["dagster_code_location"])
-        self.assertEqual("service dagster_code_location mounts a file that is not there: /s/airbyte_api/client_id", str(raised.exception))
+        self.assertEqual("service dagster_code_location mounts a file that is not there", str(raised.exception))
 
     def test_a_named_service_with_no_container_is_not_looked_at_because_its_first_start_reads_the_file(self) -> None:
         looked: list[Path] = []
@@ -171,7 +171,7 @@ class TargetsTest(unittest.TestCase):
 
         with self.assertRaises(stale.StaleError) as raised:
             stale.stale_services(files, {"dagster_code_location": 100.0}, modified, ["dagster_code_location"])
-        self.assertEqual("service dagster_code_location mounts a file that is not there: /s/airbyte_api/client_secret", str(raised.exception))
+        self.assertEqual("service dagster_code_location mounts a file that is not there", str(raised.exception))
 
 
 class StartTimeTest(unittest.TestCase):

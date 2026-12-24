@@ -21,23 +21,63 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from scripts import results
 from scripts.project_config import ROOT
-from scripts.stack.limits import load_limits
+from scripts.stack.limits import load_limits, parse_limits, render_environment
 from scripts.stack.yaml_text import load_yaml
-from tests.slow.ansible_support import ROLES, failed_command, load_variable, run_playbook
+from tests.fast.test_vm_target_switches import track
+from tests.slow.ansible_support import ROLES, failed_command, load_variable, run_playbook, staged_ansible, staged_repository
 from tests.slow.openbao_stand_in import Role, StandIn
 
 ROLE = ROLES / "compose_stack"
+# The start module's Compose call: the resolved file on standard input, no settings file, the case's project.
+DAEMON = "unix:///var/run/docker.sock"
+# The start's Compose call as the shared guard makes it (scripts/stack/guard/compose_guard.py): the daemon by --host, the resolved model on standard input
+# and -- before the service names.
+UP = f"--host {DAEMON} compose --project-directory @DIR@ --file - --env-file /dev/null --project-name sample up --no-start"
+START = f"--host {DAEMON} compose --project-directory @DIR@ --file - --env-file /dev/null --project-name sample start --wait --wait-timeout 30"
+ENGINE = staged_ansible().parent / "tests" / "slow" / "engine_stand_in.py"
+DEFAULT_SERVICES = ("postgres", "nessie", "dagster_code_location", "dagster_daemon", "dagster_webserver", "spark_stream")
 CHANGED_NONE = re.compile(r"changed=0\s")
 SOURCE_PATH = r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*"
 
 STAND_IN = r"""#!/bin/sh
 here="$(dirname "$0")"
+FILTER='import json, sys
+model = json.load(open(sys.argv[1]))
+words = sys.argv[2:]
+named = [word for word in words[words.index("json") + 1 :] if not word.startswith("-")] if "json" in words and "config" in words else []
+if named:
+    model["services"] = {name: body for name, body in model.get("services", {}).items() if name in named}
+print(json.dumps(model))'
 printf '%s\n' "$*" >> "$here/calls.log"
+# The guard's create, reads, start and removal go to the stand-in engine (tests/slow/engine_stand_in.py). A create marks the containers as started
+# now (the start times that the stale check reads); a create that recreates marks the start that follows, which fails while fail_recreate exists.
+case " $* " in
+  *"-guardtrial "*) exec '@PYTHON@' -I '@ENGINE@' "$here" "$@" ;;
+  *" up --no-start "*)
+    touch "$here/started"
+    case " $* " in *" --force-recreate "*)
+      touch "$here/recreating"
+      sed -i.bak 's/ .*$/ 2099-01-01T00:00:00Z/' "$here/inspect.txt"; rm -f "$here/inspect.txt.bak" ;; *)
+      if [ -f "$here/up_recreates" ]; then
+        while read -r name; do sed -i.bak "s/^id_$name .*$/id_$name 2099-01-01T00:00:00Z/" "$here/inspect.txt"; done < "$here/up_recreates"
+        rm -f "$here/inspect.txt.bak"
+      fi ;;
+    esac
+    exec '@PYTHON@' -I '@ENGINE@' "$here" "$@" ;;
+  *" compose "*" start "*)
+    if [ -f "$here/recreating" ]; then rm -f "$here/recreating"; [ -f "$here/fail_recreate" ] && { echo "unhealthy" >&2; exit 1; }; fi
+    exec '@PYTHON@' -I '@ENGINE@' "$here" "$@" ;;
+  *" ps --all --no-trunc --quiet "*|*" inspect --type container "*|*" image inspect "*|*" volume inspect "*|*" rm --force "*)
+    exec '@PYTHON@' -I '@ENGINE@' "$here" "$@" ;;
+  *" network ls "*|*" volume ls "*|*" network rm "*|*" volume rm "*)
+    exec '@PYTHON@' -I '@ENGINE@' "$here" "$@" ;;
+esac
 store="${DOCKER_CONFIG:-$here/default_config}"
 printf '%s|%s\n' "${DOCKER_CONFIG-unset}" "$(ls -ld "${DOCKER_CONFIG:-/nonexistent}" 2>/dev/null | cut -c1-10)" >> "$here/config.log"
 printf '%s: %s\n' "$1" "$(env | cut -d= -f1 | grep -E '^(IMAGE_|DOCKER_AUTH_CONFIG$)' | sort | tr '\n' ' ')" >> "$here/names.log"
@@ -79,10 +119,15 @@ for word in "$@"; do
 done
 case " $* " in *" config "*) verb=config ;; esac
 case " $* " in *" --services "*) verb=config_services ;; esac
+case " $* " in *" --variables "*) verb=config_variables ;; esac
 case " $* " in *" --format json "*) case "$verb" in ps) verb=ps_json ;; esac ;; esac
 case "$verb" in
   config_services) cat "$here/services.txt" ;;
-  config) if [ -f "$here/config.json" ]; then cat "$here/config.json"; else echo '{"services": {}}'; fi ;;
+  # The settings that the stand-in's config reads: none, so host.env and limits.env set every one.
+  config_variables) echo '{}' ;;
+  config)
+    # Like Compose, a config that names services holds only those services; this stand-in adds no dependency. The start module's render asks for all.
+    if [ -f "$here/config.json" ]; then '@PYTHON@' -I -c "$FILTER" "$here/config.json" "$@"; else echo '{"services": {}}'; fi ;;
   ps_json) if [ -f "$here/ps.json" ]; then cat "$here/ps.json"; fi ;;
   login|logout) echo "the role must not run docker $verb" >&2; exit 1 ;;
   pull)
@@ -108,7 +153,14 @@ case "$verb" in
   up)
     case " $* " in *" --force-recreate "*) [ -f "$here/fail_recreate" ] && { echo "unhealthy" >&2; exit 1; } ;; esac
     touch "$here/started"
-    case " $* " in *" --force-recreate "*) sed -i.bak 's/ .*$/ 2099-01-01T00:00:00Z/' "$here/inspect.txt"; rm -f "$here/inspect.txt.bak" ;; esac ;;
+    case " $* " in *" --force-recreate "*) sed -i.bak 's/ .*$/ 2099-01-01T00:00:00Z/' "$here/inspect.txt"; rm -f "$here/inspect.txt.bak" ;; esac
+    # The containers that a start replaces itself (Compose recreates a container whose configuration changed): each starts anew.
+    case " $* " in *" --force-recreate "*) ;; *)
+      if [ -f "$here/up_recreates" ]; then
+        while read -r name; do sed -i.bak "s/^id_$name .*$/id_$name 2099-01-01T00:00:00Z/" "$here/inspect.txt"; done < "$here/up_recreates"
+        rm -f "$here/inspect.txt.bak"
+      fi ;;
+    esac ;;
   ps) if [ -f "$here/started" ]; then echo abc123; fi ;;
   inspect) if [ -f "$here/inspect.txt" ]; then cat "$here/inspect.txt"; else echo "abc123 2026-01-01T00:00:00Z"; fi ;;
 esac
@@ -120,18 +172,45 @@ def prepare(folder: Path) -> Path:
     bin_folder = folder / "bin"
     bin_folder.mkdir()
     stand_in = bin_folder / "docker"
-    stand_in.write_text(STAND_IN.replace("@ROOT@", str(ROOT)).replace("@PYTHON@", str(ROOT / ".venv" / "bin" / "python")))
+    script = STAND_IN.replace("@ROOT@", str(staged_ansible().parent)).replace("@PYTHON@", str(ROOT / ".venv" / "bin" / "python"))
+    stand_in.write_text(script.replace("@ENGINE@", str(ENGINE)))
     stand_in.chmod(0o755)
+    # The host settings and the memory limits that the start module's render reads: host.env is empty (the stand-in's config names no setting) and
+    # limits.env is the render of the staged limits file, as the deploy writes it. The config holds the services that the start cases name; a case that
+    # needs others writes its own.
+    (folder / "compose").mkdir()
+    # The root Compose file that the start module reads for its includes; the stand-in answers every config call from config.json.
+    (folder / "compose" / "compose.yml").write_text("name: sample\n")
+    (bin_folder / "config.json").write_text(json.dumps({"services": {name: {} for name in DEFAULT_SERVICES}}))
+    (folder / "compose" / "host.env").write_text("")
+    (folder / "compose" / "limits.env").write_text(render_environment(parse_limits((staged_ansible().parent / "compose" / "limits.yml").read_text())))
     return stand_in
 
 
 def calls(stand_in: Path) -> list[str]:
+    """The logged calls, with the case's Compose folder written as ``@DIR@``."""
     log = stand_in.parent / "calls.log"
-    return log.read_text().splitlines() if log.exists() else []
+    folder = str(stand_in.parent.parent / "compose")
+    lines = log.read_text().splitlines() if log.exists() else []
+    # The trial project's calls (the guard's trial create, its reads and its removal) are the guard's own; the cases read the real project's calls.
+    return [line.replace(f" {folder} ", " @DIR@ ") for line in lines if "-guardtrial" not in line]
 
 
-def run_tasks(task_file: str, values: dict[str, object], environment: dict[str, str] | None = None) -> tuple[int, str]:
-    """Run one task file of the role. ``environment`` is the environment that every task of the play inherits, like a host's own."""
+def mirror_config(values: dict[str, object]) -> None:
+    """Write the case's root Compose file with the names of the stand-in's config: the guard reads the Compose files itself and refuses a config that
+    holds other services, secrets, configs or volumes than the files that it read."""
+    config = Path(str(values["compose_stack_docker_command"])).parent / "config.json"
+    model = json.loads(config.read_text()) if config.is_file() else {}
+    kinds = ("services", "secrets", "configs", "volumes")
+    root: dict[str, object] = {"name": "sample"} | {kind: dict.fromkeys(model[kind], {}) for kind in kinds if model.get(kind)}
+    (Path(str(values["compose_stack_compose_directory"])) / "compose.yml").write_text(json.dumps(root) + "\n")
+
+
+def run_tasks(task_file: str, values: dict[str, object], environment: dict[str, str] | None = None, options: Sequence[str] = ()) -> tuple[int, str]:
+    """Run one task file of the role. ``environment`` is the environment that every task of the play inherits, like a host's own, and ``options`` are more
+    words of ``ansible-playbook``."""
+    if "compose_stack_docker_command" in values and "compose_stack_compose_directory" in values:
+        mirror_config(values)
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         playbook = work / "check.yml"
@@ -141,15 +220,15 @@ def run_tasks(task_file: str, values: dict[str, object], environment: dict[str, 
             for index, (name, value) in enumerate((environment or {}).items())
         )
         playbook.write_text(f"- hosts: localhost\n  connection: local\n  gather_facts: false\n{inherited}  tasks:\n{include}")
-        result = run_playbook(work, playbook, ["-v", "-i", "localhost,", "--extra-vars", json.dumps(values)])
+        result = run_playbook(work, playbook, [*options, "-v", "-i", "localhost,", "--extra-vars", json.dumps(values)])
     return result.returncode, result.stdout + result.stderr
 
 
 @functools.cache
-def unset_prefix() -> tuple[str, ...]:
-    """The words that the role's Compose command starts with, as the group variables define them: ``env`` and one ``-u`` for each project image setting and for
-    ``COMPOSE_PROFILES``."""
-    found: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_environment_unset")
+def clean_prefix() -> tuple[str, ...]:
+    """The words that the role's Compose command starts with, as the group variables define them: a shell that runs the command under a cleared
+    environment (``compose_stack_clean_environment``)."""
+    found: Any = load_variable(staged_ansible() / "group_vars" / "all.yml", "compose_stack_clean_environment")
     return tuple(found)
 
 
@@ -160,10 +239,16 @@ def variables(folder: Path, stand_in: Path, **more: object) -> dict[str, object]
         "compose_stack_owner": pwd.getpwuid(os.getuid()).pw_name,
         "compose_stack_group": grp.getgrgid(os.getgid()).gr_name,
         "compose_stack_docker_command": str(stand_in),
-        "compose_stack_docker": [*unset_prefix(), str(stand_in), "compose", "--project-name", "sample"],
+        "compose_stack_docker_host": DAEMON,
+        "compose_stack_docker": [*clean_prefix(), str(stand_in), "compose", "--project-name", "sample"],
+        "compose_stack_clean_environment": list(clean_prefix()),
+        "compose_stack_resolved_file": str(folder / "compose" / "resolved.json"),
         "compose_stack_pull_deadline_seconds": 60,
         "compose_stack_start_deadline_seconds": 60,
         "compose_stack_health_deadline_seconds": 30,
+        "compose_stack_compose_directory": str(folder / "compose"),
+        "compose_stack_project": "sample",
+        "compose_stack_start_root_owner": f"{os.getuid()}:{os.getgid()}",
         **more,
     }
 
@@ -180,12 +265,12 @@ class StartTest(unittest.TestCase):
         logged, code, output = self.start(["postgres"])
         self.assertEqual(0, code, output)
         ups = [line for line in logged if " up " in f" {line} "]
-        self.assertEqual(["compose --project-name sample up --detach --wait --wait-timeout 30 postgres"], ups)
+        self.assertEqual([f"{UP} -- postgres"], ups)
 
     def test_a_start_with_no_service_named_starts_every_service(self) -> None:
         logged, code, output = self.start([])
         self.assertEqual(0, code, output)
-        self.assertEqual(["compose --project-name sample up --detach --wait --wait-timeout 30"], [line for line in logged if " up " in f" {line} "])
+        self.assertEqual([f"{UP} -- {' '.join(sorted(DEFAULT_SERVICES))}"], [line for line in logged if " up " in f" {line} "])
 
     def start_except(
         self, left_out: list[str], names: str = "postgres\nnessie\ndagster_code_location\ndagster_daemon\ndagster_webserver\n"
@@ -193,7 +278,7 @@ class StartTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
             stand_in = prepare(folder)
-            (stand_in.parent / "services.txt").write_text(names)
+            (stand_in.parent / "config.json").write_text(json.dumps({"services": {name: {} for name in names.split()}}))
             values = variables(folder, stand_in, compose_stack_start_services=[], compose_stack_start_except=left_out)
             code, output = run_tasks("start.yml", values)
             return calls(stand_in), code, output
@@ -201,25 +286,25 @@ class StartTest(unittest.TestCase):
     def test_an_empty_start_with_services_left_out_starts_every_other_service_by_name(self) -> None:
         logged, code, output = self.start_except(["dagster_code_location", "dagster_daemon", "dagster_webserver"])
         self.assertEqual(0, code, output)
-        self.assertEqual(
-            ["compose --project-name sample up --detach --wait --wait-timeout 30 nessie postgres"], [line for line in logged if " up " in f" {line} "]
-        )
-        self.assertIn("compose --project-name sample config --services", logged)
+        self.assertEqual([f"{UP} -- nessie postgres"], [line for line in logged if " up " in f" {line} "])
+        self.assertNotIn("compose --project-name sample config --services", logged, "the start reads the services from the resolved file")
 
     def test_a_start_whose_selection_is_empty_after_the_services_left_out_stops_before_compose_starts_anything(self) -> None:
-        # An up that names no service starts every service, the ones left out too, so an empty answer of config --services or one that names only services
-        # left out must stop the start.
+        # An up that names no service starts every service, the ones left out too, so a resolved file without a service or one that holds only services left
+        # out must stop the start, with the guard's fixed text for it.
         for label, names in (("an empty answer", ""), ("only services left out", "trino\nreplay\n")):
             with self.subTest(label=label):
                 logged, code, output = self.start_except(["trino", "replay"], names=names)
                 self.assertNotEqual(0, code, output)
-                self.assertIn("compose_stack_start_except", output)
+                self.assertIn("Every service is left out of this start", output)
+                self.assertIn("(refusal nothing_left)", output)
                 self.assertEqual([], [line for line in logged if " up " in f" {line} "])
 
     def test_nothing_is_left_out_when_the_list_is_empty_and_the_service_names_are_not_read(self) -> None:
         logged, code, output = self.start_except([])
         self.assertEqual(0, code, output)
-        self.assertEqual(["compose --project-name sample up --detach --wait --wait-timeout 30"], [line for line in logged if " up " in f" {line} "])
+        everything = "-- dagster_code_location dagster_daemon dagster_webserver nessie postgres"
+        self.assertEqual([f"{UP} {everything}"], [line for line in logged if " up " in f" {line} "])
         self.assertNotIn("compose --project-name sample config --services", logged)
 
     def test_a_start_that_names_services_ignores_the_ones_left_out(self) -> None:
@@ -229,9 +314,7 @@ class StartTest(unittest.TestCase):
             values = variables(folder, stand_in, compose_stack_start_services=["postgres"], compose_stack_start_except=["postgres"])
             code, output = run_tasks("start.yml", values)
             self.assertEqual(0, code, output)
-            self.assertEqual(
-                ["compose --project-name sample up --detach --wait --wait-timeout 30 postgres"], [line for line in calls(stand_in) if " up " in f" {line} "]
-            )
+            self.assertEqual([f"{UP} -- postgres"], [line for line in calls(stand_in) if " up " in f" {line} "])
 
     def test_the_containers_are_read_through_the_same_docker_command_as_the_start(self) -> None:
         logged, code, output = self.start(["postgres"])
@@ -252,8 +335,10 @@ class StartTest(unittest.TestCase):
 class StreamAdmissionTest(unittest.TestCase):
     """The orchestration start asks the real admission check whether the streaming job fits before Compose starts it, as every group start does."""
 
+    found: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_lake_services")
+    LAKE: tuple[str, ...] = tuple(found)
     LISTS: dict[str, object] = {
-        "compose_stack_lake_services": load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_lake_services"),
+        "compose_stack_lake_services": list(LAKE),
         "compose_stack_orchestration_services": ["dagster_code_location"],
         "compose_stack_stream_services": ["spark_stream"],
     }
@@ -271,10 +356,16 @@ class StreamAdmissionTest(unittest.TestCase):
             stand_in = prepare(folder)
             (stand_in.parent / "running.txt").write_text("".join(f"{name}\n" for name in running))
             (stand_in.parent / "available_mib").write_text(str(available_mib))
+            # The guard starts only services that the Compose files hold, so the config holds the lake services too.
+            named: dict[str, object] = {name: {} for name in (*DEFAULT_SERVICES, *self.LAKE)}
+            (stand_in.parent / "config.json").write_text(json.dumps({"services": named}))
             if stream == "stale":
-                mounted = folder / "client_config"
+                mounted = folder / "compose" / "client_config"
                 mounted.write_text("x")
-                config = {"services": {"spark_stream": {"configs": ["stream_config"]}}, "configs": {"stream_config": {"file": str(mounted)}}}
+                config = {
+                    "services": named | {"spark_stream": {"configs": ["stream_config"]}},
+                    "configs": {"stream_config": {"file": str(mounted)}},
+                }
                 (stand_in.parent / "config.json").write_text(json.dumps(config))
                 (stand_in.parent / "ps.json").write_text(json.dumps({"Service": "spark_stream", "ID": "id_spark_stream"}) + "\n")
                 (stand_in.parent / "inspect.txt").write_text("id_spark_stream 2026-01-01T00:00:00Z\n")
@@ -340,15 +431,14 @@ class StreamAdmissionTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         (check,) = [index for index, line in enumerate(logged) if "scripts.stack.admission" in line]
         (recreation,) = [index for index, line in enumerate(logged) if "--force-recreate" in line]
-        self.assertTrue(logged[recreation].endswith("--no-deps spark_stream"), logged[recreation])
+        self.assertTrue(logged[recreation].endswith("--no-deps -- spark_stream"), logged[recreation])
         self.assertLess(check, recreation)
 
     def test_the_lake_services_start_first_and_by_name_before_the_code_location(self) -> None:
         logged, code, output = self.deploy(self.needed_mib())
         self.assertEqual(0, code, output)
         ups = [line for line in logged if " up " in f" {line} "]
-        self.assertEqual("compose --project-name sample up --detach --wait --wait-timeout 30 trino replay", ups[0])
-        self.assertTrue(ups[1].endswith(" dagster_code_location"), ups)
+        self.assertEqual([f"{UP} -- trino replay", f"{UP} -- dagster_code_location"], ups[:2])
 
     def test_a_list_of_services_that_is_empty_or_not_defined_stops_the_start_before_compose_starts_anything(self) -> None:
         # Compose starts every service for an up that names none, so an empty list would start the streaming job before its admission check.
@@ -372,12 +462,13 @@ class RecreateTest(unittest.TestCase):
 
     def setup(self, folder: Path, *, started: dict[str, str]) -> tuple[Path, Path, Path]:
         stand_in = prepare(folder)
-        files = {"alloy": folder / "alloy.alloy", "grafana": folder / "grafana.yml"}
+        # The configuration files lie in the Compose folder, the one folder whose files the guard lets a container mount as configuration.
+        files = {"alloy": folder / "compose" / "alloy.alloy", "grafana": folder / "compose" / "grafana.yml"}
         for path in files.values():
             path.write_text("x")
             os.utime(path, (1_700_000_000, 1_700_000_000))
         config = {
-            "services": {"alloy": {"configs": [{"source": "alloy_config"}]}, "grafana": {"configs": ["grafana_config"]}, "nessie": {}},
+            "services": {"alloy": {"configs": [{"source": "alloy_config"}]}, "grafana": {"configs": ["grafana_config"]}, "nessie": {}, "postgres": {}},
             "configs": {"alloy_config": {"file": str(files["alloy"])}, "grafana_config": {"file": str(files["grafana"])}},
         }
         (stand_in.parent / "config.json").write_text(json.dumps(config))
@@ -400,7 +491,7 @@ class RecreateTest(unittest.TestCase):
             code, output = self.start(folder, stand_in, [])
             forced = self.recreations(stand_in)
         self.assertEqual(0, code, output)
-        self.assertEqual(["compose --project-name sample up --detach --wait --wait-timeout 30 --force-recreate --no-deps alloy"], forced)
+        self.assertEqual([f"{UP} --force-recreate --no-deps -- alloy"], forced)
 
     def test_a_recreate_whose_health_wait_fails_stops_with_the_slots_line_first_and_the_state_of_each_service(self) -> None:
         """The forced recreate waits for health like the start does, so a code location that cannot connect to a full server is diagnosed the same way."""
@@ -425,6 +516,34 @@ class RecreateTest(unittest.TestCase):
         self.assertIn("The recreated services did not become healthy within 30 seconds", output)
         self.assertLess(output.index("PostgreSQL connection slots could not be read"), output.index("The recreated services did not become healthy"))
         self.assertIn("State of each service:", output)
+
+    def test_the_recreate_set_is_read_after_the_start_so_a_container_that_the_start_replaced_is_not_recreated_again(self) -> None:
+        """Alloy ran before the start with an older copy of its file and is recreated. Grafana did too, but the start replaced its container (its
+        configuration changed), so it already runs with the new file and is not recreated again; a read before the start would recreate it a second
+        time. Nessie's container is newer than its file and is not recreated."""
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            stand_in = prepare(folder)
+            files = {name: folder / "compose" / f"{name}.conf" for name in ("alloy", "grafana", "nessie")}
+            for name, path in files.items():
+                path.write_text("x")
+                moment = 1_600_000_000 if name == "nessie" else 1_800_000_000
+                os.utime(path, (moment, moment))
+            config = {
+                "services": {name: {"configs": [f"{name}_config"]} for name in files},
+                "configs": {f"{name}_config": {"file": str(path)} for name, path in files.items()},
+            }
+            (stand_in.parent / "config.json").write_text(json.dumps(config))
+            (stand_in.parent / "ps.json").write_text("".join(json.dumps({"Service": name, "ID": f"id_{name}"}) + "\n" for name in files))
+            (stand_in.parent / "inspect.txt").write_text("".join(f"id_{name} 2025-01-01T00:00:00Z\n" for name in files))
+            (stand_in.parent / "started").write_text("")
+            (stand_in.parent / "up_recreates").write_text("grafana\n")
+            code, output = self.start(folder, stand_in, [])
+            forced = self.recreations(stand_in)
+        self.assertEqual(0, code, output)
+        self.assertNotIn("grafana", " ".join(forced), "the container that the start replaced was recreated a second time")
+        self.assertNotIn("nessie", " ".join(forced), "a container that is newer than its file was recreated")
+        self.assertEqual([f"{UP} --force-recreate --no-deps -- alloy"], forced)
 
     def test_a_second_run_recreates_nothing_and_changes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
@@ -466,7 +585,7 @@ class RecreateTest(unittest.TestCase):
             code, output = self.start(folder, stand_in, ["grafana"])
             forced = self.recreations(stand_in)
         self.assertEqual(0, code, output)
-        self.assertEqual(["compose --project-name sample up --detach --wait --wait-timeout 30 --force-recreate --no-deps grafana"], forced)
+        self.assertEqual([f"{UP} --force-recreate --no-deps -- grafana"], forced)
 
     def test_every_compose_command_of_the_start_runs_with_no_project_image_setting_even_when_the_host_environment_holds_stale_ones(self) -> None:
         planted = {name: f"stale/{name.lower()}@sha256:{'a' * 64}" for name in ("IMAGE_DAGSTER", "IMAGE_REPLAY", "IMAGE_SPARK")}
@@ -479,23 +598,27 @@ class RecreateTest(unittest.TestCase):
             forced = self.recreations(stand_in)
         self.assertEqual(0, code, output)
         self.assertEqual(1, len(forced))
-        compose = [line for line in names if line.startswith("compose:")]
+        # The shared read command's calls log their first word, compose; the guard's calls log theirs, --host (scripts/stack/guard/compose_guard.py).
+        compose = [line for line in names if line.startswith(("compose:", "--host:"))]
         self.assertGreaterEqual(len(compose), 5, "config, ps, the start, the recreation and the second ps")
-        self.assertEqual({"compose: "}, set(compose))
+        self.assertEqual({" "}, {line.split(":", 1)[1] for line in compose})
         self.assertIn("inspect: IMAGE_DAGSTER IMAGE_REPLAY IMAGE_SPARK ", names, "the stale settings did reach a command that is not a Compose command")
 
 
 class CommandVariableTest(unittest.TestCase):
     GROUP_VARIABLES = ROOT / "ansible" / "group_vars" / "all.yml"
 
-    def test_the_compose_command_removes_exactly_the_image_settings_and_the_profiles_with_env_and_the_docker_command_is_its_own_variable(self) -> None:
+    def test_the_compose_command_runs_under_the_cleared_environment_that_passes_no_project_image_setting_and_the_docker_command_is_its_own_variable(
+        self,
+    ) -> None:
         from scripts.stack.groups import PROJECT_IMAGE_SETTINGS
+        from tests.fast.test_start_guard import CLEARED
 
-        removed = {*PROJECT_IMAGE_SETTINGS, "COMPOSE_PROFILES"}
-        prefix = list(unset_prefix())
-        self.assertEqual("env", prefix[0])
-        self.assertEqual(["-u"] * len(removed), prefix[1::2])
-        self.assertEqual(sorted(removed), sorted(prefix[2::2]), "a COMPOSE_PROFILES in the environment would win over the profiles file")
+        prefix = list(clean_prefix())
+        self.assertEqual(["sh", "-c", CLEARED, "compose_stack"], prefix)
+        self.assertFalse(
+            [name for name in (*PROJECT_IMAGE_SETTINGS, "COMPOSE_PROFILES") if name in CLEARED], "the cleared environment passes an image or the profiles"
+        )
         command: Any = load_variable(self.GROUP_VARIABLES, "compose_stack_docker")
         self.assertEqual([*prefix, "docker", "compose"], command[: len(prefix) + 2])
         self.assertEqual("docker", load_variable(self.GROUP_VARIABLES, "compose_stack_docker_command"))
@@ -514,14 +637,19 @@ class CommandVariableTest(unittest.TestCase):
 class SecretRecreateTest(unittest.TestCase):
     """A service whose secret file was replaced after its container started is recreated alone by the Compose command; only a named service is read."""
 
-    RECREATE = "compose --project-name sample up --detach --wait --wait-timeout 30 --force-recreate --no-deps dagster_code_location"
+    RECREATE = f"{UP} --force-recreate --no-deps -- dagster_code_location"
 
     def setup(self, folder: Path, *, secret_age: int | None) -> tuple[Path, Path]:
         """The stand-in with two containers that started in 2025, and a secret file of the code location that is as old as ``secret_age`` or absent."""
         stand_in = prepare(folder)
-        secret = folder / "client_id"
+        # The secret lies in the secrets folder that host.env names, for the owner that the start passes (the guard checks the created container's file).
+        (folder / "secrets").mkdir(exist_ok=True)
+        (folder / "compose" / "host.env").write_text(f"SECRETS_DIR={folder / 'secrets'}\n")
+        secret = folder / "secrets" / "client_id"
         if secret_age is not None:
             secret.write_text("x")
+            os.chown(secret, -1, os.getgid())
+            secret.chmod(0o400)
             os.utime(secret, (secret_age, secret_age))
         config = {
             "services": {"postgres": {}, "dagster_code_location": {"secrets": [{"source": "airbyte_client_id"}]}},
@@ -571,10 +699,12 @@ class SecretRecreateTest(unittest.TestCase):
     def test_a_start_that_names_the_service_refuses_its_missing_secret_file_by_name(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
-            stand_in, secret = self.setup(folder, secret_age=None)
+            stand_in, _ = self.setup(folder, secret_age=None)
             code, output = self.start(folder, stand_in, ["dagster_code_location"])
+            logged = calls(stand_in)
         self.assertNotEqual(0, code)
-        self.assertIn(f"service dagster_code_location mounts a file that is not there: {secret}", output)
+        self.assertIn("(refusal mount)", output, "the start module refuses the missing file of the created container before the start")
+        self.assertEqual([], [line for line in logged if " start " in f" {line} "], "a service started after the start module refused")
 
 
 class PullTest(unittest.TestCase):
@@ -607,11 +737,11 @@ class PullTest(unittest.TestCase):
         values = variables(
             folder,
             stand_in,
-            compose_stack_storage_services=load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_storage_services"),
+            compose_stack_storage_services=load_variable(staged_ansible() / "group_vars" / "all.yml", "compose_stack_storage_services"),
             compose_stack_registry_user=self.USER,
             openbao_address=server.address,
             openbao_secrets_directory=str(secrets),
-            openbao_external_secrets_file=str(ROOT / "compose" / "external_secrets.txt"),
+            openbao_external_secrets_file=str(staged_ansible().parent / "compose" / "external_secrets.txt"),
         )
         return stand_in, values
 
@@ -740,11 +870,11 @@ class PullTest(unittest.TestCase):
                 shim.chmod(0o755)
                 code, output = run_tasks("pull_images.yml", values, environment={"PATH": f"{helpers}:/usr/bin:/bin"})
                 left = os.listdir(self.parent(folder))
-            self.assertNotEqual(0, code, output)
-            self.assertIn("the pull's login file is not a file with exactly one auth entry and no credsStore or credHelpers key", output)
-            self.assertEqual([], self.pulls(stand_in), "no pull ran with that file")
-            self.assertEqual([], left)
-            self.assertNotIn(self.TOKEN, output)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("the pull's login file is not a file with exactly one auth entry and no credsStore or credHelpers key", output)
+                self.assertEqual([], self.pulls(stand_in), "no pull ran with that file")
+                self.assertEqual([], left)
+                self.assertNotIn(self.TOKEN, output)
 
     def test_the_login_file_is_checked_as_raw_bytes_so_a_nul_or_other_stray_byte_is_refused_before_the_pull(self) -> None:
         """A program on the PATH that runs right after the file is written (``chmod``) changes its bytes. A shell read that drops NUL would not see it."""
@@ -768,10 +898,10 @@ class PullTest(unittest.TestCase):
                 shim.chmod(0o755)
                 code, output = run_tasks("pull_images.yml", values, environment={"PATH": f"{helpers}:/usr/bin:/bin"})
                 left = os.listdir(self.parent(folder))
-            self.assertNotEqual(0, code, output)
-            self.assertIn("the pull's login file is not a file with exactly one auth entry and no credsStore or credHelpers key", output)
-            self.assertEqual([], self.pulls(stand_in), "no pull ran with that file")
-            self.assertEqual([], left)
+                self.assertNotEqual(0, code, output)
+                self.assertIn("the pull's login file is not a file with exactly one auth entry and no credsStore or credHelpers key", output)
+                self.assertEqual([], self.pulls(stand_in), "no pull ran with that file")
+                self.assertEqual([], left)
 
     def test_the_task_file_has_no_refusal_for_a_credential_helper_on_the_path(self) -> None:
         text = (ROLE / "tasks" / "pull_images.yml").read_text()
@@ -906,11 +1036,11 @@ class PullTest(unittest.TestCase):
                 folder = Path(scratch)
                 stand_in, code, output = self.ignoring_run(folder, deadline)
                 made = self.parent(folder).exists()
-            self.assertNotEqual(0, code, output)
-            self.assertIn(f"compose_stack_pull_deadline_seconds must be more than {reserve}", output)
-            self.assertEqual([], calls(stand_in))
-            self.assertFalse(made)
-            self.assertNotIn("expected time frame", output, "Ansible's own timeout ended the task: the role's own end did not fit inside it")
+                self.assertNotEqual(0, code, output)
+                self.assertIn(f"compose_stack_pull_deadline_seconds must be more than {reserve}", output)
+                self.assertEqual([], calls(stand_in))
+                self.assertFalse(made)
+                self.assertNotIn("expected time frame", output, "Ansible's own timeout ended the task: the role's own end did not fit inside it")
 
     def test_a_pull_that_runs_past_its_deadline_is_ended_by_the_task_with_a_fixed_message_and_its_folder_is_removed(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
@@ -1177,7 +1307,7 @@ class PullTest(unittest.TestCase):
         self.assertEqual(1, len(reading))
         self.assertTrue(reading[0].get("no_log"), "the read of the token is hidden")
         self.assertEqual("openbao_external_read", reading[0]["register"])
-        self.assertNotIn("compose_stack_registry_token_file", (ROOT / "ansible" / "group_vars" / "all.yml").read_text())
+        self.assertNotIn("compose_stack_registry_token_file", (staged_ansible() / "group_vars" / "all.yml").read_text())
 
 
 class SourceCoverageTest(unittest.TestCase):
@@ -1217,10 +1347,22 @@ def uncovered(paths: set[str], sources: list[str]) -> set[str]:
 
 
 class BuiltImagesTest(unittest.TestCase):
+    def test_a_staged_service_file_that_names_an_image_outside_the_catalog_fails_the_catalog_check_when_the_work_tree_copy_is_restored(self) -> None:
+        name = "test_the_images_the_publish_command_builds_are_the_project_images_that_the_service_files_name_and_each_dockerfile_is_in_its_sources"
+        with tempfile.TemporaryDirectory() as scratch, staged_repository(Path(scratch)) as ansible:
+            loki = ansible.parent / "compose" / "services" / "loki.yml"
+            original = loki.read_text()
+            written = original.split("    image: ", 1)[1].split("\n", 1)[0]
+            track(loki, original.replace(f"    image: {written}\n", "    image: ${IMAGE_PLANTED:?render the image pins first}\n", 1))
+            loki.write_text(original)
+            with self.assertRaises(AssertionError) as failed:
+                getattr(BuiltImagesTest(name), name)()
+        self.assertIn("IMAGE_PLANTED", str(failed.exception))
+
     def test_the_images_the_publish_command_builds_are_the_project_images_that_the_service_files_name_and_each_dockerfile_is_in_its_sources(self) -> None:
-        built: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_built_images")
+        built: Any = load_variable(staged_ansible() / "group_vars" / "all.yml", "compose_stack_built_images")
         named = set()
-        for service_file in sorted((ROOT / "compose" / "services").glob("*.yml")):
+        for service_file in sorted((staged_ansible().parent / "compose" / "services").glob("*.yml")):
             document: Any = load_yaml(service_file.read_text())
             (service,) = document["services"].values()
             if str(service["image"]).startswith("${IMAGE_"):
@@ -1232,16 +1374,16 @@ class BuiltImagesTest(unittest.TestCase):
             dockerfile = image.get("dockerfile", f"{context}/Dockerfile")
             with self.subTest(image=image["tag"]):
                 self.assertEqual(set(), uncovered({dockerfile}, image["sources"]))
-                self.assertTrue((ROOT / dockerfile).is_file())
+                self.assertTrue((staged_ansible().parent / dockerfile).is_file())
                 self.assertTrue(context == "." or context in image["sources"])
                 self.assertTrue(all(re.fullmatch(SOURCE_PATH, source) for source in image["sources"]), image["sources"])
-                self.assertEqual(from_contexts(ROOT / dockerfile), set(image.get("build_contexts", {})))
+                self.assertEqual(from_contexts(staged_ansible().parent / dockerfile), set(image.get("build_contexts", {})))
                 if context == ".":
-                    self.assertEqual(set(), uncovered(copied_paths(ROOT / dockerfile), image["sources"]))
+                    self.assertEqual(set(), uncovered(copied_paths(staged_ansible().parent / dockerfile), image["sources"]))
                 self.assertTrue(set(image.get("build_contexts", {}).values()) <= set(image["sources"]))
 
     def test_the_spark_image_stages_the_release_pin_folder_of_tests_and_no_other_file_of_tests(self) -> None:
-        images: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_built_images")
+        images: Any = load_variable(staged_ansible() / "group_vars" / "all.yml", "compose_stack_built_images")
         sources = {image["name"]: image["sources"] for image in images}
         self.assertEqual(["tests/fixtures/vitaldb"], [source for source in sources["spark"] if source.split("/")[0] == "tests"])
         self.assertEqual(["spark", "scripts", "replay", "casefile", "features"], [source for source in sources["spark"] if source.split("/")[0] != "tests"])
@@ -1249,10 +1391,10 @@ class BuiltImagesTest(unittest.TestCase):
             ["orchestration", "scripts", "compose", "spark", "tests/fixtures/vitaldb", "ansible/roles/secret_files/module_utils"], sources["dagster"]
         )
         self.assertEqual(["replay", "casefile", "scripts", "features", "tests"], sources["replay"])
-        self.assertTrue((ROOT / "tests" / "fixtures" / "vitaldb" / "release.json").is_file())
+        self.assertTrue((staged_ansible().parent / "tests" / "fixtures" / "vitaldb" / "release.json").is_file())
 
     def test_the_dagster_image_gets_the_scripts_and_compose_folders_and_the_spark_image_is_built_from_the_folder_above_its_dockerfile(self) -> None:
-        images: Any = load_variable(ROOT / "ansible" / "group_vars" / "all.yml", "compose_stack_built_images")
+        images: Any = load_variable(staged_ansible() / "group_vars" / "all.yml", "compose_stack_built_images")
         built = {image["name"]: image for image in images}
         self.assertEqual(
             {

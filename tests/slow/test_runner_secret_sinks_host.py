@@ -72,13 +72,21 @@ of its fixed form, and the sweep starts the group all the same; and a cluster li
 pod reads as a running one.
 Listed after the next review, before the code: a list that is not whole (a continue token, a count of remaining items, no metadata object, another kind) is
 read as all the pods, so an empty first page passes the leftover check and the sweep starts Airbyte.
+Listed on Dec 23 2026, before the code: the run's binding names a local state file and the sweep asks S3 for an object of that path, so every sweep
+fails; a state file that is missing, cut or no JSON object, a file that is not the one of the project's rule, a binding that names no state or a backend
+that the sweep does not know passes as read or as nothing to read; a secret in the state file is not found; or the size and the failure name another place
+than the one that was read.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
+import io
 import json
+import os
+import re
 import shlex
 import shutil
 import socket
@@ -89,18 +97,23 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 from unittest import mock
 
 from scripts import results
+from scripts.infra.state_bootstrap import RunBinding
 from scripts.process import ProcessGroupSurvived, run_command
+from scripts.project_config import ROOT
 from scripts.stack.groups_k3s import SCALED
 from scripts.stack.limits import load_limits
 from tests.fast import run_minimal
+from tests.fast.ansible_paths import shared_module
 from tests.fast.inherited_support import rows_reply
 from tests.fast.runner_import import import_runner
-from tests.fast.secret_inputs import Marker, make_marker
+from tests.fast.secret_inputs import INPUTS, Marker, listed_names, make_marker
+from tests.fast.test_openbao_bootstrap import bootstrap
 from tests.fast.test_secret_inputs import nested
+from tests.slow.test_airbyte_secrets import secrets as airbyte_secrets
 
 SHELL_LESS = "loki"
 TOP_FORM = ["docker", "top"]
@@ -170,6 +183,8 @@ class FakeHost:
         self.silent: set[str] = set()
         # The ingestion group as the deploy leaves it, stopped: no workload wants a replica, and what the group command answers to a start.
         self.wanted_reply = (0, wanted_reply([]), "")
+        # What the host's Docker answers to a read of an image by its ID.
+        self.image_reply = (0, "sha256:" + "e" * 64 + "\n", "")
         self.group_reply = rows_reply("groups_up_started", scaled=["airbyte_server"], product="groups: group ingestion is up: started airbyte_server\n")
 
     def service_of(self, identifier: str) -> str:
@@ -221,6 +236,8 @@ class FakeHost:
                 json.dumps({"services": {service: self.defined for service in self.containers}}) + "\n" if "config" in args else "text of the project\n",
                 "",
             )
+        if args[:3] == ["docker", "image", "inspect"]:
+            return self.image_reply
         if args[:2] == ["docker", "inspect"] and "--format" not in args:
             return 0, json.dumps([{"Id": identifier, "Config": {"Env": ["A=1"]}} for identifier in args[2:]]) + "\n", ""
         if args[:4] == ["docker", "inspect", "--format", "{{.State.Health.Status}}"]:
@@ -526,11 +543,12 @@ class ContainerProcesses(HostCase):
         labels = {f"{read} of {service}" for read in ("command lines", "environment") for service in (SHELL_LESS, "openbao")}
         self.assertEqual(stack.attempts, dict.fromkeys(labels, 1))
 
-    def sweep(self, host: FakeHost) -> dict[str, Any]:
-        """The record's cases of a whole host sweep against the stand-in, with ten values to search for."""
+    def sweep(self, host: FakeHost, archive: Path | None = None) -> dict[str, Any]:
+        """The record's cases of a whole host sweep against the stand-in, with ten values to search for and the saved files of the folder ``archive``."""
+        texts = self.module.archive_text
         host.configuration = {"AWS_PROFILE": "p", "AWS_REGION": "r", "ENVIRONMENT": "dev"}  # type: ignore[attr-defined]
         record = sinks_record(self.module)
-        binding = SimpleNamespace(run_id="run", bucket="bucket", state_keys=[], region="r")
+        binding = SimpleNamespace(run_id="run")
         held = {f"/opt/platform/secrets/{number}": make_marker("urlsafe").value for number in range(10)}
         with (
             mock.patch.object(self.module, "Remote", lambda: host),
@@ -538,8 +556,8 @@ class ContainerProcesses(HostCase):
             mock.patch.object(self.module, "HostValues", return_value=SimpleNamespace(secret_files=lambda: held)),
             mock.patch.object(self.module, "learn_project_key"),
             mock.patch.object(self.module, "load_run", return_value=binding),
-            mock.patch.object(self.module, "archive_text", return_value=[]),
-            mock.patch.object(self.module, "read_state_objects", return_value=(["5"], [])),
+            mock.patch.object(self.module, "archive_text", lambda _folder: [] if archive is None else texts(archive)),
+            mock.patch.object(self.module, "read_state", return_value=("Terraform state", 5, True)),
         ):
             self.module.run_host_sweep(record, [], may_manage_group=True)
         self.assertTrue(in_form(record), record.observations)
@@ -557,6 +575,43 @@ class ContainerProcesses(HostCase):
             (False, True, True),
             (found["every process read succeeded at its first attempt"], found["no process stayed unread"], found["no process group survived"]),
         )
+
+    def test_a_saved_file_or_folder_that_cannot_be_read_fails_the_sweep_and_is_never_left_out(self) -> None:
+        """The saved plans are searched for each secret value: a folder that is not listed holds what nobody searched."""
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch).resolve()
+            closed, plan = folder / "plans" / "closed", folder / "plan.txt"
+            closed.mkdir(parents=True)
+            (closed / "late.txt").write_text("synthetic plan")
+            named = folder / "plans" / "named"
+            named.mkdir()
+            (named / "late.tfplan").write_text("synthetic plan")
+            plan.write_text("synthetic plan")
+            (folder / "export").mkdir()
+            for label, broken, left in (
+                ("readable", None, 0),
+                ("a folder", closed, 0),
+                ("a folder that gives its names alone", closed, 0o400),
+                ("a folder that gives the name of a file of another kind alone", named, 0o400),
+                ("a file", plan, 0),
+                ("the export's folder", folder / "export", 0),
+                ("a cut export", None, 0),
+            ):
+                with self.subTest(label):
+                    self.reset()
+                    if label == "a cut export":
+                        (folder / "export" / "evidence.tar.gz").write_bytes(b"\x1f\x8b synthetic")
+                    if broken is not None:
+                        mode = broken.stat().st_mode
+                        broken.chmod(left)
+                    try:
+                        host, _ = self.host(loki=["101"])
+                        host.process("101")
+                        sinks = self.sweep(host, archive=folder)["host sinks"]
+                    finally:
+                        if broken is not None:
+                            broken.chmod(mode)
+                    self.assertEqual((label == "readable",) * 2, (sinks.passed, flags_of(sinks)["every read succeeded"]))
 
     def test_a_survived_process_group_fails_the_whole_sweep_even_when_a_later_read_would_succeed(self) -> None:
         host, _ = self.host(loki=["101"])
@@ -845,6 +900,7 @@ class SweptCase(HostCase):
         listing_code: int = 0,
         wanted: tuple[int, str, str] | None = None,
         may_manage_group: bool = True,
+        state_read: bool = True,
     ) -> tuple[run_minimal.MinimalRecord, list[str], dict[str, str]]:
         """The host sweep's own entry point on the stand-in host, with the values of its secret files, the cluster listing made from them, and stand-ins
         for the reads of this computer and of AWS."""
@@ -862,14 +918,14 @@ class SweptCase(HostCase):
         record = sinks_record(self.module)
         log: list[str] = []
         files = {f"/opt/platform/{label.removeprefix('value of ')}": value for label, value in values.items()}
-        binding = SimpleNamespace(run_id="run", bucket="example-bucket", state_keys=["a.tfstate"], region="region")
+        binding = SimpleNamespace(run_id="run")
         stand_ins: dict[str, Any] = {
             "Remote": lambda: host,
             "load_run": lambda _binding: binding,
             "inventory_case": lambda _stack, _where: None,
             "learn_project_key": lambda _stack, _profile: {},
             "archive_text": lambda _folder: [],
-            "read_state_objects": lambda *_arguments: (["5"], []),
+            "read_state": lambda *_arguments: ("Terraform state", 5, state_read),
         }
         with mock.patch.object(self.module.HostValues, "secret_files", lambda _self: files):
             patches = [mock.patch.object(self.module, name, stand_in) for name, stand_in in stand_ins.items()]
@@ -884,6 +940,107 @@ class SweptCase(HostCase):
 
     def passed(self, record: run_minimal.MinimalRecord) -> dict[str, bool]:
         return {item.case: item.passed for item in record.observations}
+
+
+class StateOfTheRun(SweptCase):
+    """The sweep reads the Terraform state where the run's binding names it."""
+
+    content: str | None = '{"serial": 1, "resources": []}'
+    CONFIGURATION: ClassVar[dict[str, str]] = {"AWS_PROFILE": "no-such-profile", "ENVIRONMENT": "dev"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.file = self.folder / "terraform.tfstate"
+        self.asked: list[list[str]] = []
+        self.object_reply = (0, '{"serial": 1}', "")
+        patch = mock.patch.object(self.module, "state_file", lambda environment: self.file if environment == "dev" else self.folder / "other")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def binding(self, backend: str, keys: list[str]) -> RunBinding:
+        return RunBinding("20261223t1200-abcdef", "0" * 40, backend, "us-west-2", "example-bucket", "default", keys, "verified")
+
+    def read(self, backend: str, keys: list[str]) -> tuple[Any, tuple[str, int, bool]]:
+        """The stack and the answer of one read. The file is read by the real program; a call of AWS gets ``object_reply``."""
+        _, stack = self.swept()
+        self.file.unlink(missing_ok=True)
+        if self.content is not None:
+            self.file.write_text(self.content)
+        here = stack.local_capture
+
+        def capture(words: list[str], **options: Any) -> tuple[int, str, str]:
+            self.asked.append(words)
+            return self.object_reply if words[0] == "aws" else here(words, **options)
+
+        stack.local_capture = capture
+        self.known(stack, "canary", "canary-value-of-the-state")
+        return stack, self.module.read_state(stack, self.binding(backend, keys), self.CONFIGURATION)
+
+    def test_the_environments_state_is_read_from_its_file_and_no_call_goes_to_s3(self) -> None:
+        stack, (place, size, read) = self.read("environment", [str(self.file)])
+        self.assertEqual((self.module.STATE_FILES["environment"], len(cast("str", self.content)), True), (place, size, read))
+        self.assertEqual([], [words for words in self.asked if words[0] == "aws"])
+        self.assertEqual(([], []), (stack.failures, stack.leaks))
+        self.assertNotIn("S3", place)
+
+    def test_a_secret_in_the_state_file_is_found_and_is_in_no_log(self) -> None:
+        self.content = '{"serial": 1, "value": "canary-value-of-the-state"}'
+        stack, (_, _, read) = self.read("environment", [str(self.file)])
+        self.assertTrue(read)
+        self.assertTrue(self.leaked(stack, "canary"))
+        self.assertNotIn("canary-value-of-the-state", "\n".join(stack.log))
+        self.assertNotIn(str(self.file), "\n".join(stack.log))
+
+    def test_a_state_file_that_is_missing_cut_or_no_json_object_is_a_failed_read_that_names_the_file(self) -> None:
+        for content in (None, "", '{"serial": 1', "[]", "{}", '{"serial": 1} {"serial": 2}', '{"serial": 1, "serial": 2}'):
+            with self.subTest(content=content):
+                self.content = content
+                _, (place, _, read) = self.read("environment", [str(self.file)])
+                self.assertEqual((self.module.STATE_FILES["environment"], False), (place, read))
+
+    def test_a_binding_that_does_not_name_the_environments_own_file_is_a_failed_read_and_nothing_is_read(self) -> None:
+        for keys in ([], ["state/dev/terraform.tfstate"], [str(self.folder / "other")], [str(self.file), str(self.folder / "other")]):
+            with self.subTest(keys=len(keys)):
+                self.asked.clear()
+                _, (place, size, read) = self.read("environment", keys)
+                self.assertEqual((self.module.STATE_FILES["environment"], 0, False, []), (place, size, read, self.asked))
+
+    def test_the_state_of_a_run_of_its_own_is_read_from_the_runs_folder(self) -> None:
+        with mock.patch.object(self.module, "RUNS", self.folder):
+            _, stack = self.swept()
+            folder = self.folder / "20261223t1200-abcdef"
+            folder.mkdir()
+            file = folder / "terraform.tfstate"
+            file.write_text('{"serial": 1}')
+            answer = self.module.read_state(stack, self.binding("local", [str(file)]), self.CONFIGURATION)
+            other = self.module.read_state(stack, self.binding("local", [str(self.file)]), self.CONFIGURATION)
+        self.assertEqual(((self.module.STATE_FILES["local"], 13, True), (self.module.STATE_FILES["local"], 0, False)), (answer, other))
+
+    def test_the_objects_of_an_s3_binding_are_read_as_before_without_the_lock_and_named_as_s3(self) -> None:
+        keys = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
+        _, answer = self.read("s3", keys)
+        self.assertEqual((self.module.STATE_IN_S3, 13, True), answer)
+        self.assertEqual([["aws", "s3", "cp", "s3://example-bucket/state/dev/terraform.tfstate", "-"]], [words[:5] for words in self.asked])
+        for reply in ((1, "", "refused"), (0, '{"serial": 1', "")):
+            with self.subTest(reply=reply):
+                self.object_reply = reply
+                self.assertEqual((self.module.STATE_IN_S3, False), self.read("s3", keys)[1][::2])
+        self.assertEqual((self.module.STATE_IN_S3, 0, False), self.read("s3", keys[1:])[1])
+
+    def test_an_unknown_backend_is_a_failed_read_and_nothing_is_read(self) -> None:
+        for backend in ("", "azurerm", "Environment"):
+            with self.subTest(backend=backend):
+                self.assertEqual((self.module.STATE_PLACE_UNKNOWN, 0, False), self.read(backend, [str(self.file)])[1])
+                self.assertEqual([], self.asked)
+
+    def test_a_state_that_was_not_read_fails_the_sweep(self) -> None:
+        for state_read in (True, False):
+            with self.subTest(state_read=state_read):
+                record, _, _ = self.sweep(fixed(cluster_listing()), state_read=state_read)
+                self.assertEqual(state_read, self.passed(record)["host sinks"])
 
 
 class ConsumerListing(SweptCase):
@@ -1380,14 +1537,29 @@ class IngestionGroupForTheSearch(SweptCase):
         workload = self.started_run()
         with (
             mock.patch.object(self.module, "Remote", lambda: host),
-            mock.patch.object(self.module, "workload_aws_cases"),
+            mock.patch.object(self.module, "workload_storage_cases"),
             mock.patch.object(self.module, "workload_openbao_cases"),
-            mock.patch.object(self.module, "workload_grants", lambda _environment: {}),
+            mock.patch.object(self.module, "workload_grants", dict),
             mock.patch.object(self.module, "metadata_cases"),
         ):
             self.module.run_host_workload(workload, [], may_manage_group=False)
         self.assertEqual([], host.group_commands())
         self.assertFalse(self.passed(workload.record)["ingestion group"])
+
+    def test_the_workload_mode_starts_nothing_and_names_the_pinned_image_when_the_host_does_not_hold_it(self) -> None:
+        host, _ = self.swept()
+        host.configuration = {"AWS_PROFILE": "no-such-profile", "ENVIRONMENT": "dev", "S3_BUCKET": "example-bucket"}
+        host.image_reply = (1, "", "Error response from daemon: No such image\n")
+        run, printed = self.started_run(), io.StringIO()
+        with (
+            mock.patch.object(self.module, "Remote", lambda: host),
+            mock.patch.object(self.module, "committed_reference", lambda _name: "example.invalid/pinned@sha256:" + "a" * 64),
+            contextlib.redirect_stderr(printed),
+        ):
+            self.module.run_host_workload(run, [], may_manage_group=True)
+        self.assertEqual({run_minimal.IMAGES_CASE: False}, self.passed(run.record))
+        self.assertIn("docker pull example.invalid/pinned@sha256:", printed.getvalue())
+        self.assertEqual([["docker", "image", "inspect"]], [args[:3] for args in host.sent])
 
     def test_without_a_whole_list_of_the_wanted_workloads_the_group_is_not_started(self) -> None:
         marker = "synthetic_other_word"
@@ -1438,9 +1610,9 @@ class IngestionGroupForTheSearch(SweptCase):
         run = self.started_run()
         with (
             mock.patch.object(self.module, "Remote", lambda: host),
-            mock.patch.object(self.module, "workload_aws_cases"),
+            mock.patch.object(self.module, "workload_storage_cases"),
             mock.patch.object(self.module, "workload_openbao_cases"),
-            mock.patch.object(self.module, "workload_grants", lambda _environment: {}),
+            mock.patch.object(self.module, "workload_grants", dict),
             mock.patch.object(self.module, "metadata_cases", lambda *_arguments: seen.append(len(host.group_commands()))),
         ):
             self.module.run_host_workload(run, [], may_manage_group=True)
@@ -1477,6 +1649,58 @@ class MemoryPreflightOfTheLocalRun(unittest.TestCase):
         for label, code, out in (("failed", 1, f"{10**12}\n"), ("blank", 0, ""), ("not a number", 0, "lots\n"), ("two lines", 0, f"{10**12}\n1\n")):
             with self.subTest(label=label):
                 self.assertFalse(self.held(code, out))
+
+
+class PlacedBeforeTheFirstDeploy(unittest.TestCase):
+    """What ``run_host_place`` leaves on a new host is what the first deploy takes: the placement's own command runs in a real shell on a folder of this
+    computer, and the deploy's own code reads each file."""
+
+    UNLOCK_LINE = re.compile(r"OPENBAO_UNLOCK_KEY=[0-9a-f]{64}\n")
+
+    def setUp(self) -> None:
+        self.module: Any = import_runner("secret_sinks")
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="secret_sinks_test_"))).resolve()
+        names = {"name": "live host", "project": "surgical_risk", "compose_directory": "/opt/platform/compose", "secrets_directory": "/opt/platform/secrets"}
+        host = SimpleNamespace(**names, ports={}, run=self.on_this_computer)
+        record = sinks_record(self.module)
+        with mock.patch.object(self.module, "Remote", lambda: host), mock.patch.object(self.module, "finish"):
+            self.module.run_host_place(record, [])
+        self.assertTrue(all(item.passed for item in record.observations))
+        self.root = self.folder / "opt" / "platform"
+        self.placed = {str(path.relative_to(self.root)) for path in self.root.rglob("*") if path.is_file()}
+
+    def on_this_computer(self, args: list[str], *, stdin: str | None = None, **_options: Any) -> tuple[int, str]:
+        words = [word.replace("/opt/platform", str(self.folder / "opt" / "platform")) for word in args]
+        done = run_command("sh", ["-c", 'exec "$@"', "sh", *words], input_text=stdin, timeout=30)
+        return done.returncode, done.stdout
+
+    def test_the_licence_is_left_to_its_own_intake(self) -> None:
+        """The deploy takes a licence only as ``place_aistor_licence`` leaves it (root, mode 0400, a real licence), and a new host has none yet."""
+        self.assertIn("aistor/licence", next(entry for entry in INPUTS if entry.name == "aistor_licence").patterns)
+        self.assertNotIn("secrets/aistor/licence", self.placed)
+
+    def test_every_placed_file_is_one_that_the_deploy_keeps_and_gives_its_owner_and_mode(self) -> None:
+        store = shared_module("secret_files")
+        owner = (os.getuid(), os.getgid())
+        secrets_folder = self.root / "secrets"
+        postgres = {f"postgres/{name}.password" for name in ("postgres", *listed_names(ROOT / "compose" / "postgres_tools.txt"))}
+        airbyte = {f"airbyte/{name}" for name in airbyte_secrets.GENERATED}
+        alone = {"aistor/root_user", "aistor/root_password", "airbyte/secret_access_key", "grafana/admin.password"}
+        expected = {".env", *(f"secrets/{name}" for name in {"openbao/bootstrap.secret_id", *postgres, *airbyte, *alone})}
+        self.assertEqual(expected, self.placed)
+        before = {name: (self.root / name).read_text() for name in self.placed}
+        self.assertRegex(before[".env"], self.UNLOCK_LINE)
+        self.assertEqual([], [name for name, text in before.items() if name != ".env" and text != text.strip()], "a reader trims what stands around a value")
+        self.assertTrue(bootstrap.prepare(secrets_folder, self.root / ".env", owner, check_only=False))
+        passwords = store.PasswordStore.in_secrets(secrets_folder)
+        for name in sorted(postgres):
+            passwords.protect(Path(name).name.removesuffix(".password"), owner)
+        self.assertEqual([], airbyte_secrets.SecretFiles(secrets_folder).ensure_generated(owner)[0])
+        for name in sorted(alone):
+            store.read_file(secrets_folder / name, name)
+            store.set_access(secrets_folder / name, owner)
+        self.assertEqual(before, {name: (self.root / name).read_text() for name in self.placed}, "the deploy keeps every marker")
+        self.assertEqual([], [name for name in self.placed - {".env"} if store.access_differs(self.root / name, owner)])
 
 
 class PublicAddress(HostCase):

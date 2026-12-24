@@ -60,7 +60,7 @@ test-fast:
 	$(PYTHON) -m scripts.quality.parallel_tests tests/fast --workers 4
 
 test-slow:
-	$(PYTHON) -m unittest discover --start-directory tests/slow --top-level-directory .
+	$(PYTHON) -m scripts.quality.parallel_tests tests/slow --workers 4 --deadline 10800$(if $(SHARD), --shard $(SHARD))
 
 test-guards:
 	$(PYTHON) -m tests.e2e.commit_guards $(if $(SHARD),--shard $(SHARD)) $(if $(PARALLEL),--parallel $(PARALLEL))

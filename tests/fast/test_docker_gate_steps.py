@@ -60,7 +60,7 @@ class OwnProject(GateRun):
 
     def setUp(self) -> None:
         super().setUp()
-        self.register()
+        self.register(guarded=True)
         self.up(WEB, GENERATED)
         self.launcher.started.clear()
         self.engine.commands.clear()
@@ -436,11 +436,15 @@ class F6ScanForms(unittest.TestCase):
             with self.subTest(module=module):
                 source = (ROOT / Path(*module.split("."))).with_suffix(".py").read_text()
                 flagged = launch_scan.dispatcher_bypasses(source)
+                lines = source.splitlines()
+                if module in launch_scan.GUARD_CALLERS:
+                    self.assertEqual(1, len(flagged))
+                    self.assertIn(lines[flagged[0] - 1].strip(), [f"result = {call}" for call in launch_scan.GUARD_CALLS])
+                    continue
                 if module not in launch_scan.PASSED_LAUNCHERS:
                     self.assertEqual([], flagged)
                     continue
                 # A listed dispatcher passes its launcher on as a value and nothing else is flagged; its Docker program is docker on the gate's path.
-                lines = source.splitlines()
                 self.assertTrue(flagged)
                 self.assertEqual([], [line for line in flagged if not lines[line - 1].rstrip().endswith("= run_command,")])
                 self.assertIn('shutil.which("docker")', source)
@@ -488,14 +492,16 @@ class F6TheGatesDeploy(GateRun):
         self.gate.playbook(self.root / "play.yml", values, cwd=self.root, declared={}, timeout=5)
 
     def test_the_gate_gives_the_command_variables(self) -> None:
-        """No runner's file names a command variable, with any value: the deploy has its own, and the gate's last word takes the wrapper out."""
+        """No runner's file names a command variable, with any value: the deploy has its own, and the gate's last word gives the run record's daemon."""
         named: tuple[dict[str, Any], ...] = (
             {"compose_stack_command": ["docker", "-c", "x", "compose"]},
             {"compose_stack_command": ["docker", "compose"]},
             {"compose_stack_docker_command": "docker"},
             {"compose_stack_docker_command": "/usr/bin/docker"},
-            {"compose_stack_environment_unset": []},
-            {"compose_stack_environment_unset": ["env", "-u", "X"]},
+            {"compose_stack_clean_environment": []},
+            {"compose_stack_clean_environment": ["env", "-u", "X"]},
+            {"compose_stack_docker": ["synthetic"]},
+            {"compose_stack_docker_host": "synthetic"},
             {"compose_stack_command": None},
         )
         for given in named:
@@ -505,7 +511,7 @@ class F6TheGatesDeploy(GateRun):
         self.nothing_started()
         self.deploy({"synthetic": "value"})
         ((_, words, _),) = self.launcher.started
-        self.assertEqual(["--extra-vars", json.dumps(docker_gate.ANSIBLE_OVERRIDES, sort_keys=True)], words[-2:])
+        self.assertEqual(["--extra-vars", json.dumps({"compose_stack_docker_host": HOST})], words[-2:])
 
 
 # F7: every refusal reaches the saved report; a teardown reports from the registry that its cleanup reads.
@@ -641,7 +647,7 @@ class TheGroupCommandsEnvironment(GateRun):
             "GNUMAKEFLAGS": "-e",
             "MAKEFILES": "/elsewhere/Makefile",
         }
-        self.register()
+        self.register(guarded=True)
         with mock.patch.dict(os.environ, inherited):
             self.gate.group("up", "synthetic", make=True, declared={docker_gate.PROJECT_VARIABLE: PROJECT}, timeout=5)
             self.gate.group("up", "synthetic", make=False, declared={docker_gate.PROJECT_VARIABLE: PROJECT}, timeout=5)

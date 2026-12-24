@@ -674,7 +674,8 @@ def unsettled_case(token: str, name: str) -> str:
 def passing_so_far(run: MinimalRun) -> bool:
     """Whether the run observed something, every observation holds so far, its registry loads back whole and no stop arrived or waits. A teardown that keeps
     something of a passing run asks this. A check that fails later, or a stop that comes later, still makes the verdict not a pass, and what was kept stays."""
-    stopped = run_save.stop_arrived() or bool(signal.sigpending() & set(STOP_SIGNALS))
+    # The waiting stops are read first: another thread can take one between the two reads, and then it has arrived.
+    stopped = bool(signal.sigpending() & set(STOP_SIGNALS)) or run_save.stop_arrived()
     observed = run.record.observations
     own = any(item.case != run_record.ADMIT_CASE for item in observed)
     return not stopped and own and all(item.passed for item in observed) and run.registry.whole()

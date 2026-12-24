@@ -1,4 +1,4 @@
-"""The pinned Terraform on a copy of ``infra/`` with no cloud access, shared by the slow tests that run Terraform."""
+"""The pinned Terraform on a copy of ``infra/``, or of another configuration, with no cloud access, shared by the slow tests that run Terraform."""
 
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ PROVIDERS = ROOT / ".tools" / "terraform" / "static" / "providers"
 
 
 class Terraform:
-    """The pinned Terraform on a copy of ``infra/`` with no cloud access: an unreadable profile, empty credential files and a data folder of its own."""
+    """The pinned Terraform on a copy of ``source`` with no cloud access: an unreadable profile, empty credential files and a data folder of its own."""
 
-    def __init__(self, scratch: Path) -> None:
+    def __init__(self, scratch: Path, source: Path = ROOT / "infra") -> None:
         self.scratch = scratch
         self.config = scratch / "infra"
-        shutil.copytree(ROOT / "infra", self.config, ignore=shutil.ignore_patterns(".terraform", "probe_tests"))
+        shutil.copytree(source, self.config, ignore=shutil.ignore_patterns(".terraform", "probe_tests"))
         (scratch / "empty").write_text("")
         self.env = {
             "PATH": "/usr/bin:/bin",

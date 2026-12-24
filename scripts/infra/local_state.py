@@ -37,7 +37,7 @@ from types import TracebackType
 from typing import Any
 
 from scripts.held_output import show_error
-from scripts.infra.strict_reply import decode_json
+from scripts.infra.strict_reply import decode_json, exists, is_file, is_folder, mode_at
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.folder import list_folder
 from scripts.ingestion.notice import FixedTextError
@@ -87,7 +87,7 @@ def state_folder(environment: str, home: Path | None = None) -> Path:
 
 def ensure_folder(folder: Path) -> None:
     """Make the state folder private and owned by this user. A link, a file or a folder of another user is refused. A second call changes nothing."""
-    if folder.is_symlink():
+    if stat.S_ISLNK(mode_at(folder, follow=False) or 0):
         raise LocalStateError("the state folder is a link; replace it with a real folder")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     found = folder.lstat()
@@ -113,6 +113,27 @@ def identity(path: Path) -> StateIdentity:
         raise LocalStateError("the state file is not a Terraform state document with a serial, a lineage and resources")
     count = sum(len(item["instances"]) if isinstance(item, dict) and isinstance(item.get("instances"), list) else 1 for item in resources)
     return StateIdentity(hashlib.sha256(content).hexdigest(), serial, lineage, count)
+
+
+def managed_identities(path: Path) -> list[tuple[str, str]]:
+    """The address and the service ID of each managed resource that the state file holds, sorted; the ID is empty where a failed create left none. A state
+    file that does not exist holds none. The addresses are written as ``terraform show -json`` writes them, so a reply can be compared with the file."""
+    if not exists(path):
+        return []
+    identity(path)
+    found: list[tuple[str, str]] = []
+    try:
+        for item in decode_json(path.read_bytes(), not_strict, dict)["resources"]:
+            if item["mode"] != "managed":
+                continue
+            address = f"{item['module']}." if item.get("module") else ""
+            for instance in item["instances"]:
+                key = instance.get("index_key")
+                index = "" if key is None else f"[{json.dumps(key, ensure_ascii=False)}]"
+                found.append((f"{address}{item['type']}.{item['name']}{index}", str((instance.get("attributes") or {}).get("id") or "")))
+    except ValueError, KeyError, TypeError, AttributeError:
+        raise LocalStateError("the state file is not a Terraform state document with a serial, a lineage and resources") from None
+    return sorted(found)
 
 
 def read_seal(folder: Path) -> dict[str, Any] | None:
@@ -158,7 +179,7 @@ def keep_errored(source: Path, folder: Path, now: datetime | None = None) -> Pat
     """Move the ``errored.tfstate`` that Terraform leaves in its working folder ``source`` when it cannot save its state into the recovery folder of the
     state folder ``folder`` (mode 0600, a name of its own, never replacing another). None when there is no such file."""
     errored = source / ERRORED_NAME
-    if not errored.is_file():
+    if not is_file(errored):
         return None
     content = errored.read_bytes()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -175,14 +196,14 @@ def keep_errored(source: Path, folder: Path, now: datetime | None = None) -> Pat
 def errored_problem(folder: Path) -> str | None:
     """The refusal while the recovery folder holds an errored state file: it is newer than the sealed state and nothing may run beside it."""
     recovery = folder / RECOVERY_FOLDER
-    return ERRORED_ADVICE if recovery.is_dir() and list_folder(recovery, "errored.*") else None
+    return ERRORED_ADVICE if is_folder(recovery) and list_folder(recovery, "errored.*") else None
 
 
 def prior_use(folder: Path) -> bool:
     """Whether the state folder was used before: it holds a state file, a seal, a backup or a recovery file. Such a folder is never a new environment."""
     held = [folder / STATE_NAME, folder / SEAL_NAME]
     inside = [folder / BACKUP_FOLDER, folder / RECOVERY_FOLDER]
-    return any(item.exists() for item in held) or any(item.is_dir() and list_folder(item) for item in inside)
+    return any(exists(item) for item in held) or any(is_folder(item) and list_folder(item) for item in inside)
 
 
 def approve_new_state(folder: Path) -> None:
@@ -192,7 +213,7 @@ def approve_new_state(folder: Path) -> None:
     if prior_use(folder):
         raise LocalStateError("a state file, a seal, a backup or a recovery file already exists, so this is not a new environment")
     marker = folder / NEW_STATE_MARKER
-    if not marker.exists():
+    if not exists(marker):
         write_new_file(marker, "approved\n", mode=0o600)
 
 
@@ -203,7 +224,7 @@ def install(source: Path, folder: Path, expected_resources: int) -> None:
     if found.resources != expected_resources:
         raise LocalStateError("the state file does not hold the number of resources that --resources gives; nothing was installed")
     ensure_folder(folder)
-    if prior_use(folder) or (folder / NEW_STATE_MARKER).exists():
+    if prior_use(folder) or exists(folder / NEW_STATE_MARKER):
         raise LocalStateError("the state folder is not empty: a state file, a seal, a backup, a recovery file or an approval is there, so nothing was copied")
     write_new_file(folder / STATE_NAME, source.read_bytes(), mode=0o600)
     adopt(folder, expected_resources)
@@ -216,14 +237,14 @@ def state_problem(folder: Path) -> str | None:
         return problem
     path = folder / STATE_NAME
     sealed = read_seal(folder)
-    exists = path.exists()
-    if not exists and sealed is None:
+    present = exists(path)
+    if not present and sealed is None:
         if prior_use(folder):
             return f"there is no state file and no seal, but the {BACKUP_FOLDER} folder holds backups: restore the newest copy, then run make state-adopt"
-        if (folder / NEW_STATE_MARKER).exists():
+        if exists(folder / NEW_STATE_MARKER):
             return None
         return "there is no state file and no seal: run with --new-state only for an environment that was never applied, otherwise restore the state first"
-    if not exists:
+    if not present:
         return f"the state file is missing but a seal exists: restore the newest copy from the {BACKUP_FOLDER} folder beside it, then run make state-adopt"
     if sealed is None:
         return "the state file has no seal: check it with terraform state list, then run make state-adopt"
@@ -235,7 +256,7 @@ def seal(folder: Path) -> None:
     Sealing the same state again changes nothing."""
     found = identity(folder / STATE_NAME)
     for name in (STATE_NAME, f"{STATE_NAME}.backup"):
-        if (folder / name).is_file():
+        if is_file(folder / name):
             (folder / name).chmod(0o600)
     (folder / NEW_STATE_MARKER).unlink(missing_ok=True)
     previous = read_seal(folder)
@@ -372,16 +393,18 @@ def command(arguments: list[str], folder: Path) -> int:
     options = parser.parse_args(arguments)
     try:
         if options.action == "status":
-            if not folder.is_dir():
+            if not is_folder(folder):
                 problem = state_problem(folder)
                 if problem is None:
                     problem = "the state folder does not exist"
                 raise LocalStateError(problem)
             with StateLock(folder, deadline_seconds=LOCK_DEADLINE_SECONDS, holder="status"):
                 problem = state_problem(folder)
-                sealed = read_seal(folder) or {}
+                sealed = read_seal(folder)
             if problem:
                 raise LocalStateError(problem)
+            if sealed is None:
+                raise LocalStateError("the first use of the state folder is approved and nothing is applied yet: there is no state file")
             sys.stdout.write(f"the state file is the sealed one: serial {sealed['serial']}, {sealed['resources']} resources\n")
             return 0
         if options.resources is None:

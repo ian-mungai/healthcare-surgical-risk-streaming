@@ -1286,6 +1286,36 @@ networks:
             admitted_launch.launch_up(self.registry, self.read, self.PROJECT, ["web"], lambda: sent.append("up"))
         self.assertEqual([], sent)
 
+    def test_what_a_guarded_start_leaves_in_the_trial_project_is_removed_and_read_back_clean(self) -> None:
+        """The guard's start creates everything in the trial project and removes it; what a removal of its own missed is the cleanup's."""
+        for left in ((), ("volume",), ("container", "network", "volume")):
+            with self.subTest(left=left), tempfile.TemporaryDirectory() as folder:
+                registry, engine = run_registry.Registry(Path(folder), RUN), Engine()
+                entries = run_registry.register_project(registry, self.compose, self.PROJECT, ("web",), guarded=True)
+
+                def up(engine: Engine = engine, entries: list[run_registry.Entry] = entries, left: tuple[str, ...] = left) -> None:
+                    for entry in entries:
+                        if entry.label == self.LABEL or entry.kind in left:
+                            engine.add(entry.kind, entry.name, entry.label)
+
+                def read(words: list[str], engine: Engine = engine) -> tuple[int, str, str]:
+                    return (*engine(words), "")
+
+                admitted_launch.launch_up(registry, read, self.PROJECT, ["web"], up)
+                cleaner = run_registry.Cleaner(registry, engine)
+                cleaner.prove_pending()
+                for kind in ("container", "network", "volume"):
+                    for entry in registry.entries(kind):
+                        self.assertTrue(cleaner.remove(entry), entry.name)
+                self.assertTrue(cleaner.read_back())
+                self.assertEqual({}, engine.held)
+
+    def test_a_name_of_the_trial_project_that_is_taken_launches_nothing(self) -> None:
+        run_registry.register_project(self.registry, self.compose, self.PROJECT, ("web",), guarded=True)
+        self.engine.add("volume", f"{self.PROJECT}-guardtrial_web_scratch", "owner=someone-else")
+        with self.assertRaises(admitted_launch.NameTaken):
+            admitted_launch.launch_up(self.registry, self.read, self.PROJECT, ["web"], lambda: self.fail("sent"))
+
     def test_what_an_up_made_from_the_declarations_is_removed_and_read_back_clean(self) -> None:
         self.register(("web",))
 
@@ -1511,7 +1541,10 @@ class DependencyContainers(Base):
         groups.run = SimpleNamespace(registry=self.registry)
         with mock.patch.object(runner.Groups, "project", self.PROJECT, create=True), mock.patch.object(runner.Groups, "registry", self.registry, create=True):
             entries = groups.register(["web"])
-        self.assertEqual({self.WEB, self.STORE}, {entry.name for entry in entries if entry.kind == "container"})
+        # The start guard of a group command creates them in the trial project first.
+        trial = f"{self.PROJECT}-guardtrial"
+        expected = {self.WEB, self.STORE, f"{trial}-web-1", f"{trial}-store-1"}
+        self.assertEqual(expected, {entry.name for entry in entries if entry.kind == "container"})
 
 
 class ComposeOneOffs(Base):

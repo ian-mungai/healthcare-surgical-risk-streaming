@@ -40,8 +40,9 @@ from scripts.exact_framing import WholeResponse, whole_reply
 from scripts.held_output import show_error
 from scripts.infra import local_state
 from scripts.infra.host import HostError, host_peer, ssh_output
+from scripts.infra.plan_judge import ACCEPTED, judge, names_format
 from scripts.infra.state_bootstrap import DEFAULT_BINDING, RunBinding
-from scripts.infra.strict_reply import decode_json, read_json, strict_text
+from scripts.infra.strict_reply import decode_json, is_file, is_folder, read_json, strict_text
 from scripts.infra.terraform_wrapper import (
     APPLY_TIMEOUT_SECONDS,
     INIT_TIMEOUT_SECONDS,
@@ -95,6 +96,9 @@ MESSAGES = {
     "plan_json": "the JSON of the saved plan is not strict UTF-8 JSON of an object, so its changes cannot be listed",
     "apply_binding": "the saved apply binding of the run is not strict UTF-8 JSON of an object: run the command without a code first",
 }
+
+
+PLAN_PARTIAL = "no confirmation code: the JSON of the saved plan does not show the whole plan for the storage state, so it was not used: run the command again"
 
 
 class StorageError(RuntimeError):
@@ -271,7 +275,7 @@ def prepare_configuration(run: RunBinding) -> Path:
         raise FixedStorageError(f"refused before any plan or change: {ERRORED_STATE}; {kept}")
     for stale in list_folder(target):
         if stale.name != ".terraform":
-            shutil.rmtree(stale) if stale.is_dir() else stale.unlink()
+            shutil.rmtree(stale) if is_folder(stale) else stale.unlink()
     source = ROOT / SOURCE_FOLDER
     require_provider_hashes(source / ".terraform.lock.hcl")
     for item in [*list_folder(source, "*.tf"), source / ".terraform.lock.hcl"]:
@@ -313,7 +317,7 @@ def initialise(run: RunBinding, credentials: Credentials) -> None:
     state.parent.chmod(0o700)
     terraform(run, ["init", "-input=false", "-reconfigure", "-lockfile=readonly", f"-backend-config=path={state}"], INIT_TIMEOUT_SECONDS, credentials)
     record_file = folder / ".terraform" / "terraform.tfstate"
-    record = read_json(record_file, lambda: StorageError(MESSAGES["backend_record"]), dict) if record_file.is_file() else {}
+    record = read_json(record_file, lambda: StorageError(MESSAGES["backend_record"]), dict) if is_file(record_file) else {}
     backend = record.get("backend", {})
     workspace = terraform(run, ["workspace", "show"], PLAN_TIMEOUT_SECONDS, credentials).strip()
     problems = []
@@ -338,27 +342,33 @@ def binding_record(run: RunBinding, plan: bytes, configuration: dict[str, str], 
 
 
 def save_plan(run: RunBinding, configuration: dict[str, str], address: str, credentials: Credentials) -> int:
-    """Save the plan with its text, JSON and binding, print its changes and return how many resources change."""
+    """Save the plan with its text, JSON and binding, print its changes and return how many resources change. The JSON of the plan is used only when the
+    one judge of every plan accepts it for the storage state (``plan_judge``): an empty or partial reply is never a plan that changes nothing. The storage
+    state is this run's own, so its record of what each run created is empty."""
     folder = plans_folder(run)
     folder.mkdir(parents=True, exist_ok=True)
     folder.chmod(0o700)
     candidate = folder / "apply_candidate.tfplan"
     initialise(run, credentials)
+    state = decode_json(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS, credentials), lambda: FixedStorageError(PLAN_PARTIAL), dict)
     variables = [f"-var=endpoint={endpoint(address)}", f"-var=bucket_name={configuration['S3_BUCKET']}"]
     terraform(run, ["plan", "-input=false", "-no-color", *variables, f"-out={candidate}"], PLAN_TIMEOUT_SECONDS, credentials)
     plan_json = terraform(run, ["show", "-json", str(candidate)], PLAN_TIMEOUT_SECONDS, credentials)
+    plan_document = decode_json(plan_json, lambda: StorageError(MESSAGES["plan_json"]), dict)
+    if not names_format(state) or judge(plan_document, state, [], run.run_id, destroys=False) != ACCEPTED:
+        raise FixedStorageError(PLAN_PARTIAL)
     counts: dict[str, int] = {}
-    for actions, name in plan_changes(decode_json(plan_json, lambda: StorageError(MESSAGES["plan_json"]), dict)):
+    for actions, name in plan_changes(plan_document):
         counts[actions] = counts.get(actions, 0) + 1
         sys.stdout.write(f"{actions}: {name}\n")
-    label = plan_label("apply", changes=sum(counts.values()), reviewed_exists=(folder / "apply.tfplan").is_file())
+    label = plan_label("apply", changes=sum(counts.values()), reviewed_exists=is_file(folder / "apply.tfplan"))
     plan = candidate.read_bytes()
     candidate.unlink()
-    write_private(folder / f"{label}.tfplan", plan)
-    write_private(folder / f"{label}.txt", terraform(run, ["show", "-no-color", str(folder / f"{label}.tfplan")], PLAN_TIMEOUT_SECONDS, credentials))
-    write_private(folder / f"{label}.json", plan_json)
+    write_private(folder, f"{label}.tfplan", plan)
+    write_private(folder, f"{label}.txt", terraform(run, ["show", "-no-color", str(folder / f"{label}.tfplan")], PLAN_TIMEOUT_SECONDS, credentials))
+    write_private(folder, f"{label}.json", plan_json)
     saved = binding_record(run, plan, configuration, address)
-    write_private(folder / f"{label}_binding.json", json.dumps(saved, indent=2) + "\n")
+    write_private(folder, f"{label}_binding.json", json.dumps(saved, indent=2) + "\n")
     summary = ", ".join(f"{count} to {name}" for name, count in sorted(counts.items())) or "no change"
     sys.stdout.write(f"run {run.run_id}, storage plan: {summary}\nfull plan text: {(folder / f'{label}.txt').relative_to(ROOT)}\n")
     if counts:
@@ -392,7 +402,7 @@ def state_leaks(text: str, credentials: Credentials) -> list[str]:
 def check_state(run: RunBinding, credentials: Credentials) -> None:
     """Refuse a state file that holds a credential. The message names no value and the state file stays for the owner's review."""
     state = state_file(run)
-    leaks = state_leaks(state.read_text(), credentials) if state.is_file() else []
+    leaks = state_leaks(state.read_text(), credentials) if is_file(state) else []
     if leaks:
         raise FixedStorageError(
             f"the Terraform state of this run holds the project user's {' and '.join(leaks)}: do not use it; the file is terraform.tfstate in the run's "
@@ -404,7 +414,7 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str], addres
     """Apply the saved plan by its own bytes after the checks, and refuse a state that holds a credential afterwards."""
     folder = plans_folder(run)
     plan_file, binding_file = folder / "apply.tfplan", folder / "apply_binding.json"
-    if not plan_file.is_file() or not binding_file.is_file():
+    if not is_file(plan_file) or not is_file(binding_file):
         raise FixedStorageError("no saved apply plan for this run: run the command without a code first")
     plan = plan_file.read_bytes()
     saved = read_json(binding_file, lambda: StorageError(MESSAGES["apply_binding"]), dict)
@@ -412,7 +422,7 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str], addres
     if problems:
         raise FixedStorageError("refused before any change: " + "; ".join(problems))
     approved = folder / f"approved_{os.getpid()}.tfplan"
-    write_private(approved, plan)
+    write_private(folder, approved.name, plan)
     try:
         initialise(run, credentials)
         output = terraform(run, ["apply", "-input=false", "-no-color", str(approved)], APPLY_TIMEOUT_SECONDS, credentials)

@@ -9,6 +9,7 @@
   hosts: platform
   become: true
   gather_facts: false
+  environment: "{{ docker_endpoint_environment }}"
 
   tasks:
     - name: Make the raw connection in Airbyte

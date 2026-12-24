@@ -41,6 +41,7 @@ from unittest import mock
 from scripts import results
 from scripts.process import CompletedProcess, run_command
 from tests.e2e.run_record import Record
+from tests.fast import host_target
 from tests.fast.runner_import import ABSENT, import_runner, present
 
 ADDRESS = "100.101.0.7"
@@ -184,17 +185,17 @@ class Commands(unittest.TestCase):
     def host(self) -> Any:
         record = Record(feature="fast test", slug="fast_test", rerun="none")
         with (
-            mock.patch.object(self.runner, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
-            mock.patch.object(self.runner, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
-            mock.patch.object(self.runner, "host_peer", return_value=mock.Mock(address="platform-dev.example.ts.net")),
+            mock.patch.object(host_target, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
+            mock.patch.object(host_target, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
+            mock.patch.object(host_target, "host_peer", return_value=mock.Mock(address="platform-dev.example.ts.net")),
         ):
-            return self.runner.Host(record, [])
+            return self.runner.Host(record, [], host_target.HostTarget(live=True).machine())
 
     def run_case(self, case: str, cluster: Cluster) -> tuple[Any, set[str], set[str]]:
         """The host after the case, the names of the observations that it made and the names of those that failed."""
         host = self.host()
         arguments = (host, self.runner.load_limits()) if case == "case_limits" else (host,)
-        with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+        with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             getattr(self.runner, case)(*arguments)
         made = {item.case for item in host.record.observations}
         return host, made, {item.case for item in host.record.observations if not item.passed}
@@ -361,7 +362,7 @@ class Commands(unittest.TestCase):
         marker = "synthetic-reply-of-a-command-that-exited-0"
         host = self.host()
         cluster = Cluster(self.runner, replies={"ss -ltnH": (0, f"{marker}\n")})
-        with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+        with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             self.assertEqual(0, host.run(["ss", "-ltnH"], label="ss listeners", parse=self.runner.parse_listeners)[0])
         self.assertNotIn(marker, "\n".join(host.log))
         self.assertEqual(["== ss listeners: exit 0"], host.log)
@@ -395,7 +396,7 @@ class Commands(unittest.TestCase):
                     self.assertNotIn(text, observed)
 
     def with_cluster(self, cluster: Cluster, action: Any) -> Any:
-        with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+        with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             return action()
 
     def test_a_secret_file_is_one_value_of_the_standard_output_alone(self) -> None:
@@ -515,10 +516,10 @@ class Commands(unittest.TestCase):
         with (
             mock.patch.multiple(self.runner, **{name: mock.DEFAULT for name in others}),
             mock.patch.object(self.runner, "run_command", cluster),
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "Host", return_value=host),
         ):
-            self.runner.run_cases(host.record, host.log)
+            self.runner.run_cases(host.record, host.log, mock.Mock())
         self.assertTrue(any(ADDRESS in text for text in cluster.commands), "the control: the run used the address")
         self.assertNotIn(ADDRESS, json.dumps(asdict(host.record)) + "".join(host.log))
 
@@ -579,7 +580,7 @@ class SplitTest(unittest.TestCase):
 
     def run_with(self, deploy: Deploy, step: Any) -> Any:
         host = self.host()
-        with mock.patch.object(self.runner, "run_command", deploy), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+        with mock.patch.object(self.runner, "run_command", deploy), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             step(host)
         return host
 
@@ -881,10 +882,10 @@ class ProbesMovedTest(unittest.TestCase):
         host = Commands.host(mock.Mock(runner=self.runner))
         with (
             mock.patch.object(self.runner, "run_command", cluster),
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "Host", return_value=host),
         ):
-            self.runner.run_cases(host.record, host.log, only_tailscale_block=only)
+            self.runner.run_cases(host.record, host.log, mock.Mock(), only_tailscale_block=only)
         return host, cluster
 
     def test_a_full_run_sends_no_kubectl_create_run_apply_or_delete_and_no_create_database(self) -> None:
@@ -947,10 +948,10 @@ class ProbesMovedTest(unittest.TestCase):
         host = Commands.host(mock.Mock(runner=self.runner))
         with (
             mock.patch.object(self.runner, "run_command", cluster),
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "Host", return_value=host),
         ):
-            self.runner.run_cases(host.record, host.log)
+            self.runner.run_cases(host.record, host.log, mock.Mock())
         self.assertEqual(["deployed release"], [item.case for item in host.record.observations if not item.passed])
         self.assertEqual(1, len(cluster.commands), "the run stops at its first read")
         self.assertEqual({f"{check} was not run: {PROBES_MOVED}" for check in PROBE_CHECKS}, set(host.record.limits))
@@ -973,7 +974,7 @@ class ProbesMovedTest(unittest.TestCase):
                 reply = status if rows is None else status + table + rows
                 cluster = Cluster(self.runner, replies={"k3s secrets-encrypt status": (0, reply)})
                 host = Commands.host(mock.Mock(runner=self.runner))
-                with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+                with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
                     self.runner.case_encryption(host)
                 observed = next(item.passed for item in host.record.observations if item.case == "encryption: status")
                 self.assertIs(passes, observed)
@@ -997,7 +998,7 @@ class ProbesMovedTest(unittest.TestCase):
                 reply = f"Encryption Status: {state}\nCurrent Rotation Stage: {stage}\nServer Encryption Hashes: {hashes}\n"
                 cluster = Cluster(self.runner, replies={"k3s secrets-encrypt status": (0, reply)})
                 host = Commands.host(mock.Mock(runner=self.runner))
-                with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(self.runner, "ssh_arguments", return_value=[]):
+                with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
                     self.runner.case_encryption(host)
                 observed = next(item.passed for item in host.record.observations if item.case == "encryption: status")
                 self.assertIs(passes, observed)
@@ -1054,7 +1055,7 @@ class RejectedRepliesAreNeverSaved(unittest.TestCase):
                     host = Commands.host(mock.Mock(runner=runner))
                     arguments = (host, runner.load_limits()) if case == "case_limits" else (host,)
                     cluster = MarkedCluster(runner, stream)
-                    with mock.patch.object(runner, "run_command", cluster), mock.patch.object(runner, "ssh_arguments", return_value=[]):
+                    with mock.patch.object(runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
                         try:
                             getattr(runner, case)(*arguments)
                         except RuntimeError, ValueError, KeyError, IndexError:
@@ -1075,7 +1076,7 @@ class RejectedRepliesAreNeverSaved(unittest.TestCase):
         listing = "".join(f"{name}={int(index == 0)}\n" for index, name in enumerate(names))
         host = Commands.host(mock.Mock(runner=runner))
         cluster = Cluster(runner, replies={"get deployments,statefulsets": (0, listing)})
-        with mock.patch.object(runner, "run_command", cluster), mock.patch.object(runner, "ssh_arguments", return_value=[]):
+        with mock.patch.object(runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             runner.case_stopped_after_deploy(host)
         kept = json.dumps(asdict(host.record)) + "\n".join(host.log)
         self.assertFalse(host.record.observations[0].passed)

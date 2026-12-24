@@ -22,4 +22,3 @@
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0644"
-  register: airbyte_web_unit_file

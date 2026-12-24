@@ -1,7 +1,7 @@
 """Each planted fault in a copy of the CI workflow fails the contract with its own diagnostic.
 
-The contract runs the required job's script for every combination of job results, so the planted loop takes about a minute; it is in the slow
-group, and the quick group keeps the control that the real workflow keeps the contract.
+The contract runs the required job's script for every combination of job results, so the planted loop takes about 15 minutes; it is in the
+slow group, and the quick group keeps the control that the real workflow keeps the contract.
 """
 
 from __future__ import annotations

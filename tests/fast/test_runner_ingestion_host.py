@@ -112,7 +112,7 @@ from scripts.stack.limits import load_limits
 from scripts.stack.nessie import CONTENT_NOT_FOUND, NessieError, Reference
 from scripts.stack.spark_slot import OWNER_LABEL, SLOT_NAME
 from spark import table_checks as rules
-from tests.fast import own_process, run_minimal, run_registry, run_save, test_raw_copy
+from tests.fast import host_target, own_process, run_minimal, run_registry, run_save, test_raw_copy
 from tests.fast.ingestion_support import Landed, digest, landed_set, list_text_for, synthetic_pin
 from tests.fast.job_pod_support import SCRIPT, kubectl_over, load_script
 from tests.fast.memory_store import MemoryStore
@@ -365,7 +365,7 @@ class World:
         self.foreign_versions: list[tuple[str, str]] = []
         self.sampler_starts = 0
         self.sampler_readies = 0
-        self.instance = INSTANCE
+        self.instance, self.pinned = INSTANCE, False
         self.commit = COMMIT
 
     def landed_key(self, sync: int, source_key: str) -> str:
@@ -478,7 +478,7 @@ def build(module: ModuleType, world: World) -> type:
             self.compose = ["docker", "compose"]
             self.bucket = "example-bucket"
             self.project = "surgical_risk"
-            self.instance = INSTANCE
+            self.instance, self.pinned = INSTANCE, False
 
         def run(self, args: list[str], *, stdin: str | None = None, timeout: float = 0, mark: Any = None) -> tuple[int, str, str]:
             # The stand-in sends every command that it is given, so the command's mark is made.
@@ -1388,10 +1388,10 @@ class WalkTest(unittest.TestCase):
         self.module.require_dev({"ENVIRONMENT": "dev"})
         with (
             mock.patch.object(self.module, "load_configuration", lambda: {"ENVIRONMENT": "prod", "S3_BUCKET": "b"}),
-            mock.patch.object(self.module, "host_peer") as peer,
+            mock.patch.object(host_target, "host_peer") as peer,
             self.assertRaises(self.module.ConfigurationError),
         ):
-            self.module.Context(SimpleNamespace(record=minimal(), registry=None, token=TOKEN), Path("."))
+            self.module.Context(SimpleNamespace(record=minimal(), registry=None, token=TOKEN), Path("."), host_target.HostTarget(live=True))
         peer.assert_not_called()
 
     def test_a_connection_that_does_not_select_the_fixed_sample_stops_before_any_sync(self) -> None:
@@ -2077,11 +2077,11 @@ class HostCallsTest(unittest.TestCase):
         for code in (0, 1, 4):
             with self.subTest(code=code):
                 record = minimal()
-                self.host.run_id, self.host.address = "run", "100.64.0.9"
+                self.host.machine = host_target.Machine("100.64.0.9", "run")
                 reply = SimpleNamespace(returncode=code, stdout=f"{marker}\n", stderr=f"{marker}\n")
                 with (
                     mock.patch.object(self.module, "run_command", return_value=reply),
-                    mock.patch.object(self.module, "ssh_arguments", return_value=[]),
+                    mock.patch.object(host_target, "ssh_arguments", return_value=[]),
                     mock.patch.object(self.module, "JOB_POD_SECONDS", 0.2),
                     mock.patch.object(self.module.time, "sleep", lambda _seconds: None),
                 ):
@@ -2093,10 +2093,10 @@ class HostCallsTest(unittest.TestCase):
     def helper(self, name: str, code: int, out: str, err: str = "") -> tuple[Any, str, Any]:
         """The snapshot or the stop through the real ``Host.run`` with a replaced SSH reply. Returns the result, all that is kept and the context."""
         record = minimal()
-        self.host.run_id, self.host.address = "run", "100.64.0.9"
+        self.host.machine = host_target.Machine("100.64.0.9", "run")
         context = SimpleNamespace(record=record, host=self.host, kept_workloads=[])
         reply = SimpleNamespace(returncode=code, stdout=out, stderr=err)
-        with mock.patch.object(self.module, "run_command", return_value=reply), mock.patch.object(self.module, "ssh_arguments", return_value=[]):
+        with mock.patch.object(self.module, "run_command", return_value=reply), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             result = in_gated_step(self.module, getattr(self.module, name), context)
         return result, self.kept(record), context
 
@@ -2166,11 +2166,11 @@ class HostCallsTest(unittest.TestCase):
     def through_ssh(self, *replies: tuple[int, str, str]) -> tuple[run_minimal.MinimalRecord, Any]:
         """The real ``Host.run`` with the SSH command replaced: one reply for each call, in turn. Returns the run record and the patches to enter."""
         record = minimal()
-        self.host.run_id, self.host.address = "run", "100.64.0.9"
+        self.host.machine = host_target.Machine("100.64.0.9", "run")
         answers = [SimpleNamespace(returncode=code, stdout=out, stderr=err) for code, out, err in replies]
         patches = contextlib.ExitStack()
         patches.enter_context(mock.patch.object(self.module, "run_command", side_effect=answers))
-        patches.enter_context(mock.patch.object(self.module, "ssh_arguments", return_value=[]))
+        patches.enter_context(mock.patch.object(host_target, "ssh_arguments", return_value=[]))
         return record, patches
 
     def kept(self, record: run_minimal.MinimalRecord) -> str:
@@ -3737,7 +3737,7 @@ class PlantedJobTest(unittest.TestCase):
         job = (
             "import os, pathlib, subprocess, sys, time; "
             f"child = subprocess.Popen([sys.executable, '-I', '-c', {waiting!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-            f"pathlib.Path({str(written)!r}).write_text(f'{{os.getpid()}} {{child.pid}}'); "
+            f"part = pathlib.Path({str(written) + '.part'!r}); part.write_text(f'{{os.getpid()}} {{child.pid}}'); part.rename({str(written)!r}); "
         )
 
         def child() -> int:
@@ -4231,7 +4231,7 @@ class BoundaryTest(unittest.TestCase):
         previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
         self.addCleanup(signal.signal, signal.SIGTERM, previous)
 
-    def preflight_over(self, replies: dict[str, tuple[int, str]]) -> tuple[list[list[str]], Any]:
+    def preflight_over(self, replies: dict[str, tuple[int, str]], pinned: bool = False) -> tuple[list[list[str]], Any]:
         """The preflight against a host that answers each read as ``replies`` says, by the word that names the read, and healthily else. Gives the commands that
         were sent and the context."""
         sent: list[list[str]] = []
@@ -4259,7 +4259,8 @@ class BoundaryTest(unittest.TestCase):
             _raw_copy_call=raw_copy,
             compose=["docker", "compose"],
             port=0,
-            instance=INSTANCE,
+            instance="" if pinned else INSTANCE,
+            pinned=pinned,
             _use_web_port=_use_web_port,
         )
         self.preflight_host = host
@@ -4308,6 +4309,17 @@ class BoundaryTest(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertFalse(setup_passed(replies))
+
+    def test_an_existing_machine_has_no_instance_and_still_must_run_the_commit_under_test(self) -> None:
+        no_instance: dict[str, tuple[int, str]] = {"cat": (1, "")}
+        for name, pinned, replies, passed in (
+            ("the machine with its pinned key", True, no_instance, True),
+            ("the machine with another commit", True, no_instance | {"PLATFORM_COMMIT": (0, "f" * 40 + "\n")}, False),
+            ("the EC2 host without its instance", False, no_instance, False),
+        ):
+            with self.subTest(name):
+                _, context = self.preflight_over(replies, pinned=pinned)
+                self.assertEqual([passed], [item.passed for item in context.record.observations if "own instance" in item.expected])
 
     def test_a_service_lookup_that_does_not_give_one_full_id_inspects_no_container(self) -> None:
         one, other = full_id("one"), full_id("other")
@@ -4491,10 +4503,10 @@ class BoundaryTest(unittest.TestCase):
             program.write_text(f"#!/bin/sh\n{ssh}\n")
             program.chmod(0o700)
         self.enterContext(mock.patch.dict("os.environ", {"PATH": str(folder)}))
-        self.enterContext(mock.patch.object(self.module, "ssh_arguments", return_value=[]))
+        self.enterContext(mock.patch.object(host_target, "ssh_arguments", return_value=[]))
         host = self.module.Host.__new__(self.module.Host)
         host.port, host.compose, host.bucket, host.project = 3000, ["docker", "compose"], "example-bucket", "surgical_risk"
-        host.run_id, host.address = "run", "100.64.0.9"
+        host.machine = host_target.Machine("100.64.0.9", "run")
         return host
 
     def start_context(self, host: Any) -> Any:
@@ -4633,12 +4645,14 @@ class BoundaryTest(unittest.TestCase):
         selectors = {"COMPOSE_PROJECT_NAME": "another", "COMPOSE_FILE": "/another/compose.yml", "COMPOSE_PROFILES": "all", "MAKEFLAGS": "PROJECT=another"}
         with (
             mock.patch.dict("os.environ", selectors),
+            mock.patch.object(host_target, "load_configuration", return_value={"ENVIRONMENT": "dev"}),
+            mock.patch.object(host_target, "load_run", return_value=SimpleNamespace(run_id="run")),
             mock.patch.object(self.module, "load_run", return_value=SimpleNamespace(run_id="run")),
-            mock.patch.object(self.module, "host_peer", return_value=SimpleNamespace(address="100.64.0.9")),
+            mock.patch.object(host_target, "host_peer", return_value=SimpleNamespace(address="100.64.0.9")),
             mock.patch.object(self.module, "state_json", return_value={}),
             mock.patch.object(self.module, "instance_id", return_value=INSTANCE),
         ):
-            host = self.module.Host({"ENVIRONMENT": "dev", "S3_BUCKET": "example-bucket"})
+            host = self.module.Host({"ENVIRONMENT": "dev", "S3_BUCKET": "example-bucket"}, host_target.HostTarget(live=True))
         self.assertEqual("surgical_risk", host.project)
         self.assertEqual("surgical_risk", host.compose[host.compose.index("--project-name") + 1])
         self.assertEqual("/opt/platform/compose/compose.yml", host.compose[host.compose.index("--file") + 1])

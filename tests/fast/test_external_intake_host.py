@@ -44,7 +44,7 @@ class Hosts:
     def run_command(self, program: str, args: Sequence[str], **options: Any) -> CompletedProcess[str]:
         return CompletedProcess(args=[program], returncode=0, stdout=f"{self.policy}  {host.INTAKE_SUDOERS}\n", stderr="")
 
-    def session(self, run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float) -> host.Session:
+    def session(self, run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float, connection: object = None) -> host.Session:
         self.commands.append(command)
         self.documents.append(answer(Deadline(time.monotonic() + 5)).decode())
         return host.Session(*self.replies.pop(0))

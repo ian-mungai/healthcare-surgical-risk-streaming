@@ -937,6 +937,21 @@ def project_entries(registry: run_registry.Registry, project: str, containers: C
     ]
 
 
+def up_entries(registry: run_registry.Registry, project: str, services: Collection[str]) -> list[run_registry.Entry]:
+    """The registered names that an ``up`` of ``services`` of ``project`` can make: the container of each and of each service that they wait for, and the
+    project's volumes and network; and those of its trial project when the run registered it, because the start guard creates the services there first."""
+    found = []
+    for one in run_registry.guarded_projects(project):
+        if one != project and registry.waits_of(one) is None:
+            continue
+        containers = {container_of(registry, one, service) for service in started_with(registry, one, services)}
+        entries = project_entries(registry, one, containers)
+        if not containers <= {entry.name for entry in entries}:
+            raise ValueError("each service of an up is registered before the run's first command")
+        found += entries
+    return found
+
+
 def launch_up[Sent](
     registry: run_registry.Registry,
     read: run_registry.Reader,
@@ -954,14 +969,11 @@ def launch_up[Sent](
     (``admitting``), through ``execute`` with the built environment: the container of each, and each network and volume that the model makes, must be a
     registered name of the project (else ``NameTaken``, nothing sent), and the project holds no orphan and no registered resource that an earlier launch made
     and that Compose would recreate. Without it ``send`` takes no argument, and the services are ``services`` and each one that they wait for, as the project's
-    Compose files declared them when it was registered (``run_registry.register_project``). In both forms the container of a service that was recreated is the
+    Compose files declared them when it was registered (``run_registry.register_project``); the names of a registered trial project are launched with them
+    (``up_entries``). In both forms the container of a service that was recreated is the
     one of its last recreate."""
     if target is None:
-        containers = {container_of(registry, project, service) for service in started_with(registry, project, services)}
-        entries = project_entries(registry, project, containers)
-        if not containers <= {entry.name for entry in entries}:
-            raise ValueError("each service of an up is registered before the run's first command")
-        return launch(registry, read, entries, send)
+        return launch(registry, read, up_entries(registry, project, services), send)
     if target.project != project:
         raise ValueError("an up reads the model of the project that it starts")
     require_target(target)
@@ -1232,10 +1244,7 @@ def launch_up_again[Sent](
     """The ``up`` of ``services`` of the run's own project ``project`` after the run's own removal of some of them (``rm`` of a service), as ``launch_up``
     without a typed target: the names that the removal retired are re-created under the same names (``launch_again``) and the rest of the launch is launched
     as ``launch`` launches it."""
-    containers = {container_of(registry, project, service) for service in started_with(registry, project, services)}
-    entries = project_entries(registry, project, containers)
-    if not containers <= {entry.name for entry in entries}:
-        raise ValueError("each service of an up is registered before the run's first command")
+    entries = up_entries(registry, project, services)
     removed = [entry for entry in entries if registry.retired(entry)]
     return launch_again(registry, read, removed, send, brought=[entry for entry in entries if entry not in removed])
 

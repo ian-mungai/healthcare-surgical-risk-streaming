@@ -78,10 +78,13 @@ class AwsCallTest(Boundary):
         self.assertEqual("1", environment["AWS_MAX_ATTEMPTS"])
         self.assertEqual("/x", environment["HOME"])
 
-    def test_a_call_with_no_attempt_limit_leaves_the_environment_to_the_launcher(self) -> None:
-        with mock.patch.object(aws_cli, "run_command", return_value=CompletedProcess(["aws"], 0, "{}", "")) as launched:
+    def test_a_call_with_no_attempt_limit_adds_only_the_error_form_to_the_environment(self) -> None:
+        with (
+            mock.patch.object(aws_cli, "run_command", return_value=CompletedProcess(["aws"], 0, "{}", "")) as launched,
+            mock.patch.dict("os.environ", {"HOME": "/x"}, clear=True),
+        ):
             self.aws.call("iam", "get-user")
-        self.assertIsNone(launched.call_args.kwargs["env"])
+        self.assertEqual({"HOME": "/x", "AWS_CLI_ERROR_FORMAT": "legacy"}, launched.call_args.kwargs["env"])
 
     def test_a_failed_write_of_the_private_error_file_still_gives_the_error_code_and_says_the_text_was_not_kept(self) -> None:
         failed = CompletedProcess(["aws"], 254, "", f"An error occurred (LimitExceeded) when calling the CreateAccessKey operation: {BUCKET}")

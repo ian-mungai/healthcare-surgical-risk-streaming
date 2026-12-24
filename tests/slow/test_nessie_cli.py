@@ -257,7 +257,7 @@ class InitialiseCommandTest(unittest.TestCase):
 
 class CodeLocationImageTest(unittest.TestCase):
     def test_the_dagster_image_holds_the_nessie_module_that_the_deploy_runs_in_it(self) -> None:
-        lines = [line for line in DOCKERFILE.read_text().splitlines() if line.startswith("COPY --from=stack_scripts stack/")]
+        lines = [line for line in DOCKERFILE.read_text().splitlines() if line.startswith("COPY --from=stack_scripts stack/__init__.py ")]
         self.assertEqual(1, len(lines))
         self.assertIn(" stack/nessie.py ", f" {lines[0]} ")
 

@@ -1,7 +1,7 @@
 # Reads compose_stack_lake_services, compose_stack_orchestration_services, compose_stack_stream_services, compose_stack_docker and what start.yml reads. The connection
 # playbook includes this file only when its own check of the bucket in the same run (aistor_bucket_ready.yml) found the project's bucket with versioning
 # Enabled, never on a marker that an earlier run left, so every service here that uses the lake starts only on a ready bucket. The lake services (Trino and the replay) start first: they wait for no other service. The code location and the services that wait for it
-# start only now, in the connection playbook, after the Airbyte role made four of the six files that the code location mounts as Compose secrets and the launcher's key step made the other two,
+# start only now, in the connection playbook, after the Airbyte role made the five files of its API client that the code location mounts as Compose secrets (the others exist before),
 # so a clean host deploys in one pass. A file that a run replaced is a new file for the host, and a running container keeps the file it was started with: the
 # stale check of start.yml (stale_services) finds a service whose configuration or secret file is newer than its container and recreates it.
 # The code location then gives Nessie's main branch its first commit, which it can only do once it runs. The streaming job starts last: it subscribes to its topic,

@@ -22,16 +22,15 @@ from scripts.images import pins
 from scripts.stack.limits import load_limits, render_environment
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.runner_import import ABSENT, import_runner, present
-from tests.slow.ansible_support import ROLES, run_playbook
+from tests.fast.test_vm_target_switches import track
+from tests.slow.ansible_support import ROLES, run_playbook, staged_ansible, staged_repository
 
-ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROLES / "compose_stack"
 OWNER = pwd.getpwuid(os.getuid()).pw_name
 GROUP = grp.getgrgid(os.getgid()).gr_name
 UID, GID = os.getuid(), os.getgid()
 TOOL_GID = next((group for group in os.getgroups() if group != GID), GID)
 CHANGED_NONE = re.compile(r"changed=0\s")
-CONNECTION = ROOT / "ansible" / "connection.yml"
 LAKE_PROFILE = "lake"
 TURN_ON = "Turn the lake profile on for a bucket that this run's check found ready, and off otherwise"
 
@@ -70,10 +69,16 @@ def variables(folder: Path) -> dict[str, object]:
         "airbyte_release": "airbyte",
         "compose_stack_aistor_licence_file": str(folder / "secrets" / "aistor" / "licence"),
         "compose_stack_profiles_file": str(folder / "compose" / "profiles.env"),
+        "host_starter_requests_directory": str(folder / "start" / "requests"),
+        "host_starter_results_directory": str(folder / "start" / "results"),
         "compose_stack_aistor_airbyte_user": "airbyte_landing",
         "compose_stack_aistor_airbyte_id_file": str(folder / "secrets" / "airbyte" / "access_key_id"),
         "compose_stack_aistor_airbyte_password_file": str(folder / "secrets" / "airbyte" / "secret_access_key"),
     }
+
+
+# The workloads whose credential folders host.env names for the local bind volumes, in the order that it writes them.
+ACCESS_FOLDERS = ("records", "bronze", "silver", "gold", "maintenance", "stream", "orchestrator", "trino", "replay")
 
 
 def include(name: str) -> str:
@@ -95,7 +100,7 @@ def run_tasks(task_files: list[str], values: dict[str, object]) -> tuple[int, st
 
 
 def connection_tasks() -> list[dict[str, Any]]:
-    """Every task of the connection playbook, the tasks of its blocks and rescues included."""
+    """Every task of the staged snapshot's connection playbook, the tasks of its blocks and rescues included."""
     found: list[dict[str, Any]] = []
 
     def walk(tasks: list[dict[str, Any]]) -> None:
@@ -104,7 +109,7 @@ def connection_tasks() -> list[dict[str, Any]]:
             for key in ("block", "rescue", "always"):
                 walk(task.get(key) or [])
 
-    for play in cast(list[dict[str, Any]], load_yaml(CONNECTION.read_text())):
+    for play in cast(list[dict[str, Any]], load_yaml((staged_ansible() / "connection.yml").read_text())):
         walk(play.get("tasks") or [])
     return found
 
@@ -116,7 +121,8 @@ class PlacementTest(unittest.TestCase):
             code, output = run_tasks(["place_files.yml"], variables(folder))
             placed = sorted(str(path.relative_to(folder / "compose")) for path in (folder / "compose").rglob("*") if path.is_file())
             again_code, again = run_tasks(["place_files.yml"], variables(folder))
-            tracked = sorted(str(path.relative_to(ROOT / "compose")) for path in (ROOT / "compose").rglob("*") if path.is_file())
+            staged = staged_ansible().parent / "compose"
+            tracked = sorted(str(path.relative_to(staged)) for path in staged.rglob("*") if path.is_file())
         self.assertEqual(0, code, output)
         self.assertEqual(tracked, placed)
         self.assertEqual(0, again_code, again)
@@ -138,12 +144,14 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertEqual(render_environment(load_limits()), limits)
         self.assertEqual(
-            f"SECRETS_DIR={folder / 'secrets'}\nPOSTGRES_HOST_PORT=15432\nOPENBAO_HOST_PORT=18200\n"
+            f"DOCKER_SOCKET_GID={socket_gid}\nPLATFORM_COMMIT={'c' * 40}\nWAREHOUSE_LOCATION=s3://example-bucket/warehouse/\n"
+            + "".join(f"IMAGE_{name}=example/project_images@sha256:{'a' * 64}\n" for name in ("DAGSTER", "REPLAY", "SPARK"))
+            + f"SECRETS_DIR={folder / 'secrets'}\nPOSTGRES_HOST_PORT=15432\nOPENBAO_HOST_PORT=18200\n"
             f"NESSIE_HOST_PORT=29120\nOPENBAO_UNLOCK_KEY_FILE={folder / 'unlock.env'}\n"
-            f"DOCKER_SOCKET_GID={socket_gid}\nSTACK_K3S_NAMESPACE=airbyte\nSTACK_K3S_RELEASE=airbyte\nPLATFORM_COMMIT={'c' * 40}\n"
-            "WAREHOUSE_LOCATION=s3://example-bucket/warehouse/\nAWS_REGION=us-west-2\n"
-            f"AISTOR_LICENCE_FILE={folder / 'secrets' / 'aistor' / 'licence'}\n"
-            + "".join(f"IMAGE_{name}=example/project_images@sha256:{'a' * 64}\n" for name in ("DAGSTER", "REPLAY", "SPARK")),
+            "STACK_K3S_NAMESPACE=airbyte\nSTACK_K3S_RELEASE=airbyte\nAWS_REGION=us-west-2\n"
+            f"AISTOR_LICENCE_FILE={folder / 'secrets' / 'aistor' / 'licence'}\nAWS_CLIENT_CONFIG_FILE=/etc/workload_access/client_config\n"
+            + "".join(f"{name.upper()}_ACCESS_DIR=/run/workload_access/{name}\n" for name in ACCESS_FOLDERS)
+            + f"START_REQUESTS_ACCESS_DIR={folder / 'start' / 'requests'}\nSTART_RESULTS_ACCESS_DIR={folder / 'start' / 'results'}\n",
             host,
         )
         self.assertEqual("HEAVY_MEMORY_MIB=11008\n", heavy)
@@ -210,7 +218,7 @@ class RenderTest(unittest.TestCase):
             code, output = run_tasks(["render_environment.yml"], variables(folder) | {"compose_stack_docker_socket_gid": "991"})
             host = (folder / "compose" / "host.env").read_text()
         self.assertEqual(0, code, output)
-        self.assertIn("\nDOCKER_SOCKET_GID=991\n", host)
+        self.assertIn("DOCKER_SOCKET_GID=991", host.splitlines())
 
     def test_a_changed_heavy_figure_is_written_to_the_heavy_file_alone(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
@@ -244,10 +252,10 @@ class RenderTest(unittest.TestCase):
                 values = {name: value for name, value in variables(folder).items() if name != missing}
                 code, output = run_tasks(["render_environment.yml"], values)
                 written = [name for name in ("host.env", "heavy.env") if (folder / "compose" / name).exists()]
-            self.assertNotEqual(0, code)
-            self.assertIn(missing, output)
-            # The heavy file is written first: a deploy with no commit leaves it, valid, beside no host settings, and a deploy with no figure writes neither.
-            self.assertEqual([] if missing == "compose_stack_heavy_memory_mib" else ["heavy.env"], written)
+                self.assertNotEqual(0, code)
+                self.assertIn(missing, output)
+                # The heavy file is written first: a deploy with no commit leaves it, valid, beside no host settings; a deploy with no figure writes neither.
+                self.assertEqual([] if missing == "compose_stack_heavy_memory_mib" else ["heavy.env"], written)
 
 
 def service_list(*, tool_group: int) -> str:
@@ -299,6 +307,7 @@ class StepOrderTest(unittest.TestCase):
                 "start.yml postgres",
                 "provision.yml",
                 "start.yml all",
+                "loki_ready.yml",
                 "kafka.yml",
                 "registry.yml",
             ],
@@ -311,7 +320,7 @@ class StepOrderTest(unittest.TestCase):
         first_start = next(index for index, step in enumerate(steps) if step.startswith("start.yml"))
         self.assertLess(steps.index("airbyte/cluster.yml"), steps.index("airbyte/group_access.yml"))
         self.assertLess(steps.index("airbyte/group_access.yml"), first_start)
-        document: Any = load_yaml((ROOT / "compose" / "services" / "dagster_code_location.yml").read_text())
+        document: Any = load_yaml((staged_ansible().parent / "compose" / "services" / "dagster_code_location.yml").read_text())
         secrets = document["secrets"]
         self.assertEqual({"k3s/dagster.token", "k3s/ca.crt"}, {secrets[name]["file"].split("}/", 1)[1] for name in ("k3s_token", "k3s_ca")})
 
@@ -326,10 +335,10 @@ class OrchestrationStartTest(unittest.TestCase):
         self.assertEqual("{{ compose_stack_stream_services }}", included[3]["vars"]["compose_stack_start_services"])
 
     def test_the_host_playbook_does_not_start_them_and_the_connection_playbook_does_after_the_raw_connection(self) -> None:
-        host_document: Any = load_yaml((ROOT / "ansible" / "host.yml").read_text())
+        host_document: Any = load_yaml((staged_ansible() / "host.yml").read_text())
         host = host_document[0]
-        self.assertEqual(["compose_stack", "runner_checkout"], host["roles"][-2:])
-        stack_document: Any = load_yaml((ROOT / "ansible" / "stack.yml").read_text())
+        self.assertEqual(["compose_stack", "runner_checkout", "host_starter"], host["roles"][-3:])
+        stack_document: Any = load_yaml((staged_ansible() / "stack.yml").read_text())
         stack = stack_document[0]
         stack_roles = [task["ansible.builtin.include_role"]["name"] for task in stack["tasks"]]
         self.assertEqual(["compose_stack", "airbyte"], stack_roles)
@@ -343,6 +352,18 @@ class OrchestrationStartTest(unittest.TestCase):
         self.assertEqual(
             ["airbyte/connection.yml", "airbyte/verify_main_head.yml", "compose_stack/aistor_bucket_ready.yml", "compose_stack/start_orchestration.yml"], names
         )
+
+    def test_a_staged_post_tasks_section_fails_the_playbook_check_when_the_work_tree_copy_is_restored(self) -> None:
+        name = "test_the_host_playbook_does_not_start_them_and_the_connection_playbook_does_after_the_raw_connection"
+        with tempfile.TemporaryDirectory() as scratch, staged_repository(Path(scratch)) as ansible:
+            host = ansible / "host.yml"
+            original = host.read_text()
+            self.assertIn("\n  pre_tasks:\n", original)
+            track(host, original.replace("\n  pre_tasks:\n", "\n  post_tasks: []\n\n  pre_tasks:\n", 1))
+            host.write_text(original)
+            with self.assertRaises(AssertionError) as failed:
+                getattr(OrchestrationStartTest(name), name)()
+        self.assertIn("the key that the code location mounts is placed after these playbooks", str(failed.exception))
 
 
 class PasswordFilesTest(unittest.TestCase):

@@ -351,7 +351,7 @@ class CapacitySamplerRun(RunnerCase):
             programs.append(program)
             if program != "/bin/sh":
                 return world.run_command(program, arguments, **options)
-            stand_in = f'echo $$ > "$1"; ({own_process.wait_for_release_shell("RELEASE")}) </dev/null >/dev/null 2>&1 & wait'
+            stand_in = f'echo $$ > "$1.part" && mv "$1.part" "$1"; ({own_process.wait_for_release_shell("RELEASE")}) </dev/null >/dev/null 2>&1 & wait'
             release = {**os.environ, "RELEASE": str(leftovers.release)}
             return run_command(program, ["-c", stand_in, "sh", str(shell_id)], timeout=options["timeout"], env=release)
 

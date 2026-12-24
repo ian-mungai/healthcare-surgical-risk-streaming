@@ -1,7 +1,8 @@
-# Reads airbyte_publisher_proxy_unit, airbyte_publisher_proxy_port, airbyte_postgres_unit_directory, airbyte_directory, airbyte_owner, airbyte_group and airbyte_bridge_address. The proxy of the
-# publisher's public bucket (publisher_proxy.py): the socket listens on the k3s bridge address only and may bind before the bridge exists, and systemd starts the script on the first
-# connection and passes it that socket. The script holds no key. The service runs as a throwaway user with no write access and no access to home folders. A unit name or a port that is not
-# valid stops the run before any file is written.
+# Reads airbyte_publisher_proxy_unit, airbyte_publisher_proxy_port, airbyte_publisher_proxy_script, airbyte_postgres_unit_directory, airbyte_directory, airbyte_owner, airbyte_group and
+# airbyte_bridge_address. The proxy of the publisher's public bucket (publisher_proxy.py): the socket listens on the k3s bridge address only and may bind before the bridge exists, and
+# systemd starts the script on the first connection and passes it that socket. The script holds no key. The service runs as a throwaway user with no write access and no access to home
+# folders. That user cannot enter the stack's folder (/opt/platform, mode 0750), so the script is with the host's other helpers, where every user can read it. A unit name or a port that
+# is not valid stops the run before any file is written.
 - name: Check the unit name and the port
   ansible.builtin.assert:
     that:
@@ -11,22 +12,13 @@
     quiet: true
     fail_msg: the publisher route's unit name must be lower case letters, digits and dashes, and its port must be a number from 1 to 65535
 
-- name: Create Airbyte's folder for the proxy script
-  ansible.builtin.file:
-    path: "{{ airbyte_directory }}"
-    state: directory
-    owner: "{{ airbyte_owner }}"
-    group: "{{ airbyte_group }}"
-    mode: "0755"
-
 - name: Place the proxy script
   ansible.builtin.copy:
     src: "{{ role_path }}/files/publisher_proxy.py"
-    dest: "{{ airbyte_directory }}/publisher_proxy.py"
+    dest: "{{ airbyte_publisher_proxy_script }}"
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0755"
-  register: airbyte_publisher_script_file
 
 - name: Install the socket that listens on the bridge address
   ansible.builtin.copy:
@@ -44,7 +36,6 @@
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0644"
-  register: airbyte_publisher_socket_file
 
 - name: Install the service that asks the publisher's bucket for what the source reads
   ansible.builtin.copy:
@@ -56,7 +47,7 @@
       After={{ airbyte_publisher_proxy_unit }}.socket
 
       [Service]
-      ExecStart=/usr/bin/python3 -I {{ airbyte_directory }}/publisher_proxy.py
+      ExecStart=/usr/bin/python3 -I {{ airbyte_publisher_proxy_script }}
       DynamicUser=yes
       NoNewPrivileges=yes
       PrivateTmp=yes
@@ -65,4 +56,8 @@
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0644"
-  register: airbyte_publisher_service_file
+
+- name: Remove the script of an earlier deploy from Airbyte's folder, which the service's user cannot reach
+  ansible.builtin.file:
+    path: "{{ airbyte_directory }}/publisher_proxy.py"
+    state: absent

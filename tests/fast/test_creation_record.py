@@ -1,4 +1,4 @@
-"""What a run created: the record written at apply time, the inventory built from it and the use of the project's one bucket.
+"""What a run created: the record beside the state, completed after each apply, the inventory built from it and the use of the project's one bucket.
 
 The apply and the bucket calls are proven in the live batch and the isolated fixtures. These cases cover the decisions
 those runs cannot readily force: a resource that was in the state before the apply, a bucket that already exists for
@@ -11,16 +11,21 @@ import inspect
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from scripts.infra import state_bootstrap
-from scripts.infra.created import created_entries, device_entries, merge_created, run_inventory
+from scripts.infra.created import Record, device_entries, intent_of, run_inventory, settled
 from scripts.infra.state_bootstrap import RunBinding, adoption_problem, bucket_problem, short_lived_bucket_name, state_file
 from scripts.ingestion.closed import ClosedInputError
 from scripts.project_config import ConfigurationError
 
 KEYS = [str(state_file("dev"))]
 RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "environment", "us-west-2", "example-project", "default", KEYS, "verified", bucket_creation="created")
+
+# The only kind of bucket that a teardown removes: short-lived, made by the run and named by its create call's own reply.
+OWN_BUCKET = replace(RUN, bucket_mode="short_lived", bucket_location="/example-project")
 
 
 def resource(address: str, kind: str, identifier: str, **values: object) -> dict[str, object]:
@@ -47,6 +52,7 @@ HOST_ENTRIES = [
     {"address": "module.host[0].aws_instance.host root volume", "type": "aws_ebs_volume", "service_id": "vol-0aaa"},
 ]
 LANDING_ENTRY = {"address": 'module.storage.aws_s3_bucket.this["landing"]', "type": "aws_s3_bucket", "service_id": "example-landing"}
+EARLIER_ENTRY = {"address": "module.deploy.aws_iam_role.deploy", "type": "aws_iam_role", "service_id": "example_deploy"}
 
 
 class BindingWriteTest(unittest.TestCase):
@@ -77,27 +83,86 @@ class BindingWriteTest(unittest.TestCase):
         self.assertEqual(state_bootstrap.RUNS, inspect.signature(RunBinding.write).parameters["state_root"].default)
 
 
-class CreatedRecordTest(unittest.TestCase):
-    def test_only_resources_the_applied_plan_created_are_recorded_with_the_hosts_own_parts(self) -> None:
-        self.assertEqual([*HOST_ENTRIES, LANDING_ENTRY], created_entries(PLAN, STATE))
+def of_run(found: dict[str, str], run_id: str = RUN.run_id) -> dict[str, str]:
+    """The entry of the record for a resource that the run created."""
+    return found | {"run_id": run_id}
 
-    def test_a_later_apply_adds_to_the_record(self) -> None:
-        role = {"address": "module.deploy.aws_iam_role.deploy", "type": "aws_iam_role", "service_id": "example_deploy"}
-        self.assertEqual([role, *HOST_ENTRIES], merge_created(HOST_ENTRIES, [role]))
+
+RECORDED = [of_run(HOST_ENTRIES[0]), of_run(LANDING_ENTRY)]
+
+
+class CreatedRecordTest(unittest.TestCase):
+    def test_only_resources_the_applied_plan_created_are_recorded_under_the_run_that_applied_and_the_intent_is_gone(self) -> None:
+        pending = Record([], intent_of("run", Path("/srv/config"), PLAN, {}))
+        self.assertEqual(Record([of_run(HOST_ENTRIES[0], "run"), of_run(LANDING_ENTRY, "run")]), settled(pending, STATE))
+
+    def test_a_later_apply_of_another_run_adds_its_own_entries_and_takes_none_of_the_first_run(self) -> None:
+        before = {"values": {"root_module": {"resources": [HOST]}}}
+        pending = Record([of_run(HOST_ENTRIES[0], "first")], intent_of("second", Path("/srv/config"), PLAN, before))
+        self.assertEqual(Record([of_run(HOST_ENTRIES[0], "first"), of_run(LANDING_ENTRY, "second")]), settled(pending, STATE))
+
+    def test_an_entry_leaves_the_record_when_the_state_holds_its_address_with_another_id_or_not_at_all(self) -> None:
+        replaced = of_run(HOST_ENTRIES[0]) | {"service_id": "i-0bbb"}
+        gone = of_run({"address": "module.old.aws_s3_bucket.gone", "type": "aws_s3_bucket", "service_id": "example-gone"})
+        self.assertEqual(Record([of_run(LANDING_ENTRY)]), settled(Record([replaced, gone, of_run(LANDING_ENTRY)]), STATE))
+
+    def test_an_entry_whose_resource_moved_keeps_its_run_and_takes_the_new_address(self) -> None:
+        """Review 5. A second run applies a ``moved`` block that renames what the first run created."""
+        before = of_run(EARLIER_ENTRY | {"address": "module.old.aws_iam_role.deploy"}, "first")
+        moves = {"resource_changes": [{"address": EARLIER["address"], "change": {"actions": ["no-op"]}}]}
+        for label, intent in (("in the apply", intent_of("second", Path("/srv/config"), moves, STATE)), ("with no intent", None)):
+            with self.subTest(label):
+                self.assertEqual(Record([of_run(EARLIER_ENTRY, "first")]), settled(Record([before], intent), STATE))
+
+    def test_an_entry_takes_no_address_that_can_be_another_resource_or_another_entrys(self) -> None:
+        before = of_run(EARLIER_ENTRY | {"address": "module.old.aws_iam_role.deploy"}, "first")
+        creates = {"resource_changes": [{"address": EARLIER["address"], "change": {"actions": ["create"]}}]}
+        twice = {"values": {"root_module": {"resources": [EARLIER, EARLIER | {"address": "module.new.aws_iam_role.deploy"}]}}}
+        other_type = {"values": {"root_module": {"resources": [EARLIER | {"type": "aws_iam_instance_profile"}]}}}
+        third = of_run(EARLIER_ENTRY | {"address": "module.older.aws_iam_role.deploy"}, "third")
+        named = of_run(EARLIER_ENTRY, "second")
+        cases: dict[str, tuple[Record, dict[str, Any], list[dict[str, str]]]] = {
+            "a creation of the apply under the same name": (Record([before], intent_of("second", Path("/srv/config"), creates, {})), STATE, [named]),
+            "two objects with the ID": (Record([before]), twice, []),
+            "an object of another type with the ID": (Record([before]), other_type, []),
+            "an object that another entry names": (Record([before, named]), STATE, [named]),
+            "an object that two lost entries could name": (Record([before, third]), STATE, []),
+        }
+        for label, (record, state, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(Record(expected), settled(record, state))
 
     def test_inventory_separates_what_the_run_did_not_create(self) -> None:
-        created, not_created = run_inventory([*HOST_ENTRIES, LANDING_ENTRY], STATE, RUN)
+        created, not_created, _ = run_inventory(RECORDED, STATE, OWN_BUCKET)
         self.assertEqual([*HOST_ENTRIES, LANDING_ENTRY, {"address": "project bucket", "type": "aws_s3_bucket", "service_id": "example-project"}], created)
         self.assertEqual([{"address": "module.deploy.aws_iam_role.deploy", "type": "aws_iam_role", "service_id": "example_deploy"}], not_created)
 
-    def test_a_bucket_the_run_did_not_create_is_not_in_its_inventory(self) -> None:
-        adopted = RunBinding(**{**RUN.__dict__, "bucket_creation": "none"})
-        created, _ = run_inventory([LANDING_ENTRY], STATE, adopted)
+    def test_what_another_run_created_is_not_in_the_inventory_of_this_run(self) -> None:
+        created, not_created, _ = run_inventory([of_run(HOST_ENTRIES[0], "another"), of_run(LANDING_ENTRY)], STATE, RUN)
         self.assertEqual([LANDING_ENTRY], created)
+        self.assertEqual(["module.deploy.aws_iam_role.deploy", HOST_ENTRIES[0]["address"]], [found["address"] for found in not_created])
+
+    def test_a_bucket_the_run_did_not_create_is_not_in_its_inventory(self) -> None:
+        adopted = RunBinding(**{**RUN.__dict__, "bucket_mode": "short_lived", "bucket_creation": "none"})
+        created, _, _ = run_inventory([of_run(LANDING_ENTRY)], STATE, adopted)
+        self.assertEqual([LANDING_ENTRY], created)
+
+    def test_a_permanent_bucket_is_never_listed_for_removal_whoever_made_it(self) -> None:
+        for creation in ("none", "attempted", "created"):
+            with self.subTest(creation=creation):
+                permanent = RunBinding(**{**RUN.__dict__, "bucket_mode": "permanent", "bucket_creation": creation})
+                created, _, _ = run_inventory([of_run(LANDING_ENTRY)], STATE, permanent)
+                self.assertEqual([LANDING_ENTRY], created)
+
+    def test_a_bucket_with_no_proof_from_its_create_reply_is_not_listed_for_removal(self) -> None:
+        for location in ("", "/other-bucket"):
+            with self.subTest(location=location):
+                created, _, _ = run_inventory([of_run(LANDING_ENTRY)], STATE, replace(OWN_BUCKET, bucket_location=location))
+                self.assertEqual([LANDING_ENTRY], created)
 
     def test_a_recorded_resource_that_left_the_state_is_dropped(self) -> None:
         gone = {"address": "module.old.aws_s3_bucket.gone", "type": "aws_s3_bucket", "service_id": "example-gone"}
-        created, _ = run_inventory([gone, LANDING_ENTRY], STATE, RUN)
+        created, _, _ = run_inventory([of_run(gone), of_run(LANDING_ENTRY)], STATE, RUN)
         self.assertNotIn(gone, created)
 
 

@@ -39,6 +39,7 @@ from scripts.reply_reader import Invalid, process_reply
 from tests.e2e import run_record
 from tests.e2e.run_record import StepTimedOut, command_deadline, timed_command
 from tests.fast import data_cache, run_minimal
+from tests.fast.aws_answers import answer_of
 from tests.fast.runner_import import import_runner, present
 from tests.fast.temporary_folders import private_tempdir
 from tests.fast.test_runner_tool_checks import listed_classes
@@ -50,11 +51,12 @@ TERRAFORM_CALLS = {
     ("scripts/infra/terraform_wrapper.py", "initialise"): 2,
     ("scripts/infra/terraform_wrapper.py", "save_plan"): 3,
     ("scripts/infra/terraform_wrapper.py", "apply_plan"): 2,
-    ("scripts/infra/terraform_wrapper.py", "record_created"): 1,
-    ("scripts/infra/terraform_wrapper.py", "state_json"): 1,
+    ("scripts/infra/terraform_wrapper.py", "read_state"): 1,
+    ("scripts/infra/terraform_wrapper.py", "shown_state"): 0,
+    ("scripts/infra/terraform_wrapper.py", "state_json"): 0,
     ("scripts/infra/teardown.py", "state_identity"): 0,
     ("scripts/infra/teardown.py", "plan_teardown"): 0,
-    ("scripts/infra/teardown.py", "guard_problems"): 1,
+    ("scripts/infra/teardown.py", "saved_targets"): 1,
     ("scripts/infra/teardown.py", "apply_destroy"): 1,
 }
 
@@ -96,11 +98,11 @@ def request_sites(path: str, function: str, names: set[str]) -> tuple[int, list[
 class DeadlineTableTest(unittest.TestCase):
     def test_each_command_that_runs_terraform_gets_more_than_the_sum_of_its_own_bounded_steps(self) -> None:
         sums = {
-            ("scripts.infra.terraform_wrapper", "plan"): INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS,
-            ("scripts.infra.terraform_wrapper", "apply"): 2 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS,
+            ("scripts.infra.terraform_wrapper", "plan"): INIT_TIMEOUT_SECONDS + 5 * PLAN_TIMEOUT_SECONDS,
+            ("scripts.infra.terraform_wrapper", "apply"): 3 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS,
             ("scripts.infra.inventory", ""): INIT_TIMEOUT_SECONDS + 2 * PLAN_TIMEOUT_SECONDS,
-            ("scripts.infra.teardown", "plan"): INIT_TIMEOUT_SECONDS + 4 * PLAN_TIMEOUT_SECONDS,
-            ("scripts.infra.teardown", "destroy"): PLAN_TIMEOUT_SECONDS
+            ("scripts.infra.teardown", "plan"): 2 * INIT_TIMEOUT_SECONDS + 7 * PLAN_TIMEOUT_SECONDS,
+            ("scripts.infra.teardown", "destroy"): 2 * PLAN_TIMEOUT_SECONDS
             + APPLY_TIMEOUT_SECONDS
             + RELEASE_DEADLINE_SECONDS
             + 2 * teardown.GONE_DEADLINE_SECONDS
@@ -125,7 +127,7 @@ class DeadlineTableTest(unittest.TestCase):
                 self.assertEqual(command_deadline(module, arguments, DEFAULT), command_deadline(module, arguments, DEFAULT, versions=5))
 
     def test_a_five_version_fixture_s_worst_case_destroy_fits_inside_its_deadline(self) -> None:
-        own_steps = PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS + RELEASE_DEADLINE_SECONDS + 2 * teardown.GONE_DEADLINE_SECONDS
+        own_steps = 2 * PLAN_TIMEOUT_SECONDS + APPLY_TIMEOUT_SECONDS + RELEASE_DEADLINE_SECONDS + 2 * teardown.GONE_DEADLINE_SECONDS
         calls = run_record.S3_FIXED_CALLS + run_record.S3_CALLS_PER_VERSION * 5
         self.assertGreater(command_deadline("scripts.infra.teardown", ["destroy"], DEFAULT, versions=5), own_steps + calls * AWS_TIMEOUT_SECONDS)
 
@@ -155,9 +157,27 @@ class DeadlineTableTest(unittest.TestCase):
                 self.assertEqual(count, calls_of(path, function, "terraform"))
         self.assertEqual(1, calls_of("scripts/infra/terraform_wrapper.py", "save_plan", "initialise"))
         self.assertEqual(1, calls_of("scripts/infra/teardown.py", "plan_teardown", "save_plan"))
+        self.assertEqual(1, calls_of("scripts/infra/teardown.py", "guard_problems", "saved_targets"))
+        # The destroy's guards read the plan against the whole state, so they show the plan and the state once each.
+        self.assertEqual(1, calls_of("scripts/infra/teardown.py", "saved_targets", "shown_state"))
         self.assertEqual(2, calls_of("scripts/infra/teardown.py", "plan_teardown", "state_identity"))
         self.assertEqual(0, calls_of("scripts/infra/teardown.py", "guard_problems", "state_identity"))
-        self.assertEqual(1, calls_of("scripts/infra/inventory.py", "write_inventory", "state_json"))
+        self.assertEqual(1, calls_of("scripts/infra/teardown.py", "plan_teardown", "write_run_inventory"))
+        self.assertEqual(1, calls_of("scripts/infra/inventory.py", "write_run_inventory", "settled_state"))
+        self.assertEqual(1, calls_of("scripts/infra/terraform_wrapper.py", "shown_state", "read_state"))
+        # A state read asks Terraform once: for the whole state (``shown_state``) or for the host alone (``read_state``).
+        self.assertEqual(1, calls_of("scripts/infra/terraform_wrapper.py", "state_json", "read_state"))
+        # Only the step that completes the creation record shows the whole state. An apply takes it once before its own intent, which also completes the
+        # record of a killed apply, and once after it, on the path of a success or of a failure. A failed destroy holds no intent and so takes none.
+        self.assertEqual(1, calls_of("scripts/infra/terraform_wrapper.py", "settle_record", "shown_state"))
+        for function, settles in (("save_plan", 1), ("apply_plan", 2), ("close_failed_apply", 1), ("settled_state", 1), ("state_json", 0), ("write_intent", 0)):
+            with self.subTest(function=function):
+                self.assertEqual(settles, calls_of("scripts/infra/terraform_wrapper.py", function, "settle_record"))
+                self.assertEqual(0, calls_of("scripts/infra/terraform_wrapper.py", function, "shown_state"))
+        for function in ("destroy", "apply_destroy", "plan_teardown", "holds_again"):
+            with self.subTest(function=function):
+                self.assertEqual(0, calls_of("scripts/infra/teardown.py", function, "settle_record"))
+                self.assertEqual(0, calls_of("scripts/infra/teardown.py", function, "shown_state"))
         self.assertTrue(callable(terraform_wrapper.terraform))
 
 
@@ -215,6 +235,7 @@ class RunnerCase(unittest.TestCase):
         (self.root / "runs").mkdir()
         self.output = io.StringIO()
         self.aws = mock.MagicMock()
+        self.aws.answer.side_effect = lambda *arguments, **options: answer_of(self.aws.call(*arguments, **options))
         self.launched: list[tuple[str, list[str], float]] = []
         for patcher in (
             mock.patch.object(run_record, "ROOT", self.root),
@@ -258,8 +279,8 @@ RUN_HEX = "abcdef01"
 # A run record of the form that the state bootstrap writes: with the token in its name, the proof that the binding is the run's own
 # (``data_cache.remove_bound``).
 RUN_RECORD = "20260101t0000-abcdef"
-# The creation record of a bucket that the run's own create call answered for (``state_bootstrap.location_names``).
-CREATED_BY_REPLY = {"bucket_creation": "created", "bucket_location": "http://example-bucket-test-1.s3.amazonaws.com/"}
+# The creation record of a bucket that the run's own create call answered for , as ``state_bootstrap.removal_proven`` asks for it.
+CREATED_BY_REPLY = {"bucket_mode": "short_lived", "bucket_creation": "created", "bucket_location": "http://example-bucket-test-1.s3.amazonaws.com/"}
 TIMED_OUT = "it timed out: True"
 # The second flag of the teardown fixtures' live case, which names what the case does.
 LIVE_FLAG = "--run-teardown-destroy-on-the-live-run"
@@ -375,7 +396,8 @@ class TeardownRunnerTest(MinimalRunnerCase):
         return fixture
 
     def test_a_bucket_whose_binding_holds_no_identity_from_its_create_reply_is_not_removed_and_the_fixture_is_not_settled(self) -> None:
-        for binding in ({"bucket_creation": "created"}, {"bucket_creation": "created", "bucket_location": "/other-bucket"}, {}):
+        created = {"bucket_mode": "short_lived", "bucket_creation": "created"}
+        for binding in (created, created | {"bucket_location": "/other-bucket"}, {}):
             with self.subTest(binding=binding):
                 fixture = self.unused_bucket_fixture(**binding)
                 self.aws.call.reset_mock()
@@ -525,7 +547,7 @@ class IngestionRunnerTest(RunnerCase):
         def answer(program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
             if "scripts.infra.state_bootstrap" in args:
                 bucket = f"{CONFIGURATION['S3_BUCKET']}-test-abcdef"
-                binding = {"bucket": bucket, "status": "verified", "bucket_creation": "created", "bucket_location": f"/{bucket}"}
+                binding = {"bucket": bucket, "status": "verified", "bucket_mode": "short_lived", "bucket_creation": "created", "bucket_location": f"/{bucket}"}
                 Path(args[args.index("--binding") + 1]).write_text(json.dumps(binding))
             return done(0, named)
 
@@ -571,7 +593,7 @@ class EnvironmentPlanRunnerTest(MinimalRunnerCase):
 
     def test_a_plan_timeout_is_a_failed_step_that_keeps_the_binding_and_removes_no_bucket(self) -> None:
         cleanup = mock.Mock(return_value=("removed", True))
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []), mock.patch.object(self.module, "remove_test_bucket", cleanup):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []), mock.patch.object(self.module, "remove_test_bucket", cleanup):
             code = self.run_main()
         self.assertEqual(1, code)
         self.assertIn(f"the saved plan command: {TIMED_OUT}", self.failed())

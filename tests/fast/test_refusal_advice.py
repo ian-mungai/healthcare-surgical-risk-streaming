@@ -177,7 +177,10 @@ class GroupRefusalTest(unittest.TestCase):
             "batch_helper": ServiceState("batch_helper", "exited", "none", 137, True, 4321),
             "batch_worker": ServiceState("batch_worker", "running", "healthy", 0, False, 0),
         }
-        code, text = group_command(["up", "batch"], read_states=lambda *_, **__: stopped)
+        # The guard has its own tests; here it started the group's containers, and one of them stopped.
+        with mock.patch("scripts.stack.groups.start") as started:
+            code, text = group_command(["up", "batch"], read_states=lambda *_, **__: stopped)
+        started.assert_called_once()
         self.assertEqual((1, "refused: group service stopped\n"), (code, text))
         self.assertNotIn("4321", text)
 
@@ -281,7 +284,8 @@ class LauncherFigureRefusalTest(unittest.TestCase):
 
         self.enterContext(mock.patch.object(terraform_wrapper, "bucket_problem", return_value=None))
         self.enterContext(mock.patch.object(terraform_wrapper, "terraform", side_effect=fake_terraform))
-        self.enterContext(mock.patch.object(terraform_wrapper, "record_created"))
+        self.enterContext(mock.patch.object(terraform_wrapper, "write_intent"))
+        self.enterContext(mock.patch.object(terraform_wrapper, "settle_record", return_value=({}, [])))
 
     def wrapper(self, *arguments: str, run: Any = RUN) -> tuple[int, str]:
         with (
@@ -454,7 +458,7 @@ class HostFigureRefusalTest(unittest.TestCase):
         )
 
 
-TEARDOWN_RUN = replace(RUN, bucket_creation="created")
+TEARDOWN_RUN = replace(RUN, bucket_creation="created", bucket_mode="short_lived", bucket_location="/example-project")
 TEARDOWN_SETTINGS = {"S3_BUCKET": "example-project", "ENVIRONMENT": "dev", "AWS_ACCOUNT_ID": "example-account", "AWS_REGION": "us-west-2", "AWS_PROFILE": "p"}
 GUARD_ADVICE = "refused before any deletion; its list of reasons is in the run's raw folder as teardown_refusal.txt"
 

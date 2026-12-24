@@ -23,7 +23,7 @@ from unittest import mock
 
 from scripts.process import run_command
 from tests.e2e import run_record
-from tests.fast import data_cache, local_secrets, run_minimal, run_registry
+from tests.fast import data_cache, host_target, local_secrets, run_minimal, run_registry
 from tests.fast.launch_stand_in import launched_in_launch
 from tests.fast.runner_import import import_runner
 from tests.fast.temporary_folders import private_tempdir
@@ -497,6 +497,7 @@ class RunnerCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             result: int | str
             with (
+                mock.patch.object(host_target.HostTarget, "machine", return_value=None),
                 mock.patch.object(self.runner, "Remote", lambda *_: dagster),
                 mock.patch.object(self.runner, "recorded_state", lambda _: ("a" * 40, "b" * 64)),
                 mock.patch.object(self.runner, "run_bytes", launches_bytes(lambda *_, **__: SimpleNamespace(stdout="", stderr="", returncode=0))),

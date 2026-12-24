@@ -13,7 +13,8 @@ services:
       - loki_data:/loki
     ports:
       - 127.0.0.1:${LOKI_HOST_PORT:-3100}:3100
-    # The image holds only the loki binary: no shell and no HTTP client. This proves that the binary runs. Readiness is Prometheus's up{job="loki"}.
+    # The image holds only the loki binary: no shell and no HTTP client. This check proves only that the binary runs. The deploy then waits until Loki answers
+    # /ready (ansible/roles/compose_stack/tasks/loki_ready.yml), and from then on Prometheus's up{job="loki"} shows whether it serves.
     healthcheck:
       test: [CMD, /usr/bin/loki, -version]
       interval: 10s

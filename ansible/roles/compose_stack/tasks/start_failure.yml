@@ -1,11 +1,13 @@
 # Reads compose_stack_failure_subject (what waited for health), compose_stack_docker, compose_stack_tools_file, compose_stack_secrets_directory and the deadlines.
 # Both waits of start.yml, the start and the forced recreate of the stale services, stop here, so each failure leads with the same diagnosis.
+# The listing hides its output (no_log), so a refusal of Compose is never shown; the failure prints only its standard output, the table of states.
 - name: Read each service's state without logs
   ansible.builtin.command:
     argv: "{{ compose_stack_docker + ['ps', '--all', '--format', 'table {{ .Service }}\\t{{ .State }}\\t{{ .Status }}'] }}"
   register: compose_stack_diagnosis
   changed_when: false
   failed_when: false
+  no_log: true
   timeout: 60
 
 # A tool that cannot connect shows PostgreSQL's refusal only in its own log, which this role never prints (it can hold a value). The server's counts by account name

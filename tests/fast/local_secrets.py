@@ -25,6 +25,7 @@ Three kinds of file need more than a password of the account list:
 - A file whose text the runner already has, because a role step or OpenBao made it: ``create`` writes the given text, and ``copies`` the text of the same file
   of a role's own secrets folder. The role's own file stays the runner's, so the role can read it again.
 - A file of k3s, Airbyte or AIStor that a service mounts and no case uses: ``place_stand_ins`` writes a fixed text that is no secret, readable by any user.
+  A run that starts the service through the start guard gives each such file the container's user and mode 0400 instead (``stand_in_plan``).
 
 ``mounted_files`` reads, from the Compose files, the secret files that a runner's services mount, so a fast test proves that each runner's plan gives every
 one of them an owner.
@@ -83,12 +84,14 @@ CODE_LOCATION_STAND_INS = (
     "airbyte_api/publisher_endpoint",
     "aistor_state/state",
 )
+# The one stand-in whose folder is mounted whole: no container's user owns it.
+STATE_STAND_IN = "aistor_state/state"
 STAND_IN_TEXT = "not used in this run\n"
 
 # What the one-off container runs, with the mounted folder as its first argument and one ``uid:gid mode path`` line for each file on its standard input. It
 # checks every line before it changes anything: the owner is two numbers, the mode is the host's, the path is ``folder/name.password`` or one of OpenBao's two
-# files, with no dot, link or space, and the file is a regular file with one name (link count 1: a hard link would let ``chown`` and ``chmod`` change a file
-# outside the folder) that is no link in a folder that is no link. It names no folder and takes no ``-R``.
+# files or a stand-in of the code location, with no dot, link or space, and the file is a regular file with one name (link count 1: a hard link would let
+# ``chown`` and ``chmod`` change a file outside the folder) that is no link in a folder that is no link. It names no folder and takes no ``-R``.
 GIVE_SCRIPT = r"""set -eu
 umask 077
 cd "$1"
@@ -99,7 +102,12 @@ while read -r owner mode path extra; do
   case "$owner" in [0-9]*:[0-9]*) ;; *) exit 64 ;; esac
   case "$owner" in *[!0-9:]*|*:*:*) exit 64 ;; esac
   [ "$mode" = 0400 ] || exit 64
-  case "$path" in [a-z]*/[a-z]*.password|openbao/bootstrap.secret_id|openbao/unlock.env) ;; *) exit 64 ;; esac
+  case "$path" in
+    [a-z]*/[a-z]*.password|openbao/bootstrap.secret_id|openbao/unlock.env) ;;
+    k3s/dagster.token|k3s/ca.crt|airbyte_api/api_url|airbyte_api/client_id|airbyte_api/client_secret) ;;
+    airbyte_api/aistor_endpoint|airbyte_api/publisher_endpoint) ;;
+    *) exit 64 ;;
+  esac
   case "$path" in *[!a-z0-9_./]*|*..*|*/*/*|*//*) exit 64 ;; esac
   [ -f "$path" ] && [ ! -L "$path" ] && [ ! -L "${path%/*}" ] || exit 65
   links=$(ls -dn -- "$path" | { read -r _ count _; echo "$count"; })
@@ -200,6 +208,24 @@ def service_plan(directory: Path, names: Sequence[str]) -> list[Secret]:
         raise LocalSecretsError(f"the host has no secret file for the service {unknown[0]!r}")
     chosen = [(name, *SERVICE_FILES[name]) for name in names]
     return [Secret(name, path, directory / path, store.parse_owner(str(variables[owner])), store.SECRET_FILE_MODE) for name, path, owner in chosen]
+
+
+def start_owners() -> dict[str, Any]:
+    """The deploy variables with which a start of the role checks the copies that ``host_plan`` and ``service_plan`` give: the same group variables that those
+    two read, for a run whose other variables name its own user as the owner of the files that the role writes."""
+    variables = group_variables()
+    return {
+        "compose_stack_start_root_owner": str(variables["secret_files_root_owner"]),
+        "compose_stack_secret_users": {"grafana": str(variables[SERVICE_FILES["grafana"][1]])},
+    }
+
+
+def stand_in_plan(directory: Path) -> list[Secret]:
+    """The plan of the stand-in files that the code location mounts one by one, each with the owner and mode of the same file on the host: the user of the
+    container, which its Compose file names. A start through the guard takes a file of the secrets folder only so (compose_guard.py)."""
+    store = host().store
+    owner = store.parse_owner(str(compose_services(ROOT / "compose")[0]["dagster_code_location"]["user"]))
+    return [Secret(name, name, directory / name, owner, store.SECRET_FILE_MODE) for name in CODE_LOCATION_STAND_INS if name != STATE_STAND_IN]
 
 
 def place_stand_ins(directory: Path, relatives: Sequence[str]) -> None:

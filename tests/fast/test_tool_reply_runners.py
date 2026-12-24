@@ -20,7 +20,6 @@ module's reader; the stand-ins are synthetic.
 
 from __future__ import annotations
 
-import re
 import subprocess
 import tempfile
 import unittest
@@ -32,7 +31,7 @@ from typing import Any
 from unittest import mock
 
 from scripts import results
-from tests.fast import run_registry
+from tests.fast import host_target, run_registry
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.runner_import import import_runner, present
 from tests.fast.test_runner_minimal_runners import SKIPPED
@@ -207,7 +206,8 @@ class PostgresReadsThroughTheModule(unittest.TestCase):
 
     def test_item_3_a_timed_out_command_gives_what_arrived_and_its_error_output_is_searched(self) -> None:
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address, remote.errors = "synthetic", "10.0.0.1", []
+        remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        remote.errors = []
         with mock.patch.object(self.runner, "run_command", side_effect=DEADLINE):
             self.assertEqual((255, "part of the reply", "synthetic-leaked-value\n"), remote.split(["true"], stdin=None, timeout=1))
             remote.run(["true"])
@@ -219,7 +219,8 @@ class NessieTimedOutReply(unittest.TestCase):
     def test_item_3_a_timed_out_command_gives_what_arrived(self) -> None:
         runner: Any = import_runner("stack_nessie")
         remote = object.__new__(runner.Remote)
-        remote.run_id, remote.address, remote.errors = "synthetic", "10.0.0.1", []
+        remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        remote.errors = []
         with mock.patch.object(runner, "run_command", side_effect=DEADLINE):
             reply = remote.split(["true"], stdin=None, timeout=1)
         self.assertEqual((255, "part of the reply", "synthetic-leaked-value\n"), reply)
@@ -231,7 +232,8 @@ class KafkaTimedOutReply(unittest.TestCase):
     def test_item_3_a_timed_out_command_gives_what_arrived(self) -> None:
         runner: Any = import_runner("stack_kafka")
         remote = object.__new__(runner.Remote)
-        remote.run_id, remote.address, remote.errors = "synthetic", "10.0.0.1", []
+        remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        remote.errors = []
         with mock.patch.object(runner, "run_command", side_effect=DEADLINE):
             reply = remote.split(["true"], stdin=None, timeout=1)
         self.assertEqual((runner.AMBIGUOUS_EXIT, "part of the reply", "synthetic-leaked-value\n"), reply)
@@ -242,7 +244,8 @@ class OpenBaoTimedOutReply(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_openbao")
         self.remote = object.__new__(self.runner.Remote)
-        self.remote.run_id, self.remote.address, self.remote.errors, self.remote.port = "synthetic", "10.0.0.1", [], 8200
+        self.remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        self.remote.errors, self.remote.port = [], 8200
 
     def test_item_3_a_timed_out_command_gives_what_arrived(self) -> None:
         with mock.patch.object(self.runner, "run_command", side_effect=DEADLINE):
@@ -260,7 +263,7 @@ class AirbyteTimedOutReply(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_airbyte")
         host = object.__new__(self.runner.Host)
-        host.run_id, host.address = "synthetic", "10.0.0.1"
+        host.machine = host_target.Machine("10.0.0.1", "synthetic")
         host.record, host.log, host.outputs, host.quiet = SimpleNamespace(commands=[]), [], [], 0
         host.evidence = self.runner.Evidence(self.runner.LABELS)
         self.host = host
@@ -315,6 +318,7 @@ class JoinedReadsThroughTheModule(unittest.TestCase):
         run = object.__new__(self.runner.Run)
         run.scratch = self.folder
         run.variables, run.environment, run.address = {}, {}, "10.0.0.1"
+        run.own, run.own_files, run.settings = self.folder / "own_compose", {}, {}
         run.record = stand_in_record()
         return run
 
@@ -795,7 +799,8 @@ class PostgresRefusalAtADeadline(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_postgres")
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address, remote.errors, remote.project = "synthetic", "10.0.0.1", [], "synthetic"
+        remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        remote.errors, remote.project = [], "synthetic"
         remote.compose_directory, remote.secrets_directory = "/opt/synthetic/compose", "/opt/synthetic/secrets"
         self.stack = self.runner.Stack(remote, stand_in_record(), ["dagster", "nessie"])
         self.stack.password = lambda account: "synthetic"
@@ -855,7 +860,7 @@ class AirbyteRefusalAtADeadline(unittest.TestCase):
         for name, answer, expected in (("the cluster's own answer", (0, "yes\n", ""), True), ("a deadline", late(b"yes\n"), False)):
             with self.subTest(name):
                 host = object.__new__(runner.Host)
-                host.run_id, host.address = "synthetic", "10.0.0.1"
+                host.machine = host_target.Machine("10.0.0.1", "synthetic")
                 host.record, host.log, host.outputs, host.quiet = mock.Mock(commands=[]), [], [], 0
                 host.evidence = runner.Evidence(runner.LABELS)
                 with mock.patch.object(runner, "run_command", side_effect=replies(answer, (0, '{"items": []}', ""))):
@@ -879,30 +884,35 @@ class SecretSinksRefusalAtADeadline(unittest.TestCase):
                 self.assertIs(expected, stack.psql_refused("postgres", "postgres", "x"))
 
     def test_the_refusals_of_the_workloads(self) -> None:
-        refusal = "An error occurred (AccessDenied) when calling the ListObjectsV2 operation\nUnable to locate credentials\n"
-        for name, reply, expected in (("the tool's own refusal", (254, "", refusal), True), ("a deadline", late(err=refusal.encode()), False)):
+        refusal = "\naws: [ERROR]: An error occurred (AccessDenied) when calling the ListObjectsV2 operation: Access Denied.\n"
+        no_source = "\naws: [ERROR]: Unable to locate credentials.\n"
+        for name, reply, expected in (("the tool's own refusal", (254, ""), True), ("a deadline", None, False)):
             with self.subTest(name):
                 stack = self.runner.scripted_stack((0, "", ""))
                 target = object.__new__(self.runner.Remote)
-                target.stack = stack
+                target.stack, target.project = stack, "synthetic_project"
+                grants = {"synthetic": {"landing": ["read"]}, "other": {"warehouse": ["read"]}}
 
-                def capture(_args: Any, reply: Any = reply, **_: Any) -> tuple[int, str, str]:
-                    if isinstance(reply, subprocess.TimeoutExpired):
-                        raise reply
-                    return reply  # type: ignore[no-any-return]
+                def capture(args: Any, reply: Any = reply, **_: Any) -> tuple[int, str, str]:
+                    error = no_source if "sts" in args else refusal
+                    if reply is None:
+                        raise late(err=error.encode())
+                    return *reply, error
 
                 stack.target.capture = capture
                 record = stand_in_record()
                 run = SimpleNamespace(record=record)
                 with (
-                    mock.patch.object(self.runner, "one_off", lambda _run, _target, _words, send: send(["docker", "run"])),
+                    mock.patch.object(self.runner, "one_off", lambda _run, _target, words, send: send(words(SimpleNamespace(name="one", label="run=1")))),
                     mock.patch.object(self.runner, "committed_reference", return_value="synthetic"),
                     mock.patch.object(self.runner, "metadata_network_case"),
                 ):
-                    self.runner.workload_access_case(run, target, "synthetic", 1, "synthetic", "synthetic-bucket", {})
+                    run.registry = SimpleNamespace(run="0a1b2c3d")
+                    workload = {"name": "synthetic", "gid": 1}
+                    self.runner.workload_access_case(run, target, workload, [workload], "image", "synthetic-bucket", grants)
                     self.runner.metadata_cases(run, target)
                 found = checks(record)
-                self.assertEqual(expected, found["workload refused call"]["passed"])
+                self.assertEqual(expected, found["workload refused read"]["passed"])
                 self.assertEqual(expected, found["credential source disabled"]["passed"])
 
     def test_a_marker_beside_a_cut_character_or_a_byte_of_no_utf_8_is_found(self) -> None:
@@ -954,26 +964,27 @@ class CatalogRefusalAtADeadline(unittest.TestCase):
             with self.subTest(name):
 
                 def refusal(operation: str, deadline: int | None = deadline) -> tuple[int, str, str]:
-                    text = f"An error occurred (AccessDenied) when calling the {operation} operation: Access Denied\n"
+                    text = f"\naws: [ERROR]: An error occurred (AccessDenied) when calling the {operation} operation: Access Denied.\n"
                     return (254, "", text) if deadline is None else timed_out_reply(late(err=text), deadline)
 
                 def aws(
-                    _stack: Any, _registry: Any, workload: str, *words: str, refusal: Callable[[str], tuple[int, str, str]] = refusal, **_: Any
+                    _stack: Any, _registry: Any, _workload: str, *words: str, refusal: Callable[[str], tuple[int, str, str]] = refusal, **_: Any
                 ) -> tuple[int, str, str]:
-                    return refusal("ListObjectsV2") if "state/" in words else (0, f"workload_{workload}\n", "")
+                    if "delete-object" in words:
+                        return refusal("DeleteObject")
+                    return refusal("ListObjectsV2") if "landing/" in words else (0, "", "")
 
                 proof = mock.Mock()
                 proof.record, proof.suffix, proof.stack.probes = stand_in_record(), "synthetic", mock.MagicMock()
                 with (
                     mock.patch.object(self.runner, "workload_aws", aws),
                     mock.patch.object(self.runner, "write_probe", return_value=refusal("PutObject")),
-                    mock.patch.object(self.runner, "load_configuration", return_value={}),
-                    mock.patch.object(self.runner, "workload_role", lambda _, workload: re.compile(rf"workload_{workload}\n")),
-                    mock.patch.object(self.runner, "probe_page", return_value=([], None)),
+                    mock.patch.object(self.runner, "listing_page", return_value=([], None)),
                     mock.patch.object(self.runner, "probe_keys", return_value=[]),
                 ):
                     self.runner.workload_cases(proof, "synthetic-bucket")
                 found = checks(proof.record)
+                self.assertTrue(found.pop("the calls of the workload cases")["passed"])
                 self.assertEqual(3, len(found))
                 self.assertEqual({expected}, {value["passed"] for value in found.values()})
 
@@ -994,7 +1005,8 @@ class SeparateDeadlineReaders(unittest.TestCase):
     def remote(self, name: str, kind: str = "Remote") -> tuple[Any, Any]:
         runner: Any = import_runner(name)
         remote = object.__new__(getattr(runner, kind))
-        remote.run_id, remote.address, remote.errors = "synthetic", "10.0.0.1", []
+        remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        remote.errors = []
         return runner, remote
 
     def test_what_arrived_before_the_deadline_is_kept(self) -> None:
@@ -1077,7 +1089,8 @@ class NessieReadsThroughTheModule(unittest.TestCase):
 
     def user(self, out: str, err: str = "", code: int = 0) -> bool:
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address, remote.errors, remote.project = "synthetic", "10.0.0.1", [], "synthetic"
+        remote.machine = host_target.Machine("10.0.0.1", "synthetic")
+        remote.errors, remote.project = [], "synthetic"
         remote.compose_directory, remote.secrets_directory = "/opt/synthetic/compose", "/opt/synthetic/secrets"
         stack = self.runner.Stack(remote, stand_in_record())
         with mock.patch.object(self.runner, "run_command", side_effect=replies((code, out, err))):

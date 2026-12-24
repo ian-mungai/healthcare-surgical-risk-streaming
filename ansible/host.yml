@@ -2,8 +2,25 @@
   hosts: platform
   become: true
   gather_facts: true
+  environment: "{{ docker_endpoint_environment }}"
 
   pre_tasks:
+    # An existing machine is changed only after the launcher wrote the marker on a clean machine, or found it from an earlier deploy (scripts.infra.vm_deploy).
+    - name: Read the ownership marker of an existing machine
+      ansible.builtin.slurp:
+        src: "{{ deploy_owner_marker_path }}"
+      register: deploy_owner_marker
+      failed_when: false
+      when: deploy_target == 'vm'
+
+    - name: Refuse an existing machine that this deploy does not own
+      ansible.builtin.assert:
+        that:
+          - deploy_owner_marker.content is defined
+          - (deploy_owner_marker.content | b64decode | trim) == deploy_owner_marker_content
+        fail_msg: This machine holds no ownership marker of this deploy, so the deploy changes nothing on it.
+      when: deploy_target == 'vm'
+
     - name: Refuse a host that is not x86-64 Ubuntu 24.04
       ansible.builtin.assert:
         that:
@@ -56,4 +73,5 @@
     - unlock_key
     - compose_stack
     - runner_checkout
+    - host_starter
 

@@ -249,6 +249,17 @@ class RefusalTest(unittest.TestCase):
                 lines = [copy_lines()[0], sample(0, 150000.0, rows(**{STAGE: 1, CHECKS: 1})), sample(1, bad, rows(**{STAGE: 2, CHECKS: 2}))]  # type: ignore[arg-type]
                 self.assertIn("figure", self.refused(copy=lines))
 
+    def test_a_staging_figure_that_is_not_a_finite_number_or_is_named_twice_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            paths = {"copy": write(folder, "copy", copy_lines()), "retry": write(folder, "retry", retry_lines())}
+            whole, figure = paths["copy"].read_text(), f'"allocated_bytes": {4 * GIB + GIB // 2}'
+            self.assertEqual(1, whole.count(figure))
+            for bad in ("NaN", "Infinity", "-Infinity", "1e999", '1, "allocated_bytes": 2'):
+                with self.subTest(bad=bad):
+                    paths["copy"].write_text(whole.replace(figure, f'"allocated_bytes": {bad}'))
+                    with self.assertRaises(SummaryError):
+                        summarize(paths, {})
+
     def test_a_sample_number_that_is_not_a_whole_number_is_refused_whatever_its_form(self) -> None:
         for bad in ("1", 1.5, True, None, float("nan"), -1):
             with self.subTest(bad=repr(bad)):

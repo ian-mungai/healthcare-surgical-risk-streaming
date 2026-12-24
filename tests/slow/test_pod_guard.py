@@ -796,9 +796,7 @@ class HostOrderTest(unittest.TestCase):
         )
         written, enabled, load, listing, check = tasks
         self.assertEqual("rule.yml", written["ansible.builtin.include_tasks"])
-        self.assertEqual({"name": "pod-guard.service", "enabled": True}, {key: enabled["ansible.builtin.systemd_service"][key] for key in ("name", "enabled")})
-        self.assertIn("pod_guard_unit is changed", enabled["ansible.builtin.systemd_service"]["daemon_reload"])
-        self.assertIn("pod_guard_dropin is changed", enabled["ansible.builtin.systemd_service"]["daemon_reload"])
+        self.assertEqual({"name": "pod-guard.service", "enabled": True, "daemon_reload": True}, enabled["ansible.builtin.systemd_service"])
         self.assertEqual(LOAD_ARGV, load["ansible.builtin.command"]["argv"])
         self.assertNotIn("when", load, "every deploy loads the rule again, so a changed address is in force when the deploy ends")
         self.assertEqual(["nft", "list", "table", "inet", "pod_guard"], listing["ansible.builtin.command"]["argv"])

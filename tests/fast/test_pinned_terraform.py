@@ -353,10 +353,12 @@ class MakeTargetTest(unittest.TestCase):
 
 
 class HostedJobTest(unittest.TestCase):
-    def test_the_hosted_job_installs_the_pinned_tools_before_it_runs_the_terraform_check(self) -> None:
+    def test_each_hosted_job_installs_the_pinned_tools_before_it_runs_the_terraform_check(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        job = workflow.split("  infrastructure:", 1)[1]
-        self.assertLess(job.index("run: make setup"), job.index("run: make check-terraform"))
+        for name, following in (("infrastructure", "guards"), ("slow", "required")):
+            with self.subTest(job=name):
+                job = workflow.split(f"\n  {name}:\n", 1)[1].split(f"\n  {following}:\n", 1)[0]
+                self.assertLess(job.index("run: make setup"), job.index("run: make check-terraform"))
 
 
 if __name__ == "__main__":

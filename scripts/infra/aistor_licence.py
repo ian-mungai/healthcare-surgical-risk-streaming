@@ -13,6 +13,7 @@ from __future__ import annotations
 import getpass
 import http.client
 import re
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from scripts.exact_framing import WholeResponse, whole_reply
@@ -52,13 +53,16 @@ class NoLicenceSource(FixedLicenceError):
     """This computer has no Keychain item for the licence token, or no ``security`` command. The deploy skips AIStor; the message names the owner's step."""
 
 
-def keychain_token() -> str:
-    """The token for the licence path, from the login Keychain. It is never printed.
+def keychain_token(environment: Mapping[str, str] | None = None) -> str:
+    """The token for the licence path, from the login Keychain. It is never printed. ``environment`` is the environment of the ``security`` program, or None
+    for this process's own.
 
     An item that is not there (``security`` exits with 44) and a computer without the ``security`` command are no licence source. A locked Keychain, a
     timeout, an empty value and a value that is not a token are failures."""
     try:
-        result = run_command("security", ["find-generic-password", "-a", getpass.getuser(), "-s", KEYCHAIN_ITEM, "-w"], timeout=KEYCHAIN_SECONDS)
+        result = run_command(
+            "security", ["find-generic-password", "-a", getpass.getuser(), "-s", KEYCHAIN_ITEM, "-w"], env=environment, timeout=KEYCHAIN_SECONDS
+        )
     except FileNotFoundError:
         raise NoLicenceSource(SETUP_MESSAGE) from None
     except TimeoutExpired:
@@ -82,15 +86,15 @@ def usable(value: object) -> str | None:
     return value.strip()
 
 
-def read_licence(address: str = LOCAL_ADDRESS) -> str | None:
-    """The licence in this computer's OpenBao, or None when the path holds nothing (a 404).
+def read_licence(address: str = LOCAL_ADDRESS, environment: Mapping[str, str] | None = None) -> str | None:
+    """The licence in this computer's OpenBao, or None when the path holds nothing (a 404). ``environment`` is the environment of the Keychain program.
 
     No licence source raises ``NoLicenceSource``; any other failure raises ``LicenceError``."""
     parts = urlsplit(address)
     host = parts.hostname or ""
     if parts.scheme != "http" or host not in LOOPBACK:
         raise FixedLicenceError("the address of this computer's OpenBao must be plain HTTP on the loopback interface, so the login never leaves the computer")
-    token = keychain_token()
+    token = keychain_token(environment)
     connection = http.client.HTTPConnection(host, parts.port or 80, timeout=HTTP_SECONDS)
     connection.response_class = WholeResponse
     answer = None

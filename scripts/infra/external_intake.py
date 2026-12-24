@@ -23,7 +23,7 @@ import re
 import select
 import sys
 import termios
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -212,10 +212,13 @@ def timed_prompt_source(open_terminal: Callable[[], int] = open_terminal, show: 
     return ask
 
 
-def keychain_token() -> str:
-    """The owner's login token for this computer's OpenBao, from the login Keychain. The token is never printed."""
+def keychain_token(environment: Mapping[str, str] | None = None) -> str:
+    """The owner's login token for this computer's OpenBao, from the login Keychain. The token is never printed. ``environment`` is the environment of the
+    ``security`` program, or None for this process's own."""
     try:
-        result = run_command("security", ["find-generic-password", "-a", getpass.getuser(), "-s", KEYCHAIN_ITEM, "-w"], timeout=KEYCHAIN_SECONDS)
+        result = run_command(
+            "security", ["find-generic-password", "-a", getpass.getuser(), "-s", KEYCHAIN_ITEM, "-w"], env=environment, timeout=KEYCHAIN_SECONDS
+        )
     except TimeoutExpired, FileNotFoundError:
         raise IntakeError("no_keychain") from None
     token = result.stdout.strip()

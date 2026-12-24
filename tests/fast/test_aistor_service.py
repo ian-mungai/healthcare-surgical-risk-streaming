@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import copy
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
-from scripts.stack.limits import load_limits
 from scripts.stack.yaml_text import load_yaml
-from tests.fast.ansible_paths import group_variables
+from tests.fast.test_vm_target_switches import scratch_ansible, snapshot, track
+from tests.fast.tool_answers import DEFAULT_HOST, inventory_layers, staged_limits
 
-COMPOSE = Path(__file__).resolve().parents[2] / "compose"
 PIN = "quay.io/minio/aistor/minio:RELEASE.2026-09-19T17-05-25Z@sha256:a94e1fe399bd050fe6d6148839597a4995350c0e62c9e83f0cec8b5630ed0a1e"
 SECRETS = {
     "aistor_licence": "${AISTOR_LICENCE_FILE:?render the host settings first}",
@@ -29,8 +29,13 @@ LICENCE_PATH = "/run/secrets/aistor_licence"
 HEALTH_PATH = "/minio/health/live"
 
 
+def staged(relative: str) -> str:
+    """The text of the file ``relative`` as the extracted snapshot of the index holds it (``snapshot``), never the work tree's."""
+    return (snapshot() / relative).read_text()
+
+
 def aistor() -> dict[str, Any]:
-    document = load_yaml((COMPOSE / "services" / "aistor.yml").read_text())
+    document = load_yaml(staged("compose/services/aistor.yml"))
     if not isinstance(document, dict):
         raise TypeError("aistor.yml is not a mapping")
     return document
@@ -77,21 +82,52 @@ class AistorFileTest(unittest.TestCase):
         self.assertEqual([], aistor_problems(aistor()))
 
     def test_the_service_is_in_the_always_on_group_with_a_limit_of_its_own(self) -> None:
-        entry = load_limits().services["aistor"]
+        entry = staged_limits(snapshot()).services["aistor"]
         self.assertEqual(("compose", "supporting"), (entry.runtime, entry.group))
         self.assertGreaterEqual(entry.memory_limit_mib, 1024)
 
+    def test_a_staged_limits_entry_in_another_group_fails_the_group_check_when_the_work_tree_copy_is_restored(self) -> None:
+        name = "test_the_service_is_in_the_always_on_group_with_a_limit_of_its_own"
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            limits = ansible.parent / "compose" / "limits.yml"
+            original = limits.read_text()
+            old = "  aistor:\n    runtime: compose\n    group: supporting"
+            self.assertIn(old, original)
+            track(limits, original.replace(old, "  aistor:\n    runtime: compose\n    group: batch_bronze", 1))
+            limits.write_text(original)
+            with self.assertRaises(AssertionError):
+                getattr(AistorFileTest(name), name)()
+
+    def test_a_staged_service_file_that_keeps_a_capability_or_a_staged_role_that_names_another_variable_fails_when_the_work_tree_copy_is_restored(self) -> None:
+        for relative, old, new, name in (
+            ("compose/services/aistor.yml", "cap_drop: [ALL]", "cap_drop: []", "test_the_real_file_has_no_problem"),
+            (
+                "ansible/roles/compose_stack/tasks/render_environment.yml",
+                "AISTOR_LICENCE_FILE={{ compose_stack_aistor_licence_file }}",
+                "AISTOR_LICENCE_FILE={{ planted_licence_file }}",
+                "test_the_licence_file_is_the_variable_the_deploy_renders_and_the_role_names_the_same_variable",
+            ),
+        ):
+            with self.subTest(file=relative), tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+                path = ansible.parent / relative
+                original = path.read_text()
+                self.assertIn(old, original)
+                track(path, original.replace(old, new, 1))
+                path.write_text(original)
+                with self.assertRaises(AssertionError):
+                    getattr(AistorFileTest(name), name)()
+
     def test_the_licence_file_is_the_variable_the_deploy_renders_and_the_role_names_the_same_variable(self) -> None:
-        role = (COMPOSE.parent / "ansible" / "roles" / "compose_stack" / "tasks" / "render_environment.yml").read_text()
+        role = staged("ansible/roles/compose_stack/tasks/render_environment.yml")
         self.assertIn("AISTOR_LICENCE_FILE={{ compose_stack_aistor_licence_file }}", role)
 
     def test_the_licence_file_variable_is_a_file_of_the_secrets_folder_and_the_storage_services_are_aistor_alone(self) -> None:
-        variables = group_variables()
+        variables = inventory_layers(snapshot(), DEFAULT_HOST[0])[0]
         self.assertEqual("{{ compose_stack_secrets_directory }}/aistor/licence", variables["compose_stack_aistor_licence_file"])
         self.assertEqual(["aistor"], variables["compose_stack_storage_services"])
 
     def test_the_licence_and_the_credentials_are_never_a_value_of_the_file(self) -> None:
-        text = (COMPOSE / "services" / "aistor.yml").read_text()
+        text = staged("compose/services/aistor.yml")
         self.assertNotRegex(text, r"MINIO_LICENSE\b|MINIO_ROOT_(USER|PASSWORD):")
         self.assertNotRegex(text, r"\bexport\b")
 
@@ -99,10 +135,8 @@ class AistorFileTest(unittest.TestCase):
 class RoleTaskFilesTest(unittest.TestCase):
     """The tasks that touch the credentials and the licence keep their values out of the output and run only for the files of AIStor."""
 
-    TASKS = COMPOSE.parent / "ansible" / "roles" / "compose_stack" / "tasks"
-
     def tasks(self, name: str) -> list[dict[str, Any]]:
-        document = load_yaml((self.TASKS / name).read_text())
+        document = load_yaml(staged(f"ansible/roles/compose_stack/tasks/{name}"))
         flat: list[dict[str, Any]] = []
         for task in document if isinstance(document, list) else []:
             flat.append(task)

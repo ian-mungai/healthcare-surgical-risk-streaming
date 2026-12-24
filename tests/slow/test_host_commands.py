@@ -50,6 +50,7 @@ from scripts.infra.state_bootstrap import RunBinding
 from scripts.process import CompletedProcess, TimeoutExpired, run_command
 from scripts.project_config import ROOT
 from scripts.stack.warehouse import WarehouseError
+from scripts.stack.yaml_text import load_yaml
 from tests.fast.filesystem_decoder import filesystem_decoder
 
 
@@ -1583,7 +1584,7 @@ class TailscaleStatusFailureTest(unittest.TestCase):
 
 
 class HostCheckTest(unittest.TestCase):
-    """The deploy workflow's check: the peer found by name and tag must answer as the instance the workflow expects."""
+    """The check of the host access workflow: the peer found by name and tag must answer as the instance the workflow expects."""
 
     def check(self, reported: str, expected: str = INSTANCE, status: Mapping[str, object] | None = None) -> tuple[int, str, Path]:
         output = io.StringIO()
@@ -1663,14 +1664,23 @@ class HostCheckArgumentsTest(unittest.TestCase):
                 self.assertNotIn(value, errors)
 
 
-class DeployWorkflowTest(unittest.TestCase):
-    """The workflow's text is the contract: the host is checked against the instance ID of a protected variable."""
+class HostCheckWorkflowTest(unittest.TestCase):
+    """The workflow's text is the contract: the host is checked against the instance ID of a protected variable, and nothing is deployed. The file and the
+    environment keep the name ``deploy``, because the AWS role trusts a token of exactly this file and this environment."""
 
     def test_the_check_step_passes_the_instance_id_from_the_protected_variable(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "deploy.yml").read_text()
         self.assertIn("INSTANCE_ID: ${{ vars.PLATFORM_INSTANCE_ID }}", workflow)
         self.assertIn('--instance-id "${INSTANCE_ID}"', workflow)
         self.assertIn("environment: deploy", workflow)
+
+    def test_the_workflow_and_its_job_are_named_as_the_check_that_they_are(self) -> None:
+        workflow = load_yaml((ROOT / ".github" / "workflows" / "deploy.yml").read_text())
+        if not isinstance(workflow, dict):
+            self.fail("the workflow must be a mapping")
+        self.assertEqual("host-access-check", workflow["name"])
+        names = {key: job["name"] for key, job in workflow["jobs"].items()}
+        self.assertEqual({"check": "Check that the GitHub identity reaches the right host (deploys nothing)"}, names)
 
 
 if __name__ == "__main__":

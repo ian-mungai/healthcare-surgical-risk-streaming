@@ -220,10 +220,10 @@ class HostModesNameNoLocalTag(unittest.TestCase):
         self.assertIsNone(LOCAL_TAG.search(self.source("stream_host")))
 
     def test_the_workload_cases_of_the_secret_sinks_host_mode_start_the_pinned_dagster_image(self) -> None:
-        for function in ("workload_aws_cases", "metadata_cases", "run_host_workload"):
+        for function in ("workload_storage_cases", "metadata_cases", "run_host_workload"):
             with self.subTest(function=function):
                 self.assertIsNone(LOCAL_TAG.search(self.source("secret_sinks", function)))
-        self.assertIn('committed_reference("dagster")', self.source("secret_sinks", "workload_aws_cases"))
+        self.assertIn('committed_reference("dagster")', self.source("secret_sinks", "workload_storage_cases"))
         self.assertIn('committed_reference("dagster")', self.source("secret_sinks", "metadata_cases"))
 
     def test_the_catalog_proof_host_mode_looks_for_the_pinned_spark_image_and_not_the_publishers_tag(self) -> None:

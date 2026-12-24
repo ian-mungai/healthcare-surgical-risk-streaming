@@ -62,8 +62,8 @@ class Run(unittest.TestCase):
     def read(self, words: list[str]) -> tuple[int, str, str]:
         return (*self.engine(words), "")
 
-    def register(self, *services: str) -> list[run_registry.Entry]:
-        return run_registry.register_project(self.registry, self.compose, PROJECT, services or ("web",))
+    def register(self, *services: str, guarded: bool = False) -> list[run_registry.Entry]:
+        return run_registry.register_project(self.registry, self.compose, PROJECT, services or ("web",), guarded=guarded)
 
     def containers(self) -> set[str]:
         return {entry.name for entry in self.registry.entries("container")}
@@ -244,7 +244,8 @@ class GroupsRunnerNames(Run):
     def test_a_dependency_that_names_its_container_is_registered_under_that_name(self) -> None:
         groups = self.groups(f"  web:\n    depends_on: [store]\n  store:\n    container_name: {NAMED}\n")
         entries = groups.register(["web"])
-        self.assertEqual({WEB, NAMED}, {entry.name for entry in entries if entry.kind == "container"})
+        trial_web = f"{run_registry.guarded_projects(PROJECT)[1]}-web-1"
+        self.assertEqual({WEB, NAMED, trial_web}, {entry.name for entry in entries if entry.kind == "container"})
 
 
 @unittest.skipUnless(test_launch_names.E2E.is_dir(), "no runners in this checkout")

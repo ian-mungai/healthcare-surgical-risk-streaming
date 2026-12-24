@@ -583,6 +583,7 @@ class Refusal(StrEnum):
     TARGET_HOST_NOT_CREATED = "target_host_not_created"
     TARGET_OUTSIDE_INVENTORY = "target_outside_inventory"
     TARGET_PRE_PROVISIONED = "target_pre_provisioned"
+    TARGET_UNFINISHED = "target_unfinished"
     TEARDOWN_CODE_DIFFERS = "teardown_code_differs"
     TRACK_LIST_DIGEST_DIFFERS = "track_list_digest_differs"
     TRACK_LIST_HEADER_DIFFERS = "track_list_header_differs"

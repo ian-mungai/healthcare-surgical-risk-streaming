@@ -89,8 +89,29 @@ class Gateway:
         pass
 
 
+HELD = {"address": "c.d", "mode": "managed", "type": "c", "values": {"id": "held"}}
+STATE_JSON = json.dumps({"format_version": "1.0", "values": {"root_module": {"resources": [HELD]}}})
+
+
 def plan_json(changes: list[str]) -> str:
-    return json.dumps({"resource_changes": [{"address": name, "change": {"actions": ["create"] if name in changes else ["no-op"]}} for name in ("a.b", "c.d")]})
+    """The JSON of a saved plan as Terraform 1.16 writes it, for a storage state that holds ``c.d``: it is kept, and ``a.b`` is created when asked."""
+    kept = {"address": "c.d", "mode": "managed", "type": "c", "change": {"actions": ["update" if "c.d" in changes else "no-op"], "before": {"id": "held"}}}
+    made = [{"address": "a.b", "mode": "managed", "type": "a", "change": {"actions": ["create"], "before": None}}] if "a.b" in changes else []
+    planned = [{"address": change["address"], "mode": "managed", "type": change["type"]} for change in [kept, *made]]
+    return json.dumps(
+        {
+            "format_version": "1.2",
+            "terraform_version": "1.16.4",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "applyable": True,
+            "complete": True,
+            "errored": False,
+            "configuration": {},
+            "planned_values": {"root_module": {"resources": planned}},
+            "prior_state": json.loads(STATE_JSON),
+            "resource_changes": [kept, *made],
+        }
+    )
 
 
 class Stand(unittest.TestCase):
@@ -116,6 +137,7 @@ class Stand(unittest.TestCase):
         self.calls: list[tuple[list[str], dict[str, str]]] = []
         self.changes = ["a.b"]
         self.state_text = "{}"
+        self.state_json = STATE_JSON
         self.aws_calls: list[tuple[list[str], dict[str, str]]] = []
         self.ssh_commands: list[str] = []
         self.login_id: str | None = LOGIN_ID
@@ -164,6 +186,8 @@ class Stand(unittest.TestCase):
             stdout = "default\n"
         elif action == "show" and "-json" in arguments and len(arguments) > 3:
             stdout = plan_json(self.changes)
+        elif action == "show" and "-json" in arguments:
+            stdout = self.state_json
         elif action == "show":
             stdout = "the plan text\n"
         elif action == "apply":
@@ -324,7 +348,8 @@ class PlanTest(Stand):
         folder = self.folder / "runs" / RUN.run_id / "storage" / "plans"
         self.assertEqual(1, count)
         self.assertEqual(
-            ["init", "workspace", "plan", "show", "show"], [action for action in self.terraform_actions() if action in ("init", "workspace", "plan", "show")]
+            ["init", "workspace", "show", "plan", "show", "show"],
+            [action for action in self.terraform_actions() if action in ("init", "workspace", "plan", "show")],
         )
         saved = folder / "apply.tfplan"
         code = hashlib.sha256(saved.read_bytes()).hexdigest()[:12]
@@ -583,6 +608,29 @@ class StrictRecordsTest(Stand):
                     self.plan()
                 self.assertEqual(storage.MESSAGES["plan_json"], str(caught.exception))
         self.assertFalse((storage.plans_folder(RUN) / "apply.tfplan").exists())
+
+    def test_a_plan_json_that_is_not_the_whole_plan_for_the_storage_state_is_refused_and_no_plan_is_kept(self) -> None:
+        """Review 4. An empty object is no plan that changes nothing: the storage plan goes through the judge of every plan."""
+        whole = json.loads(plan_json(["a.b"]))
+        for label, text in (
+            ("an empty object", "{}"),
+            ("only resource changes", json.dumps({"resource_changes": whole["resource_changes"]})),
+            ("no word on the resource of the state", json.dumps(whole | {"resource_changes": whole["resource_changes"][:1]})),
+            ("not complete", json.dumps(whole | {"complete": False})),
+        ):
+            with self.subTest(label):
+                self.plan_text = text
+                with self.assertRaises(storage.StorageError) as caught:
+                    self.plan()
+                self.assertEqual(storage.PLAN_PARTIAL, str(caught.exception))
+        self.assertFalse((storage.plans_folder(RUN) / "apply.tfplan").exists())
+        self.assertNotIn("apply --confirm", self.printed())
+
+    def test_a_reply_for_the_storage_state_that_names_no_format_is_refused(self) -> None:
+        self.state_json = "{}"
+        with self.assertRaises(storage.StorageError) as caught:
+            self.plan()
+        self.assertEqual(storage.PLAN_PARTIAL, str(caught.exception))
 
     def test_a_saved_binding_that_names_a_key_twice_or_is_not_utf8_is_refused_before_any_change(self) -> None:
         self.plan()

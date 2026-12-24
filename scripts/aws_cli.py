@@ -18,8 +18,16 @@ from scripts.project_config import ROOT
 AWS_TIMEOUT_SECONDS = 120
 ERROR_CODE = re.compile(r"An error occurred \(([A-Za-z0-9.]+)\)")
 ERROR_LINE_START = "An error occurred ("
-# One whole error line of the AWS command line: its code, the operation that was called and a message of printable text.
-WHOLE_ERROR_LINE = re.compile(r"An error occurred \(([A-Za-z0-9.]+)\) when calling the ([A-Za-z0-9]+) operation: [^\x00-\x1f\x7f]*")
+# The newer releases of the program put this mark before each error. They also print the details of an error on lines of their own, which the older form of
+# the output, asked for with this setting, leaves out. A release that does not know the setting ignores it.
+ERROR_MARK = "aws: [ERROR]:"
+ERROR_FORM = {"AWS_CLI_ERROR_FORMAT": "legacy"}
+# One whole error line of the AWS command line: its code, the operation that was called and a message of printable text. A call at its limit of attempts
+# also says how many retries it made.
+WHOLE_ERROR_LINE = re.compile(
+    r"(?:aws: \[ERROR\]: )?An error occurred \(([A-Za-z0-9.]+)\) when calling the ([A-Za-z0-9]+) operation"
+    r"(?: \(reached max retries: \d+\))?: ([^\x00-\x1f\x7f-\x9f\u2028\u2029]*)"
+)
 RAW_ERRORS = ROOT / "runs" / "raw_errors"
 
 
@@ -31,12 +39,17 @@ def operation_of(arguments: tuple[str, ...]) -> str:
 def proves_absence(stderr: str, arguments: tuple[str, ...], codes: tuple[str, ...]) -> bool:
     """Whether the error output is one whole answer for the request sent that says the thing is absent: exactly one line, which is a complete AWS CLI error
     line whose operation is the one ``arguments`` sends and whose code is one of ``codes`` (a code in parentheses, such as ``(404)``, is that code). A
-    fragment, the answer of another operation, two errors and any other text are no answer."""
-    lines = [line for line in stderr.splitlines() if line.strip()]
-    if len(lines) != 1 or stderr.count(ERROR_LINE_START) != 1:
+    fragment, the answer of another operation, two errors, on one line or on two, and any other text are no answer. A line feed ends a line, with or
+    without a carriage return before it, and an empty line is no text. The launcher reads the output as text, which turns each carriage return into a line
+    feed, so a stray one beside the line arrives here as an empty line. Any other control character is text of its line."""
+    lines = [line for line in (part.removesuffix("\r") for part in stderr.split("\n")) if line]
+    found = WHOLE_ERROR_LINE.fullmatch(lines[0]) if len(lines) == 1 else None
+    if found is None:
         return False
-    found = WHOLE_ERROR_LINE.fullmatch(lines[0])
-    return found is not None and found.group(2) == operation_of(arguments) and found.group(1) in {code.strip("()") for code in codes}
+    code, operation, message = found.groups()
+    if ERROR_LINE_START in message or ERROR_MARK in message:
+        return False
+    return operation == operation_of(arguments) and code in {name.strip("()") for name in codes}
 
 
 def keep_raw_error(name: str, text: str) -> Path:
@@ -92,6 +105,10 @@ class Aws:
         """The same profile, region and endpoint with the AWS command line limited to one request for each call: it retries a lost reply by default."""
         return replace(self, max_attempts=1)
 
+    def environment(self) -> dict[str, str]:
+        """The caller's environment with the form in which errors are read here and the limit of attempts."""
+        return os.environ | ERROR_FORM | ({} if self.max_attempts is None else {"AWS_MAX_ATTEMPTS": str(self.max_attempts)})
+
     def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = AWS_TIMEOUT_SECONDS, pass_fds: tuple[int, ...] = ()) -> Any:
         """Run one AWS command within ``timeout`` seconds and return its parsed JSON output, or None when its error output proves absence with one of the
         codes ``missing`` (``proves_absence``). Only with ``keeps_errors`` does a failure keep its error text and name its code.
@@ -101,9 +118,8 @@ class Aws:
         fixed = ["--profile", self.profile, "--region", self.region, "--output", "json", "--no-cli-pager"]
         if self.endpoint is not None:
             fixed += ["--endpoint-url", self.endpoint]
-        environment = None if self.max_attempts is None else os.environ | {"AWS_MAX_ATTEMPTS": str(self.max_attempts)}
         try:
-            result = run_command("aws", [*arguments, *fixed], timeout=timeout, env=environment, pass_fds=pass_fds)
+            result = run_command("aws", [*arguments, *fixed], timeout=timeout, env=self.environment(), pass_fds=pass_fds)
         except TimeoutExpired as error:
             raise AwsTimeout(f"aws {' '.join(arguments[:2])}", timeout, keep_partial_error(arguments, error) if self.keeps_errors else "") from None
         if result.returncode != 0:
@@ -132,9 +148,8 @@ class Aws:
         fixed = ["--profile", self.profile, "--region", self.region, "--output", "json", "--no-cli-pager"]
         if self.endpoint is not None:
             fixed += ["--endpoint-url", self.endpoint]
-        environment = None if self.max_attempts is None else os.environ | {"AWS_MAX_ATTEMPTS": str(self.max_attempts)}
         try:
-            result = run_command("aws", [*arguments, *fixed], timeout=timeout, env=environment, pass_fds=pass_fds)
+            result = run_command("aws", [*arguments, *fixed], timeout=timeout, env=self.environment(), pass_fds=pass_fds)
         except TimeoutExpired:
             raise AwsTimeout(label, timeout) from None
         if result.returncode != 0:

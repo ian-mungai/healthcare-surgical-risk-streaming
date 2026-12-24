@@ -547,7 +547,7 @@ def settle_object(
 def _versions(registry: run_registry.Registry, proof: object, bucket: str, key: str) -> frozenset[str] | None:
     """The version IDs of exactly ``key`` in the gate's genuine listing ``proof`` of ``bucket``: a one-off whose command ends with the gate's own words for
     that bucket and key (``version_listing``), whose reply is one whole JSON page, not truncated, that names that bucket and that exact key as its prefix
-    (rule G4), each listed version with its key and a version ID. Anything else is no listing."""
+    (rule G4), each listed version and delete marker with its key and a version ID, once (``run_registry.listed_versions``). Anything else is no listing."""
     if not isinstance(proof, Engine) or not genuine(proof, registry) or not proof.passed or not proof.out.endswith("\n") or "\r" in proof.out:
         return None
     if not _ends_with(proof, version_listing(bucket, key)):
@@ -555,19 +555,8 @@ def _versions(registry: run_registry.Registry, proof: object, bucket: str, key: 
     document = strict_document(proof.out)
     if not identified(document, {"Name": bucket, "Prefix": key, "IsTruncated": False}) or not isinstance(document, dict):
         return None
-    listed = document.get("Versions", [])
-    if not isinstance(listed, list):
-        return None
-    found: set[str] = set()
-    for item in listed:
-        if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
-            return None
-        version = item.get("VersionId")
-        if item["Key"] == key:
-            if not isinstance(version, str) or not run_registry.names_a_version(version):
-                return None
-            found.add(version)
-    return frozenset(found)
+    found = run_registry.listed_versions(document, key)
+    return None if found is None else frozenset(version for version, marker in found.items() if not marker)
 
 
 def launch(

@@ -29,8 +29,8 @@ from pathlib import Path
 from scripts.infra import runner_place
 from scripts.process import CompletedProcess, run_command
 from tests.fast import own_process
-from tests.fast.ansible_paths import GROUP_VARIABLES, group_variables
-from tests.slow.ansible_support import ROLES, environment
+from tests.fast.ansible_paths import group_variables
+from tests.slow.ansible_support import ROLES, ansible_command, environment, staged_ansible
 
 ROLE = ROLES / "runner_checkout"
 OWNER = pwd.getpwuid(os.getuid()).pw_name
@@ -137,7 +137,8 @@ class Scratch:
             work = Path(scratch)
             playbook = work / "check.yml"
             includes = f"    - ansible.builtin.include_role:\n        name: {ROLE}\n        tasks_from: {tasks_from}\n"
-            header = f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  vars_files: [{GROUP_VARIABLES}]\n  tasks:\n"
+            staged_variables = staged_ansible() / "group_vars" / "all.yml"
+            header = f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  vars_files: [{staged_variables}]\n  tasks:\n"
             playbook.write_text(header + includes)
             env = environment(work) | {
                 "PIP_NO_INDEX": "1",
@@ -147,12 +148,14 @@ class Scratch:
                 "TMPDIR": str(self.scratch_root),
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             }
-            result = run_command(
-                str(Path(sys.prefix) / "bin" / "ansible-playbook"),
+            result = ansible_command(
+                "ansible-playbook",
                 ["-v", "-i", "localhost,", "--extra-vars", json.dumps(self.variables(commit, **more)), str(playbook)],
                 cwd=work,
                 env=env,
                 timeout=300,
+                places=(work, self.base),
+                executes=True,
             )
         return result.returncode, result.stdout + result.stderr
 

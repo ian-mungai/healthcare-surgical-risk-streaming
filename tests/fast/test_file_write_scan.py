@@ -70,6 +70,10 @@ GUARD_REASON = (
     "A script that Ansible copies to the managed host, where scripts/ingestion/output_file.py is not shipped: it writes the cutover's state through a partial "
     "file beside it and renames it into place, and renames a verified state, in the root-only folder that the role keeps"
 )
+ANSIBLE_RESOLVED_REASON = (
+    "Ansible module code that runs on the managed host, where scripts/ingestion/output_file.py is not shipped: the start module writes the resolved "
+    "Compose file through a partial file beside it that it creates exclusively with mode 0600 (os.open with O_EXCL) and renames into place"
+)
 PIN_FILE_REASON = "The pin file is a tracked file of the repository that make images-push replaces once, through a synced temporary file in its own folder"
 TF_REASON = "A Terraform file in a run folder or work folder that the wrapper itself created; phase 13 reviews the wrapper with the teardown"
 
@@ -83,6 +87,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("ansible/roles/secret_files/module_utils/secret_files.py", "write_private_file", "os.fdopen"): (1, ANSIBLE_PRIVATE_FILE_REASON),
     ("ansible/roles/secret_files/module_utils/secret_files.py", "write_private_file", "os.replace"): (1, ANSIBLE_PRIVATE_FILE_REASON),
     ("ansible/roles/secret_files/module_utils/secret_files.py", "write_private_file", "os.link"): (1, ANSIBLE_PRIVATE_FILE_REASON),
+    ("ansible/roles/compose_stack/library/compose_start.py", "writer.save", "os.open"): (1, ANSIBLE_RESOLVED_REASON),
+    ("ansible/roles/compose_stack/library/compose_start.py", "writer.save", "os.fdopen"): (1, ANSIBLE_RESOLVED_REASON),
+    ("ansible/roles/compose_stack/library/compose_start.py", "writer.save", "os.replace"): (1, ANSIBLE_RESOLVED_REASON),
     ("ansible/roles/runner_checkout/library/runner_manifest.py", "write_manifest", "tempfile.mkstemp"): (1, ANSIBLE_MANIFEST_REASON),
     ("ansible/roles/runner_checkout/library/runner_manifest.py", "write_manifest", "os.fdopen"): (1, ANSIBLE_MANIFEST_REASON),
     ("ansible/roles/workload_access/files/workload_credentials.py", "write_group_file", "os.open"): (1, ANSIBLE_CREDENTIALS_REASON),
@@ -110,6 +117,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "Extracts the archive of the image's tracked sources into a staging folder that the command made empty, with the data filter on",
     ),
     ("scripts/infra/teardown.py", "plan_teardown", "(folder / 'teardown' / 'approved_inventory.json').write_text"): (1, TD_REASON),
+    ("scripts/infra/teardown.py", "set_aside", "os.replace"): (1, TD_REASON),
+    ("scripts/infra/teardown.py", "set_aside", "os.rename"): (1, TD_REASON),
     ("scripts/infra/teardown.py", "write_progress", "pending.write_text"): (1, TD_REASON),
     ("scripts/infra/teardown.py", "write_progress", "os.replace"): (1, TD_REASON),
     ("scripts/infra/teardown.py", "destroy", "(removal / 'retained.json').write_text"): (1, TD_REASON),
@@ -129,10 +138,6 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("scripts/infra/terraform_wrapper.py", "prepare_configuration", "(target / HEAVY_INPUTS_FILE).write_text"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "approved_plan_copy", "tempfile.mkstemp"): (1, TF_REASON),
     ("scripts/infra/terraform_wrapper.py", "approved_plan_copy", "os.fdopen"): (1, TF_REASON),
-    ("scripts/infra/terraform_wrapper.py", "write_private", "os.open"): (1, TF_REASON),
-    ("scripts/infra/terraform_wrapper.py", "write_private", "os.fdopen"): (1, TF_REASON),
-    ("scripts/infra/terraform_wrapper.py", "save_plan", "(folder / f'{label}_binding.json').write_text"): (1, TF_REASON),
-    ("scripts/infra/terraform_wrapper.py", "record_created", "target.write_text"): (1, TF_REASON),
     ("scripts/ingestion/record_load.py", "run_lock", "(record_dir / f'{run_id}.lock').open"): (
         1,
         "The lock file of a run is opened to take a lock and holds no data; it is never replaced and is created in the run's record folder",
@@ -203,6 +208,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("replay/service/inputs.py", "VerifiedInputs.decode", "target.open"): (
         1,
         "Streams one verified object into a private scratch folder that is removed afterwards; a case file is too large to hold in memory",
+    ),
+    ("scripts/stack/host_starter.py", "guard_lock", "os.open"): (
+        1,
+        "Opens the guard's lock file beside the request folder with create, to take a lock; it holds no data and is never replaced or removed",
     ),
     ("replay/service/serve.py", "held", "os.open"): (
         1,
@@ -294,7 +303,17 @@ OWNED_ROOTS: dict[tuple[str, str, str], tuple[int, str]] = {
         "The state folder of the load (STATE_DIRECTORY, a module constant by default); the name is a fixed pattern of the manifest hash",
     ),
     ("scripts/ingestion/table_checks.py", "write_result", "run_folder"): (1, "The run folder of the load; the name is the fixed RESULT_FILE"),
-    ("scripts/infra/inventory.py", "write_inventory", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed inventory.json"),
+    ("scripts/infra/terraform_wrapper.py", "write_private", "folder"): (
+        1,
+        "The folder that each caller made or holds in this command: the run's plans folder, the storage plans folder or the approval folder of a teardown "
+        "round; the name is a fixed one or a name of the checked approval files",
+    ),
+    ("scripts/infra/created.py", "write_record", "folder"): (
+        1,
+        "The environment's state folder (local_state.state_folder, or the run's own folder for a local run), which each caller holds the lock of; the name "
+        "is the fixed RECORD_FILE",
+    ),
+    ("scripts/infra/inventory.py", "write_run_inventory", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed inventory.json"),
     ("scripts/infra/host.py", "record_tailscale_device", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed DEVICE_FILE"),
     ("scripts/infra/host.py", "record_cutover", "folder"): (1, "RUNS / run ID, made in this call; the name is the fixed CUTOVER_MARKER"),
     ("scripts/infra/runner_place.py", "record_files", "folder"): (

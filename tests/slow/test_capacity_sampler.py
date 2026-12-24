@@ -1021,7 +1021,8 @@ def staging_run(
 
 
 def staging_rows(output: Path) -> list[dict[str, Any]]:
-    return [row for line in sample_lines(output) for row in line["staging"]["rows"]]
+    """The rows of every sample whose staging reading came before its deadline: a late reading is named in ``missing`` and has no key."""
+    return [row for line in sample_lines(output) if "staging" in line for row in line["staging"]["rows"]]
 
 
 class StagingTest(unittest.TestCase):
@@ -1221,7 +1222,7 @@ class StagingTest(unittest.TestCase):
             stage = Path(folder) / "stage"
             stage.mkdir()
             (stage / "file.bin").write_bytes(b"x" * 4096)
-            process, output = start(Path(folder), shim(Path(folder)), "--interval-seconds", "1", "--max-seconds", "2.5", "--staging", f"copy_stage={stage}")
+            process, output = start(Path(folder), shim(Path(folder)), "--interval-seconds", "3", "--max-seconds", "3.5", "--staging", f"copy_stage={stage}")
             _, err = process.communicate(timeout=60)
             rows = staging_rows(output)
         self.assertEqual(0, process.returncode, err)

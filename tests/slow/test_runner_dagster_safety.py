@@ -51,7 +51,7 @@ from unittest import mock
 
 from scripts.process import run_command
 from tests.e2e import run_record
-from tests.fast import run_minimal, run_registry, run_save
+from tests.fast import host_target, run_minimal, run_registry, run_save
 from tests.fast.dagster_state_support import RUN, SCHEDULE, Clock, Dagster, RunnerCase, launches_bytes
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.runner_import import ABSENT, present
@@ -70,6 +70,7 @@ class RunnerMain(RunnerCase):
             held.enter_context(mock.patch.object(run_record, "ROOT", Path(folder)))
             held.enter_context(mock.patch.object(self.runner.sys, "argv", ["stack_dagster", *arguments]))
             held.enter_context(contextlib.redirect_stdout(output))
+            held.enter_context(mock.patch.object(host_target.HostTarget, "machine", return_value=None))
             for name, value in patches.items():
                 held.enter_context(mock.patch.object(self.runner, name, value))
             result: int | str
@@ -856,14 +857,14 @@ class TheWholeReplyIsSearched(unittest.TestCase):
             for how in ("run", "http"):
                 with self.subTest(label, how=how):
                     remote = object.__new__(self.runner.Remote)
-                    remote.run_id, remote.address = "synthetic", "192.0.2.1"
+                    remote.machine = host_target.Machine("192.0.2.1", "synthetic")
                     remote.compose_directory, remote.secrets_directory, remote.project = "/opt/platform/compose", "/opt/platform/secrets", ""
 
                     def command(program: str, _arguments: list[str], *, partial: dict[str, bytes] = partial, **_: object) -> Any:
                         raise self.runner.TimeoutExpired(program, 5, **partial)
 
                     stack = self.runner.Stack(remote, SimpleNamespace(commands=[]), [])
-                    with mock.patch.object(self.runner, "ssh_arguments", lambda _id: []), mock.patch.object(self.runner, "run_bytes", launches_bytes(command)):
+                    with mock.patch.object(host_target, "ssh_arguments", lambda *_: []), mock.patch.object(self.runner, "run_bytes", launches_bytes(command)):
                         code, text = stack.run(["docker", "ps"]) if how == "run" else remote.http(3000, "/server_info")
                     self.assertNotEqual(200, code)
                     self.assertIn(HELD, "\n".join(stack.outputs))
@@ -953,14 +954,14 @@ class TheWholeReplyIsSearched(unittest.TestCase):
         ):
             with self.subTest(label, target="host"):
                 remote = object.__new__(self.runner.Remote)
-                remote.run_id, remote.address = "synthetic", "192.0.2.1"
+                remote.machine = host_target.Machine("192.0.2.1", "synthetic")
                 remote.compose_directory, remote.secrets_directory, remote.project = "/opt/platform/compose", "/opt/platform/secrets", ""
                 stack = self.runner.Stack(remote, SimpleNamespace(commands=[]), [])
 
                 def command(program: str, _arguments: list[str], *, partial: dict[str, bytes] = partial, **_: object) -> Any:
                     raise self.runner.TimeoutExpired(program, 5, **partial)
 
-                with mock.patch.object(self.runner, "ssh_arguments", lambda _id: []), mock.patch.object(self.runner, "run_bytes", command):
+                with mock.patch.object(host_target, "ssh_arguments", lambda *_: []), mock.patch.object(self.runner, "run_bytes", command):
                     self.assertEqual([], stack.addresses())
                 self.assertIn(HELD, "\n".join(stack.outputs))
             with self.subTest(label, target="local"):
@@ -977,7 +978,7 @@ class TheWholeReplyIsSearched(unittest.TestCase):
             with self.subTest("a whole listing", target=target):
                 if target == "host":
                     remote = object.__new__(self.runner.Remote)
-                    remote.run_id, remote.address = "synthetic", "192.0.2.1"
+                    remote.machine = host_target.Machine("192.0.2.1", "synthetic")
                     remote.compose_directory, remote.secrets_directory, remote.project = "/opt/platform/compose", "/opt/platform/secrets", ""
                     stack = self.runner.Stack(remote, SimpleNamespace(commands=[]), [])
                 else:
@@ -986,7 +987,7 @@ class TheWholeReplyIsSearched(unittest.TestCase):
                 def whole(_program: str, _arguments: list[str], **_: object) -> Any:
                     return SimpleNamespace(args="ip", returncode=0, stdout=listing, stderr=b"")
 
-                with mock.patch.object(self.runner, "ssh_arguments", lambda _id: []), mock.patch.object(self.runner, "run_bytes", whole):
+                with mock.patch.object(host_target, "ssh_arguments", lambda *_: []), mock.patch.object(self.runner, "run_bytes", whole):
                     self.assertEqual(["192.0.2.7"], stack.addresses())
                 self.assertIn(HELD, "\n".join(stack.outputs))
 

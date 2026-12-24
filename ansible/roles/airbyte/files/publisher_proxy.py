@@ -42,6 +42,8 @@ FORWARDED_REQUEST_HEADERS = ("range", "if-match", "if-none-match", "if-modified-
 FORWARDED_RESPONSE_HEADERS = ("content-type", "content-length", "content-range", "etag", "last-modified", "accept-ranges", "content-encoding")
 REFUSED = 403
 NOT_ALLOWED = 405
+# On each refusal of the proxy itself and on no answer of the bucket, so the deploy's check knows that this script answered (verify_publisher_route.yml).
+REFUSAL_HEADER = ("X-Publisher-Proxy", "refused")
 BAD_GATEWAY = 502
 
 
@@ -124,6 +126,7 @@ def make_handler(upstream: Upstream) -> type[http.server.BaseHTTPRequestHandler]
 
         def refuse(self, status: int) -> None:
             self.send_response(status)
+            self.send_header(*REFUSAL_HEADER)
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
             self.end_headers()

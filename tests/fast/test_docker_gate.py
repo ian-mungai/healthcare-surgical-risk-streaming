@@ -13,6 +13,7 @@ import errno
 import functools
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -25,11 +26,13 @@ from unittest import mock
 
 import yaml
 
+from scripts.process import run_command as start
 from tests.fast import admitted_launch, data_cache, docker_gate, gate_sites, launch_scan, run_minimal, run_registry
 from tests.fast.runner_import import import_runner, present
 from tests.fast.test_run_minimal import MinimalCase
 from tests.fast.test_run_record_rule import GENERATED, HOST, LABEL, OTHER, PROJECT, RUN, WEB, Run, context_on, failing_appends
 from tests.fast.test_run_registry import Engine
+from tests.fast.tool_reply import probe_number
 
 MODULE = __name__
 
@@ -130,6 +133,39 @@ class G1CommandAndEnvironment(GateRun):
         self.gate.docker("ps", timeout=5, sudo=True)
         ((program, words, _),) = self.launcher.started
         self.assertEqual(("sudo", ["-n", "docker", "--host", HOST, "ps"]), (program, words))
+
+    def test_both_starts_of_the_sampler_under_sudo_run_whole_as_root(self) -> None:
+        """The shell that keeps the sampler's streams and interrupts it is root's too: a shell of the SSH user cannot signal a process of root."""
+        output = self.root / "samples.jsonl"
+        for sudo in (False, True):
+            self.gate.sampler(output, max_seconds=9, interval_seconds=1, interrupted_in=self.root, timeout=5, sudo=sudo)
+            self.gate.sampler(output, max_seconds=1, timeout=5, sudo=sudo)
+        (shell, shell_words, _), (again, again_words, _), *under_sudo = self.launcher.started
+        self.assertEqual(("/bin/sh", docker_gate.STARTERS["python"]), (shell, again))
+        assigned = ["-n", f"DOCKER_HOST={HOST}"]
+        self.assertEqual(
+            [("sudo", [*assigned, shell, *shell_words]), ("sudo", [*assigned, again, *again_words])], [(name, words) for name, words, _ in under_sudo]
+        )
+
+    def test_the_sampler_s_shell_prints_one_number_and_no_error_while_the_output_is_not_there_yet(self) -> None:
+        """The real shells run the gate's own text. The program in the sampler's place makes its output only after a while, as the real one does: a shell opens
+        the input of a command before it applies the redirection after it, so its own error for a missing file got through."""
+        slow = self.root / "slow_sampler"
+        slow.write_text(
+            f"#!{sys.executable}\nimport signal, sys, time\nsignal.signal(signal.SIGINT, lambda *_: sys.exit(0))\ntime.sleep(1)\n"
+            "with open(sys.argv[sys.argv.index('--output') + 1], 'w') as output:\n    output.write('line\\n' * 5)\ntime.sleep(60)\n"
+        )
+        slow.chmod(0o700)
+        output = self.root / "samples.jsonl"
+        with mock.patch.dict(docker_gate.STARTERS, {"python": str(slow)}):
+            self.gate.sampler(output, max_seconds=9, interval_seconds=1, interrupted_in=self.root, timeout=5)
+        ((_, words, _),) = self.launcher.started
+        for shell in filter(None, ("/bin/sh", shutil.which("dash"))):
+            with self.subTest(shell=shell):
+                output.unlink(missing_ok=True)
+                done = start(shell, words, timeout=60)
+                self.assertEqual((0, "0\n", ""), (done.returncode, done.stdout, done.stderr))
+                self.assertEqual(0, probe_number(done.returncode, done.stdout, done.stderr))
 
     def test_a_starter_under_sudo_gets_the_endpoint_by_sudo_s_own_assignment_and_no_env_wrapper(self) -> None:
         limits = self.root / "limits.yml"

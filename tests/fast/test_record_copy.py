@@ -632,6 +632,8 @@ class AbsenceCodeTest(unittest.TestCase):
             self.run_aws("\nAn error occurred (NoSuchVersion) when calling the DeleteObject operation: The specified version does not exist.\n", delete)
         )
         self.assertIsNone(self.run_aws("An error occurred (404) when calling the DeleteObject operation: Not Found\n", delete))
+        # The newer releases of the program put this mark before each error.
+        self.assertIsNone(self.run_aws("\naws: [ERROR]: An error occurred (404) when calling the DeleteObject operation: Not Found\n", delete))
         for stderr in ("An error occurred (AccessDenied) when calling the DeleteObject operation: NoSuchVersion (404)\n", "NoSuchVersion\n"):
             with self.subTest(stderr=stderr):
                 self.assertIsInstance(self.run_aws(stderr, delete), AwsError)
@@ -641,14 +643,27 @@ def whole_line(code: str, operation: str) -> str:
     return f"\nAn error occurred ({code}) when calling the {operation} operation: Not Found\n"
 
 
+MARKED = "\naws: [ERROR]: " + whole_line("NoSuchVersion", "GetObject").strip()
 # Error outputs that are not one whole answer for the request sent, with an absence code in each: none of them proves absence.
 NOT_A_WHOLE_ANSWER = (
     ("a fragment after other text", "check failed: An error occurred (NoSuchVersion)\n"),
     ("a fragment alone", "An error occurred (NoSuchVersion)\n"),
+    ("a fragment after the program's mark", "aws: [ERROR]: An error occurred (NoSuchVersion)\n"),
+    ("the program's mark twice", "aws: [ERROR]: aws: [ERROR]: " + whole_line("NoSuchVersion", "GetObject").lstrip()),
+    ("another program's mark", "example: [ERROR]: " + whole_line("NoSuchVersion", "GetObject").lstrip()),
     ("the answer of another operation", whole_line("NoSuchVersion", "HeadObject")),
     ("two whole errors", whole_line("NoSuchVersion", "GetObject") + whole_line("NoSuchVersion", "GetObject")),
     ("a whole error and a line of other text", whole_line("NoSuchVersion", "GetObject") + "retrying the request\n"),
     ("a second error inside the message", "An error occurred (NoSuchVersion) when calling the GetObject operation: An error occurred (InternalError)\n"),
+    ("two marked errors on one line", f"{MARKED} aws: [ERROR]: An error occurred (InternalError) when calling the GetObject operation: x\n"),
+    ("a marked error of another form on the same line", f"{MARKED} aws: [ERROR]: Unable to locate credentials\n"),
+    ("a marked error of another form after an error with no mark", whole_line("NoSuchVersion", "GetObject").rstrip() + " aws: [ERROR]: Unable to connect\n"),
+    ("a marked error of another form on the next line", f"{MARKED}\n\naws: [ERROR]: Unable to locate credentials\n"),
+    ("a marked error of another form on the line before", f"\naws: [ERROR]: Unable to locate credentials\n{MARKED}\n"),
+    ("a line of one control character beside a whole error", "\v\n" + whole_line("NoSuchVersion", "GetObject")),
+    ("a control character before a whole error", "\v" + whole_line("NoSuchVersion", "GetObject").lstrip()),
+    ("a control character of the second set inside the message", whole_line("NoSuchVersion", "GetObject").rstrip() + "\x9b\n"),
+    ("a line separator at the end of the message", whole_line("NoSuchVersion", "GetObject").rstrip() + "\u2028\n"),
 )
 
 

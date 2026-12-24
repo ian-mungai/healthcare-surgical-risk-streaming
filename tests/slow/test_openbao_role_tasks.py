@@ -20,15 +20,14 @@ from pathlib import Path
 from typing import Any
 
 from scripts.project_config import ROOT
-from tests.fast.ansible_paths import SHARED_MODULE_UTILS
-from tests.slow.ansible_support import ROLES, run_role_tasks
+from tests.slow.ansible_support import ROLES, run_role_tasks, staged_ansible
 from tests.slow.openbao_stand_in import ADMIN_ROLE, Role, StandIn
 
 FILES = ROLES / "openbao" / "files"
 OWNER = pwd.getpwuid(os.getuid()).pw_name
 GROUP = grp.getgrgid(os.getgid()).gr_name
 HCL = (ROOT / "compose" / "openbao" / "openbao.hcl").read_text()
-EXTERNAL_LIST = ROOT / "compose" / "external_secrets.txt"
+EXTERNAL_LIST = staged_ansible().parent / "compose" / "external_secrets.txt"
 OK_VISUDO = '#!/bin/sh\ncp "$2" "$(dirname "$0")/checked.sudoers"\nexit 0\n'
 BAD_VISUDO = '#!/bin/sh\ncp "$2" "$(dirname "$0")/checked.sudoers"\necho "visudo refuses the file" >&2\nexit 1\n'
 
@@ -71,7 +70,7 @@ class IntakeScriptTaskTest(unittest.TestCase):
         self.assertEqual(0o700, mode_of(self.bin / "external_secret_intake"))
         self.assertEqual(0o600, mode_of(self.bin / "external_secrets.py"))
         self.assertEqual(0o600, mode_of(self.bin / "exact_framing.py"))
-        self.assertEqual((SHARED_MODULE_UTILS / "exact_framing.py").read_text(), (self.bin / "exact_framing.py").read_text())
+        self.assertEqual((ROLES / "secret_files" / "module_utils" / "exact_framing.py").read_text(), (self.bin / "exact_framing.py").read_text())
         self.assertEqual(0o440, mode_of(self.sudoers))
         installed = ["exact_framing.py", "external_secret_intake", "external_secrets.py"]
         self.assertEqual(installed, sorted(path.name for path in self.bin.iterdir()), "no unused helper is installed")

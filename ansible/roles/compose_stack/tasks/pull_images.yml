@@ -6,6 +6,8 @@
 # but those of the storage services (compose_stack_storage_services). AIStor's image comes from another registry and the server needs its licence, so only the AIStor
 # step pulls it, as its start does for a missing image and only when the licence is on the host (storage.yml). A deploy with no licence therefore needs that registry
 # for nothing. The pull names its services, so it first lists them, with no login, and refuses an empty list, because a pull that names none pulls every image.
+# The listing hides its output (no_log), and a refusal of Compose stops with a fixed message, so Compose's own error, which can hold a setting or a path,
+# is never shown.
 # The role owns every piece of Docker state that the pull uses and changes no state that anything else shares: it runs no docker login and no docker logout. One shell
 # task (run by bash, which makes a process group for a background job with no terminal) makes a fresh folder under the parent (mode 0700, never removed, never changed), writes the folder's
 # config.json (mode 0600) with the one auth entry for Docker Hub, checks what it wrote, runs the pull in a process group of its own with DOCKER_CONFIG set to that folder and
@@ -53,8 +55,17 @@
         argv: "{{ compose_stack_docker + ['--profile', '*', 'config', '--services'] }}"
       register: compose_stack_pull_listing
       changed_when: false
+      failed_when: false
       check_mode: false
+      no_log: true
       timeout: 60
+
+    - name: Stop when Compose refuses to read the project for the pull
+      ansible.builtin.assert:
+        that:
+          - compose_stack_pull_listing.rc == 0
+        fail_msg: "Compose refused to read the project (a setting that it requires is missing or empty, or a Compose file is not valid), so the deploy stops."
+        quiet: true
 
     - name: Stop when the Compose files name no service to pull
       ansible.builtin.assert:

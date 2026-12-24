@@ -47,7 +47,6 @@
       [Install]
       WantedBy=sysinit.target
     mode: "0644"
-  register: pod_guard_unit
 
 # k3s starts only after the guard loaded: a guard that failed at boot leaves k3s, and so every pod, stopped. Docker does not wait for it.
 - name: Create the drop-in folder of k3s
@@ -64,4 +63,3 @@
       Requires=pod-guard.service
       After=pod-guard.service
     mode: "0644"
-  register: pod_guard_dropin

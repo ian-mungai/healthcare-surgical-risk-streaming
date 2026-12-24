@@ -96,6 +96,7 @@ SHARED_HELPERS = (
     "tests/fast/run_save.py",
     "tests/fast/sealed_record.py",
     "tests/fast/slot_teardown.py",
+    "tests/fast/workload_storage.py",
 )
 REMOVALS = frozenset({"unlink", "rmdir", "rmtree", "remove_tree", "removedirs"})
 # (file, function, removed expression) of a removal call that the scan accepts, with the proof that the run made what it removes. Each is in the site
@@ -265,6 +266,10 @@ class Gated:
 
 
 OWN_LOCAL = "a change of the run's own local Compose project only (``require_own`` or the run's own registered names), which the run made"
+REFUSED_DELETE = (
+    "a delete that the object store must refuse, on a key of the run that holds no object: one that is let through removes no object, and a delete "
+    "marker that it leaves is registered and removed by its exact version"
+)
 NOT_A_REMOVAL = "not a removal: the word is a label, a step name, a key or a list of verbs that the runner allows or refuses"
 OWN_SCHEDULE = "the stop that undoes the run's own start of the schedule, by the state ID that the run bound before that start"
 OWN_RETENTION = (
@@ -282,7 +287,7 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
     ("tests/e2e/catalog_proof.py", "ProbeObjects.delete", "delete-object"): Proven("version_of"),
     ("tests/e2e/teardown_fixtures.py", "WrittenObjects.delete", "delete-object"): Proven("version"),
     ("tests/e2e/teardown_fixtures.py", "Fixture.take_back", "delete-object"): Proven("version_of"),
-    ("tests/e2e/teardown_fixtures.py", "Fixture.remove_unused_bucket", "delete-bucket"): Proven("location_names"),
+    ("tests/e2e/teardown_fixtures.py", "Fixture.remove_unused_bucket", "delete-bucket"): Proven("removal_proven"),
     ("tests/e2e/environment_plan.py", "remove_test_bucket", "delete-bucket"): Gated("settle_binding"),
     ("tests/e2e/state_bootstrap.py", "remove_test_bucket", "delete-bucket"): Gated("settle_binding"),
     ("tests/e2e/stack_dagster.py", "remove_own_marker.gone", "rm"): Proven("marker_owner"),
@@ -338,6 +343,14 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
         "<module>",
         SCRIPT,
     ): "a planted DROP TABLE that the pinned, read-only catalog must refuse; the script's own mktemp file; and the end of the script's own Spark session",
+    ("tests/fast/workload_storage.py", "call_of", "delete-object"): REFUSED_DELETE,
+    ("tests/fast/workload_storage.py", "call_of", "DeleteObject"): NOT_A_REMOVAL,
+    ("tests/fast/workload_storage.py", "<module>", "delete"): NOT_A_REMOVAL,
+    ("tests/fast/workload_storage.py", "leaves_a_marker", "delete"): NOT_A_REMOVAL,
+    ("tests/e2e/catalog_proof.py", "expected_answers", "delete"): NOT_A_REMOVAL,
+    ("tests/e2e/secret_sinks.py", "marked_delete", "DeleteObject"): NOT_A_REMOVAL,
+    ("tests/e2e/catalog_proof.py", "workload_cases", "delete"): REFUSED_DELETE,
+    ("tests/e2e/secret_sinks.py", "<module>", "delete"): REFUSED_DELETE,
     ("tests/e2e/catalog_proof.py", "Proof.read_only", SCRIPT): "the case's labels and message of the planted DROP TABLE that must be refused",
     ("tests/e2e/catalog_proof.py", "Proof.exec_transport", SCRIPT): "the case's label of the planted DROP TABLE that must be refused",
     # A script's own temporary file.
@@ -482,7 +495,8 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
 
 # The functions whose removal texts are all messages, labels, names and patterns of the runner: no tool runs them. Each text was read.
 MESSAGES: dict[str, tuple[str, ...]] = {
-    "tests/e2e/catalog_proof.py": ("Stack.compose_run", "ports_case"),
+    "tests/e2e/capacity_probe.py": ("<module>",),
+    "tests/e2e/catalog_proof.py": ("Stack.compose_run", "ports_case", "workload_cases"),
     "tests/e2e/commit_guards.py": ("keep_running_workers",),
     "tests/e2e/deployed_faults.py": (
         "<module>",
@@ -603,6 +617,7 @@ SEVERAL_SITES: dict[tuple[str, str, str], int] = {
     ("tests/e2e/deadline.py", "stop_marked", "stop"): 2,
     ("tests/e2e/run_record.py", "Record.close_after", "stop"): 2,
     ("tests/e2e/stack_groups.py", "make_commands", "down"): 4,
+    ("tests/e2e/catalog_proof.py", "workload_cases", "delete"): 2,
     ("tests/e2e/secret_sinks.py", "<module>", "stop"): 2,
     ("tests/e2e/secret_sinks.py", "<module>", "rm"): 2,
     ("tests/e2e/secret_sinks.py", "<module>", "down"): 2,
@@ -621,10 +636,11 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
         "7ab0884f24a7",
         "300bf0813534",
     ),
-    ("tests/fast/docker_gate.py", "Gate.sampler"): ("6f7fba87646f",),
+    ("tests/fast/docker_gate.py", "Gate.sampler"): ("dbf060fee6fa",),
+    ("tests/e2e/capacity_probe.py", "<module>"): ("23cfb0a5e503",),
     ("tests/e2e/capacity_probe.py", "run_cases"): (
         "23c218f49c37",
-        "950bded7fe8f",
+        "06185c773ea5",
         "d72d81a2cb80",
     ),
     ("tests/e2e/catalog_proof.py", "<module>"): (
@@ -641,6 +657,14 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/catalog_proof.py", "Proof.exec_transport"): ("b7bddb6af5e4",),
     ("tests/e2e/catalog_proof.py", "ports_case"): ("c1d26fadc427",),
     ("tests/e2e/catalog_proof.py", "probe_write"): ("0bee804341d8",),
+    ("tests/e2e/catalog_proof.py", "workload_cases"): (
+        "a1ffb6340eff",
+        "592d42a4fa8a",
+        "04ffca2c8b64",
+        "f29aef1b86c0",
+        "592d42a4fa8a",
+        "04ffca2c8b64",
+    ),
     ("tests/e2e/catalog_proof.py", "Stack.compose_run"): ("d09edbba3629",),
     ("tests/e2e/commit_guards.py", "<module>"): ("05cd0405e22c",),
     ("tests/e2e/commit_guards.py", "planted_cases"): (
@@ -675,6 +699,8 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/secret_sinks.py", "<module>"): (
         "f02250453530",
         "7eafb2e8b78d",
+        "df35cbdfc2af",
+        "694b8b7d1360",
         "bd067c5facb5",
         "908cc04ba3dc",
         "5c6f29e47ee2",
@@ -762,7 +788,7 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/stack_dagster.py", "main"): ("a0d16730d35a",),
     ("tests/e2e/stack_groups.py", "<module>"): (
         "08da5751646b",
-        "befae071ba84",
+        "cac89b3cd228",
         "4f6c983795f3",
         "ae86e1a785e6",
         "dfe878a66135",

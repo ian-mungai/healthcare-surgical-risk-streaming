@@ -35,7 +35,7 @@ output "data_prefixes" {
 }
 
 output "deploy_role_arn" {
-  description = "ARN of the role the protected deploy workflow assumes."
+  description = "ARN of the role that the protected host access check (.github/workflows/deploy.yml) assumes."
   value       = module.deploy.role_arn
 }
 

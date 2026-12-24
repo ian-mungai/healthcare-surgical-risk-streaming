@@ -2,7 +2,7 @@
 
 The path is read from the playbook: its roles, and from each role's ``main.yml`` every ``include_tasks`` and ``include_role``, once per call, so a task that two
 calls reach counts twice. Ansible's attempts count too: a task with ``until`` runs ``retries + 1`` times (3 retries when none are set) and waits ``delay``
-between them.
+between them. A wait whose ``until`` ends it at a time (``ENDS_IN_TIME``) takes at most its deadline and the one try that starts just before it.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ MARGIN = 1.1
 ROUND_TO_SECONDS = 300
 DEFAULT_RETRIES = 3
 DEFAULT_DELAY = 5
+# The end of a wait that counts its deadline in time: ``<name>_end`` is the time of its start and ``<name>_deadline_seconds``, set by the task before it.
+ENDS_IN_TIME = re.compile(r"now\(\)\.timestamp\(\) \+ (\d+) >= (\w+)_end \| float$")
 RELEASE_FILE = "release.yml"
 INSTALL_TASK = "Install or upgrade the release from the pinned chart archive"
 RECOVERY_TASKS = ("Roll the release back to its last deployed revision", "Uninstall the release that never finished its first install or its uninstall")
@@ -172,12 +174,28 @@ def attempts(task: dict[str, Any]) -> int:
     return 1 + (max(0, number(task["retries"])) if "retries" in task else DEFAULT_RETRIES)
 
 
+def deadline_in_time(occurrence: Occurrence) -> int | None:
+    """The deadline of a wait whose ``until`` ends it at a time, or None. The end has to be set just before the wait, and no try may start after it."""
+    task = occurrence.task
+    found = ENDS_IN_TIME.search(str(task.get("until", "")))
+    if found is None:
+        return None
+    delay, name = found.groups()
+    before = occurrence.siblings[occurrence.siblings.index(task) - 1]
+    end = {f"{name}_end": f"{{{{ now().timestamp() + ({name}_deadline_seconds | int) }}}}"}
+    if before.get("ansible.builtin.set_fact") != end or number(delay) != number(task["delay"]):
+        raise AssertionError(f"{task['name']}: the task before it has to set {end}, and the end has to count the delay of the wait")
+    return number(f"{{{{ {name}_deadline_seconds }}}}", occurrence.given)
+
+
 def task_seconds(occurrence: Occurrence) -> int:
     """The longest one run of a task takes: its tries, each for its deadline, and the waits between them, for each item of its loop."""
     task = occurrence.task
     one = one_try_seconds(task, occurrence.given)
     if one is None and "until" not in task:
         return 0
+    if (deadline := deadline_in_time(occurrence)) is not None:
+        return loop_length(occurrence) * (deadline + (one or 0))
     tries = attempts(task)
     delay = number(task.get("delay", DEFAULT_DELAY)) if "delay" in task or "until" in task else 0
     return loop_length(occurrence) * (tries * (one or 0) + (tries - 1) * delay)
@@ -288,12 +306,27 @@ class HostSetupBudgetTest(unittest.TestCase):
 
     def test_an_until_task_counts_its_first_attempt_and_each_retry_with_its_delay(self) -> None:
         found = deployment()
-        wait = one(found, "wait_ready.yml", "Wait for the k3s node to be ready")
-        retries = int(group_variables()["k3s_ready_deadline_seconds"] / 25)
-        self.assertEqual(12, retries)
-        self.assertEqual((retries + 1) * 30 + retries * 5, task_seconds(wait), "13 attempts of 30 s and 12 delays of 5 s")
+        health = one(found, "verify.yml", "Wait for the health path to answer on the local address")
+        retries = int(group_variables()["airbyte_health_deadline_seconds"] / 5)
+        self.assertEqual(24, retries)
+        self.assertEqual((retries + 1) * 10 + retries * 5, task_seconds(health), "25 attempts of 10 s and 24 delays of 5 s")
         unset = {"name": "x", "timeout": 10, "until": "false", "delay": 2}
         self.assertEqual(4 * 10 + 3 * 2, task_seconds(Occurrence("r", "f", unset, ())), "Ansible retries 3 times when until has no retries")
+
+    def test_a_wait_that_ends_at_a_time_counts_its_deadline_and_one_try_and_has_retries_for_the_quickest_tries(self) -> None:
+        found = deployment()
+        for file, name, deadline, one_try in (
+            ("wait_ready.yml", "Wait for the k3s node to be ready", "k3s_ready_deadline_seconds", 30),
+            ("loki_ready.yml", "Wait until Loki's readiness path answers 200 on the host's local address", "compose_stack_loki_ready_deadline_seconds", 15),
+        ):
+            with self.subTest(file=file):
+                wait = one(found, file, name)
+                seconds = int(group_variables()[deadline])
+                self.assertEqual(seconds + one_try, task_seconds(wait))
+                self.assertGreaterEqual((attempts(wait.task) - 1) * number(wait.task["delay"]), seconds, "tries that fail at once must not run out first")
+                unset = Occurrence(wait.role, wait.file, wait.task, (wait.task,), wait.given)
+                with self.assertRaises(AssertionError):
+                    task_seconds(unset)
 
     def test_the_timeout_inside_a_request_or_a_download_is_the_deadline_of_its_task(self) -> None:
         found = deployment()

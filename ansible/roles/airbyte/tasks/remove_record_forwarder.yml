@@ -29,11 +29,9 @@
     path: "{{ airbyte_postgres_unit_directory }}/airbyte-nessie-route.{{ item }}"
     state: absent
   loop: [socket, service]
-  register: airbyte_record_old_unit_files
 
+# On every run: a run that stopped after it removed the files is not seen by the next one.
 - name: Make systemd forget the removed units
-  ansible.builtin.command:
-    argv: [systemctl, daemon-reload]
-  when: airbyte_record_old_unit_files is changed
-  changed_when: true
+  ansible.builtin.systemd_service:
+    daemon_reload: true
   timeout: 30

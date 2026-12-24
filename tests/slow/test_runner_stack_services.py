@@ -61,6 +61,7 @@ from tests.fast import (
     data_cache,
     docker_gate,
     gate_issued,
+    host_target,
     inherited_workloads,
     local_secrets,
     proven_gate,
@@ -82,6 +83,8 @@ from tests.fast.test_pilot_runners import old_removals
 from tests.fast.test_run_registry import Engine
 from tests.fast.test_runner_stdout_alone import own_stack
 from tests.fast.test_tool_reply_runners import socket_tables
+from tests.fast.test_vm_target_switches import scratch_ansible, snapshot, track
+from tests.fast.tool_answers import staged_limits
 
 SKIPPED = "the runners are Git-ignored and not in this checkout"
 STAND_IN_SECRET = "".join(("stand", "-in-", "password-value"))
@@ -373,6 +376,7 @@ def run_main(case: unittest.TestCase, name: str, argv: list[str], patches: list[
         mock.patch.dict(docker_gate.PROGRAMS, {str(root / ".venv" / "bin" / "python"): docker_gate.SCRIPTS}),
         mock.patch("scripts.process.subprocess.Popen", side_effect=AssertionError("a command reached the real launcher")),
         mock.patch("sys.argv", [name, *argv]),
+        mock.patch.object(host_target.HostTarget, "machine", return_value=None),
         *patches,
     ]
     with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -398,7 +402,7 @@ class HostRuns(unittest.TestCase):
 
         cases = [*CHANGING_CASES[name], *HOST_CASES[name]]
         patches = [mock.patch.object(module, case_name, stub(case_name), create=True) for case_name in cases]
-        patches.append(mock.patch.object(module, "Remote", Healthy))
+        patches.append(mock.patch.object(module, "Remote", lambda _machine: Healthy()))
         patches.append(mock.patch.object(module, "run_command", lambda *_, **__: SimpleNamespace(returncode=0, stdout="", stderr=""), create=True))
         run_main(self, name, ["host"], [*patches, *extra(module)])
         return ran
@@ -502,7 +506,7 @@ def docker_stand_in(engine: Engine, module: Any, early: list[str]) -> Callable[.
 SERVICE_NAMES = frozenset(service for services in STARTED.values() for service in services)
 
 
-CODE_LOCATION_INPUTS = ["heavy.env", "AWS_CLIENT_CONFIG_FILE", "ORCHESTRATOR_ACCESS_DIR"]
+CODE_LOCATION_INPUTS = ["heavy.env", "AWS_CLIENT_CONFIG_FILE", "ORCHESTRATOR_ACCESS_DIR", "START_REQUESTS_ACCESS_DIR", "START_RESULTS_ACCESS_DIR"]
 
 
 def code_location_inputs(host_env: Path) -> list[str]:
@@ -511,11 +515,15 @@ def code_location_inputs(host_env: Path) -> list[str]:
     local run has."""
     settings = dict(line.split("=", 1) for line in host_env.read_text().splitlines() if "=" in line)
     heavy = host_env.with_name("heavy.env")
-    client, access = (Path(settings.get(name, "/no_such_path")) for name in CODE_LOCATION_INPUTS[1:])
+    client, access, requests, results = (Path(settings.get(name, "/no_such_path")) for name in CODE_LOCATION_INPUTS[1:])
+    # The folders of the host starter's requests, which the deploy makes: the code location writes in them and makes none.
+    written = [requests, *(requests / name for name in ("ready", "jobs", "inputs"))]
     held = (
         heavy.is_file() and re.fullmatch(r"HEAVY_MEMORY_MIB=[1-9][0-9]*\n", heavy.read_text()) is not None,
         client.is_file() and client.stat().st_mode & 0o004 != 0,
         access.is_dir() and access.stat().st_mode & 0o005 == 0o005,
+        all(folder.is_dir() and folder.stat().st_mode & 0o007 == 0o007 for folder in written),
+        results.is_dir() and results.stat().st_mode & 0o005 == 0o005,
     )
     return [name for name, there in zip(CODE_LOCATION_INPUTS, held, strict=True) if there]
 
@@ -1507,11 +1515,15 @@ class FailedReads(unittest.TestCase):
     def test_an_openbao_answer_over_a_failed_ssh_is_no_answer(self) -> None:
         module = import_runner("stack_openbao")
         remote = module.Remote.__new__(module.Remote)
-        remote.run_id, remote.address, remote.port, remote.errors = "run", "host", 8200, []
+        remote.machine = host_target.Machine("host", "run")
+        remote.port, remote.errors = 8200, []
         for code, status in ((0, 200), (255, 0), (7, 0)):
             with self.subTest(exit=code):
                 reply = SimpleNamespace(returncode=code, stdout=curl_printed(200, '{"sealed": false}'), stderr="")
-                with mock.patch.multiple(module, run_command=lambda *_, reply=reply, **__: reply, ssh_arguments=lambda _: []):
+                with (
+                    mock.patch.object(module, "run_command", lambda *_, reply=reply, **__: reply),
+                    mock.patch.object(host_target, "ssh_arguments", return_value=[]),
+                ):
                     self.assertEqual(status, remote.http("GET", "sys/seal-status", None, None)[0])
 
     def wrong_key(
@@ -2002,7 +2014,7 @@ class ThrowawayLokiMemory(unittest.TestCase):
         return started, [item.passed for item in stack.record.observations if item.case == "room for the throwaway Loki"]
 
     def needed_mib(self) -> int:
-        limits = load_limits()
+        limits = staged_limits(snapshot())
         return limits.services["loki"].memory_limit_mib + limits.host_reserve_mib
 
     def test_the_throwaway_loki_is_started_with_the_loki_limit(self) -> None:
@@ -2010,7 +2022,26 @@ class ThrowawayLokiMemory(unittest.TestCase):
         self.assertEqual([True], room)
         words = started[0]
         self.assertEqual("never", words[words.index("--pull") + 1], "the launch never pulls an image (shared launch rule)")
-        self.assertEqual(f"{load_limits().services['loki'].memory_limit_mib}m", words[words.index("--memory") + 1])
+        self.assertEqual(f"{staged_limits(snapshot()).services['loki'].memory_limit_mib}m", words[words.index("--memory") + 1])
+
+    def test_the_runner_reads_the_limits_that_the_staged_snapshot_holds(self) -> None:
+        """The runner reads the limits file of the checkout it runs in (``load_limits``) when it runs; these checks hold the staged snapshot's limits
+        (``staged_limits``), so the two readers must agree for the staged snapshot."""
+        self.assertEqual(staged_limits(snapshot()), load_limits())
+
+    def test_a_staged_loki_limit_that_the_work_tree_does_not_hold_fails_the_loki_limit_test(self) -> None:
+        name = "test_the_throwaway_loki_is_started_with_the_loki_limit"
+        base = staged_limits(snapshot()).services["loki"].memory_limit_mib
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            limits = ansible.parent / "compose" / "limits.yml"
+            original = limits.read_text()
+            old = f"  loki:\n    runtime: compose\n    group: supporting\n    memory_limit_mib: {base}\n"
+            self.assertIn(old, original)
+            track(limits, original.replace(old, old.replace(str(base), str(base + 256)), 1))
+            limits.write_text(original)
+            for test in (name, "test_the_runner_reads_the_limits_that_the_staged_snapshot_holds"):
+                with self.subTest(test=test), self.assertRaises(AssertionError):
+                    getattr(ThrowawayLokiMemory(test), test)()
 
     def test_a_host_without_the_room_starts_no_throwaway_loki(self) -> None:
         needed = self.needed_mib()
@@ -2208,7 +2239,7 @@ class KeptFormat(unittest.TestCase):
             for name in ("listeners", "topics", "ordering", "storage_bound", "bounds", "no_password_outside_its_file")
         ]
         broker = Broker(module.deployed_topics())
-        patches = [*stubs, mock.patch.object(module, "registry_case", kept), mock.patch.object(module, "Remote", lambda: broker)]
+        patches = [*stubs, mock.patch.object(module, "registry_case", kept), mock.patch.object(module, "Remote", lambda _machine: broker)]
         patches.append(mock.patch.object(module, "run_command", lambda *_, **__: SimpleNamespace(returncode=0, stdout="", stderr=""), create=True))
         _, root = run_main(self, "stack_kafka", ["host"], patches)
         (folder,) = (root / "runs").iterdir()
@@ -2296,8 +2327,7 @@ class StandardErrorInScans(unittest.TestCase):
             mock.patch.object(proven_gate, "run_command", command_stand_in(noisy)),
         ]
         patches.append(mock.patch.object(type(target), "read_text", lambda *_: STAND_IN_SECRET))
-        if hasattr(module, "ssh_arguments"):
-            patches.append(mock.patch.object(module, "ssh_arguments", lambda _: []))
+        patches.append(mock.patch.object(host_target, "ssh_arguments", return_value=[]))
         with contextlib.ExitStack() as entered:
             for patch in patches:
                 entered.enter_context(patch)
@@ -2313,16 +2343,13 @@ class StandardErrorInScans(unittest.TestCase):
 
     def remote(self, name: str) -> Any:
         module = import_runner(name)
-        peer = SimpleNamespace(address="192.0.2.1")
-        patches: list[Any] = [mock.patch.object(module, "load_configuration", lambda: {"ENVIRONMENT": "stand-in"})]
-        patches.append(mock.patch.object(module, "load_run", lambda _: SimpleNamespace(run_id="stand-in")))
-        patches.append(mock.patch.object(module, "host_peer", lambda _: peer))
+        patches: list[Any] = []
         if hasattr(module, "compose_project_name"):
             patches.append(mock.patch.object(module, "compose_project_name", lambda: "surgical_risk"))
         with contextlib.ExitStack() as entered:
             for patch in patches:
                 entered.enter_context(patch)
-            return module.Remote()
+            return module.Remote(host_target.Machine("192.0.2.1", "stand-in"))
 
     def test_a_scan_with_no_password_on_either_stream_passes(self) -> None:
         for name in SCANNING:
@@ -2343,7 +2370,7 @@ class StandardErrorInScans(unittest.TestCase):
     def test_a_password_on_standard_error_of_the_hosts_api_call_fails_the_scan(self) -> None:
         target = self.remote("stack_openbao")
         module, stack = scanned_stack("stack_openbao", target)
-        with mock.patch.object(module, "ssh_arguments", lambda _: []):
+        with mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             with mock.patch.object(module, "run_command", command_stand_in("ssh")):
                 stack.api("GET", "sys/seal-status")
             with mock.patch.object(module, "run_command", command_stand_in("")), mock.patch.object(type(target), "read_text", lambda *_: STAND_IN_SECRET):

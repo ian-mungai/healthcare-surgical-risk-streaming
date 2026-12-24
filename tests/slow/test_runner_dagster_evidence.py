@@ -33,7 +33,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from tests.fast import run_minimal, run_registry
+from tests.fast import host_target, run_minimal, run_registry
 from tests.fast.dagster_state_support import (
     MARKER,
     RUN,
@@ -413,11 +413,11 @@ class Deadlines(RunnerCase):
 
     def test_the_host_call_gives_the_deadline_to_ssh_and_to_the_request_on_the_host(self) -> None:
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address = "run", "host"
+        remote.machine = host_target.Machine("host", "run")
         remote.keep = lambda reply: None
         done = SimpleNamespace(returncode=0, stdout='200\n{"data": 1}', stderr="")
         with (
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "run_bytes", launches_bytes(command := mock.Mock(return_value=done))),
         ):
             self.assertEqual((200, '{"data": 1}'), remote.http(3001, "/graphql", "{}", timeout=7.5))

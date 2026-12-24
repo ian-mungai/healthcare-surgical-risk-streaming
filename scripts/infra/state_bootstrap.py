@@ -26,15 +26,17 @@ import os
 import re
 import secrets
 import sys
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.aws_cli import Aws, AwsError
+from scripts.aws_cli import AWS_TIMEOUT_SECONDS, Aws, AwsError
 from scripts.held_output import advise, show_advice
 from scripts.infra import local_state
-from scripts.infra.strict_reply import read_json
+from scripts.infra.created import OLDER_RECORD_FILE, record_at, with_older, write_record
+from scripts.infra.strict_reply import is_file, read_json
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.notice import FixedTextError
 from scripts.ingestion.output_file import replace_owned_file
@@ -73,6 +75,11 @@ class RunBinding:
     # The Location that this run's own create call answered for the bucket (``location_names``), the bucket's creation identity from that reply. Empty
     # when this run's create did not answer for it: a bucket that was there, adopted or not, or a binding written before the field.
     bucket_location: str = ""
+
+    @property
+    def removes_bucket(self) -> bool:
+        """Whether a teardown of this run may remove the bucket and lists it for removal (``removal_proven``)."""
+        return removal_proven(asdict(self))
 
     def write(self, path: Path, *, state_root: Path = RUNS) -> None:
         """Replace the binding file, which must lie directly inside ``state_root`` (the runs folder unless a caller names its own state folder)."""
@@ -170,8 +177,16 @@ def adoption_problem(creation: str, *, exists: bool, owned: bool, empty: bool, s
     return None
 
 
+def head_answers(aws: Aws, bucket: str, *options: str, absent: tuple[str, ...], timeout: float) -> bool:
+    """Whether S3 answered a head-bucket call with the bucket. False only on one of its own codes ``absent``: a reply of another form raises ``AwsError``."""
+    found = aws.answer("s3api", "head-bucket", "--bucket", bucket, *options, absent=absent, timeout=timeout)
+    if not found.absent and not isinstance(found.reply, dict):
+        raise AwsError("aws s3api head-bucket gave a reply of another form")
+    return not found.absent
+
+
 def owned(aws: Aws, bucket: str, account: str) -> bool:
-    return aws.call("s3api", "head-bucket", "--bucket", bucket, "--expected-bucket-owner", account, missing=("(403)", "AccessDenied")) is not None
+    return head_answers(aws, bucket, "--expected-bucket-owner", account, absent=("(403)", "AccessDenied"), timeout=AWS_TIMEOUT_SECONDS)
 
 
 def empty(aws: Aws, bucket: str) -> bool:
@@ -183,8 +198,8 @@ def required_tags(configuration: dict[str, str]) -> dict[str, str]:
     return {"Project": configuration["PROJECT_NAME"], "Environment": configuration["ENVIRONMENT"]}
 
 
-def bucket_exists(aws: Aws, bucket: str) -> bool:
-    return aws.call("s3api", "head-bucket", "--bucket", bucket, missing=MISSING_BUCKET) is not None
+def bucket_exists(aws: Aws, bucket: str, timeout: float = AWS_TIMEOUT_SECONDS) -> bool:
+    return head_answers(aws, bucket, absent=MISSING_BUCKET, timeout=timeout)
 
 
 def read_settings(aws: Aws, bucket: str) -> dict[str, Any]:
@@ -232,6 +247,13 @@ def location_names(location: object, bucket: str) -> bool:
     return re.fullmatch(rf"https?://{name}\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com/|/{name}", location) is not None
 
 
+def removal_proven(binding: Mapping[str, Any]) -> bool:
+    """Whether a binding proves that its bucket may be removed: a short-lived bucket, made by this run, whose create call's own reply named it. This is the one
+    rule of the teardown and of every clean-up helper of a runner. A field that says "created" with no such reply proves nothing."""
+    created = binding.get("bucket_mode") == "short_lived" and binding.get("bucket_creation") == "created"
+    return created and location_names(binding.get("bucket_location"), str(binding.get("bucket") or ""))
+
+
 def binding_path(path: Path) -> Path | None:
     """The binding file that ``path`` names: a relative path is read from the repository root, never from the working folder, and ``..`` parts are folded
     out. None when the file does not lie directly inside the runs folder, the only place a binding is written."""
@@ -254,7 +276,7 @@ def create(
         return 1
     path = named
     try:
-        binding = read_binding(path) if path.is_file() else new_binding(configuration, backend, provision_host, short_lived)
+        binding = read_binding(path) if is_file(path) else new_binding(configuration, backend, provision_host, short_lived)
     except BindingError as error:
         return show_error(error)
     if binding.backend != backend:
@@ -267,7 +289,7 @@ def create(
             local_state.approve_new_state(Path(binding.state_keys[0]).parent)
         except local_state.LocalStateError as error:
             return show_error(error)
-    if not path.is_file():
+    if not is_file(path):
         binding.write(path)
     tags = required_tags(configuration)
     changes = []
@@ -303,15 +325,36 @@ def create(
     return 0
 
 
+OLDER_NOT_STRICT = (
+    "the run's older creation record created.json or the creation record beside the state is not strict UTF-8 JSON of its expected form, so the binding "
+    "was not moved: restore the file from your own backup"
+)
+
+
+def bring_older_record(folder: Path, older: Path, run_id: str) -> None:
+    """Copy the entries of the run's older creation record that the state file holds into the creation record beside the state, under the state lock. The
+    S3 release kept that record in the run's folder. This move of the binding is the one command that reads it there."""
+
+    def refusal() -> Exception:
+        return local_state.LocalStateError(OLDER_NOT_STRICT)
+
+    with local_state.StateLock(folder, holder="binding move"):
+        record = record_at(folder, refusal)
+        held = local_state.managed_identities(folder / local_state.STATE_NAME)
+        merged = with_older(record, read_json(older, refusal, list), run_id, held, refusal)
+        if merged != record:
+            write_record(folder, merged)
+
+
 def migrate_binding(path: Path, configuration: dict[str, str]) -> int:
     """Move the run binding that an S3 release wrote to the environment's local state file, keeping the run's identity (its ID, commit, region, bucket and
-    workspace) and its ownership records (the bucket creation and mode, the status and the host). It runs only once the local state file is sealed, so a
-    binding never points at a state file that no migration has put there."""
+    workspace) and its ownership records (the bucket creation and mode, the status, the host and what the run created). It runs only once the local state
+    file is sealed, so a binding never points at a state file that no migration has put there."""
     named = binding_path(path)
     if named is None:
         advise(f"{BINDING_REFUSED}\n")
         return 1
-    if not named.is_file():
+    if not is_file(named):
         advise("no run binding to move\n")
         return 1
     try:
@@ -325,19 +368,31 @@ def migrate_binding(path: Path, configuration: dict[str, str]) -> int:
     if problem := local_state.state_problem(folder):
         return show_advice(problem)
     # A first-use approval alone passes the state check, but there is no state yet for the binding to name.
-    if not (folder / local_state.STATE_NAME).is_file() or local_state.read_seal(folder) is None:
+    if not is_file(folder / local_state.STATE_NAME) or local_state.read_seal(folder) is None:
         advise("the local state file is not there and sealed yet: migrate the state first, then move the binding\n")
         return 1
+    older = ROOT / "runs" / record.run_id / OLDER_RECORD_FILE
+    if local_state.identity(folder / local_state.STATE_NAME).resources and not is_file(older):
+        return show_advice(
+            "the state holds resources and the run's creation record created.json is not in this checkout, so nothing would count as created by the run: copy "
+            "the run's files from the checkout that made it, as step 5 of the README's state migration lists them; a run that never applied has none, so bind "
+            "the run again"
+        )
     moved = replace(record, backend="environment", state_keys=[str(state_file(configuration["ENVIRONMENT"]))])
     if mode_problem := bucket_problem(moved, configuration):
         return show_advice(mode_problem)
+    if is_file(older):
+        try:
+            bring_older_record(folder, older, record.run_id)
+        except local_state.LocalStateError as error:
+            return show_error(error)
     moved.write(named)
     sys.stdout.write(f"run {moved.run_id}: the binding now names the local state file; its run identity and ownership records are unchanged\n")
     return 0
 
 
 def verify(aws: Aws, configuration: dict[str, str], path: Path) -> int:
-    if not path.is_file():
+    if not is_file(path):
         advise("no run binding: run create first\n")
         return 1
     try:

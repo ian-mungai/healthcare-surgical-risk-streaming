@@ -83,7 +83,6 @@
     owner: root
     group: root
     mode: "0644"
-  register: workload_access_service
 
 - name: Install the credential helper's timer
   ansible.builtin.copy:
@@ -102,11 +101,11 @@
     owner: root
     group: root
     mode: "0644"
-  register: workload_access_timer
 
+# A reload is enough for a changed unit: the timer takes its new times from it, and the service is started anew each time.
 - name: Start the timer now and at boot
   ansible.builtin.systemd_service:
     name: workload-credentials.timer
     state: started
     enabled: true
-    daemon_reload: "{{ workload_access_service is changed or workload_access_timer is changed }}"
+    daemon_reload: true

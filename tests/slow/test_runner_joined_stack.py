@@ -24,18 +24,22 @@ from types import MappingProxyType
 from typing import Any, cast
 from unittest import mock
 
+import yaml
+
 from scripts import results
 from scripts.process import CompletedProcess, TimeoutExpired
 from scripts.stack.groups import LICENSED_SERVICES
+from scripts.stack.guard import compose_guard
 from scripts.stack.limits import load_limits
 from scripts.stack.spark_slot import SLOT_NAME, SlotBusy
-from tests.fast import admitted_launch, data_cache, local_secrets, run_data, run_minimal, run_registry
+from tests.fast import admitted_launch, data_cache, local_secrets, run_data, run_minimal, run_registry, run_settings
 from tests.fast.launch_stand_in import launched
 from tests.fast.runner_import import ABSENT, E2E, import_runner, present
 from tests.fast.test_launch_names import Steps
 from tests.fast.test_pilot_runners import old_removals
 from tests.fast.test_run_registry import Engine
 from tests.fast.test_runner_record_load import Slot
+from tests.slow.test_run_settings import owner_differences
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN = "0a1b2c3d"
@@ -148,15 +152,22 @@ class JoinedStackSteps(unittest.TestCase):
                 self.assertLess(alone, files.index(("openbao", "bootstrap.yml")))
                 self.assertLess(files.index(("openbao", "bootstrap.yml")), files.index(("compose_stack", "grafana_password.yml")))
 
-    def test_every_start_of_the_rest_leaves_out_the_storage_services_and_the_always_on_group_does_not_wait_for_them(self) -> None:
-        for name in ("deploy_steps", "old_order_steps"):
-            rest = [step for step in self.steps(name) if step[1] == "start.yml" and "compose_stack_start_services: []" in step[2]]
+    def test_the_last_start_names_every_service_that_the_run_waits_for_and_no_storage_service(self) -> None:
+        """The guarded start selects the services of an empty list without a profile, so the lake's services start only when the run names them."""
+        self.assertLessEqual({"replay", "dagster_code_location", "dagster_daemon", "dagster_webserver"}, set(self.runner.START_SERVICES))
+        for name, services in (("deploy_steps", self.runner.START_SERVICES), ("old_order_steps", self.runner.ALWAYS_ON)):
+            starts = [step[2] for step in self.steps(name) if step[1] == "start.yml"]
             with self.subTest(order=name):
-                self.assertEqual(1, len(rest))
-                self.assertIn('compose_stack_start_except: "{{ compose_stack_storage_services }}"', rest[0][2])
+                self.assertIn(f"compose_stack_start_services: {json.dumps(services)}\n", starts[-1])
+                self.assertFalse([step for step in starts if "compose_stack_start_services: []" in step or "compose_stack_start_except" in step])
         for service in LICENSED_SERVICES:
             self.assertNotIn(service, self.runner.ALWAYS_ON)
             self.assertNotIn(service, self.runner.START_SERVICES)
+
+    def test_loki_s_readiness_is_read_right_after_the_start_of_the_services_as_the_deploy_reads_it(self) -> None:
+        files = [(role, file) for role, file, _ in self.steps("deploy_steps")]
+        last_start = len(files) - 1 - files[::-1].index(("compose_stack", "start.yml"))
+        self.assertEqual(("compose_stack", "loki_ready.yml"), files[last_start + 1])
 
     def test_the_run_stops_before_any_step_when_a_pinned_image_is_not_on_this_computer(self) -> None:
         asked: list[tuple[str, ...]] = []
@@ -652,7 +663,8 @@ class JoinedStackLookups(unittest.TestCase):
     def parts(self) -> int:
         """The number of the last part of the old order, which holds the start of every service."""
         parts = self.runner.given_parts([self.runner.UNLOCK_KEY, *self.runner.old_order_steps("10.0.0.1")])
-        self.assertEqual([len(parts)], [number for number, (part, _) in enumerate(parts, start=1) if "compose_stack_start_services: []" in "".join(part)])
+        everything = f"compose_stack_start_services: {json.dumps(self.runner.ALWAYS_ON)}\n"
+        self.assertEqual([len(parts)], [number for number, (part, _) in enumerate(parts, start=1) if everything in "".join(part)])
         return len(parts)
 
     def test_the_old_order_passes_only_when_the_start_of_every_service_is_the_part_that_failed(self) -> None:
@@ -855,6 +867,7 @@ class JoinedStackRegistry(unittest.TestCase):
     def deploy(self, stack: Any, command: Any) -> None:
         stack.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="joined_deploy_")))
         stack.variables, stack.environment, stack.address = {}, {}, "10.0.0.1"
+        stack.own, stack.own_files, stack.settings = stack.scratch, {}, {}
         with mock.patch.object(self.runner, "run_command", command):
             stack.deploy("first")
 
@@ -969,6 +982,7 @@ class JoinedStackSecretFiles(unittest.TestCase):
         self.events: list[str] = []
         self.given: dict[str, str] = {}
         self.environments: list[dict[str, str]] = []
+        self.texts: list[str] = []
         self.failing = ""
         self.recap = "localhost : ok=1 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
         self.differing: list[str] = []
@@ -985,7 +999,7 @@ class JoinedStackSecretFiles(unittest.TestCase):
             self.enterContext(patch)
         run = types.SimpleNamespace(token=RUN, registry=self.registry, record=minimal_record(self.runner))
         run.record.revision = "no commit"
-        self.stack = self.runner.Run(run, self.scratch, self.scratch / "landed", self.scratch / "replay_run")
+        self.stack = self.runner.Run(run, self.scratch)
         self.stack.register()
         self.stack.place_k3s_stand_ins()
 
@@ -994,6 +1008,7 @@ class JoinedStackSecretFiles(unittest.TestCase):
         if program.endswith("ansible-playbook"):
             text = Path(words[-1]).read_text()
             self.environments.append(dict(options["env"]))
+            self.texts.append(text)
             for place, step in enumerate(STEP.finditer(text)):
                 self.events += [f"start {step['vars'].splitlines()[0].partition(': ')[2]}"] if step["file"] == "start.yml" else []
                 self.events += ["accounts"] if step["file"] == "provision.yml" else []
@@ -1019,14 +1034,23 @@ class JoinedStackSecretFiles(unittest.TestCase):
     def test_each_file_is_given_with_the_hosts_owner_before_the_first_service_that_mounts_it_starts(self) -> None:
         code, recap, _, failed = self.stack.first_start("first")
         self.assertEqual((0, (3, 0, 0), 0), (code, recap, failed))
-        first = "give openbao/bootstrap.secret_id openbao/unlock.env " + " ".join(
-            f"postgres/{name}.password" for name in ("alloy", "apicurio", "dagster", "nessie", "postgres")
+        first = "give " + " ".join(
+            sorted(
+                [
+                    *(item.relative for item in local_secrets.stand_in_plan(self.folder)),
+                    *("openbao/bootstrap.secret_id", "openbao/unlock.env"),
+                    *(f"postgres/{name}.password" for name in ("alloy", "apicurio", "dagster", "nessie", "postgres")),
+                ]
+            )
         )
-        self.assertEqual([first, 'start ["openbao"]', "give grafana/admin.password", 'start ["postgres"]', "accounts", "start []"], self.events)
+        last = f"start {json.dumps(self.runner.START_SERVICES)}"
+        self.assertEqual([first, 'start ["openbao"]', "give grafana/admin.password", 'start ["postgres"]', "accounts", last], self.events)
         plan = [
             *local_secrets.host_plan(self.folder, ("alloy", "apicurio", "dagster", "nessie")),
             *local_secrets.service_plan(self.folder, ("openbao", "openbao_unlock_key", "grafana")),
         ]
+        stand_ins = {item.relative: f"10001:10001 0400 {local_secrets.STAND_IN_TEXT}" for item in local_secrets.stand_in_plan(self.folder)}
+        self.assertEqual(stand_ins, {name: self.given.pop(name) for name in stand_ins})
         self.assertEqual({item.relative for item in plan}, set(self.given))
         for item in plan:
             source = self.stack.platform / (".env" if item.relative == "openbao/unlock.env" else f"secrets/{item.relative}")
@@ -1037,16 +1061,141 @@ class JoinedStackSecretFiles(unittest.TestCase):
         self.stack.first_start("first")
         self.stack.deploy("second")
         for environment in [*self.environments, self.stack.environment]:
-            self.assertEqual(str(self.folder), environment["SECRETS_DIR"])
-            self.assertEqual(str(self.folder / "openbao" / "unlock.env"), environment["OPENBAO_UNLOCK_KEY_FILE"])
+            self.assertEqual(set(), environment.keys() & run_settings.compose_names(ROOT / "compose"), "the start reads the scratch host.env alone")
+        self.assertEqual(str(self.folder), self.stack.settings["SECRETS_DIR"])
+        self.assertEqual(str(self.folder / "openbao" / "unlock.env"), self.stack.settings["OPENBAO_UNLOCK_KEY_FILE"])
+        rendering = [text for text in self.texts if "tasks_from: render_environment.yml" in text]
+        self.assertEqual(2, len(rendering), "the first deploy and the later one")
+        for text in rendering:
+            put = text.index("~ run_settings_lines", text.index("tasks_from: render_environment.yml"))
+            self.assertEqual(2, text.count(json.dumps(run_settings.lines(self.stack.settings))), "taken out before the render and put after it")
+            self.assertLess(put, (text + "tasks_from: start.yml").index("tasks_from: start.yml"), "the run's lines stand before the first start")
         self.assertNotEqual(self.stack.secrets, self.folder)
         self.assertNotIn("compose_stack_secrets_directory", self.stack.variables)
         self.assertEqual(4, len(self.environments), "three parts of the first deploy, and a later deploy is one playbook")
 
-    def test_the_k3s_and_airbyte_stand_ins_are_readable_in_the_folder_that_the_services_mount(self) -> None:
+    def test_the_steps_that_read_a_service_on_the_local_address_get_the_run_s_own_port(self) -> None:
+        for variable, service in (("compose_stack_registry_port", "apicurio"), ("compose_stack_loki_port", "loki")):
+            with self.subTest(service):
+                self.assertEqual(self.stack.ports[service], self.stack.variables.get(variable))
+
+    def test_aistor_s_stand_in_record_is_readable_in_the_folder_that_the_code_location_mounts_whole(self) -> None:
         self.stack.first_start("first")
-        for name in local_secrets.CODE_LOCATION_STAND_INS:
-            self.assertEqual(0o644, (self.folder / name).stat().st_mode & 0o777, name)
+        self.assertEqual(0o644, (self.folder / "aistor_state" / "state").stat().st_mode & 0o777)
+
+    def test_the_start_checks_each_mounted_file_against_the_owner_that_the_run_gave_it(self) -> None:
+        self.stack.first_start("first")
+        given = {relative: line.split()[0] for relative, line in self.given.items()}
+        self.assertEqual({}, owner_differences(given, self.runner.ALWAYS_ON, self.stack.variables))
+
+    def test_the_run_s_compose_folder_holds_every_change_and_no_command_takes_a_second_file(self) -> None:
+        self.assertEqual(1, self.stack.docker_command.count("--file"))
+        self.assertEqual(self.stack.docker_command, self.stack.variables["compose_stack_command"])
+        self.stack.first_start("first")
+        self.stack.deploy("second")
+        for text in [text for text in self.texts if "tasks_from: place_files.yml" in text]:
+            for name in self.stack.own_files:
+                self.assertGreater(text.rindex(str(self.stack.own / name)), text.index("tasks_from: place_files.yml"), name)
+
+    def test_each_mount_of_the_run_s_services_has_a_source_that_the_guard_allows(self) -> None:
+        """The guard takes a bind source only from the Compose folder, a listed setting or the host's own paths, and a volume of a workload's folder only
+        from an access setting (compose_guard.py, ``ROOTS``, ``ACCESS_SETTINGS`` and ``HOST_PATHS``)."""
+        defined = {name: yaml.safe_load((self.stack.own / name).read_text()) for name in self.stack.own_files if name.endswith(".yml")}
+        for path in sorted((ROOT / "compose" / "services").glob("*.yml")):
+            defined.setdefault(f"services/{path.name}", yaml.safe_load(path.read_text()))
+        for name, document in defined.items():
+            for service, definition in document["services"].items():
+                for mount in definition.get("volumes") or [] if service in self.runner.ALWAYS_ON else []:
+                    source = str(mount).split(":")[0]
+                    with self.subTest(file=name, service=service, source=source):
+                        self.assertTrue(source in compose_guard.HOST_PATHS or source in (document.get("volumes") or {}))
+            devices = [str(((volume or {}).get("driver_opts") or {}).get("device", "")) for volume in (document.get("volumes") or {}).values()]
+            for setting in [device.removeprefix("${").partition(":")[0] for device in devices if device]:
+                self.assertIn(setting, compose_guard.ACCESS_SETTINGS)
+                if document["services"].keys() & set(self.runner.ALWAYS_ON) and not setting.startswith("START_"):
+                    self.assertTrue(Path(self.stack.settings[setting]).is_dir(), f"{setting}: the guard refuses a volume whose folder is missing")
+        caddy = defined["services/caddy.yml"]["services"]["caddy"]
+        self.assertNotIn("/var/run/tailscale:/var/run/tailscale:ro", caddy["volumes"])
+        self.assertNotIn("network_mode", caddy)
+
+    def test_the_fixed_subnet_is_a_network_of_the_run_s_own_that_the_trial_project_does_not_make_again(self) -> None:
+        """Two networks of one subnet cannot exist together, so the guard's trial project could not be made beside the started project."""
+        document = yaml.safe_load((self.stack.own / "services" / "caddy.yml").read_text())
+        self.assertEqual({"edge": {"name": self.stack.edge, "external": True}}, document["networks"])
+        self.assertEqual({"edge": {"ipv4_address": self.stack.address}}, document["services"]["caddy"]["networks"])
+        texts = [(self.stack.own / name).read_text() for name in self.stack.own_files]
+        self.assertFalse([text for text in texts if "subnet" in text])
+        made: list[list[str]] = []
+
+        def command(program: str, words: list[str], **options: Any) -> CompletedProcess[str]:
+            if words[:2] == ["network", "create"]:
+                made.append(words)
+                return CompletedProcess(words, 0, "0" * 64 + "\n", "")
+            return self.command(program, words, **options)
+
+        with mock.patch.object(self.runner, "run_command", command):
+            self.stack.make_edge()
+        ((*_, last),) = made
+        self.assertEqual(self.stack.edge, last)
+        (entry,) = [entry for entry in self.registry.entries("network") if entry.name == last]
+        self.assertTrue(self.registry.cleared(entry), "the network's name is registered and read free before its launch")
+        self.assertIn(f"10.231.{self.stack.address.split('.')[2]}.0/24", made[0])
+
+    def test_caddy_reaches_the_real_trino_on_the_run_s_network_through_the_tracked_route(self) -> None:
+        gateway = (self.stack.own / "caddy" / "Caddyfile.test").read_text()
+        tracked = (ROOT / "compose" / "caddy" / "Caddyfile").read_text()
+        self.assertEqual(tracked.replace(*self.runner.TEST_CERTIFICATES), gateway.replace("reverse_proxy trino:8080\n", "reverse_proxy 127.0.0.1:8080\n"))
+        self.assertEqual(1, gateway.count("reverse_proxy trino:8080\n"))
+        caddy = yaml.safe_load((self.stack.own / "services" / "caddy.yml").read_text())["services"]["caddy"]
+        self.assertEqual([f"127.0.0.1:{self.stack.ports['caddy']}:9444"], caddy["ports"])
+        trino = yaml.safe_load((self.stack.own / "services" / "trino.yml").read_text())
+        service = yaml.safe_load((ROOT / "compose" / "services" / "trino.yml").read_text())["services"]["trino"]
+        self.assertEqual(service | {"networks": ["default", "edge"]}, trino["services"]["trino"])
+        self.assertEqual({"edge": {"name": self.stack.edge, "external": True}}, trino["networks"])
+
+    def test_trino_through_caddy_passes_only_on_a_whole_answer_of_a_started_trino(self) -> None:
+        asked: list[tuple[Any, ...]] = []
+
+        def passed(answer: object) -> bool:
+            def get(*words: Any, **_options: Any) -> object:
+                asked.append(words)
+                return answer
+
+            with mock.patch.object(self.runner, "try_get", get):
+                self.runner.gateway_case(self.stack)
+            return bool(self.stack.record.observations[-1].passed)
+
+        def reply(status: int, body: str) -> types.SimpleNamespace:
+            return types.SimpleNamespace(status=status, body=body)
+
+        self.assertTrue(passed(reply(200, '{"starting": false}')))
+        self.assertEqual([("127.0.0.1", self.stack.ports["caddy"], "local.test.ts.net", "/v1/info")], asked)
+        for name, answer in (
+            ("the forwarded headers are refused", reply(406, "")),
+            ("a refusal with a good body", reply(406, '{"starting": false}')),
+            ("the gateway error", reply(502, "Gateway error 502")),
+            ("a Trino that still starts", reply(200, '{"starting": true}')),
+            ("a body that is no JSON", reply(200, "gateway ok")),
+            ("a body that is no object", reply(200, "[]")),
+            ("no answer", "no answer"),
+        ):
+            with self.subTest(name):
+                self.assertFalse(passed(answer))
+
+    def test_the_replay_s_files_are_in_the_access_folder_that_its_service_mounts(self) -> None:
+        access = Path(self.stack.settings["REPLAY_ACCESS_DIR"])
+        record = self.runner.replay_record("synthetic")
+        for inside, path in (
+            (record["object_store"]["root"], self.runner.landed_folder(self.scratch)),
+            (record["manifest_reference"], self.stack.replay_run / "manifest_reference.json"),
+        ):
+            self.assertEqual(path, access / Path(inside).relative_to("/run/workload_access"))
+        self.assertNotIn("services/replay.yml", self.stack.own_files)
+
+    def test_the_starter_s_folders_are_the_run_s_own(self) -> None:
+        folder = Path(self.stack.variables["host_starter_directory"])
+        self.assertTrue(folder.is_relative_to(self.scratch))
+        self.assertTrue(all((folder / name).is_dir() for name in ("requests/ready", "requests/jobs", "requests/inputs", "results")))
 
     def test_a_file_that_keeps_another_owner_starts_no_service(self) -> None:
         self.differing = ["nessie"]
@@ -1291,7 +1440,9 @@ class JoinedStackCleanup(unittest.TestCase):
             run = real_run.__new__(real_run)
             run.run, run.record, run.scratch, run.project = minimal, minimal.record, scratch, "p2_join3_test"
             run.sampling, run.sampler = self.runner.threading.Event(), sampler
+            run.replay_run = scratch / "replay_run"
             run.place_k3s_stand_ins = lambda: None
+            run.make_edge = lambda: None
             # No deploy of these cases runs, so nothing of the project is registered.
             run.register = lambda: None
             run.compose_entries = []

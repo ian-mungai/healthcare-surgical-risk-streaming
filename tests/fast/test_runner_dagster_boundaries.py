@@ -37,7 +37,7 @@ from typing import Any
 from unittest import mock
 
 from tests.e2e import run_record
-from tests.fast import docker_gate, run_registry, run_save
+from tests.fast import docker_gate, host_target, run_registry, run_save
 from tests.fast.dagster_state_support import RUN, SCHEDULE, UNVERIFIED, Clock, Dagster, RunnerCase, flags_of, launches_bytes
 from tests.fast.gate_stand_in import RUN as GATE_RUN
 from tests.fast.gate_stand_in import record as gate_record
@@ -372,7 +372,7 @@ class LaunchBoundary(RunnerCase):
     def remote(self) -> Any:
         """The runner's own host target, with no discovery."""
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address = "run", "host"
+        remote.machine = host_target.Machine("host", "run")
         remote.compose_directory, remote.secrets_directory, remote.project = "/compose", "/secrets", ""
         return remote
 
@@ -392,11 +392,11 @@ class LaunchBoundary(RunnerCase):
         self.assertEqual([], self.launched)
 
     def test_a_stop_while_ssh_arguments_are_prepared_starts_no_command(self) -> None:
-        def prepare(run_id: str) -> list[str]:
+        def prepare(*_: object) -> list[str]:
             signal.raise_signal(signal.SIGTERM)
             return []
 
-        with mock.patch.object(self.runner, "ssh_arguments", prepare), self.stack_under_stop(self.remote()) as stack:
+        with mock.patch.object(host_target, "ssh_arguments", prepare), self.stack_under_stop(self.remote()) as stack:
             with contextlib.suppress(KeyboardInterrupt):
                 stack.compose_change("restart of dagster_daemon", "restart", "dagster_daemon")
             self.assert_nothing_started()
@@ -467,7 +467,7 @@ class LaunchBoundary(RunnerCase):
         )
         for path, action in paths:
             # The real argument builder makes the run's folder in the repository.
-            with self.subTest(path=path), mock.patch.object(self.runner, "ssh_arguments", return_value=[]), self.stack_under_stop(self.remote()) as stack:
+            with self.subTest(path=path), mock.patch.object(host_target, "ssh_arguments", return_value=[]), self.stack_under_stop(self.remote()) as stack:
                 self.stop()
                 with contextlib.suppress(KeyboardInterrupt):
                     action(stack)
@@ -475,7 +475,7 @@ class LaunchBoundary(RunnerCase):
                 self.assertEqual([], [entry for entry in stack.registry.entries() if stack.registry.cleared(entry) or stack.registry.owns(entry)])
 
     def test_a_command_of_the_cleanup_still_starts_after_a_stop(self) -> None:
-        with mock.patch.object(self.runner, "ssh_arguments", return_value=[]), self.stack_under_stop(self.remote()) as stack:
+        with mock.patch.object(host_target, "ssh_arguments", return_value=[]), self.stack_under_stop(self.remote()) as stack:
             self.stop()
             with run_save.cleanup(lambda: stack.compose_change("start of the code location", "start", "dagster_code_location")):
                 pass
@@ -504,9 +504,9 @@ class LaunchBoundary(RunnerCase):
             tempfile.TemporaryDirectory() as folder,
             mock.patch.object(self.runner, "recorded_state", lambda _: ("a" * 40, "b" * 64)),
             mock.patch.object(self.runner, "ROOT", Path(folder)),
-            mock.patch.object(self.runner, "load_configuration", step("configuration", {"ENVIRONMENT": "dev"})),
-            mock.patch.object(self.runner, "load_run", step("binding", SimpleNamespace(run_id="run"))),
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "load_configuration", step("configuration", {"ENVIRONMENT": "dev"})),
+            mock.patch.object(host_target, "load_run", step("binding", SimpleNamespace(run_id="run"))),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "run_bytes", launches_bytes(self.execute)),
             mock.patch("scripts.infra.host.run_bytes", discover),
             mock.patch.object(self.runner.sys, "argv", ["stack_dagster", "host", "memory"]),
@@ -534,11 +534,11 @@ class HostPasswordReference(RunnerCase):
 
     def read_through_ssh(self, stdout: str, stderr: str = WARNING, code: int = 0) -> str:
         remote = object.__new__(self.runner.Remote)
-        remote.run_id, remote.address = "run", "host"
+        remote.machine = host_target.Machine("host", "run")
         remote.compose_directory, remote.secrets_directory, remote.project = "/compose", "/secrets", ""
         done = SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
         with (
-            mock.patch.object(self.runner, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "run_bytes", launches_bytes(lambda *_, **__: done)),
         ):
             record = self.runner.Record(feature="fast test", slug="fast_test", rerun="none")

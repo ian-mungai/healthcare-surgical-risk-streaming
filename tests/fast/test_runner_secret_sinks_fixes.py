@@ -66,6 +66,8 @@ class WorkloadHost:
         answered = self.custom(args, stdin)
         if answered is not None:
             return answered
+        if args[:3] == ["docker", "image", "inspect"]:
+            return 0, "sha256:" + "e" * 64 + "\n", ""
         if args[:2] == ["cat", "/etc/workload_access/workloads.json"]:
             return 0, json.dumps(WORKLOADS), ""
         return 0, "", ""
@@ -101,9 +103,9 @@ class WholeRunSupport(unittest.TestCase):
             mock.patch.object(runner, "ROOT", folder),
             mock.patch.object(run_record, "ROOT", folder),
             mock.patch.object(runner, "Remote", lambda: host),
-            mock.patch.object(runner, "workload_aws_cases", aws),
+            mock.patch.object(runner, "workload_storage_cases", aws),
             mock.patch.object(runner, "workload_openbao_cases", openbao),
-            mock.patch.object(runner, "workload_grants", lambda _environment: {"bronze": {"landing": ["read"]}}),
+            mock.patch.object(runner, "workload_grants", lambda: {"bronze": {"landing": ["read"]}}),
             mock.patch.object(runner, "metadata_cases"),
             mock.patch.object(runner, "start_ingestion_group"),
             mock.patch.object(run_minimal, "secrets", SimpleNamespace(token_hex=lambda _size=4: RUN_HEX)),
@@ -540,9 +542,13 @@ class ConfiguredWorkloads(unittest.TestCase):
                 self.assertEqual([], runner.known_workloads(listed, self.GRANTS))
 
 
+ISSUER = "127.0.0.1:9000"
+
+
 def credentials(key: str = "stand-in-old", expiration: str = "2000-01-01T00:00:00Z", **changes: Any) -> str:
     """A credential file as the helper writes it, with the changes of a test."""
-    document = {"Version": 1, "AccessKeyId": key, "SecretAccessKey": "stand-in-secret", "SessionToken": "stand-in-token", "Expiration": expiration, **changes}
+    session = {"AccessKeyId": key, "SecretAccessKey": "stand-in-secret", "SessionToken": "stand-in-token", "Expiration": expiration}
+    document = {"Version": 1, **session, "Issuer": ISSUER, "Workload": "bronze", **changes}
     return json.dumps({name: value for name, value in document.items() if value is not None})
 
 
@@ -670,6 +676,12 @@ class CredentialRenewal(unittest.TestCase):
             ("a key ID of another form", credentials(key="a key ID with spaces")),
             ("a blank secret key", credentials(SecretAccessKey="")),
             ("a field that the helper does not write", credentials(Extra="x")),
+            ("no issuer", credentials(Issuer=None)),
+            ("no workload", credentials(Workload=None)),
+            ("no binding, as the earlier AWS helper wrote it", credentials(Issuer=None, Workload=None)),
+            ("the session of another issuer", credentials(Issuer="sts.amazonaws.com:443")),
+            ("the session of another workload", credentials(Workload="silver")),
+            ("an issuer that is no text", credentials(Issuer=9000)),
             ("not JSON", "cat: input/output error"),
             ("blank", ""),
         ):
@@ -679,6 +691,17 @@ class CredentialRenewal(unittest.TestCase):
                 self.assertEqual(([], held), (host.written, host.file.read_text()))
                 self.assertEqual([], [args for args in host.sent if args[:2] == ["systemctl", "start"]])
                 self.assertEqual([], host.shortened)
+
+    def test_the_document_that_the_deployed_helper_writes_is_the_one_that_the_run_accepts(self) -> None:
+        """The helper's own writer makes the document, with the address that the role's own configuration gives it."""
+        runner: Any = import_runner("secret_sinks")
+        helper = runner.credential_helper()
+        session = {name: json.loads(credentials())[name] for name in ("Version", *helper.CREDENTIAL_FIELDS)}
+        written: list[dict[str, Any]] = []
+        with mock.patch.object(helper, "write_group_file", lambda *arguments: written.append(arguments[3])):
+            helper.write_credentials("bronze", 10001, session, {"endpoint": runner.workload_issuer()})
+        self.assertEqual([json.loads(credentials())], written)
+        self.assertEqual((True, False), (runner.whole_credentials(written[0], "bronze"), runner.whole_credentials(written[0], "silver")))
 
     def test_a_document_that_is_cut_never_replaces_the_valid_file_and_the_helper_is_not_started(self) -> None:
         host, passed = self.renewal(credentials(), cut_write=True)
@@ -824,6 +847,8 @@ class CredentialRenewal(unittest.TestCase):
             ("no session token", credentials("stand-in-new", "2999-01-01T00:00:00Z", SessionToken=None)),
             ("the same key ID", credentials("stand-in-old", "2999-01-01T00:00:00Z")),
             ("an expiry that did not move", credentials("stand-in-new", "2000-01-01T00:00:00Z")),
+            ("the session of another workload", credentials("stand-in-new", "2999-01-01T00:00:00Z", Workload="silver")),
+            ("the session of another issuer", credentials("stand-in-new", "2999-01-01T00:00:00Z", Issuer="127.0.0.1:9001")),
         ):
             with self.subTest(reply=label):
                 _, passed = self.renewal(credentials(), renewed=reply)
@@ -867,6 +892,11 @@ class StopAfterTheExpiryWasShortened(WholeRunSupport):
         self.assertEqual([False], self.restore(record))
         self.assertNotEqual(0, code)
         self.assertNotEqual(RENEWED, host.file.read_text())
+
+    def test_a_helper_that_leaves_the_session_of_another_workload_fails_the_teardown_step(self) -> None:
+        _, code, record = self.whole_run(stop_at_start=True, renewed=credentials("stand-in-new", "2999-01-01T00:00:00Z", Workload="silver"))
+        self.assertEqual([False], self.restore(record))
+        self.assertNotEqual(0, code)
 
     def test_a_renewal_that_was_seen_to_work_adds_no_teardown_step(self) -> None:
         host, code, record = self.whole_run()

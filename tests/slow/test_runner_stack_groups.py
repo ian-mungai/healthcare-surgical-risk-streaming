@@ -39,7 +39,9 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -59,6 +61,7 @@ from scripts.stack.groups_k3s import SCALED
 from tests.e2e import run_record
 from tests.fast import data_cache, docker_gate, host_mode, inherited_workloads, local_secrets, run_minimal, run_registry
 from tests.fast import test_group_resource as group_resource
+from tests.fast.ansible_paths import group_variables
 from tests.fast.dagster_state_support import launches_bytes
 from tests.fast.gate_stand_in import bare, bare_words
 from tests.fast.gate_stand_in import record as gate_record
@@ -68,6 +71,7 @@ from tests.fast.test_launch_rules import POD_ABSENT, pod_list
 from tests.fast.test_run_registry import UID_ONE, UID_TWO, Engine, Kube, cluster_document
 from tests.slow.test_runner_stack_services import CODE_LOCATION_INPUTS, DAGSTER_LINES, GivenFiles, owners_given, present_images
 
+PROBE_POD_IMAGE = str(group_variables()["k3s_helper_image"])
 OLD_PROJECT = "p3_groups"
 OLD_LABEL = f"com.docker.compose.project={OLD_PROJECT}"
 FOREIGN = (("container", f"{OLD_PROJECT}-postgres-1"), ("volume", f"{OLD_PROJECT}_postgres_data"), ("network", f"{OLD_PROJECT}_default"))
@@ -90,7 +94,7 @@ PINNED: dict[str, Any] = {
     "GROUP": "probe_group",
     "GROUP_HEALTHY_LINE": "the group's services are running and healthy while the step runs",
     "HOST_PROJECT": "surgical_risk",
-    "IMAGE_PROBE_LINES": ("docker 29.10.0", "compose plugin", "user 10001", "holds compose.yml", "holds limits.yml", "holds services"),
+    "IMAGE_PROBE_LINES": ("docker 29.10.2", "compose plugin", "user 10001", "holds compose.yml", "holds limits.yml", "holds services"),
     "INGESTION": "ingestion",
     "JOB": "group_probe_job",
     "LARGE_AVAILABLE_MIB": 30000,
@@ -107,6 +111,7 @@ PINNED: dict[str, Any] = {
     "SHARED": "probe_shared",
     "SMALL_AVAILABLE_MIB": 4100,
     "SOCKET_GROUP_STAND_IN": "socket-group-not-read-yet",
+    "STARTER_SECONDS": 480,
     "START_DEADLINE_SECONDS": 420,
     "STUCK": "probe_stuck",
     "STUCK_DEADLINE_SECONDS": 25,
@@ -483,7 +488,9 @@ class LocalRunBesideOtherResources(unittest.TestCase):
             kept = {name: os.environ.get(name) for name in inherited}
         self.assertEqual(inherited, kept, "the run leaves the environment of its caller as it was")
         labels = [word for words, _ in self.environments for word in words if word.startswith("label=com.docker.compose.project=")]
-        (project,) = {word.rsplit("=", 1)[1] for word in labels}
+        # The names of the start guard's trial project are the run's too, and the cleanup reads both.
+        project, trial = sorted({word.rsplit("=", 1)[1] for word in labels}, key=len)
+        self.assertEqual(f"{project}-guardtrial", trial)
         self.assertTrue([words for words, _ in self.environments if words[:2] == ["docker", "compose"]], "a Compose command of the run itself is among them")
         # The gate's starters (round 7) start ``make`` and the group command line by their own paths.
         starters = (docker_gate.STARTERS["make"], docker_gate.STARTERS["python"])
@@ -774,7 +781,7 @@ class ReadsThatFailed(unittest.TestCase):
                     return 0, holder if service == "dagster_code_location" else mounts
 
                 def compose_run(*arguments: str, answer: tuple[int, str] = answer, **_options: Any) -> tuple[int, str]:
-                    return answer if "dagster_webserver" in arguments else (0, "10001\n29.10.0\n")
+                    return answer if "dagster_webserver" in arguments else (0, "10001\n29.10.2\n")
 
                 groups.stack = SimpleNamespace(inspect=inspect, compose_run=compose_run)
                 self.runner.socket_mount(groups)
@@ -886,6 +893,88 @@ class OneLaunchPath(unittest.TestCase):
                 if answer is not None:
                     groups.stack.target.http = lambda *_request, answer=answer: answer
                 self.assertEqual(expected, groups.job([runner.WORKER], runner.GROUP))
+
+    def test_a_request_of_a_job_is_served_by_one_bounded_call_of_the_host_starter_and_no_request_starts_none(self) -> None:
+        """The code location asks the host starter for its group: the run, which is the host, calls the starter while it waits for the job."""
+        runner: Any = import_runner("stack_groups")
+        groups = self.view(Engine(), [])
+        ready = groups.compose.parent / "start_requests" / "ready"
+        ready.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, ready.parent)
+        sent: list[tuple[dict[str, str], float]] = []
+        order: list[str] = []
+
+        def starter(*, declared: dict[str, str], timeout: float) -> None:
+            sent.append((declared, timeout))
+            order.append("starter")
+            for request in ready.iterdir():
+                request.unlink()
+
+        def compose_run(*words: str, **_options: object) -> tuple[int, str]:
+            order.append(" ".join(words))
+            return 0, ""
+
+        stack = groups.stack
+        self.enterContext(mock.patch.object(stack, "compose_run", compose_run))
+        gate = SimpleNamespace(starter=starter)
+        with mock.patch.object(docker_gate, "gate", return_value=gate), mock.patch.object(runner.Groups, "finished", lambda _groups, run_id: run_id):
+            self.assertEqual("synthetic_run", groups.served("synthetic_run"))
+            (ready / ".0a1b2c3d.part").write_text("")
+            self.assertEqual("synthetic_run", groups.served("synthetic_run"))
+            self.assertEqual([], order)
+            (ready / f"{'a' * 32}.json").write_text("{}")
+            self.assertEqual("synthetic_run", groups.served("synthetic_run"))
+            self.assertEqual(["starter"], order)
+            self.assertEqual([(groups.environment(runner.LARGE_AVAILABLE_MIB), runner.STARTER_SECONDS)], sent)
+            with self.subTest("the time that is left of the job's wait"):
+                (ready / f"{'b' * 32}.json").write_text("{}")
+                with stack.within(time.monotonic() + 5):
+                    self.assertEqual("synthetic_run", groups.served("synthetic_run"))
+                self.assertTrue(0 < sent[-1][1] <= 5, sent[-1][1])
+            with self.subTest("no time is left"):
+                (ready / f"{'c' * 32}.json").write_text("{}")
+                with stack.within(time.monotonic() - 1), self.assertRaises(import_runner("stack_dagster").DeadlinePassed):
+                    groups.served("synthetic_run")
+                self.assertEqual(2, len(sent))
+
+    def test_a_request_that_only_the_code_location_s_user_can_read_is_made_readable_by_that_user_first(self) -> None:
+        """On Linux the request belongs to the container's user with mode 0600, and this computer's user is not root."""
+        runner: Any = import_runner("stack_groups")
+        groups = self.view(Engine(), [])
+        ready = groups.compose.parent / "start_requests" / "ready"
+        ready.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, ready.parent)
+        request = ready / f"{'a' * 32}.json"
+        request.write_text("{}")
+        for gives in (True, False):
+            with self.subTest(gives=gives):
+                request.chmod(0)
+                order: list[Any] = []
+
+                def compose_run(*words: str, gives: bool = gives, order: list[Any] = order, **_options: Any) -> tuple[int, str]:
+                    order.append(words)
+                    request.chmod(0o644 if gives else 0)
+                    return 0, ""
+
+                self.enterContext(mock.patch.object(groups.stack, "compose_run", compose_run))
+                gate = SimpleNamespace(starter=lambda order=order, **_options: order.append("starter"))
+                with mock.patch.object(docker_gate, "gate", return_value=gate), mock.patch.object(runner.Groups, "finished", lambda *_: None):
+                    self.assertIsNone(groups.served("synthetic_run"))
+                given = ("exec", "-T", runner.CODE_SERVICE, "sh", "-c", "chmod a+r /run/start/requests/ready/*.json")
+                self.assertEqual([given, *(["starter"] if gives else [])], order)
+
+    def test_the_result_folder_gets_the_socket_s_group_only_where_this_computer_s_user_is_in_it(self) -> None:
+        runner: Any = import_runner("stack_groups")
+        groups = self.view(Engine(), [])
+        results = groups.compose.parent / "start_results"
+        results.mkdir()
+        self.addCleanup(results.rmdir)
+        results.chmod(0o755)
+        runner.give_results(groups, "4294967000")
+        self.assertEqual(0o755, results.stat().st_mode & 0o7777)
+        group = os.getgroups()[-1]
+        runner.give_results(groups, str(group))
+        self.assertEqual((group, 0o2755), (results.stat().st_gid, results.stat().st_mode & 0o7777))
 
     def test_a_refused_image_build_records_the_refusal_alone(self) -> None:
         """No build ran, so there is no build exit code and no failed build beside the refusal."""
@@ -1005,11 +1094,11 @@ class ProbePodsByTheirUid(unittest.TestCase):
     JOB_POD_STEPS: ClassVar = [
         ("delete",),
         ("stopped", "ingestion group stopped before the sync pod of 25 seconds"),
-        ("create", "replication-job-probe-short-attempt-0", "busybox", ("sleep", "25"), True),
+        ("create", "replication-job-probe-short-attempt-0", PROBE_POD_IMAGE, ("sleep", "25"), True),
         SYNC_JOBS[0],
         ("delete", "replication-job-probe-short-attempt-0"),
         ("stopped", "ingestion group stopped before the sync pod of 900 seconds"),
-        ("create", "replication-job-probe-long-attempt-0", "busybox", ("sleep", "900"), True),
+        ("create", "replication-job-probe-long-attempt-0", PROBE_POD_IMAGE, ("sleep", "900"), True),
         SYNC_JOBS[1],
         ("delete", "replication-job-probe-short-attempt-0", "replication-job-probe-long-attempt-0"),
         ("replicas of every workload",),
@@ -1025,7 +1114,6 @@ class ProbePodsByTheirUid(unittest.TestCase):
     def after_job_pod_case(
         self,
         *runs: tuple[str, dict[str, str], str],
-        images: tuple[str, ...] = ("busybox", "busybox:other"),
         stops: int = 2,
         creates: tuple[bool, bool] = (True, True),
         removed: bool = True,
@@ -1061,7 +1149,6 @@ class ProbePodsByTheirUid(unittest.TestCase):
 
         groups.at_zero = at_zero
         with (
-            mock.patch.object(runner, "busybox_images", return_value=list(images)),
             mock.patch.object(runner, "stopped_before", stopped),
             mock.patch.object(runner, "delete_pods", delete),
             mock.patch.object(runner, "pod_name", side_effect=lambda _groups, base: base),
@@ -1079,7 +1166,6 @@ class ProbePodsByTheirUid(unittest.TestCase):
         for stops, whole, verdict in ((0, self.JOB_POD_STEPS[:2], []), (1, self.JOB_POD_STEPS[:6], [True])):
             with self.subTest(stops=stops):
                 self.assertEqual((verdict, whole), self.after_job_pod_case(("SUCCESS", {}, ""), stops=stops))
-        self.assertEqual(([False], []), self.after_job_pod_case(images=()))
 
     def test_the_sync_pod_that_outlives_the_stop_passes_only_on_the_row_that_the_stop_step_then_logs(self) -> None:
         """The runner expected the row of the deletion of ended pods, which a stop that waits for a running pod never logs. The row that counts here is

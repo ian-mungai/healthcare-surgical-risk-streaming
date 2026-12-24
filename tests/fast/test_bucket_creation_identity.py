@@ -7,6 +7,7 @@ Failure modes, listed on Dec 16 2026 before the code (card "deletions without a 
 - The create call's reply is not kept, so nothing ties the binding to the bucket that the create made.
 - A reply that names another bucket, or that is not the reply of a create, counts as the identity.
 - A binding that holds no such identity still has its bucket deleted by the runner's settle or by the teardown fixture's removal of an unused bucket.
+- A clean-up helper of a runner removes the bucket of a binding that is permanent or names no mode (Dec 23 2026).
 - Round 3: the product teardown (``make host-destroy``) deletes a bucket whose binding says ``created`` but holds no such identity.
 """
 
@@ -23,10 +24,13 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from scripts.aws_cli import Aws
+from scripts.aws_cli import Answer, Aws
 from scripts.infra import state_bootstrap, teardown
 from scripts.infra.state_bootstrap import RunBinding
 from tests.e2e import run_record
+from tests.fast.aws_answers import answer_of
+from tests.fast.runner_import import import_runner, present
+from tests.fast.test_runner_minimal_runners import SKIPPED
 
 BUCKET = "example-project-test-0101000abcdef"
 LOCATION = f"http://{BUCKET}.s3.amazonaws.com/"
@@ -38,6 +42,10 @@ CONFIGURATION = {
     "S3_BUCKET": "example-project",
     "PROJECT_NAME": "project",
 }
+
+
+# What the binding of a finished create of a test's own bucket says. A removal needs each of the four.
+PROVEN = {"bucket": BUCKET, "bucket_mode": "short_lived", "bucket_creation": "created", "bucket_location": LOCATION}
 
 
 class LocationNamesTheBucket(unittest.TestCase):
@@ -132,20 +140,75 @@ class SettleNeedsTheReply(unittest.TestCase):
         return result, removed
 
     def test_control_a_binding_with_the_reply_removes_its_bucket(self) -> None:
-        (text, settled), removed = self.settle({"bucket": BUCKET, "bucket_creation": "created", "bucket_location": LOCATION})
+        (text, settled), removed = self.settle(PROVEN)
         self.assertEqual(([BUCKET], True), (removed, settled))
+
+    def test_a_binding_that_is_permanent_or_names_no_mode_removes_nothing_and_says_that_the_bucket_may_remain(self) -> None:
+        for change in ({"bucket_mode": "permanent"}, {"bucket_mode": None}, {"bucket_mode": "other"}, {}):
+            binding = {key: value for key, value in PROVEN.items() if key != "bucket_mode"} | change
+            with self.subTest(change=change):
+                (text, settled), removed = self.settle(binding)
+                self.assertEqual(([], False), (removed, settled))
+                self.assertIn("the test bucket may remain", text)
 
     def test_a_binding_that_says_created_without_the_reply_removes_nothing_and_is_kept(self) -> None:
         for binding in (
-            {"bucket": BUCKET, "bucket_creation": "created"},
-            {"bucket": BUCKET, "bucket_creation": "created", "bucket_location": ""},
-            {"bucket": BUCKET, "bucket_creation": "created", "bucket_location": "/other-bucket"},
-            {"bucket": BUCKET, "bucket_location": LOCATION},
+            {key: value for key, value in PROVEN.items() if key != "bucket_location"},
+            PROVEN | {"bucket_location": ""},
+            PROVEN | {"bucket_location": "/other-bucket"},
+            {key: value for key, value in PROVEN.items() if key != "bucket_creation"},
         ):
             with self.subTest(binding=binding):
                 (text, settled), removed = self.settle(binding)
                 self.assertEqual(([], False), (removed, settled))
                 self.assertIn("kept", text)
+
+
+class RemovesBucketNeedsEveryProof(unittest.TestCase):
+    """``RunBinding.removes_bucket`` is the one rule of what a teardown lists for removal and removes."""
+
+    def test_only_a_short_lived_bucket_that_the_runs_own_create_answered_for_is_removed(self) -> None:
+        base = RunBinding("20260101t0000-abcdef", "c0ffee", "local", "us-west-2", BUCKET, "default", [], "verified")
+        proven = replace(base, bucket_mode="short_lived", bucket_creation="created", bucket_location=LOCATION)
+        self.assertTrue(proven.removes_bucket)
+        changes: tuple[dict[str, Any], ...] = (
+            {"bucket_mode": "permanent"},
+            {"bucket_creation": "attempted"},
+            {"bucket_creation": "none"},
+            {"bucket_location": ""},
+            {"bucket_location": "/other-bucket"},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.assertFalse(replace(proven, **change).removes_bucket)
+
+
+@unittest.skipUnless(present("teardown_fixtures"), SKIPPED)
+class FixtureRemovalNeedsTheMode(unittest.TestCase):
+    """The teardown fixture's own removal of an unused bucket asks the same rule."""
+
+    def removed(self, binding: dict[str, Any]) -> tuple[list[str], bool, list[str]]:
+        found: Any = import_runner("teardown_fixtures")
+        heads: Iterator[Answer] = iter([Answer(absent=False, reply={}), Answer(absent=True, reply=None)])
+        aws = mock.Mock()
+        aws.answer.side_effect = lambda *_arguments, **_options: next(heads)
+        fixture = mock.Mock(aws=aws, binding=binding | {"state_keys": ["no-such-state"]}, backend="environment", settled=False)
+        fixture.entries.return_value = []
+        with mock.patch.object(found.run_minimal, "check") as checked:
+            found.Fixture.remove_unused_bucket(fixture)
+        return [call.args[1] for call in aws.call.call_args_list], fixture.settled, [str(call.args[3]) for call in checked.call_args_list]
+
+    def test_control_a_proven_test_bucket_is_removed(self) -> None:
+        calls, settled, _ = self.removed(PROVEN)
+        self.assertEqual((["delete-bucket"], True), (calls, settled))
+
+    def test_a_binding_that_is_permanent_or_names_no_mode_removes_nothing_and_says_that_the_bucket_may_remain(self) -> None:
+        for change in ({"bucket_mode": "permanent"}, {"bucket_mode": None}, {}):
+            binding = {key: value for key, value in PROVEN.items() if key != "bucket_mode"} | change
+            with self.subTest(change=change):
+                calls, settled, said = self.removed(binding)
+                self.assertEqual(([], False), (calls, settled))
+                self.assertIn("the test bucket may remain", " ".join(said))
 
 
 class TeardownNeedsTheReply(unittest.TestCase):
@@ -161,6 +224,10 @@ class TeardownNeedsTheReply(unittest.TestCase):
                 calls.append(arguments)
                 return next(heads) if arguments[:2] == ("s3api", "head-bucket") else {}
 
+            def answer(self, *arguments: str, **_options: Any) -> Answer:
+                return answer_of(self.call(*arguments))
+
+        binding = {"bucket_mode": "short_lived"} | binding
         run = RunBinding("20260101t0000-abcdef", "c0ffee", "local", "us-west-2", BUCKET, "default", [], "verified", **binding)
         with mock.patch.object(teardown, "GONE_DEADLINE_SECONDS", 0.2):
             try:
@@ -173,12 +240,16 @@ class TeardownNeedsTheReply(unittest.TestCase):
         self.assertEqual("none: no resource is retained", result)
         self.assertEqual(1, len([call for call in calls if call[:2] == ("s3api", "delete-bucket")]))
 
-    def test_a_binding_that_says_created_without_the_reply_keeps_the_bucket_and_refuses(self) -> None:
+    def test_a_permanent_bucket_is_kept_whoever_made_it_and_with_every_proof(self) -> None:
+        calls, result = self.clean(bucket_mode="permanent", bucket_creation="created", bucket_location=LOCATION)
+        self.assertEqual("the permanent bucket is kept", result)
+        self.assertEqual([], [call for call in calls if call[1].startswith("delete")])
+
+    def test_a_binding_that_says_created_without_the_reply_keeps_the_bucket_and_reports_it(self) -> None:
         for location in ("", "/other-bucket"):
             with self.subTest(location=location):
                 calls, result = self.clean(bucket_creation="created", bucket_location=location)
-                self.assertIsInstance(result, Exception)
-                self.assertIn("create call's own reply", str(result))
+                self.assertEqual("the bucket is kept: the run's binding holds no proof that this run created it", result)
                 self.assertEqual([], [call for call in calls if call[:2] == ("s3api", "delete-bucket")])
 
 

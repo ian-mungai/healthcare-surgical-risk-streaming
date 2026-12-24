@@ -22,10 +22,9 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from scripts.process import run_command
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.ansible_paths import group_variables
-from tests.slow.ansible_support import PLAYBOOK_SECONDS, environment
+from tests.slow.ansible_support import PLAYBOOK_SECONDS, ansible_command, environment
 from tests.slow.test_airbyte_role import CHANGED_NONE, ROLE, flatten, values
 
 ROLE_TASKS = ROLE / "tasks"
@@ -81,12 +80,14 @@ class Host:
         variables = values(self.folder) | {"airbyte_secrets_directory": str(self.folder / "secrets")}
         env = environment(self.folder)
         env["PATH"] = f"{self.folder / 'bin'}:{env['PATH']}"
-        result = run_command(
-            str(Path(env["ANSIBLE_PYTHON_INTERPRETER"]).with_name("ansible-playbook")),
+        result = ansible_command(
+            "ansible-playbook",
             ["-v", "-i", "localhost,", "--extra-vars", json.dumps(variables), str(playbook)],
             cwd=self.folder,
             env=env,
             timeout=PLAYBOOK_SECONDS,
+            places=(self.folder,),
+            executes=True,
         )
         return result.returncode, result.stdout + result.stderr
 
@@ -124,7 +125,9 @@ class RemovalTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertRegex(output, CHANGED_NONE)
         self.assertEqual(
-            [("k3s", "kubectl delete networkpolicy nessie-bridge --namespace airbyte --ignore-not-found")], [(n, w) for n, w, _ in host.commands()]
+            [("systemctl", "daemon-reload"), ("k3s", "kubectl delete networkpolicy nessie-bridge --namespace airbyte --ignore-not-found")],
+            [(n, w) for n, w, _ in host.commands()],
+            "a reload, which changes nothing, and no stop of a unit",
         )
 
     def test_a_second_run_on_a_host_that_had_it_changes_nothing(self) -> None:

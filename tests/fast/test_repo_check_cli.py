@@ -124,5 +124,50 @@ class SingleRevisionRangeTest(TemporaryRepository):
         self.assertEqual(0, self.check("commit-range", "HEAD~1..HEAD").returncode)
 
 
+class GeneratedMergeTest(TemporaryRepository):
+    """GitHub checks a pull request out at its own merge commit, ``Merge <head> into <base>``, which no author wrote or can reword."""
+
+    def merged(self, message: str) -> CompletedProcess[str]:
+        """The check of the history of a two-parent commit with this message, in which ``{head}`` and ``{base}`` name its parents."""
+        self.git("commit", "--quiet", "--allow-empty", "-m", "docs: add the base note")
+        base = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("commit", "--quiet", "--allow-empty", "-m", "docs: add the head note")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.merge = self.git("commit-tree", "HEAD^{tree}", "-p", base, "-p", head, "-m", message.format(head=head, base=base)).stdout.strip()
+        return self.check("commit-range", self.merge)
+
+    def test_the_merge_that_github_makes_of_a_pull_request_is_no_finding(self) -> None:
+        result = self.merged("Merge {head} into {base}")
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_another_merge_message_is_still_checked(self) -> None:
+        for message in (
+            "Merge {base} into {head}",
+            "Merge {head} into main",
+            "Merge branch 'work' into main",
+            "Merge {head} into {base}\n\nanother line",
+            " Merge {head} into {base}",
+            "\n\nMerge {head} into {base}",
+        ):
+            with self.subTest(message):
+                result = self.merged(message)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn("not a Conventional Commit", result.stderr)
+
+    def test_that_merge_below_another_commit_is_still_checked(self) -> None:
+        """GitHub's merge is the commit that the run checked out, so nothing stands on it."""
+        self.merged("Merge {head} into {base}")
+        above = self.git("commit-tree", "HEAD^{tree}", "-p", self.merge, "-m", "docs: add a note above").stdout.strip()
+        result = self.check("commit-range", above)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(f"commit {self.merge[:12]}", result.stderr)
+
+    def test_a_commit_with_one_parent_and_that_message_is_still_checked(self) -> None:
+        self.git("commit", "--quiet", "--allow-empty", "-m", "docs: add a note")
+        parent = self.git("rev-parse", "HEAD").stdout.strip()
+        single = self.git("commit-tree", "HEAD^{tree}", "-p", parent, "-m", f"Merge {parent} into {parent}").stdout.strip()
+        self.assertEqual(1, self.check("commit-range", single).returncode)
+
+
 if __name__ == "__main__":
     unittest.main()

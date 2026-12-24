@@ -203,13 +203,14 @@ class ForwardTest(ProxyCase):
 
     def test_a_large_body_is_streamed_whole(self) -> None:
         status, headers, body = self.ask("GET", f"/{BUCKET}/{RELEASE}big.vital")
+        self.assertNotIn("x-publisher-proxy", headers, "only a refusal of the proxy itself carries its header")
         self.assertEqual((200, 5 * 1024 * 1024, int(headers["content-length"])), (status, len(body), len(body)))
 
 
 class RefusalTest(ProxyCase):
     def refused(self, method: str, target: str, expected: int) -> None:
-        status, _, _ = self.ask(method, target)
-        self.assertEqual(expected, status, f"{method} {target}")
+        status, headers, _ = self.ask(method, target)
+        self.assertEqual((expected, "refused"), (status, headers.get("x-publisher-proxy")), f"{method} {target}")
         self.assertEqual([], self.bucket.requests, "nothing reached the bucket")
 
     def test_a_method_other_than_get_and_head_is_refused_before_the_bucket_is_asked(self) -> None:

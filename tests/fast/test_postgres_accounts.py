@@ -482,20 +482,34 @@ def tasks_of(name: str) -> list[dict[str, Any]]:
     return document
 
 
+def every_task(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each task of ``tasks`` and of every block, rescue and always section inside them, at any depth."""
+    found: list[dict[str, Any]] = []
+    for task in tasks:
+        found.append(task)
+        for section in ("block", "rescue", "always"):
+            found += every_task(task.get(section) or [])
+    return found
+
+
 class StartDiagnosisTest(unittest.TestCase):
     """Each wait for health that can fail (the start of the services and the forced recreate of the stale ones) stops with the same diagnosis."""
 
     def test_the_forced_recreate_runs_in_a_block_whose_rescue_includes_the_same_diagnosis_as_the_start(self) -> None:
-        blocks = [task for task in tasks_of("start.yml") if "rescue" in task]
+        blocks = [task for task in every_task(tasks_of("start.yml")) if "rescue" in task]
         self.assertEqual(2, len(blocks), "the start and the forced recreate each have a block with a rescue")
-        recreate = next(task for task in blocks if any("--force-recreate" in str(item.get("ansible.builtin.command", "")) for item in task["block"]))
+        recreate = next(task for task in blocks if any((item.get("compose_start") or {}).get("step") == "recreate" for item in task["block"]))
         start = next(task for task in blocks if task is not recreate)
+        self.assertTrue(any((item.get("compose_start") or {}).get("step") == "start" for item in start["block"]), "the start runs the start module")
         for block in (start, recreate):
             includes = [item for item in block["rescue"] if "ansible.builtin.include_tasks" in item]
             self.assertEqual(["start_failure.yml"], [item["ansible.builtin.include_tasks"] for item in includes])
-        self.assertTrue(
-            all("ansible.builtin.fail" not in item for block in (start, recreate) for item in block["rescue"]), "the stop is in the shared file only"
-        )
+            # The one stop of the rescue's own: the start module's fixed message when its check refused before any start, which no health diagnosis
+            # explains. Every failed wait for health stops in the shared file.
+            stops = [item for item in block["rescue"] if "ansible.builtin.fail" in item]
+            self.assertEqual([{"msg": "{{ ansible_failed_result.msg }}"}], [item["ansible.builtin.fail"] for item in stops])
+            self.assertEqual(["ansible_failed_result.checked_before_start | default(false)"], [item.get("when") for item in stops])
+            self.assertLess(block["rescue"].index(stops[0]), block["rescue"].index(includes[0]))
 
     def test_the_shared_diagnosis_reads_the_state_then_the_slots_and_stops_with_the_slots_first(self) -> None:
         tasks = tasks_of("start_failure.yml")
@@ -511,7 +525,7 @@ class StartDiagnosisTest(unittest.TestCase):
 
     def test_each_wait_names_what_it_waited_for_in_the_failure(self) -> None:
         subjects = []
-        for task in tasks_of("start.yml"):
+        for task in every_task(tasks_of("start.yml")):
             if "rescue" in task:
                 subjects.append(next(item for item in task["rescue"] if "ansible.builtin.include_tasks" in item)["vars"]["compose_stack_failure_subject"])
         self.assertEqual(["The services", "The recreated services"], sorted(subjects, key=len))

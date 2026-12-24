@@ -46,12 +46,15 @@ from scripts.project_config import ROOT, ConfigurationError, load_configuration
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.secret_inputs import Marker, listed_names, make_marker, scan_text, scan_tree
 from tests.fast.traceback_support import raised_text
-from tests.slow.ansible_support import ROLES, SHARED_MODULE_UTILS, environment, shared_module
+from tests.slow.ansible_support import ROLES, ansible_command, environment, shared_module
 from tests.slow.openbao_stand_in import ADMIN_ROLE, NO_CONTENT, Role, StandIn
 
 PLAYBOOK_SECONDS = 180
 OWNER = f"{os.getuid()}:{os.getgid()}"
-LIBRARIES = [ROLES / name / "library" for name in ("compose_stack", "openbao", "airbyte")]
+# The roles whose modules the plays load, from the extracted snapshot.
+LIBRARY_ROLES = ("compose_stack", "openbao", "airbyte")
+
+
 TOOLS_FILE = ROOT / "compose" / "postgres_tools.txt"
 SERVICES_FILE = ROOT / "compose" / "openbao_services.txt"
 PYTHON = str(ROOT / ".venv" / "bin" / "python")
@@ -165,10 +168,16 @@ class Run:
         playbook.write_text(json.dumps([{"hosts": "localhost", "connection": "local", "gather_facts": False, "vars": variables or {}, "tasks": tasks}]))
         env = environment(self.work)
         env["PATH"] = f"{self.bin}:{env['PATH']}"
-        env["ANSIBLE_LIBRARY"] = ":".join(str(path) for path in LIBRARIES)
-        env["ANSIBLE_MODULE_UTILS"] = str(SHARED_MODULE_UTILS)
-        return run_command(
-            str(ROOT / ".venv" / "bin" / "ansible-playbook"), ["-vvv", "-i", "localhost,", str(playbook)], cwd=self.work, env=env, timeout=PLAYBOOK_SECONDS
+        env["ANSIBLE_LIBRARY"] = ":".join(str(ROLES / name / "library") for name in LIBRARY_ROLES)
+        env["ANSIBLE_MODULE_UTILS"] = str(ROLES / "secret_files" / "module_utils")
+        return ansible_command(
+            "ansible-playbook",
+            ["-vvv", "-i", "localhost,", str(playbook)],
+            cwd=self.work,
+            env=env,
+            timeout=PLAYBOOK_SECONDS,
+            places=(self.work,),
+            executes=True,
         )
 
     def stand_in_calls(self) -> list[dict[str, Any]]:
@@ -529,6 +538,19 @@ class AirbyteSinks(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("cannot apply the secret", output, "control: the failure reached the message")
         self.assertEqual([], self.run_.sinks(self.all_markers(), output))
+
+
+class PlacesTest(unittest.TestCase):
+    def test_a_play_reads_its_modules_and_task_files_from_the_extracted_snapshot_and_never_from_the_working_copy(self) -> None:
+        """The read audit allows the places of the call; a working-copy folder among them would let Ansible read the working copy unaudited."""
+        calls: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory() as folder, mock.patch(f"{__name__}.ansible_command", side_effect=lambda *a, **k: calls.append(k)):
+            run_ = Run(Path(folder))
+            run_.play([{"ansible.builtin.include_tasks": str(ROLES / "unlock_key" / "tasks" / "create_file.yml")}])
+            (call,) = calls
+            named = [*call["places"], *call["env"]["ANSIBLE_LIBRARY"].split(":"), call["env"]["ANSIBLE_MODULE_UTILS"]]
+            self.assertEqual([Path(folder)], [Path(place) for place in call["places"]])
+        self.assertEqual([], [name for name in named if Path(name).resolve().is_relative_to(ROOT.resolve())], "a working-copy folder")
 
 
 class FileSinks(unittest.TestCase):

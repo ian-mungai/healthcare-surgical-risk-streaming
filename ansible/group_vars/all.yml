@@ -7,13 +7,27 @@ docker_packages:
   - docker-compose-plugin=5.8.0-1~ubuntu.24.04~noble
 docker_log_max_size: 50m
 docker_log_max_file: "5"
+# The stamps of the files that Docker, k3s and Airbyte's units were last started with (the role unit_start). Only root can enter the folder, which stays after a restart
+# of the host.
+daemon_stamp_directory: /var/lib/surgical_risk_daemons
 
 k3s_version: v1.37.2+k3s1
 k3s_install_script_sha256: ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b
 k3s_ready_deadline_seconds: 300
+# The image of the helper pod that k3s's volume provisioner starts, as the manifest of the pinned release names it (manifests/local-storage.yaml), with the digest of its
+# index on Docker Hub (read Dec 23 2026). A deploy on a fresh host brings it into k3s's image store, because the provisioner makes the volume of Airbyte's object
+# store. No task reads it: the live checks start their probe pods from it. Read it again with each change of k3s_version.
+k3s_helper_image: rancher/mirrored-library-busybox:1.37.0@sha256:101b4afd76732482eff9b95cae5f94bcf295e521fbec4e01b69c5421f3f3f3e5
 # The k3s pod network, k3s's own default, which the k3s role sets as its cluster-cidr and the pod guard keeps from the host's Tailscale address and from the k3s
 # bridge address, PostgreSQL's port apart. Change it only for a new cluster: a node keeps the pod subnet that it got when it joined.
 k3s_cluster_cidr: 10.42.0.0/16
+
+# The target of the deploy: host (the EC2 host, the default) or vm (the module-test VM, inventory_vm.yml). Only the tasks that need EC2 itself read it.
+deploy_target: host
+# The marker that the launcher of an existing machine writes on the first deploy to a clean machine. The host playbook refuses a machine that does not hold it, because
+# the deploy may change only what it made (the k3s configuration, Airbyte's objects, the forwarder of an earlier release, Docker's configuration).
+deploy_owner_marker_path: /etc/surgical_platform_owner
+deploy_owner_marker_content: surgical-risk-streaming platform deploy
 
 # The host commands pass the storage service's region and the workloads that take AIStor sessions (each with its name and group ID), and Airbyte's own AWS region.
 workload_access_region: ""
@@ -59,6 +73,13 @@ secret_files_root_owner: "0:0"
 openbao_user: "100:1000"
 # The user of the Grafana container, the owner of its administrator password file (the image runs as user 472 in group 0).
 grafana_user: "472:0"
+# The owner of the secret files of each service whose Compose file names no user and whose image runs as another user than root, for the check of each
+# start (compose_stack/library/compose_start.py). The check takes a service's user from its Compose file first, then from here, then root.
+compose_stack_secret_users:
+  grafana: "{{ grafana_user }}"
+# The owner that the check of each start wants for the secret files of every other service: the owner that this deploy gives them. Its own variable, since a
+# local run's services mount copies with the host's owners, while the files that its role writes belong to the user who runs it.
+compose_stack_start_root_owner: "{{ secret_files_root_owner }}"
 
 # The secret store's unlock key file on the host. It is owned by the user of the OpenBao container, so the deploy user does not read it. The folder is the deploy user's.
 unlock_key_directory: /opt/platform
@@ -180,9 +201,8 @@ compose_stack_built_images:
     dockerfile: replay/Dockerfile
 # The namespace of the first commit that the deploy gives Nessie's main branch.
 compose_stack_nessie_namespace: surgical_risk
-# The services that start last, in the connection playbook, after the Airbyte role and the launcher's key script made the files that the code location mounts as
-# Compose secrets (Airbyte writes the instance's client credentials only when it first starts, its release needs PostgreSQL, and the key arrives after the host
-# playbook): the code location and every service that waits for it.
+# The services that start last, in the connection playbook, after the Airbyte role made the files of its API client that the code location mounts as Compose secrets
+# (Airbyte writes the instance's client credentials only when it first starts, and its release needs PostgreSQL): the code location and every service that waits for it.
 compose_stack_orchestration_services: [dagster_code_location, dagster_daemon, dagster_webserver]
 # The streaming job starts after them: it subscribes to its topic, which the stack playbook makes, and it branches from Nessie's main, whose first commit the code
 # location gives.
@@ -195,14 +215,17 @@ compose_stack_lake_services: [trino, replay]
 # only the connection playbook writes it there, after its own check of the bucket: no Compose command names the profile. A Compose command that names none of
 # the six services (an up, stop or config --services with no service) selects them only while the file turns the profile on.
 compose_stack_lake_profile: lake
-# An empty project name keeps the one fixed name in compose.yml.
-compose_stack_project: ""
+# The Compose project of every Compose call: the name in compose.yml and the label that the launcher's probe reads (scripts.infra.vm_deploy.COMPOSE_PROJECT).
+# Every call passes it as --project-name and every play sets COMPOSE_PROJECT_NAME to it, so a name that the login hands Ansible cannot choose another project.
+compose_stack_project: surgical_risk
 # Each deadline is in seconds. The start deadline covers starting the containers (and, for AIStor, the pull of its missing image) and the health deadline each
 # service's health check. The pull deadline covers the pull of every image but the storage services' after the login.
 compose_stack_start_deadline_seconds: 900
 compose_stack_health_deadline_seconds: 180
 compose_stack_pull_deadline_seconds: 1800
 compose_stack_provision_deadline_seconds: 120
+# How long the deploy waits for Loki to answer its readiness path with 200 after its start.
+compose_stack_loki_ready_deadline_seconds: 240
 # The private Docker Hub repository's login for the pull: the account name. The read-only access token is kept in the host's OpenBao (compose/external_secrets.txt:
 # dockerhub_read); the pull step reads it from there into a hidden result and hands it to the pull's shell on standard input, so no file holds it. The account name is
 # set by the deploy; the role stops with a fixed message while it is missing.
@@ -210,19 +233,24 @@ compose_stack_registry_user: ""
 # The parent of the pull's own Docker client configuration folders (mode 0700, owned by compose_stack_owner). The pull makes one fresh folder under it, holds the login in
 # that folder only and removes the folder; the parent is made when it is missing and is never removed or changed, and nothing else in it is read or changed.
 compose_stack_registry_config_directory: "{{ compose_stack_directory }}/registry_docker"
-# The project's image settings come from the rendered host settings file and from nothing else, so every Compose command runs with these three names removed from the
-# environment that it inherits (env -u, because Ansible's environment setting cannot remove a name). The three names are those of scripts.stack.groups.PROJECT_IMAGE_SETTINGS.
-# COMPOSE_PROFILES is removed too: a value in the environment wins over the one in compose_stack_profiles_file.
-compose_stack_environment_unset:
-  - env
-  - -u
-  - IMAGE_DAGSTER
-  - -u
-  - IMAGE_REPLAY
-  - -u
-  - IMAGE_SPARK
-  - -u
-  - COMPOSE_PROFILES
+# Every Compose command runs under a cleared environment, so the deploy's settings files (limits.env and host.env) are the only source of a project variable
+# and nothing that the command inherits can set, empty or override one (the project image settings, scripts.stack.groups.PROJECT_IMAGE_SETTINGS, and every
+# setting that a secret file's path reads among them; COMPOSE_PROFILES is cleared too, so only compose_stack_profiles_file turns a profile on). Only the
+# program search path and Docker's own client settings pass, each only when it is set; the home folder does not pass, so no value of host.env can read it, and
+# the Docker client finds its configuration through DOCKER_CONFIG when that is set. No Compose file or host.env value reads a name that passes
+# (tests/fast/test_start_guard.py holds this). The shell's $0 is the name compose_stack and "$@" is the command.
+compose_stack_clean_environment:
+  - sh
+  - -c
+  - exec env -i PATH="$PATH" ${DOCKER_HOST+"DOCKER_HOST=$DOCKER_HOST"} ${DOCKER_CONTEXT+"DOCKER_CONTEXT=$DOCKER_CONTEXT"} ${DOCKER_CONFIG+"DOCKER_CONFIG=$DOCKER_CONFIG"} "$@"
+  - compose_stack
+# Every Docker and Compose call of every playbook reaches the local daemon that the Docker role manages, the one that the launcher's probe and the Docker role's
+# check read (scripts.infra.vm_deploy.LOCAL_DOCKER_HOST): each play sets this as its environment, over what the login hands Ansible. Ansible cannot remove an
+# inherited name, so DOCKER_CONTEXT names the default context, and Docker takes DOCKER_HOST before any context.
+docker_endpoint_environment:
+  DOCKER_HOST: unix:///var/run/docker.sock
+  DOCKER_CONTEXT: default
+  COMPOSE_PROJECT_NAME: "{{ compose_stack_project }}"
 # The Docker command itself, for the calls that are not Compose commands (docker inspect).
 compose_stack_docker_command: docker
 compose_stack_command:
@@ -238,7 +266,12 @@ compose_stack_command:
   - "{{ compose_stack_compose_directory }}/host.env"
   - --env-file
   - "{{ compose_stack_profiles_file }}"
-compose_stack_docker: "{{ compose_stack_environment_unset + compose_stack_command + (['--project-name', compose_stack_project] if compose_stack_project else []) }}"
+compose_stack_docker: "{{ compose_stack_clean_environment + compose_stack_command + ['--project-name', compose_stack_project] }}"
+# The daemon that the start module's Compose calls reach, given as docker's --host, since the guard runs Compose with an empty environment.
+compose_stack_docker_host: "{{ docker_endpoint_environment.DOCKER_HOST }}"
+# The resolved Compose file that each start and recreate of the start module renders, checks, writes on the host (mode 0600) and hands Compose in the
+# same call, and that the stale check reads after it (ansible/roles/compose_stack/library/compose_start.py).
+compose_stack_resolved_file: "{{ compose_stack_compose_directory }}/resolved.json"
 
 # Helm and Airbyte's chart. Each download is checked against its pinned SHA-256. Helm 3 is the line that Airbyte's installation guide uses.
 helm_version: v3.22.1
@@ -286,8 +319,12 @@ airbyte_aistor_target_port: 9000
 airbyte_aistor_route_unit: airbyte-aistor-route
 # The source reads the publisher's bucket through a keyless read-only proxy on the same address (airbyte_publisher_proxy_port; publisher_proxy.py): the connector signs
 # every request and has no way to send one unsigned, so the proxy takes the request without its signature and asks the publisher's public bucket with none.
+# The proxy runs as a throwaway user, who cannot enter /opt/platform, so its script is with the host's other helpers.
 airbyte_publisher_proxy_port: 9100
 airbyte_publisher_proxy_unit: airbyte-publisher-route
+airbyte_publisher_proxy_script: /usr/local/sbin/publisher_proxy
+# systemd starts the proxy at the first connection. The deploy's check asks it again until this deadline, so a slow first start does not fail the deploy.
+airbyte_publisher_deadline_seconds: 60
 airbyte_database_name: airbyte
 airbyte_database_user: airbyte
 # Temporal keeps its own two databases, owned by the same account, because the chart's database account cannot create a database.
@@ -504,3 +541,12 @@ runner_checkout_process_script: |
 runner_checkout_stop_check_deadline_seconds: 10
 runner_checkout_stop_check_retries: 3
 runner_checkout_stop_check_delay_seconds: 5
+
+# The host starter (ansible/roles/host_starter, scripts/stack/host_starter.py): the request folder, the code location's only write access to the host, with
+# its ready folder that the path unit watches, and the result folder that the code location reads. The code location's user and group own the requests and
+# read the results; a fast test holds them to the code location's Compose user.
+host_starter_directory: /var/lib/surgical_risk_start
+host_starter_requests_directory: "{{ host_starter_directory }}/requests"
+host_starter_results_directory: "{{ host_starter_directory }}/results"
+host_starter_code_location_uid: 10001
+host_starter_code_location_gid: 10001

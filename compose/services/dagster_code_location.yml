@@ -38,6 +38,10 @@ services:
       AWS_CONFIG_FILE: /etc/workload_access/client_config
       AWS_EC2_METADATA_DISABLED: "true"
       AWS_ENDPOINT_URL_S3: http://aistor:9000
+      # The host starter's folders (scripts/stack/start_requests.py): the code location starts and stops no Compose service itself; it writes a request
+      # and reads the result (owner decision of Dec 5 2026: guarded starts run on the host).
+      STACK_START_REQUESTS: /run/start/requests
+      STACK_START_RESULTS: /run/start/results
     configs:
       - source: dagster_limits
         target: /opt/dagster/limits.yml
@@ -64,6 +68,8 @@ services:
       - workload_access_orchestrator:/run/workload_access:ro
       - dagster_storage:/opt/dagster/instance/storage
       - table_check_staging:/opt/dagster/staging
+      - start_requests:/run/start/requests
+      - start_results:/run/start/results:ro
     healthcheck:
       test: [CMD, dagster, api, grpc-health-check, --port, "4266"]
       interval: 10s
@@ -108,3 +114,15 @@ volumes:
       type: none
       o: bind
       device: ${ORCHESTRATOR_ACCESS_DIR:-/run/workload_access/orchestrator}
+  start_requests:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${START_REQUESTS_ACCESS_DIR:-/var/lib/surgical_risk_start/requests}
+  start_results:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${START_RESULTS_ACCESS_DIR:-/var/lib/surgical_risk_start/results}

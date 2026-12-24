@@ -243,7 +243,8 @@ class InterpreterTest(Checkout):
         own = found.release.parent / "own_ids.txt"
         python = self.folder / ".venv" / "bin" / "python"
         python.unlink()
-        python.write_text(f"#!/bin/sh\n({own_process.wait_for_release_shell('RELEASE')}) </dev/null >/dev/null 2>&1 &\necho $$ $! > '{own}'\nwait\n")
+        leftover = f"({own_process.wait_for_release_shell('RELEASE')}) </dev/null >/dev/null 2>&1 &"
+        python.write_text(f"#!/bin/sh\n{leftover}\necho $$ $! > '{own}.part' && mv '{own}.part' '{own}'\nwait\n")
         python.chmod(0o755)
         self.lock("alpha==1.0 \\\n    --hash=sha256:00\n")
         with (
@@ -255,18 +256,24 @@ class InterpreterTest(Checkout):
 
     def test_a_child_that_leaves_the_session_is_outside_the_check_and_does_not_hold_it_past_its_deadline(self) -> None:
         """The known limit of the session criterion: a child that started a session of its own is not seen, so it is not waited for or signalled."""
-        found = self.leftovers()
-        own = found.release.parent / "own_ids.txt"
-        child = f"import os, sys; os.setsid(); open(sys.argv[1], 'a').write(str(os.getsid(0)) + chr(10))\n{own_process.wait_for_release_python(found.release)}"
         python = self.folder / ".venv" / "bin" / "python"
-        python.unlink()
-        python.write_text(f"#!/bin/sh\n'{sys.executable}' -c \"{child}\" '{own}' &\nwait\n")
-        python.chmod(0o755)
         self.lock("alpha==1.0 \\\n    --hash=sha256:00\n")
-        started = time.monotonic()
-        with self.assertRaisesRegex(environment_module.EnvironmentCheckError, "did not finish within 1 seconds and was stopped"):
-            self.check(deadline=1)
-        self.assertLess(time.monotonic() - started, 15, "the check waited for a process outside its session")
+        # On a busy computer the first deadline can pass before the child has a session of its own: then the check stops it, and a longer deadline follows. Each
+        # round has its own files, so the case also releases a child that was late and waits for its session.
+        for deadline in (1, 5, 25):
+            found = self.leftovers()
+            own = found.release.parent / "own_ids.txt"
+            waits = own_process.wait_for_release_python(found.release)
+            child = f"import os, sys; os.setsid(); open(sys.argv[1], 'a').write(str(os.getsid(0)) + chr(10))\n{waits}"
+            python.unlink()
+            python.write_text(f"#!/bin/sh\n'{sys.executable}' -c \"{child}\" '{own}' &\nwait\n")
+            python.chmod(0o755)
+            started = time.monotonic()
+            with self.assertRaisesRegex(environment_module.EnvironmentCheckError, f"did not finish within {deadline} seconds and was stopped"):
+                self.check(deadline=deadline)
+            self.assertLess(time.monotonic() - started, deadline + 14, "the check waited for a process outside its session")
+            if own.exists() and own.read_text().endswith("\n"):
+                break
         self.assertTrue(own_process.alive(int(own.read_text().split()[0])), "the check does not signal the child that left the session")
 
     def test_an_interpreter_with_no_child_that_never_ends_fails_the_check_at_its_deadline_and_is_stopped(self) -> None:

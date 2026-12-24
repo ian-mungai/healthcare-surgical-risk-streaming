@@ -1,8 +1,8 @@
 """Every file that Ansible runs on the host compiles for the host's Python, 3.12, and the formatter keeps it that way.
 
 The tools environment runs Python 3.14, which accepts syntax that the host's 3.12 refuses (an exception list without parentheses is one). A module with
-such a line loads in every test and fails on the host. This test parses each module, each shared module helper and each file that a role copies to the
-host, as 3.12 does.
+such a line loads in every test and fails on the host. This test parses each module, each shared module helper, each file that a role copies to the host
+and the start guard, which ``ansible.cfg`` hands to the modules, as 3.12 does.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 from scripts.project_config import ROOT
 
 HOST_VERSION = (3, 12)
-PATTERNS = ("ansible/**/library/*.py", "ansible/**/module_utils/*.py", "ansible/**/files/*.py")
+PATTERNS = ("ansible/**/library/*.py", "ansible/**/module_utils/*.py", "ansible/**/files/*.py", "scripts/stack/guard/*.py")
 
 
 def host_files() -> list[Path]:
@@ -35,13 +35,13 @@ class HostSyntaxTest(unittest.TestCase):
 
     def test_the_formatter_targets_the_host_python_for_every_such_file(self) -> None:
         text = (ROOT / "pyproject.toml").read_text()
-        for pattern in ("ansible/roles/*/files/*.py", "ansible/roles/*/library/*.py", "ansible/roles/*/module_utils/*.py"):
+        for pattern in ("ansible/roles/*/files/*.py", "ansible/roles/*/library/*.py", "ansible/roles/*/module_utils/*.py", "scripts/stack/guard/*.py"):
             with self.subTest(pattern=pattern):
                 self.assertIn(f'"{pattern}" = "py312"', text)
 
-    def test_the_test_finds_the_airbyte_modules_and_the_shared_helper(self) -> None:
+    def test_the_test_finds_the_airbyte_modules_the_shared_helper_and_the_start_guard(self) -> None:
         names = {path.name for path in host_files()}
-        self.assertLessEqual({"airbyte_connection.py", "secret_files.py", "workload_credentials.py"}, names)
+        self.assertLessEqual({"airbyte_connection.py", "secret_files.py", "workload_credentials.py", "compose_guard.py"}, names)
 
 
 if __name__ == "__main__":

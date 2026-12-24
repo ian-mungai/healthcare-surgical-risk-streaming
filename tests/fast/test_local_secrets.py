@@ -381,6 +381,19 @@ class Script(unittest.TestCase):
                 self.assertEqual(code, self.run_script(directory, f"{own_owner()} 0400 openbao/{name}\n"))
                 self.assertEqual(0o600 if code else 0o400, stat.S_IMODE((directory / "openbao" / name).stat().st_mode))
 
+    def test_it_gives_each_stand_in_file_and_no_other_name_beside_them(self) -> None:
+        directory = self.folder()
+        given = [item.relative for item in local_secrets.stand_in_plan(directory)]
+        self.assertEqual([name for name in local_secrets.CODE_LOCATION_STAND_INS if name != "aistor_state/state"], given)
+        for name in [*given, "k3s/other.crt", "airbyte_api/other", "aistor_state/state"]:
+            path = directory / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("x")
+            path.chmod(0o600)
+            with self.subTest(name=name):
+                self.assertEqual(0 if name in given else 64, self.run_script(directory, f"{own_owner()} 0400 {name}\n"))
+                self.assertEqual(0o400 if name in given else 0o600, stat.S_IMODE(path.stat().st_mode))
+
     @unittest.skipIf(os.getuid() == 0, NOT_ROOT)
     def test_it_changes_nothing_when_any_line_is_refused(self) -> None:
         directory = self.folder()

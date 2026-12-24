@@ -16,7 +16,7 @@ ENV PYTHONUNBUFFERED=1 \
 # indexes that it names are those three at the snapshot. The base image holds the CA certificates, so apt reads the snapshot over HTTPS and verifies the server:
 # a signed index alone could be an older one, because a snapshot keeps the old Valid-Until date of its index files and apt does not check that date (it still
 # checks their signatures). apt-get update exits with 0 when a download fails, so --error-on=any stops the build there.
-ARG DEBIAN_SNAPSHOT=20261125T230000Z
+ARG DEBIAN_SNAPSHOT=20261223T150000Z
 RUN list=/etc/apt/sources.list.d/debian.sources archive=https://snapshot.debian.org/archive \
     && stanza() { printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "$1" "$2"; } \
     && test ! -e /etc/apt/sources.list && test ! -L /etc/apt/sources.list \

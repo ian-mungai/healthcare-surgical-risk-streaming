@@ -24,6 +24,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -499,13 +500,30 @@ class Ledger(WithEngine):
     def test_a_stop_signal_leaves_no_state_attached_to_the_thread(self) -> None:
         """D3: SIGTERM arrives while the build's program runs. The ledger holds the build, the hook is back in place and no launch is open in this thread: a
         later build is its own launch."""
-        previous = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+        arrived: list[int] = []
+
+        def stopped(number: int, _frame: Any) -> None:
+            arrived.append(number)
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGTERM, stopped)
         self.addCleanup(signal.signal, signal.SIGTERM, previous)
         native = vars(admitted_launch.BASE)["_execute_child"]
-        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.start()
-        self.addCleanup(timer.cancel)
-        entry = self.build(lambda: process.run_command(SLEEP, ["30"], timeout=30).returncode)
+        waits = subprocess.Popen.communicate
+
+        def signalled(child: subprocess.Popen[Any], *arguments: Any, **options: Any) -> Any:
+            # The signal's clock starts at the launcher's wait for the program: a slow write of the ledger before the start takes none of its time.
+            timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
+            self.addCleanup(timer.cancel)
+            timer.start()
+            return waits(child, *arguments, **options)
+
+        def end() -> int:
+            with mock.patch.object(subprocess.Popen, "communicate", signalled):
+                return process.run_command(SLEEP, ["30"], timeout=30).returncode
+
+        entry = self.build(end)
+        self.assertEqual([signal.SIGTERM], arrived, "the build ended without the stop signal")
         self.assertEqual([("launch", 1), ("outcome", run_registry.LOST)], self.outcomes())
         self.assertEqual([], admitted_launch.own_launches())
         self.assertEqual([], admitted_launch.OPEN)

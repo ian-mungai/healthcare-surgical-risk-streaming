@@ -487,6 +487,12 @@ class CommandTest(StateFolderCase):
         self.assertIn("no state file and no seal", err)
         self.assertFalse(self.folder.exists())
 
+    def test_status_after_an_approved_first_use_and_before_the_first_apply_has_its_own_row(self) -> None:
+        local_state.approve_new_state(self.folder)
+        code, out, err = self.run_command("status")
+        self.assertEqual((1, "", "the first use of the state folder is approved and nothing is applied yet: there is no state file\n"), (code, out, err))
+        self.assertTrue((self.folder / local_state.NEW_STATE_MARKER).exists())
+
     def test_status_of_a_state_the_seal_refuses_exits_1_and_names_the_cause(self) -> None:
         self.write_state(12)
         local_state.seal(self.folder)

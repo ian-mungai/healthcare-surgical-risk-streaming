@@ -6,6 +6,7 @@ so a class is skipped where its runner is not present."""
 from __future__ import annotations
 
 import contextlib
+import re
 import unittest
 from collections.abc import Callable
 from functools import partial
@@ -16,10 +17,12 @@ from typing import Any
 from unittest import mock
 
 from scripts import results
+from scripts.project_config import ROOT
 from tests.fast.gate_stand_in import bare_words
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.runner_import import import_runner, present
 from tests.fast.test_runner_minimal_runners import SKIPPED
+from tests.fast.test_workload_grants import TFVARS, read_workloads
 
 # A refusal row beside the exit status 0: the reader judges it invalid, so no check may credit it.
 REFUSAL_AT_0 = results.line("exited_1")
@@ -182,7 +185,6 @@ class EndedJobPodsAreCreditedOnlyWithTheRowsOfBothStops(unittest.TestCase):
         groups.record.check.side_effect = capture("ended job pods after group-down", seen)
         listings = iter([[base for base, _, _, _ in runner.ENDED_PODS], kept])
         with (
-            mock.patch.object(runner, "busybox_images", return_value=["busybox"]),
             mock.patch.object(runner, "pod_name", side_effect=lambda _groups, base: base),
             mock.patch.object(runner, "run_probe", return_value=True),
             mock.patch.object(runner, "listed_pods", side_effect=lambda _groups: next(listings)),
@@ -201,6 +203,21 @@ class EndedJobPodsAreCreditedOnlyWithTheRowsOfBothStops(unittest.TestCase):
 
     def test_both_stops_with_their_own_rows_are_credited(self) -> None:
         self.assertTrue(self.cleanup(results.line("groups_down_stopped"), results.line("groups_down_nothing_running")))
+
+
+@unittest.skipUnless(present("environment_plan"), SKIPPED)
+class ExpectedCreatesOfTheHostPlan(unittest.TestCase):
+    """The plan that the runner accepts creates every resource of the deploy and host modules and none for a workload, as no workload has an AWS role."""
+
+    def test_the_expected_creates_are_the_resources_that_the_configuration_makes_for_the_environment(self) -> None:
+        self.assertEqual({}, read_workloads(TFVARS.read_text()))
+        made = [
+            f"{module}.{kind}.{name}"
+            for module, folder in (("module.deploy", "deploy"), ("module.host[0]", "host"))
+            for kind, name in re.findall(r'^resource "(\w+)" "(\w+)"', (ROOT / "infra" / "modules" / folder / "main.tf").read_text(), re.M)
+        ]
+        self.assertEqual(sorted(made), import_runner("environment_plan").EXPECTED_CREATES)
+        self.assertEqual([], [path.name for path in (ROOT / "infra").glob("*.tf") if re.search(r"^resource ", path.read_text(), re.M)])
 
 
 @unittest.skipUnless(present("environment_plan"), SKIPPED)
@@ -528,7 +545,7 @@ class ImageProbeIsCreditedOnlyOnItsFixedLines(unittest.TestCase):
         self.assertTrue(self.built((0, "".join(f"{line}\n" for line in runner.IMAGE_PROBE_LINES))))
 
     def test_free_text_that_holds_the_words_is_not_credited(self) -> None:
-        self.assertFalse(self.built((0, "error: 29.10.0, 10001 compose.yml limits.yml services\n")))
+        self.assertFalse(self.built((0, "error: 29.10.2, 10001 compose.yml limits.yml services\n")))
 
     def test_the_fixed_lines_beside_a_diagnostic_of_docker_are_not_credited(self) -> None:
         """The probe's fixed lines with a Docker diagnostic on standard error were credited (final review of the error table, L2): the probe's reply is its

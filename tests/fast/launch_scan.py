@@ -42,9 +42,11 @@ Failure modes (written before the code), each with the rule that closes it.
 from __future__ import annotations
 
 import ast
+import itertools
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from tests.fast import docker_gate
 
@@ -52,7 +54,13 @@ E2E = Path(__file__).resolve().parents[1] / "e2e"
 
 # The subcommands that make a resource, after the program word (or alone, at the start of a list or call that a runner's own docker or compose call takes).
 DOCKER_LAUNCHES = frozenset({"run", "create", "build"})
-KIND_LAUNCHES = {"volume": "create", "network": "create", "container": "create", "image": "build", "buildx": "build"}
+KIND_LAUNCHES = {
+    "volume": frozenset({"create"}),
+    "network": frozenset({"create"}),
+    "container": frozenset({"create", "run"}),
+    "image": frozenset({"build"}),
+    "buildx": frozenset({"build"}),
+}
 COMPOSE_LAUNCHES = frozenset({"up", "run", "create"})
 KUBECTL_LAUNCHES = frozenset({"create", "apply", "run"})
 PROGRAMS = {"docker": DOCKER_LAUNCHES, "compose": COMPOSE_LAUNCHES, "kubectl": KUBECTL_LAUNCHES}
@@ -76,9 +84,9 @@ def constants(items: Sequence[ast.expr]) -> list[str | None]:
     ]
 
 
-def compose_subcommand(words: list[str | None], start: int) -> str | None:
-    """The subcommand of the Compose command whose options start at ``start``: the first word that is no option and no option's value. A word that the
-    source does not write (``None``) stands for a value or an unpacked list of options."""
+def compose_subcommand(words: list[str | None], start: int) -> int | None:
+    """The place of the subcommand of the Compose command whose options start at ``start``: the first word that is no option and no option's value. A word
+    that the source does not write (``None``) stands for a value or an unpacked list of options."""
     index = start
     while index < len(words):
         word = words[index]
@@ -87,34 +95,86 @@ def compose_subcommand(words: list[str | None], start: int) -> str | None:
         elif word is None or word == UNPACKED or word.startswith("-"):
             index += 1
         else:
-            return word
+            return index
     return None
 
 
-def launch_word(words: list[str | None]) -> bool:
-    """Whether ``words`` are, or hold, a launch: a launch subcommand first, a kind and its create first, a program word followed by its launch, or a Compose
-    command whose subcommand, after its options, is a launch."""
+class Launch(NamedTuple):
+    """Where a command launches: its program (``docker``, ``compose``, ``kubectl``, a kind such as ``volume``, or an empty text where the source names none)
+    and the place of the launch word among the words."""
+
+    program: str
+    place: int
+
+
+def launches_after_options(program: str, words: list[str | None], start: int, launches: Collection[str]) -> list[Launch]:
+    """Every launch that the words of the program whose own options start at ``start`` can be. No table says which options take a value, so a word after an
+    option can be its value or the subcommand: the search goes on until a word that no option stands before, and each launch word up to there is one
+    reading (``kubectl --warnings-as-errors run apply`` starts a pod named ``apply``). The likeliest comes first: that last word with its create
+    (``container run``), then the last launch word."""
+    found: list[Launch] = []
+    option = False
+    for index in range(start, len(words)):
+        word = words[index]
+        if word is not None and word != UNPACKED and not word.startswith("-"):
+            if not option and index + 1 < len(words) and words[index + 1] in KIND_LAUNCHES.get(word, ()):
+                return [Launch(word, index + 1), *found]
+            if word in launches:
+                found.insert(0, Launch(program, index))
+            if not option:
+                break
+        option = is_option(word)
+    return found
+
+
+def is_option(word: str | None) -> bool:
+    """Whether ``word`` is an option whose value can be the next word."""
+    return word is not None and word.startswith("-") and "=" not in word
+
+
+def launches_after(program: str, words: list[str | None], start: int) -> list[Launch]:
+    """Every launch that ``program`` can be, whose own options start at ``start``."""
+    if program == "compose":
+        place = compose_subcommand(words, start)
+        return [Launch(program, place)] if place is not None and words[place] in COMPOSE_LAUNCHES else []
+    return launches_after_options(program, words, start, PROGRAMS[program])
+
+
+def launches_of(words: list[str | None]) -> list[Launch]:
+    """Every launch that ``words`` can be or hold, the likeliest first: a launch subcommand first, a program (``docker``, ``compose``, ``kubectl``) whose
+    subcommand, after its own options, is a launch, or a kind and its create. This is the one reading of a command's words: every check takes the program
+    and the place from it. A program's name right after an option is that option's value (``kubectl -n compose run``) unless nothing else makes the words a
+    launch."""
     # The first word that the source writes, after only unpacked lists (``[*compose, *profile, "run", ...]``).
     written = next((index for index, word in enumerate(words) if word != UNPACKED), None)
     first = words[written] if written is not None else None
-    if first in DOCKER_LAUNCHES | COMPOSE_LAUNCHES | KUBECTL_LAUNCHES:
+    if written is not None and first in DOCKER_LAUNCHES | COMPOSE_LAUNCHES | KUBECTL_LAUNCHES:
         # A text with a space right after it is prose (a record's case and step, ``expect("run", "protected execution", ...)``), not an option, image or
         # service, so the words are no command.
-        following = words[written + 1] if written is not None and written + 1 < len(words) else None
-        return following is None or following == UNPACKED or " " not in following
-    # A Compose command: after its program word, or the rest of one whose first written word is one of its options (``[*compose, "--profile", ...]``).
-    starts = [index + 1 for index, word in enumerate(words) if word == "compose"]
-    if written is not None and first is not None and (first in COMPOSE_OPTIONS or first.partition("=")[0] in COMPOSE_OPTIONS):
-        starts.append(written)
-    if any(compose_subcommand(words, start) in COMPOSE_LAUNCHES for start in starts):
-        return True
-    for index, word in enumerate(words[:-1]):
-        following = words[index + 1]
-        if word in KIND_LAUNCHES and following == KIND_LAUNCHES[word]:
-            return True
-        if word in PROGRAMS and following in PROGRAMS[word]:
-            return True
-    return False
+        following = words[written + 1] if written + 1 < len(words) else None
+        return [Launch("", written)] if following is None or following == UNPACKED or " " not in following else []
+    named = [index for index, word in enumerate(words) if word in PROGRAMS]
+    values = [index for index in named if index and is_option(words[index - 1])]
+    found = [launch for index in named if index not in values for launch in launches_after(str(words[index]), words, index + 1)]
+    # The rest of a command whose first written word is an option: a Compose one (``[*compose, "--profile", ...]``) or one of another program.
+    if written is not None and first is not None and first.startswith("-"):
+        if first.partition("=")[0] in COMPOSE_OPTIONS:
+            found.extend(launches_after("compose", words, written))
+        found.extend(launches_after_options("", words, written, DOCKER_LAUNCHES | KUBECTL_LAUNCHES))
+    found.extend(launch for index in values for launch in launches_after(str(words[index]), words, index + 1))
+    pairs = enumerate(itertools.pairwise(words))
+    found.extend(Launch(str(word), index + 1) for index, (word, following) in pairs if word in KIND_LAUNCHES and following in KIND_LAUNCHES[word])
+    return found
+
+
+def launch_of(words: list[str | None]) -> Launch | None:
+    """The likeliest launch that ``words`` are or hold."""
+    return next(iter(launches_of(words)), None)
+
+
+def launch_word(words: list[str | None]) -> bool:
+    """Whether ``words`` are, or hold, a launch."""
+    return launch_of(words) is not None
 
 
 def command_nodes(tree: ast.AST) -> Iterator[ast.AST]:
@@ -376,13 +436,14 @@ def unlaunched(source: str) -> list[int]:
 def compose_one_off(node: ast.AST, words: list[str | None]) -> bool:
     """Whether ``words`` are a ``docker compose run``: ``run`` after the ``compose`` word, a Compose option or an unpacked Compose command, or in a call of
     a Compose helper."""
-    if "run" not in words:
+    launch = launch_of(words)
+    if launch is None or words[launch.place] != "run" or launch.program in ("kubectl", "container"):
         return False
-    before = words[: words.index("run")]
+    before = words[: launch.place]
     # An option with its value attached (``--file=x.yml``) is a Compose option too; so is a list that opens with ``run`` and holds an option of Compose's run.
     attached = any(word is not None and word.partition("=")[0] in COMPOSE_OPTIONS and "=" in word for word in before)
     bare = words[0] == "run" and any(word in COMPOSE_RUN_ONLY for word in words[1:])
-    if "compose" in before or any(word in COMPOSE_OPTIONS for word in before) or attached or bare:
+    if launch.program == "compose" or any(word in COMPOSE_OPTIONS for word in before) or attached or bare:
         return True
     if "docker" in before:
         return UNPACKED in before[before.index("docker") :]
@@ -760,10 +821,10 @@ def environment_of_its_own(node: ast.AST, imported: frozenset[str]) -> bool:
     return False
 
 
-# The programs that start Docker themselves, on the daemon that their own environment names: a shell, Ansible, this project's group, admission and capacity
-# commands, and the targets of ``make`` that run the group commands.
+# The programs that start Docker themselves, on the daemon that their own environment names: a shell, Ansible, this project's group, admission, capacity and
+# host starter commands, and the targets of ``make`` that run the group commands.
 STARTING_PROGRAMS = frozenset({"ansible-playbook", "bash", "sh"})
-STARTING_MODULES = frozenset({"scripts.stack.admission", "scripts.stack.capacity_sampler", "scripts.stack.groups"})
+STARTING_MODULES = frozenset({"scripts.stack.admission", "scripts.stack.capacity_sampler", "scripts.stack.groups", "scripts.stack.host_starter"})
 GROUP_TARGET = "group-"
 
 
@@ -1011,6 +1072,24 @@ PASSED_LAUNCHERS = {
     "scripts.stack.capacity_sampler": (
         "the sampler's reads take the launcher as a value, so its tests can give a stand-in; the program is docker as the gate's path resolves it, with the"
         " environment that the gate gave the sampler, and no daemon option among its words"
+    ),
+}
+
+
+# The dispatchers that run a call of the start guard, each with its reason: only one line, of exactly a form of ``GUARD_CALLS`` (without
+# or with the text for the standard input), may be flagged.
+GUARD_CALLS = (
+    "run_command(arguments[0], arguments[1:], timeout=seconds, env={})",
+    "run_command(arguments[0], arguments[1:], timeout=seconds, env={}, input_text=data)",
+)
+GUARD_CALLERS = {
+    "scripts.stack.host_starter": (
+        "it waits for a one-off with a call that the start guard built (compose_guard.docker_call): docker by its whole path, the daemon as its own first"
+        " option, from the DOCKER_HOST that the gate gave the starter, and nothing in its environment"
+    ),
+    "scripts.stack.groups": (
+        "its start of a group goes through the start guard, which builds each command (compose_guard): docker by its whole path, the daemon as its own first"
+        " option, from the DOCKER_HOST that the gate gave the group command, and nothing in its environment"
     ),
 }
 

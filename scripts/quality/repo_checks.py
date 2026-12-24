@@ -151,16 +151,23 @@ def message_secret_findings(messages: str) -> list[Finding]:
     return [Finding("commit messages", "a secret is in a commit message body (the value is not shown)", BODY_RULE, "rewrite the commit message without it")]
 
 
+def generated_merge(parents: list[str], message: str) -> bool:
+    """Whether this is the merge commit that GitHub makes of a pull request and checks out: two parents, and the one line that names them and nothing else."""
+    return len(parents) == 2 and message.rstrip("\n") == f"Merge {parents[1]} into {parents[0]}"
+
+
 def commit_range(revisions: str) -> list[Finding]:
-    """Check every commit that ``git rev-list`` names: ``base..head`` the new commits, and one revision every commit reachable from it."""
+    """Check every commit that ``git rev-list`` names: ``base..head`` the new commits, and one revision every commit reachable from it. GitHub's own merge
+    commit of a pull request, which only the checked-out commit can be, has no author who could reword it, so its form is not judged."""
     if revisions.startswith("-"):
         raise SystemExit(f"commit-range takes a revision or a range, not an option: {revisions!r}")
     findings = []
     messages = []
-    for commit in git("rev-list", revisions, "--").splitlines():
+    for place, commit in enumerate(git("rev-list", revisions, "--").splitlines()):
         message = git("show", "-s", "--format=%B", commit)
         messages.append(message)
-        findings.extend(message_findings(f"commit {commit[:SHORT_SHA]}", message))
+        if place > 0 or not generated_merge(git("show", "-s", "--format=%P", commit).split(), message):
+            findings.extend(message_findings(f"commit {commit[:SHORT_SHA]}", message))
     return [*findings, *message_secret_findings("\n\n".join(messages))] if messages else findings
 
 

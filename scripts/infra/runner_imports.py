@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from scripts.infra.strict_reply import is_file
+
 FIRST_PARTY = ("spark", "scripts", "features", "orchestration", "replay", "casefile", "tests")
 DYNAMIC_CALLS = ("spec_from_file_location", "import_module", "__import__")
 LOCKED_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==", re.MULTILINE)
@@ -42,7 +44,7 @@ class DiskSource:
 
     def read(self, relative: str) -> str | None:
         path = self.root / relative
-        return path.read_text() if path.is_file() else None
+        return path.read_text() if is_file(path) else None
 
 
 @dataclass

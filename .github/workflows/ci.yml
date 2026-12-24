@@ -20,7 +20,7 @@ concurrency:
 # through a pull request that is up to date with main), every Monday and on demand. A newer push of a work branch or a newer commit of a pull request cancels
 # the older run of its ref; a run on main, a scheduled run and a manual run have a group of their own (their run) and are never cancelled or replaced.
 # The job "required" waits for all the gating jobs and is the one required check: it fails unless each of them succeeded, so a failed, cancelled or
-# skipped job fails the run, and unless every guard shard set its own success output, because GitHub can report success for a leg that never ran.
+# skipped job fails the run, and unless every guard shard and each part of the slow tests set its own success output, because GitHub can report success for a leg that never ran.
 # The job "headroom" is outside the required check and waits for it: it reads the run's jobs, the required job included, and fails any job over 80% of its timeout. Each timeout is at least twice the
 # duration recorded beside it. tests/fast/test_ci_workflow.py holds the workflow to all of this.
 # The manual stage that the hooks job runs also scans every lock file for vulnerabilities (Trivy) and every commit message of the history for secrets. Terraform providers
@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
@@ -72,7 +72,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
@@ -82,22 +82,6 @@ jobs:
       - run: make setup
       - run: make check-terraform
       - run: make check-ansible
-
-  slow:
-    name: "The slow tests: Ansible roles, local servers and stand-ins, and planted workflow faults"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100 # measured 45.2 min: hosted, run 46026903421 cancelled the job at its old 45-minute limit, so the whole job takes longer; run 46026844484 ended it in 41.8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14.10"
-          cache: pip
-          cache-dependency-path: requirements.txt
-      - run: make setup
-      - run: make test-slow
 
   guards:
     name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8
@@ -122,7 +106,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
@@ -177,7 +161,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
@@ -212,6 +196,38 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  slow:
+    name: "The slow tests, part ${{ matrix.shard }} of 2: Ansible roles, local servers and stand-ins, and planted workflow faults"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200 # measured 97 min: estimate for the longer part, whose longest module took 96 min on the test machine, where the whole group took 143 min; the first hosted run replaces it
+    outputs:
+      shard_1: ${{ steps.leg.outputs.shard_1 }}
+      shard_2: ${{ steps.leg.outputs.shard_2 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: make setup
+      # It also installs the pinned Terraform providers, which the slow tests that run Terraform read from .tools/terraform/static.
+      - run: make check-terraform
+      - run: make test-slow SHARD="${SHARD}/2"
+        env:
+          SHARD: ${{ matrix.shard }}
+      - id: leg
+        name: Set this shard's own success output
+        run: echo "shard_${SHARD}=success" >> "${GITHUB_OUTPUT}"
+        env:
+          SHARD: ${{ matrix.shard }}
+
   required:
     name: Every job of this run passed
     needs: [hooks, infrastructure, slow, guards, deadline]
@@ -235,6 +251,8 @@ jobs:
           GUARD_6: ${{ needs.guards.outputs.shard_6 }}
           GUARD_7: ${{ needs.guards.outputs.shard_7 }}
           GUARD_8: ${{ needs.guards.outputs.shard_8 }}
+          SLOW_1: ${{ needs.slow.outputs.shard_1 }}
+          SLOW_2: ${{ needs.slow.outputs.shard_2 }}
         run: |
           failed=0
           check() {
@@ -262,6 +280,14 @@ jobs:
           check_leg 6 "${GUARD_6}"
           check_leg 7 "${GUARD_7}"
           check_leg 8 "${GUARD_8}"
+          check_part() {
+            if [ "$2" != success ]; then
+              printf 'The part %s of the slow tests did not set its success output.\n' "$1" | tee -a "${GITHUB_STEP_SUMMARY}"
+              failed=1
+            fi
+          }
+          check_part 1 "${SLOW_1}"
+          check_part 2 "${SLOW_2}"
           exit "${failed}"
 
   headroom:
@@ -279,7 +305,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup

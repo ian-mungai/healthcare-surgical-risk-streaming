@@ -38,10 +38,9 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2
 import yaml
 
-from scripts.process import run_command
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.test_k3s_group_access import ACCOUNT, NAMESPACE, allowed, render
-from tests.slow.ansible_support import PLAYBOOK_SECONDS, ROLES, environment
+from tests.slow.ansible_support import PLAYBOOK_SECONDS, ROLES, ansible_command, environment, staged_ansible
 from tests.slow.test_airbyte_connection_role import VARIABLES as CONNECTION_VARIABLES
 from tests.slow.test_airbyte_group_command import MARKER as STREAM_MARKER
 from tests.slow.test_airbyte_group_command import STOPPED_LINE, DockerStandIn
@@ -337,18 +336,19 @@ class StandIn(unittest.TestCase):
         } | variables
         env = environment(self.work)
         env |= {"PATH": f"{self.work / 'bin'}:{ROOT / '.venv' / 'bin'}:/usr/bin:/bin", "HOME": str(self.work)}
-        result = run_command(
-            str(ROOT / ".venv" / "bin" / "ansible-playbook"),
+        result = ansible_command(
+            "ansible-playbook",
             ["-v", "-i", "localhost,", "--extra-vars", json.dumps(values), str(playbook)],
             cwd=self.work,
             env=env,
             timeout=PLAYBOOK_SECONDS,
+            executes=True,
         )
         return result.returncode, result.stdout + result.stderr
 
     def deploy_step(self, **variables: object) -> tuple[int, str]:
         """The deploy's step as the role's own tasks, so that its files are found as in the deploy."""
-        return self.play([{"ansible.builtin.include_role": {"name": str(ROLES / "airbyte"), "tasks_from": "job_pods.yml"}}], **variables)
+        return self.play([{"ansible.builtin.include_role": {"name": str(staged_ansible() / "roles" / "airbyte"), "tasks_from": "job_pods.yml"}}], **variables)
 
     def recap(self, output: str) -> tuple[int, int]:
         found = re.search(r"changed=(\d+)\s+unreachable=\d+\s+failed=(\d+)", output)
@@ -481,7 +481,7 @@ class StartSweepTest(StandIn):
         document: Any = load_yaml((ROLES / "k3s" / "tasks" / "main.yml").read_text())
         sweeps = [task for task in document if task.get("ansible.builtin.include_role") == {"name": "airbyte", "tasks_from": "job_pods.yml"}]
         self.assertEqual(1, len(sweeps), "the k3s role deletes no job pod of an earlier run")
-        sweep = dict(sweeps[0]) | {"ansible.builtin.include_role": {"name": str(ROLES / "airbyte"), "tasks_from": "job_pods.yml"}}
+        sweep = dict(sweeps[0]) | {"ansible.builtin.include_role": {"name": str(staged_ansible() / "roles" / "airbyte"), "tasks_from": "job_pods.yml"}}
         self.api.put("source-check-2", "Failed")
         folder = self.work / "fresh" / "platform" / "airbyte"
         (self.work / "fresh" / "platform").mkdir(parents=True)
@@ -538,12 +538,15 @@ class LaterK3sCheckTest(StandIn):
             task = dict(task)
             if "ansible.builtin.include_tasks" in task:
                 # As the role's own tasks, so the role's module and its dependency on the shared module_utils load.
-                task["ansible.builtin.include_role"] = {"name": str(ROLES / "k3s"), "tasks_from": task.pop("ansible.builtin.include_tasks")}
+                task["ansible.builtin.include_role"] = {
+                    "name": str(staged_ansible() / "roles" / "k3s"),
+                    "tasks_from": task.pop("ansible.builtin.include_tasks"),
+                }
             if task.get("ansible.builtin.include_role") == BRIDGE_STEP:
                 task = {"name": task["name"], "ansible.builtin.debug": {"msg": BRIDGE_STAND_IN}}
             elif task.get("ansible.builtin.include_role", {}).get("name") in ("airbyte", "pod_guard"):
                 role = task["ansible.builtin.include_role"]
-                task["ansible.builtin.include_role"] = role | {"name": str(ROLES / role["name"])}
+                task["ansible.builtin.include_role"] = role | {"name": str(staged_ansible() / "roles" / role["name"])}
             tasks.append(task)
         return self.play(tasks, k3s_ready_deadline_seconds=25)
 
@@ -578,7 +581,7 @@ class GrantStepTest(StandIn):
             '"kubectl get secret "*) echo "c3RhbmQtaW4="; exit 0 ;;\n'
             "esac\nexit 1\n"
         )
-        include = {"ansible.builtin.include_role": {"name": str(ROLES / "airbyte"), "tasks_from": "group_access.yml"}}
+        include = {"ansible.builtin.include_role": {"name": str(staged_ansible() / "roles" / "airbyte"), "tasks_from": "group_access.yml"}}
         code, output = self.play([include], airbyte_secrets_directory=str(self.work / "secrets"), airbyte_group_access_deadline_seconds=2)
         return code, output, calls.read_text().splitlines()
 
@@ -645,7 +648,7 @@ class GroupStopStepTest(StandIn):
             "airbyte_job_pods_seconds": 8,
         } | chosen
         variables |= aistor_started(self.work, variables)
-        return self.play([{"ansible.builtin.include_role": {"name": str(ROLES / "airbyte"), "tasks_from": "connection.yml"}}], **variables)
+        return self.play([{"ansible.builtin.include_role": {"name": str(staged_ansible() / "roles" / "airbyte"), "tasks_from": "connection.yml"}}], **variables)
 
     def position(self, output: str, task: str) -> int:
         found = re.search(rf"TASK \[[^\]]*{re.escape(task)}\]", output)

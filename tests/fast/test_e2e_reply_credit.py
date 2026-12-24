@@ -179,6 +179,7 @@ class StateBootstrapCreditsEachStepOnlyWithItsOwnWholeSuccessReply(unittest.Test
             "backend": "environment",
             "workspace": "default",
             "state_keys": [state],
+            "bucket_mode": "short_lived",
             "bucket_creation": "created",
         }
         found: dict[tuple[str, int], bool] = {}

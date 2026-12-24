@@ -53,7 +53,7 @@ from scripts.ingestion.closed import ClosedInputError, QuietParser, reject_repea
 from scripts.ingestion.output_file import check_new_output
 from scripts.operator_output import operator_command
 from scripts.process import ProcessGroupSurvived, TimeoutExpired, run_command
-from scripts.stack.host_figures import FiguresError, HostSources, parse_size_bytes, read_host
+from scripts.stack.host_figures import FiguresError, HostReading, HostSources, parse_size_bytes, read_host
 from scripts.stack.limits import LIMITS_FILE, LimitsError, load_limits
 from scripts.stack.staging_walk import EXIT_OS_ERROR
 
@@ -220,8 +220,8 @@ def timed(clock: Clock, wall_ns: Callable[[], int], deadline: float, read: Calla
     return {"wall_ns_before": before[0], "wall_ns_after": after[0], "mono_before": before[1], "mono_after": after[1], **body}
 
 
-def host_body(sources: HostSources) -> dict[str, Any]:
-    reading = read_host(sources)
+def host_figures(reading: HostReading) -> dict[str, Any]:
+    """The counters of one host reading as a sample line holds them."""
     memory = reading.memory
     return {
         "memory_kib": {"total": memory.total_kib, "available": memory.available_kib, "swap_total": memory.swap_total_kib, "swap_free": memory.swap_free_kib},
@@ -331,7 +331,7 @@ def sample_line(
     line: dict[str, Any] = {"kind": "sample", "seq": seq}
     missing: list[dict[str, str]] = []
     readers: list[tuple[str, Callable[[], dict[str, Any]]]] = [
-        ("host", lambda: host_body(sources)),
+        ("host", lambda: host_figures(read_host(sources))),
         ("containers", lambda: containers_body(runner, program, deadline, clock)),
         ("memory", lambda: memory_body(runner, program, deadline, clock)),
     ]

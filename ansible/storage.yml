@@ -5,6 +5,7 @@
   hosts: platform
   become: true
   gather_facts: false
+  environment: "{{ docker_endpoint_environment }}"
 
   tasks:
     - name: Start AIStor and make its project user, or skip them and record why

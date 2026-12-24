@@ -329,6 +329,7 @@ class NoConfigurationTest(unittest.TestCase):
             "debug: the call said NoSuchLifecycleConfiguration\n",
             "  An error occurred (NoSuchLifecycleConfiguration) when calling the GetBucketLifecycleConfiguration operation: x\n",
             "notes: An error occurred (NoSuchLifecycleConfiguration) when calling the GetBucketLifecycleConfiguration operation: x\n",
+            "aws: [ERROR]: notes: An error occurred (NoSuchLifecycleConfiguration) when calling the GetBucketLifecycleConfiguration operation: x\n",
             DENIED_LINE + "NoSuchLifecycleConfiguration\n",
         ):
             with self.subTest(text=text[:40]):
@@ -376,8 +377,26 @@ class NoConfigurationTest(unittest.TestCase):
         line = "An error occurred (NoSuchLifecycleConfiguration) when calling the GetBucketLifecycleConfiguration operation: x"
         self.assertEqual(1, run_check(stderr=line + "\v" + line + "\n", returncode=254)[0])
 
-    def test_a_control_character_in_another_line_does_not_stop_the_exact_form(self) -> None:
-        code, out, _ = run_check(stderr="note\x0b of the CLI\n" + NO_CONFIGURATION_LINE, returncode=254)
+    def test_text_beside_the_one_error_line_exits_1(self) -> None:
+        """The AWS program writes an empty line, the error and a line end, and no other text: anything beside them is not its whole answer."""
+        for name, text in (
+            ("a note before it", "note of the CLI\n" + NO_CONFIGURATION_LINE),
+            ("a note with a control character before it", "note\x0b of the CLI\n" + NO_CONFIGURATION_LINE),
+            ("a control character alone before it", "\x0b\n" + NO_CONFIGURATION_LINE),
+            ("an error of another form after it", NO_CONFIGURATION_LINE + "\naws: [ERROR]: Unable to locate credentials\n"),
+            ("an error of another form before it", "\naws: [ERROR]: Unable to locate credentials\n" + NO_CONFIGURATION_LINE),
+            ("a second error on its line", NO_CONFIGURATION_LINE.rstrip("\n") + " aws: [ERROR]: " + DENIED_LINE.lstrip("\n")),
+            ("a second error with no mark on its line", NO_CONFIGURATION_LINE.rstrip("\n") + " " + DENIED_LINE.lstrip("\n")),
+            ("an error of another form on its line", NO_CONFIGURATION_LINE.rstrip("\n") + " aws: [ERROR]: Unable to locate credentials\n"),
+        ):
+            with self.subTest(name):
+                code, out, err = run_check(stderr=text, returncode=254)
+                self.assertEqual(1, code)
+                self.assertNotIn("no lifecycle configuration", out)
+                self.assertEqual(results.line("aws_error"), err)
+
+    def test_the_error_after_the_program_s_own_mark_is_no_configuration(self) -> None:
+        code, out, _ = run_check(stderr="\naws: [ERROR]: " + NO_CONFIGURATION_LINE.lstrip("\n"), returncode=254)
         self.assertEqual(0, code)
         self.assertIn("no lifecycle configuration", out)
 

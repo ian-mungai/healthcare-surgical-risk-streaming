@@ -40,7 +40,18 @@ from tests.fast.test_namespace_policies import own as own_policy
 from tests.fast.test_namespace_policies import policies as policy_list
 from tests.fast.test_namespace_policies import policy as policy_of
 from tests.fast.test_postgres_accounts import TOOLS_FILE, accounts
-from tests.slow.ansible_support import ROLES, environment, failed_command, included_roles, load_variable, run_playbook
+from tests.fast.test_vm_target_switches import track
+from tests.slow.ansible_support import (
+    ROLES,
+    ansible_command,
+    environment,
+    failed_command,
+    included_roles,
+    load_variable,
+    run_playbook,
+    staged_ansible,
+    staged_repository,
+)
 from tests.slow.test_pod_guard import bridge_variables, host_programs
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -545,12 +556,14 @@ class ReleaseSandbox:
             (self.stand_in / f"flag_{flag}").write_text("")
         if host_values is not None:
             (self.directory / "host.values.yaml").write_text(host_values)
-        result = run_command(
-            str(ROOT / ".venv" / "bin" / "ansible-playbook"),
+        result = ansible_command(
+            "ansible-playbook",
             ["-i", "localhost,", "--extra-vars", json.dumps(self.variables), str(self.playbook)],
             cwd=self.folder,
             env=self.env,
             timeout=120,
+            places=(self.folder,),
+            executes=True,
         )
         log = (self.stand_in / "log").read_text().splitlines() if (self.stand_in / "log").exists() else []
         return result.returncode, result.stdout + result.stderr, [line for line in log if not line.startswith("status")]
@@ -2604,7 +2617,7 @@ class HealthReadTest(unittest.TestCase):
             serving.start()
             env = environment(folder) | {"PATH": f"{folder}/bin:/usr/bin:/bin"}
             arguments = ["-i", "localhost,", "--extra-vars", json.dumps(variables), str(playbook)]
-            result = run_command(str(ROOT / ".venv" / "bin" / "ansible-playbook"), arguments, cwd=folder, env=env, timeout=120)
+            result = ansible_command("ansible-playbook", arguments, cwd=folder, env=env, timeout=120, executes=True)
             if serving.is_alive():
                 # No connection came: one made here lets the single wait of the stand-in end before the server closes.
                 with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5):
@@ -2648,18 +2661,30 @@ class PlaybookTest(unittest.TestCase):
     """The deployment is split in three runs, in this order: the host playbook, the launcher's intake of the external secrets, the stack playbook."""
 
     def test_the_role_is_not_in_the_host_playbook_and_follows_the_stack_deployment_in_the_stack_playbook(self) -> None:
-        playbook = load_yaml((ROOT / "ansible" / "host.yml").read_text())
+        playbook = load_yaml((staged_ansible() / "host.yml").read_text())
         if not isinstance(playbook, list):
             self.fail("the playbook must be a list")
         roles = [str(role) for role in playbook[0]["roles"]]
         self.assertEqual(
-            ["compose_stack", "runner_checkout"],
-            roles[-2:],
+            ["compose_stack", "runner_checkout", "host_starter"],
+            roles[-3:],
             "the part that prepares OpenBao and installs the intake script runs before the runner checkout, which reads nothing of the stack and writes only "
-            "its own folders: a checkout that fails cannot leave the secret store unprepared",
+            "its own folders: a checkout that fails cannot leave the secret store unprepared; the host starter comes last",
         )
         self.assertNotIn("airbyte", roles, "the role needs the images that the stack playbook pulls with the token that the intake stores")
         self.assertEqual([("compose_stack", "deploy.yml"), ("airbyte", "main.yml")], included_roles("stack.yml"))
+
+    def test_a_staged_host_playbook_that_holds_the_role_fails_the_playbook_check_when_the_work_tree_copy_is_restored(self) -> None:
+        name = "test_the_role_is_not_in_the_host_playbook_and_follows_the_stack_deployment_in_the_stack_playbook"
+        with tempfile.TemporaryDirectory() as scratch, staged_repository(Path(scratch)) as ansible:
+            host = ansible / "host.yml"
+            original = host.read_text()
+            self.assertIn("    - k3s\n", original)
+            track(host, original.replace("    - k3s\n", "    - k3s\n    - airbyte\n", 1))
+            host.write_text(original)
+            with self.assertRaises(AssertionError) as failed:
+                getattr(PlaybookTest(name), name)()
+        self.assertIn("the role needs the images that the stack playbook pulls", str(failed.exception))
 
     def test_the_launcher_runs_the_host_playbook_then_the_intake_then_the_stack_playbook(self) -> None:
         source = (ROOT / "scripts" / "infra" / "host.py").read_text()

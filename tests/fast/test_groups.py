@@ -12,7 +12,7 @@ import os
 import re
 import tempfile
 import unittest
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
@@ -54,11 +54,11 @@ from scripts.stack.groups import (
     running_services,
     start_compose,
     start_group,
+    start_request,
     stop_arguments,
     stop_compose,
     stop_group,
     stop_workloads,
-    up_arguments,
     wait_ready,
     wanted_snapshot,
 )
@@ -102,6 +102,16 @@ services:
 
 def settings(host_env: Path | None = None) -> Settings:
     return Settings(compose_directory=Path("/stack/compose"), project="stack_project", host_env=host_env)
+
+
+def guard_that_sends(send: Callable[[list[str]], object]) -> Callable[..., list[str]]:
+    """The guard's start of a group (scripts/stack/guard/compose_guard.py) as one Compose ``up`` that ``send`` gets, with the services that it names."""
+
+    def start(_run: object, request: Any, _save: object = None) -> list[str]:
+        send(["compose", "up", "--detach", "--no-recreate", *request.services])
+        return list(request.services)
+
+    return start
 
 
 class GroupsTest(unittest.TestCase):
@@ -158,16 +168,17 @@ class ProfileTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
-    def test_the_start_names_only_the_groups_own_services_and_replaces_no_container(self) -> None:
-        arguments = up_arguments(settings(), find_group(parse_limits(GOOD), "batch"))
-        self.assertEqual(["up", "--detach", "--no-recreate", "batch_helper", "batch_worker"], arguments[-5:])
-        self.assertNotIn("postgres", arguments)
-        self.assertIn("--profile", arguments)
-
-    def test_the_start_of_the_always_on_group_names_its_services_and_no_profile(self) -> None:
-        arguments = up_arguments(settings(), find_group(parse_limits(GOOD), "supporting"))
-        self.assertEqual(["up", "--detach", "--no-recreate", "postgres"], arguments[-4:])
-        self.assertNotIn("--profile", arguments)
+    def test_the_start_asks_the_guard_for_the_groups_own_services_with_the_deploy_s_limits(self) -> None:
+        """The group command starts no Compose service itself: it hands the guard its group's services, which the guard starts with ``--no-recreate``
+        after the same checks as the deploy (scripts/stack/guard/compose_guard.py)."""
+        limits = parse_limits(GOOD)
+        with mock.patch("scripts.stack.groups.shutil.which", return_value="/synthetic/bin/docker"), mock.patch.dict(os.environ, {}, clear=True):
+            request = start_request(settings(), limits, find_group(limits, "batch"), 5)
+        self.assertEqual(("group", ("batch_helper", "batch_worker"), "/synthetic/bin/docker"), (request.step, request.services, request.docker))
+        self.assertEqual(
+            ("unix:///var/run/docker.sock", Path("/stack/compose"), "stack_project"), (request.docker_host, request.compose_directory, request.project)
+        )
+        self.assertIn("MEM_LIMIT_", request.limits_text)
 
     def test_the_stop_names_exactly_the_services_it_is_given_and_a_time_to_stop(self) -> None:
         arguments = stop_arguments(settings(), "batch", ["batch_worker"])
@@ -234,38 +245,48 @@ class ProjectImageSettingTest(unittest.TestCase):
         self.assertEqual(PLANTED | {"KEEP_THIS_ONE": "yes"}, {name: found.get(name) for name in (*PLANTED, "KEEP_THIS_ONE")})
 
     def test_the_image_of_a_group_s_service_is_the_pin_of_the_environment_where_no_host_settings_file_is(self) -> None:
-        """A job in the code location's container starts a group: Compose reads the service's image from the environment that the start sends."""
+        """A command in the code location's container stops a group: Compose reads the service's image from the environment that the stop sends. The start runs
+        Compose through the guard, which reads the pins from the host settings file alone."""
         pin = "account/repository@sha256:" + "a" * 64
         with mock.patch.dict(os.environ, {"IMAGE_REPLAY": pin}):
-            in_the_container, with_a_file = self.sent(None)[0], self.sent(HOST_ENV)[0]
+            in_the_container, with_a_file = self.sent(None), self.sent(HOST_ENV)
         compose: Any = load_yaml((ROOT / "compose" / "services" / "replay.yml").read_text())
         image = str(compose["services"]["replay"]["image"])
         self.assertEqual(pin, interpolated(image, in_the_container))
         with self.assertRaises(KeyError):
             interpolated(image, with_a_file)
 
-    def sent(self, host_env: Path | None) -> list[dict[str, str]]:
-        """The environments that the start and then the stop of a group send to ``docker``."""
+    def sent(self, host_env: Path | None) -> dict[str, str]:
+        """The environment that the stop of a group sends to ``docker``, after a start that sent nothing there: the start runs Compose only through the guard,
+        whose every call has an empty environment (lead rule S4(3)): no shell variable, of a project image setting or any other, reaches it."""
         limits = parse_limits(GOOD)
         group = find_group(limits, "batch")
         states = {name: ServiceState(name, "running", "healthy", 0, False, 0) for name in group.compose}
         stopped = {name: ServiceState(name, "exited", "none", 0, False, 0) for name in group.compose}
         with (
             mock.patch("scripts.stack.groups.docker", return_value="") as docker,
+            mock.patch("scripts.stack.groups.start", return_value=[]) as guard,
             mock.patch("scripts.stack.groups.read_states", side_effect=[{}, states, stopped]),
             mock.patch("scripts.stack.groups.wait_ready"),
         ):
             start_compose(settings(host_env), limits, group, 5, lambda _text: None)
+            self.assertEqual(0, docker.call_count, "a Compose call of the start outside the guard")
             stop_compose(settings(host_env), limits, group, (), lambda _text: None)
-        self.assertEqual(2, docker.call_count)
-        return [call.kwargs["env"] for call in docker.call_args_list]
+        self.assertEqual(1, docker.call_count)
+        (runner, request), _ = guard.call_args
+        self.assertEqual(("batch_helper", "batch_worker"), request.services)
+        with mock.patch("scripts.stack.groups.run_command") as command:
+            command.return_value.returncode, command.return_value.stdout, command.return_value.stderr = 0, "{}", ""
+            self.assertEqual((0, "{}", ""), runner(["/synthetic/bin/docker", "--host", "unix:///synthetic.sock", "compose"], "data", 7))
+        self.assertEqual({}, command.call_args.kwargs["env"])
+        self.assertEqual("data", command.call_args.kwargs["input_text"])
+        return dict(docker.call_args.kwargs["env"])
 
-    def test_the_start_and_the_stop_of_a_group_send_that_environment_to_docker(self) -> None:
+    def test_the_stop_sends_that_environment_to_docker_and_the_start_runs_compose_with_an_empty_one(self) -> None:
         with mock.patch.dict(os.environ, PLANTED):
-            for environment in self.sent(HOST_ENV):
-                self.assertEqual([], [name for name in PLANTED if name in environment])
-            for environment in self.sent(None):
-                self.assertEqual(PLANTED, {name: environment.get(name) for name in PLANTED})
+            with_a_file, in_the_container = self.sent(HOST_ENV), self.sent(None)
+        self.assertEqual([], [name for name in PLANTED if name in with_a_file])
+        self.assertEqual(PLANTED, {name: in_the_container.get(name) for name in PLANTED})
 
 
 LINE = "{service}|{state}|{health}|{exit_code}|{oom}|{restarts}"
@@ -291,13 +312,13 @@ class StorageLicenceGateTest(unittest.TestCase):
     """AIStor needs its licence, so group-up starts it only while the host's record of the AIStor step says that the step started it."""
 
     def start(self, record: str | None) -> tuple[list[str], tuple[str, ...], list[str]]:
-        """The services that one start of the always-on group names to docker, the services it reports as started and its messages."""
+        """The services that one start of the always-on group names to the guard, the services it reports as started and its messages."""
         named: list[str] = []
         messages: list[str] = []
 
-        def docker(arguments: list[str], **_options: object) -> str:
-            named.extend(arguments[arguments.index("--no-recreate") + 1 :])
-            return ""
+        def guard(_run: object, request: Any, _save: object = None) -> list[str]:
+            named.extend(request.services)
+            return list(request.services)
 
         def states(*_arguments: object, **_options: object) -> dict[str, ServiceState]:
             return {name: ServiceState(name, "running", "healthy", 0, False, 0) for name in named}
@@ -308,7 +329,7 @@ class StorageLicenceGateTest(unittest.TestCase):
             if record is not None:
                 (folder / "aistor.state").write_text(record)
             found = Settings(compose_directory=folder, project="stack_project", available_mib=100000)
-            with mock.patch("scripts.stack.groups.docker", side_effect=docker), mock.patch("scripts.stack.groups.read_states", side_effect=states):
+            with mock.patch("scripts.stack.groups.start", side_effect=guard), mock.patch("scripts.stack.groups.read_states", side_effect=states):
                 result = start_group(found, "supporting", log=messages.append)
         return named, result.started, messages
 
@@ -361,7 +382,7 @@ class BucketGateTest(unittest.TestCase):
             if marker is not None:
                 (folder / "aistor.bucket").write_text(marker)
             found = Settings(compose_directory=folder, project="stack_project", available_mib=100000)
-            with mock.patch("scripts.stack.groups.docker", side_effect=docker), mock.patch("scripts.stack.groups.read_states", side_effect=states):
+            with mock.patch("scripts.stack.groups.start", guard_that_sends(docker)), mock.patch("scripts.stack.groups.read_states", side_effect=states):
                 result = start_group(found, "supporting", log=messages.append)
         return named, result.started, messages
 
@@ -394,7 +415,7 @@ class BucketGateTest(unittest.TestCase):
                 GOOD + "".join(f"  {name}:\n    runtime: compose\n    group: lake\n    memory_limit_mib: 256\n" for name in LAKE_USERS)
             )
             found = Settings(compose_directory=folder, project="stack_project", available_mib=100000)
-            with mock.patch("scripts.stack.groups.docker", side_effect=docker), mock.patch("scripts.stack.groups.read_states", side_effect=states):
+            with mock.patch("scripts.stack.groups.start", guard_that_sends(docker)), mock.patch("scripts.stack.groups.read_states", side_effect=states):
                 result = start_group(found, "lake", deadline_seconds=5)
         self.assertEqual([], named)
         self.assertEqual((), result.started)
@@ -414,7 +435,7 @@ class BucketGateTest(unittest.TestCase):
             (folder / "limits.yml").write_text(GOOD.split("services:")[0] + "services:\n" + entries)
             found = Settings(compose_directory=folder, project="stack_project", available_mib=100000)
             states = mock.patch("scripts.stack.groups.read_states", side_effect=lambda *_words, **_named: dict(running))
-            with mock.patch("scripts.stack.groups.docker", side_effect=docker), states:
+            with mock.patch("scripts.stack.groups.start", guard_that_sends(docker)), states:
                 result = start_group(found, "lake", deadline_seconds=5)
         self.assertEqual(("second",), result.started)
 
@@ -453,7 +474,7 @@ class ReadinessRecordTest(unittest.TestCase):
                 "5",
             ]
             with (
-                mock.patch("scripts.stack.groups.docker", side_effect=docker),
+                mock.patch("scripts.stack.groups.start", guard_that_sends(docker)),
                 mock.patch("scripts.stack.groups.read_states", side_effect=states),
                 mock.patch("scripts.stack.groups_k3s.control_from_environment", return_value=None),
                 contextlib.redirect_stdout(io.StringIO()) as out,
@@ -574,6 +595,43 @@ class StateReportTest(unittest.TestCase):
                         GroupError, "reading the containers: (a row is not whole|the reply is not whole|the reply is not of the request)"
                     ):
                         read_states(settings)
+
+    def test_a_row_of_another_form_is_a_fixed_refusal_and_never_dropped(self) -> None:
+        """Round 1 of the Q9 review (H4): a dropped row hides a service that runs, so a later stop would stop what the run did not start."""
+        planted = "password=hunter2"
+        for label, row in (
+            ("five fields", "batch_worker|running|healthy|0|false"),
+            ("seven fields", "batch_worker|running|healthy|0|false|0|0"),
+            ("an empty line", ""),
+            ("no service", "|running|healthy|0|false|0"),
+            ("a name of another form", f"{planted}|running|healthy|0|false|0"),
+            ("a status outside the list", f"batch_worker|{planted}|healthy|0|false|0"),
+        ):
+            with self.subTest(label):
+                with self.assertRaises(GroupError) as caught:
+                    parse_inspect(f"batch_helper|running|none|0|false|0\n{row}\n")
+                self.assertNotIn("hunter2", str(caught.exception))
+
+    def test_a_reply_with_fewer_rows_than_containers_is_a_refusal(self) -> None:
+        settings = Settings(compose_directory=Path("/stack/compose"), project="stack_project")
+        listing = f"{'a' * 64}\n{'b' * 64}\n"
+        for rows in ("batch_helper|running|none|0|false|0\n", ""):
+            with self.subTest(rows=rows), mock.patch("scripts.stack.groups.docker", side_effect=[listing, rows]), self.assertRaises(GroupError):
+                read_states(settings)
+
+    def test_a_malformed_row_refuses_the_snapshot_and_the_stop_before_any_service_is_stopped(self) -> None:
+        settings = Settings(compose_directory=Path("/stack/compose"), project="stack_project")
+        limits = parse_limits(GOOD)
+        listing = f"{'a' * 64}\n{'b' * 64}\n"
+        partial = "batch_helper|running\nbatch_worker|running|none|0|false|0\n"
+        for label, call in (
+            ("the snapshot of what ran before", lambda: running_services(settings, limits)),
+            ("the stop", lambda: stop_compose(settings, limits, find_group(limits, "batch"), (), lambda _text: None)),
+        ):
+            with self.subTest(label), mock.patch("scripts.stack.groups.docker", side_effect=[listing, partial]) as docker:
+                with self.assertRaises(GroupError):
+                    call()
+                self.assertEqual(2, docker.call_count, "a command ran after the malformed row")
 
     def test_the_description_names_each_service_with_the_five_fields_and_nothing_else(self) -> None:
         text = describe_states(
@@ -806,6 +864,16 @@ class Engine:
         raise AssertionError(f"no command of this stand-in: {arguments[:2]}")
 
 
+@contextlib.contextmanager
+def docker_of(engine: Callable[..., Any]) -> Iterator[None]:
+    """Every Docker command of a group runs on ``engine``, and the guard's start of the group is one Compose ``up`` on it."""
+    with (
+        mock.patch("scripts.stack.groups.run_command", engine),
+        mock.patch("scripts.stack.groups.start", guard_that_sends(lambda arguments: engine("docker", arguments))),
+    ):
+        yield
+
+
 class ReadThatCountsTest(unittest.TestCase):
     """A Docker read counts only when it exited 0 with nothing on standard error, and a start needs the regular container of each service running and
     healthy: a one-off container of Compose never counts as a service that started."""
@@ -821,25 +889,25 @@ class ReadThatCountsTest(unittest.TestCase):
         ):
             engine = Engine(containers)
             engine.diagnostic[tool] = f"error during connect: the {tool} reply was cut ({BODY_TEXT})"
-            with self.subTest(tool=tool, containers=len(containers)), mock.patch("scripts.stack.groups.run_command", engine):
+            with self.subTest(tool=tool, containers=len(containers)), docker_of(engine):
                 with self.assertRaisesRegex(GroupError, "docker wrote a diagnostic") as caught:
                     read_states(settings())
                 self.assertNotIn(BODY_TEXT, str(caught.exception))
         engine = Engine([])
-        with mock.patch("scripts.stack.groups.run_command", engine):
+        with docker_of(engine):
             self.assertEqual({}, read_states(settings()), "a clean empty listing is a project with no container")
 
     def test_a_stop_with_a_listing_that_wrote_a_diagnostic_stops_nothing(self) -> None:
         engine = Engine([])
         engine.diagnostic["ps"] = "listing cut"
         limits = parse_limits(GOOD)
-        with mock.patch("scripts.stack.groups.run_command", engine), self.assertRaisesRegex(GroupError, "docker wrote a diagnostic"):
+        with docker_of(engine), self.assertRaisesRegex(GroupError, "docker wrote a diagnostic"):
             stop_compose(settings(), limits, self.batch(), (), lambda _message: None)
         self.assertEqual([], [words for words in engine.sent if "stop" in words])
 
     def test_a_healthy_one_off_container_as_the_only_container_of_a_service_never_makes_the_start_skip_compose_up(self) -> None:
         engine = Engine([("batch_worker", "running", "healthy", True), ("batch_helper", "running", "healthy", True)])
-        with mock.patch("scripts.stack.groups.run_command", engine):
+        with docker_of(engine):
             start_compose(settings(), parse_limits(GOOD), self.batch(), 30, lambda _message: None)
         self.assertEqual(1, len([words for words in engine.sent if words[0] == "compose" and "up" in words]))
         self.assertEqual(
@@ -851,7 +919,7 @@ class ReadThatCountsTest(unittest.TestCase):
         # A clock that moves only when the wait sleeps, so the reads of the wait never race the deadline on a loaded machine.
         now = [0.0]
         with (
-            mock.patch("scripts.stack.groups.run_command", engine),
+            docker_of(engine),
             mock.patch("scripts.stack.groups.time.monotonic", side_effect=lambda: now[0]),
             mock.patch("scripts.stack.groups.time.sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)),
             self.assertRaisesRegex(GroupError, "not healthy after 0.05 seconds: batch_worker: no container"),
@@ -867,7 +935,7 @@ class ReadThatCountsTest(unittest.TestCase):
             now[0] += seconds
 
         with (
-            mock.patch("scripts.stack.groups.run_command", engine),
+            docker_of(engine),
             mock.patch("scripts.stack.groups.time.monotonic", side_effect=lambda: now[0]),
             mock.patch("scripts.stack.groups.time.sleep", side_effect=sleep),
             self.assertRaisesRegex(GroupError, "not healthy after 1 seconds: batch_worker"),
@@ -953,7 +1021,7 @@ class ReadThatCountsTest(unittest.TestCase):
                     now[0] += seconds
 
                 with (
-                    mock.patch("scripts.stack.groups.run_command", engine),
+                    docker_of(engine),
                     mock.patch("scripts.stack.groups.running_services", return_value=frozenset()),
                     mock.patch("scripts.stack.groups.check_group", return_value=SimpleNamespace(admitted=False, slot_holders=())),
                     mock.patch("scripts.stack.groups.describe", return_value="the group does not fit"),
@@ -976,13 +1044,13 @@ class BoundListingTest(unittest.TestCase):
     def test_a_listing_that_repeats_one_id_and_leaves_out_another_is_unreadable_and_never_a_snapshot(self) -> None:
         engine = Engine([("batch_worker", "running", "healthy", False), ("batch_helper", "running", "healthy", False)])
         engine.repeated, engine.left_out = [1], {f"{0:064x}"}
-        with mock.patch("scripts.stack.groups.run_command", engine), self.assertRaisesRegex(GroupError, "not whole"):
+        with docker_of(engine), self.assertRaisesRegex(GroupError, "not whole"):
             running_services(settings(), parse_limits(GOOD))
 
     def test_a_regular_listing_that_answers_a_healthy_one_off_never_lets_a_start_succeed_without_compose_up(self) -> None:
         engine = Engine([("batch_worker", "running", "healthy", True), ("batch_helper", "running", "healthy", True)])
         engine.ignores_one_off_filter = True
-        with mock.patch("scripts.stack.groups.run_command", engine), self.assertRaisesRegex(GroupError, "not of the request"):
+        with docker_of(engine), self.assertRaisesRegex(GroupError, "not of the request"):
             start_compose(settings(), parse_limits(GOOD), find_group(parse_limits(GOOD), "batch"), 30, lambda _message: None)
         self.assertEqual([], [words for words in engine.sent if words[0] == "compose"])
 
@@ -1026,7 +1094,7 @@ class WholeReadAndOneDeadlineTest(unittest.TestCase):
     def test_a_listing_cut_after_one_whole_id_is_unreadable_and_nothing_is_stopped(self) -> None:
         engine = Engine([("batch_worker", "running", "healthy", False), ("batch_helper", "running", "healthy", False)])
         engine.cut = True
-        with mock.patch("scripts.stack.groups.run_command", engine), self.assertRaisesRegex(GroupError, "listing the containers: the reply is not whole"):
+        with docker_of(engine), self.assertRaisesRegex(GroupError, "listing the containers: the reply is not whole"):
             stop_compose(settings(), parse_limits(GOOD), find_group(parse_limits(GOOD), "batch"), (), lambda _message: None)
         self.assertEqual([], [words for words in engine.sent if "stop" in words])
 
@@ -1035,7 +1103,7 @@ class WholeReadAndOneDeadlineTest(unittest.TestCase):
         now = [0.0]
         engine.clock, engine.seconds = now, {"compose": 0.8, "ps": 0.15, "inspect": 0.15}
         with (
-            mock.patch("scripts.stack.groups.run_command", engine),
+            docker_of(engine),
             mock.patch("scripts.stack.groups.time.monotonic", side_effect=lambda: now[0]),
             mock.patch("scripts.stack.groups.time.sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)),
             self.assertRaisesRegex(GroupError, "after the deadline of 1 seconds|reading the containers: docker timed out"),
@@ -1049,7 +1117,7 @@ class WholeReadAndOneDeadlineTest(unittest.TestCase):
         recorder = StopRecorder(now, 0)
         found = replace(settings(), k3s=recorder)
         with (
-            mock.patch("scripts.stack.groups.run_command", engine),
+            docker_of(engine),
             mock.patch("scripts.stack.groups.load_limits", return_value=parse_limits(GOOD)),
             mock.patch("scripts.stack.groups.time.monotonic", side_effect=lambda: now[0]),
         ):
@@ -1122,7 +1190,7 @@ class OnlyOptionTest(unittest.TestCase):
             (folder / "limits.yml").write_text(limits)
             arguments = [action, group, "--compose-directory", str(folder), "--project", "stack_project", *words]
             with (
-                mock.patch("scripts.stack.groups.run_command", engine),
+                docker_of(engine),
                 mock.patch("scripts.stack.groups_k3s.control_from_environment", return_value=kubernetes),
                 contextlib.redirect_stdout(io.StringIO()) as out,
                 contextlib.redirect_stderr(io.StringIO()) as err,

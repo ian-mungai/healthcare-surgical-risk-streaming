@@ -11,7 +11,7 @@
   ansible.builtin.systemd_service:
     name: pod-guard.service
     enabled: true
-    daemon_reload: "{{ pod_guard_unit is changed or pod_guard_dropin is changed }}"
+    daemon_reload: true
 
 - name: Load the pod guard now
   ansible.builtin.command:

@@ -836,6 +836,8 @@ class StackGroupsLocal(unittest.TestCase):
         self.assertEqual([], self.daemon.stops())
 
     def test_a_group_up_carries_no_only_list(self) -> None:
+        trial = run_registry.guarded_projects(LOCAL_PROJECT)[1]
+        self.groups.registry.add("network", f"{trial}_default", f"{run_registry.COMPOSE_LABEL}={trial}")
         self.groups.make("up", "probe_group")
         (words,) = [words for words in self.daemon.sent if "group-up" in words]
         self.assertFalse([word for word in words if word.startswith("ONLY=")])

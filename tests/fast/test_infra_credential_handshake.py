@@ -163,7 +163,7 @@ class Transport(unittest.TestCase):
 
 class LicenceHandshakeTest(Transport):
     def place(self, licence: Any = LICENCE) -> str:
-        with mock.patch.object(aistor_licence, "read_licence", side_effect=lambda: self.read(licence)):
+        with mock.patch.object(aistor_licence, "read_licence", side_effect=lambda **_: self.read(licence)):
             return host.place_aistor_licence("run-one", ADDRESS)
 
     def test_the_licence_is_read_and_sent_after_the_script_is_ready_and_the_script_places_it(self) -> None:

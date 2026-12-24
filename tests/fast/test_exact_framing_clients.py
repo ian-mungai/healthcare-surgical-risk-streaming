@@ -39,7 +39,7 @@ from scripts.ingestion import airbyte_api
 from scripts.project_config import ROOT
 from scripts.stack import groups_k3s, nessie, tags, trino
 from scripts.stack.groups import GroupError
-from tests.fast import proven_gate
+from tests.fast import host_target, proven_gate
 from tests.fast.ansible_paths import SHARED_MODULE_UTILS, shared_module
 from tests.fast.framing_wire import (
     Wire,
@@ -512,10 +512,11 @@ class RunnerOpenBao(FramingCase):
     def test_the_host_client_of_the_openbao_runner_through_curl_over_ssh(self) -> None:
         module = import_runner("stack_openbao")
         target = module.Remote.__new__(module.Remote)
-        target.run_id, target.address, target.port, target.errors = "run", "100.64.0.9", 8200, []
+        target.machine = host_target.Machine("100.64.0.9", "run")
+        target.port, target.errors = 8200, []
 
         def drive(reply: bytes) -> Outcome:
-            with mock.patch.multiple(module, ssh_arguments=lambda run_id: [], run_command=curl_run_command(reply)):
+            with mock.patch.object(host_target, "ssh_arguments", return_value=[]), mock.patch.object(module, "run_command", curl_run_command(reply)):
                 return attempt(lambda: target.http("GET", "sys/health", None, None))
 
         for status in (200, 409):
@@ -616,9 +617,9 @@ class RunnerOpenBaoExactValues(unittest.TestCase):
         replaced: dict[str, Any] = dict.fromkeys(
             ("policy_cases", "private_files", "container_user", "memory", "published_port", "no_secret_outside_its_file"), lambda *arguments: None
         )
-        replaced |= {"Stack": lambda *arguments: stack, "Remote": lambda: None, "listed_names": lambda path: ["tool"], "deployed_owners": dict}
+        replaced |= {"Stack": lambda *arguments: stack, "Remote": lambda machine: None, "listed_names": lambda path: ["tool"], "deployed_owners": dict}
         with mock.patch.multiple(module, **replaced):
-            module.run_host(SimpleNamespace(record=stack.record))
+            module.run_host(SimpleNamespace(record=stack.record), host_target.Machine("host", "run"))
         return stack.held("token renewal")
 
     def test_a_renewable_flag_that_is_not_exactly_true_fails_the_deployed_renewal_check(self) -> None:
@@ -674,10 +675,10 @@ class RunnerMonitoring(FramingCase):
     def test_the_host_client_of_the_monitoring_runner_through_curl_over_ssh(self) -> None:
         module = import_runner("stack_monitoring")
         target = module.Remote.__new__(module.Remote)
-        target.run_id, target.address = "run", "100.64.0.9"
+        target.machine = host_target.Machine("100.64.0.9", "run")
 
         def drive(reply: bytes) -> Outcome:
-            with mock.patch.multiple(module, ssh_arguments=lambda run_id: [], run_command=curl_run_command(reply)):
+            with mock.patch.object(host_target, "ssh_arguments", return_value=[]), mock.patch.object(module, "run_command", curl_run_command(reply)):
                 return attempt(lambda: target.http(9090, "GET", "/api/v1/query"))
 
         for status in (200, 409):

@@ -269,11 +269,22 @@ class Identity(unittest.TestCase):
     def test_g4_a_version_listing_counts_only_for_the_probe_s_bucket_and_exact_key(self) -> None:
         registry, entry = self.probe(lambda _number, document: document)
         self.assertEqual("new-version", registry.version_of(entry))
+
+        def held(document: dict[str, Any]) -> dict[str, Any]:
+            return {"Key": document["Prefix"], "VersionId": "new-version", "IsLatest": False}
+
+        registry, entry = self.probe(lambda _number, document: document | {"DeleteMarkers": [{**held(document), "VersionId": "a-marker"}]})
+        self.assertEqual("new-version", registry.version_of(entry))
         changes: tuple[tuple[str, Callable[[dict[str, Any]], dict[str, Any]]], ...] = (
             ("another bucket", lambda document: document | {"Name": "another-bucket"}),
             ("another prefix", lambda document: document | {"Prefix": "warehouse/"}),
             ("no bucket", lambda document: {key: value for key, value in document.items() if key != "Name"}),
             ("no prefix", lambda document: {key: value for key, value in document.items() if key != "Prefix"}),
+            # A page that names one version twice is not whole: whether that version holds an object is not known.
+            ("a version as an object and as a marker", lambda document: document | {"Versions": [held(document)], "DeleteMarkers": [held(document)]}),
+            ("an object twice", lambda document: document | {"Versions": [held(document)] * 2}),
+            ("a marker twice", lambda document: document | {"DeleteMarkers": [{**held(document), "VersionId": "a-marker"}] * 2}),
+            ("markers of another form", lambda document: document | {"DeleteMarkers": {}}),
         )
         for which, number in (("before", 1), ("after", 2)):
             for label, change in changes:

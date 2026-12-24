@@ -1211,6 +1211,8 @@ class GroupUpTest(unittest.TestCase):
     def patched(self) -> contextlib.ExitStack:
         stack = contextlib.ExitStack()
         self.docker = stack.enter_context(mock.patch.object(groups, "docker", return_value=""))
+        # The guard's start of a group, which the group command runs in place of its own Compose up (scripts/stack/guard/compose_guard.py).
+        self.start = stack.enter_context(mock.patch.object(groups, "start", return_value=[]))
         self.states = stack.enter_context(mock.patch.object(groups, "read_states", return_value={}))
         self.running = stack.enter_context(mock.patch.object(groups, "running_services", return_value=frozenset()))
         stack.enter_context(mock.patch.object(groups, "wait_ready"))
@@ -1223,6 +1225,7 @@ class GroupUpTest(unittest.TestCase):
             self.assertIn(group, str(caught.exception))
             self.assertIn("spark_run", str(caught.exception))
             self.docker.assert_not_called()
+            self.start.assert_not_called()
             self.states.assert_not_called()
             self.running.assert_not_called()
 
@@ -1240,11 +1243,12 @@ class GroupUpTest(unittest.TestCase):
             self.assertIn("groups: refused: group-up never starts a Spark group", error.getvalue())
             self.assertIn("spark_run", error.getvalue())
             self.docker.assert_not_called()
+            self.start.assert_not_called()
 
     def test_a_group_that_is_not_a_spark_group_still_starts(self) -> None:
         with self.patched():
             groups.start_group(self.settings, "supporting")
-            self.docker.assert_called()
+            self.start.assert_called_once()
 
     def test_a_group_down_of_a_spark_group_is_still_allowed(self) -> None:
         with self.patched():

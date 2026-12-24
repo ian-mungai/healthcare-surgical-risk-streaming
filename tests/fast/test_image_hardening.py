@@ -158,8 +158,8 @@ class ComposePluginTest(unittest.TestCase):
         self.assertRegex(text, r"FROM --platform=\$BUILDPLATFORM golang:[0-9.]+-alpine[0-9.]+@sha256:[0-9a-f]{64} AS compose_build")
         self.assertRegex(text, r"ADD --checksum=sha256:[0-9a-f]{64} https://github\.com/docker/compose/archive/refs/tags/v[0-9.]+\.tar\.gz ")
         for module in (
-            "golang.org/x/net@v0.62.0",
-            "golang.org/x/crypto@v0.59.0",
+            "golang.org/x/net@v0.64.0",
+            "golang.org/x/crypto@v0.60.0",
             "github.com/klauspost/compress@v1.20.2",
             "go.opentelemetry.io/otel@v1.47.0",
             "go.opentelemetry.io/otel/sdk@v1.47.0",

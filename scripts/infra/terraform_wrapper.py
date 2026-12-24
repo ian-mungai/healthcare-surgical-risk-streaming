@@ -11,15 +11,30 @@ refuses a changed plan file, a wrong code, a plan saved for another state locati
 bytes it checked. An environment's state file lies in the private folder of ``scripts.infra.local_state``. Every command that reads or changes it holds the
 project lock for its whole run (it waits up to ``LOCK_DEADLINE_SECONDS`` and then fails naming the holder), and refuses before Terraform starts when the seal
 does not accept the file: missing, older, edited or of another lineage. An apply, also a failed one, seals the state it left and keeps one backup of it.
-Each run has its own copy of the configuration, and
-no Terraform variable of the caller reaches Terraform. The three heavy-job inputs come from the limits loader and are staged in the copy of a call that
-makes a plan, and of no other call, so a limits file that the loader refuses stops a plan and never a read of the state. The wrapper reads no
-variable file. Before it applies a plan it reads that plan's own JSON, and a plan whose three heavy inputs are not the whole numbers that
-the loader gives is refused. A plan that was made with other numbers gets no confirmation code when it is saved, as a courtesy that writes no state.
-A destroy plan is not checked: the figure has no effect when the host is destroyed.
-Terraform gets the run's bound region as ``aws_region`` after the variable file, which names no region, and ``.env``'s AWS_REGION must equal it. Before it
-applies a plan that creates the host, the wrapper also refuses a plan whose AMI is not the one ``infra/ubuntu_build.json`` names now for the plan's region.
-A change of a root output counts as a change of the plan. ``plan --destroy`` saves a destroy plan the same way; this command never applies one.
+The creation record lies beside the state file as ``creation_record.json`` and is replaced whole under the same lock. Before an apply its intent is written
+there: what the plan creates, what the state held and the configuration folder that Terraform works in. After the apply, also a failed, timed-out or
+interrupted one, what it is proven to have created is recorded under its run and the intent is removed, in one write. The intent of a command that was killed
+stays, and the next plan, apply, inventory or teardown plan of any run in any checkout completes the record first, in the name of the run that applied. A
+state that Terraform could not save in the intent's configuration folder is moved to the recovery folder first, and the record is not completed while one
+waits there. When that folder is gone, such a state is lost: the command says so and completes the record from the state file. A folder that cannot be
+entered is not gone: its error stops the command and the intent stays. An entry leaves the record
+when the state no longer holds its address and service ID, unless a ``moved`` block gave its resource a new address: the entry then takes that address and
+keeps its run. Terraform's reply for the state is used only when it is whole: it names its format version
+and shows exactly the managed resources that the state file holds. The JSON of a saved plan is used only when it is the whole plan for that whole state,
+as the pinned Terraform writes it. One function judges every object of such a reply from one written table, for the plan, the apply, the destroy plan,
+the teardown and the storage plan (``plan_judge``). A plan that deletes, replaces or drops what another run created, or that creates a resource while the
+record names a resource of another run that the state holds, is refused, and so is its apply (``OTHER_RUN``): each run's teardown refuses what another run
+created. A resource that was deleted outside Terraform is accepted only on Terraform's own word: the drift of an apply plan, which creates it again or,
+without it in the configuration, drops it from the state, and for a destroy plan, which leaves it out, the drift of a refresh-only plan that is saved with it
+and kept in the plan's binding as ``gone``. When another run created it, neither plan is accepted. Each run has its own copy of the configuration, and no
+Terraform variable of the caller reaches Terraform. The three heavy-job inputs come from the limits loader and are staged in the copy of a call that makes a
+plan, and of no other call, so a limits file that the loader refuses stops a plan and never a read of the state. The wrapper reads no variable file. Before it
+applies a plan it reads that plan's own JSON, and a plan whose three heavy inputs are not the whole numbers that the loader gives is refused. A plan that was
+made with other numbers gets no confirmation code when it is saved, as a courtesy that writes no state. A destroy plan is not checked: the figure has no
+effect when the host is destroyed. Terraform gets the run's bound region as ``aws_region`` after the variable file, which names no region, and ``.env``'s
+AWS_REGION must equal it. Before it applies a plan that creates the host, the wrapper also refuses a plan whose AMI is not the one ``infra/ubuntu_build.json``
+names now for the plan's region. A change of a root output counts as a change of the plan. ``plan --destroy`` saves a destroy plan the same way; this command
+never applies one.
 """
 
 from __future__ import annotations
@@ -33,17 +48,21 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from scripts.held_output import show_error
 from scripts.infra import local_state
-from scripts.infra.created import created_entries, merge_created
+from scripts.infra.created import Intent, Record, identifier, intent_of, managed_resources, record_at, settled, write_record
 from scripts.infra.local_state import LOCK_DEADLINE_SECONDS, LocalStateError, StateLock
+from scripts.infra.plan_judge import ACCEPTED, NOT_WHOLE, Gone, deleted_outside, judge, names_format
 from scripts.infra.state_bootstrap import BINDING_UNREADABLE, DEFAULT_BINDING, BindingError, RunBinding, bucket_problem, read_binding, run_suffix
-from scripts.infra.strict_reply import decode_json, read_json, strict_text
+from scripts.infra.strict_reply import decode_json, exists, is_file, is_folder, mode_at, read_json, strict_text
 from scripts.ingestion.closed import QuietParser
+from scripts.ingestion.folder import list_folder
 from scripts.ingestion.notice import FixedTextError, Problem, Refusal, RefusalCoded, describe_error
+from scripts.ingestion.output_file import replace_owned_file
 from scripts.operator_output import operator_command
 from scripts.process import TimeoutExpired, partial_text, run_bytes, timeout_text
 from scripts.project_config import ROOT, ConfigurationError, load_configuration
@@ -102,6 +121,11 @@ PLAN_ACTION_FILE = "plan_action.txt"
 STALE_PIN = "the Ubuntu pin changed after this plan was saved; save a new plan"
 OTHER_REGION = "the plan was made for another region than the run is bound to; save a new plan"
 OVERRIDDEN = "a variable file, a TF_VAR variable or a -var overrode a heavy input; the plan is refused"
+OTHER_RUN = (
+    "the plan creates a resource while the state holds a resource that another run created, or deletes, replaces or drops a resource that another run created, "
+    "and no run deletes what another run created: use that run's binding, or destroy that run first with its binding (make teardown-plan, then make "
+    "host-destroy), then save a new plan"
+)
 OTHER_LOCATION = "Terraform's backend or workspace is not this run's binding; bind the run again"
 
 
@@ -111,7 +135,7 @@ PINNED_TERRAFORM = ".tools/bin/terraform"
 def pinned_terraform() -> Path:
     """The project's own pinned Terraform, the only Terraform this project runs. A missing copy is never replaced by the computer's."""
     path = ROOT / PINNED_TERRAFORM
-    if not path.is_file() or not os.access(path, os.X_OK):
+    if not is_file(path) or not os.access(path, os.X_OK):
         raise FixedWrapperError(f"the pinned Terraform is missing or not an executable file at {PINNED_TERRAFORM}; run `make setup` to install it")
     return path
 
@@ -156,6 +180,21 @@ def state_folder_of(run: RunBinding) -> Path:
 
 
 @contextlib.contextmanager
+def errored_state_kept(run: RunBinding) -> Iterator[None]:
+    """Keep the state that Terraform could not save when the block ends. After an error in the block a failure to keep it goes into the private note and the
+    block's own error is raised; without one the failure is raised."""
+    try:
+        yield
+    except BaseException:
+        try:
+            preserve_errored(run)
+        except Exception as error:
+            kept_note(run.run_id, "errored_state_not_kept.txt", f"{describe_error(error)}\n", "reason why the newer state was not moved")
+        raise
+    preserve_errored(run)
+
+
+@contextlib.contextmanager
 def state_session(run: RunBinding, holder: str) -> Iterator[Path]:
     """Hold the project lock on the environment's state folder and refuse a state file that the seal does not accept, before Terraform starts.
 
@@ -167,10 +206,8 @@ def state_session(run: RunBinding, holder: str) -> Iterator[Path]:
         problem = local_state.errored_problem(folder)
         if problem:
             raise LocalStateError(f"refused before Terraform starts: {problem}")
-        try:
+        with errored_state_kept(run):
             yield folder
-        finally:
-            preserve_errored(run)
         return
     local_state.ensure_folder(folder)
     with StateLock(folder, deadline_seconds=LOCK_DEADLINE_SECONDS, holder=holder):
@@ -178,10 +215,8 @@ def state_session(run: RunBinding, holder: str) -> Iterator[Path]:
         problem = local_state.state_problem(folder)
         if problem:
             raise LocalStateError(f"refused before Terraform starts: {problem}")
-        try:
+        with errored_state_kept(run):
             yield folder
-        finally:
-            preserve_errored(run)
 
 
 def preserve_errored(run: RunBinding) -> None:
@@ -197,7 +232,7 @@ def seal_applied_state(run: RunBinding) -> None:
     preserve_errored(run)
     if local_state.errored_problem(folder) is not None:
         return
-    if run.backend == "environment" and (folder / local_state.STATE_NAME).exists():
+    if run.backend == "environment" and exists(folder / local_state.STATE_NAME):
         local_state.seal(folder)
         local_state.back_up(folder)
 
@@ -205,7 +240,7 @@ def seal_applied_state(run: RunBinding) -> None:
 def state_sha256(run: RunBinding) -> str:
     """The SHA-256 of the run's state file, or an empty string when it does not exist."""
     path = Path(run.state_keys[0])
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+    return hashlib.sha256(path.read_bytes()).hexdigest() if is_file(path) else ""
 
 
 def state_moved_problem(run: RunBinding, saved: dict[str, Any]) -> str | None:
@@ -237,8 +272,9 @@ def configuration_folder(run: RunBinding) -> Path:
 
 
 def configuration_files(source: Path) -> list[Path]:
-    """The top-level files a run's copy takes: the Terraform files, the pinned Ubuntu build and the provider lock, and no unasked variable file."""
-    return [*sorted(item for item in source.glob("*.tf") if item.name != "backend_override.tf"), source / UBUNTU_BUILD_FILE, source / ".terraform.lock.hcl"]
+    """The top-level files a run's copy takes: the Terraform files, the pinned Ubuntu build and the provider lock, and no unasked variable file. A folder
+    that cannot be listed is an error, never a folder with no Terraform file."""
+    return [*(item for item in list_folder(source, "*.tf") if item.name != "backend_override.tf"), source / UBUNTU_BUILD_FILE, source / ".terraform.lock.hcl"]
 
 
 def not_strict(what: str) -> Callable[[], Exception]:
@@ -360,7 +396,7 @@ def prepare_configuration(run: RunBinding, inputs: str | None = None) -> Path:
     preserve_errored(run)
     for stale in target.iterdir():
         if stale.name != ".terraform":
-            shutil.rmtree(stale) if stale.is_dir() else stale.unlink()
+            shutil.rmtree(stale) if is_folder(stale) else stale.unlink()
     source = ROOT / "infra"
     for item in configuration_files(source):
         shutil.copy2(item, target / item.name)
@@ -416,7 +452,7 @@ def terraform(run: RunBinding, arguments: list[str], timeout: float) -> str:
 
 
 def load_run(path: Path) -> RunBinding:
-    if not path.is_file():
+    if not is_file(path):
         raise FixedWrapperError("no run binding: run the state bootstrap step first")
     try:
         return read_binding(path)
@@ -443,7 +479,7 @@ def initialise(run: RunBinding, configuration: dict[str, str], inputs: str | Non
         raise LocalStateError(f"refused before Terraform starts: {problem}")
     terraform(run, ["init", "-input=false", "-reconfigure", *backend_arguments(run)], INIT_TIMEOUT_SECONDS)
     record_file = folder / ".terraform" / "terraform.tfstate"
-    record = read_json(record_file, not_strict("Terraform's record of the run's backend"), dict) if record_file.is_file() else {}
+    record = read_json(record_file, not_strict("Terraform's record of the run's backend"), dict) if is_file(record_file) else {}
     problems = effective_location_problems(run, record, terraform(run, ["workspace", "show"], PLAN_TIMEOUT_SECONDS).strip())
     if problems:
         kept = kept_note(run.run_id, "terraform_location.txt", "; ".join(problems), "record of the figures")
@@ -458,21 +494,134 @@ def approved_plan_copy(run: RunBinding, plan: bytes) -> Path:
     return Path(name)
 
 
-def write_private(path: Path, content: str | bytes) -> None:
-    """Write a raw plan file that only its owner can read, whatever mode an earlier file had."""
-    path.unlink(missing_ok=True)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(content.encode() if isinstance(content, str) else content)
+def write_private(folder: Path, name: str, content: str | bytes) -> None:
+    """Write a raw plan file in ``folder`` that only its owner can read, whatever mode an earlier file had. An earlier file is replaced only by a whole new
+    one, so a write that fails leaves it as it was."""
+    replace_owned_file(folder / name, content, state_root=folder, mode=0o600)
+
+
+RECORD_NOT_STRICT = (
+    "the creation record beside the state is not strict UTF-8 JSON of its expected form, so it was not used: restore creation_record.json from your own "
+    "backup of the state folder"
+)
+
+
+def read_plan(
+    text: str, refusal: Callable[[], Exception], state: dict[str, Any], created: list[dict[str, str]], run_id: str, *, destroys: bool, gone: Gone = ()
+) -> tuple[dict[str, Any], bool]:
+    """The one reader of Terraform's JSON of a saved plan, for a plan, an apply and a destroy: the document when the one judge (``plan_judge``) finds it
+    whole for ``state``, the whole state that the command read under its lock, else ``refusal``. The second value says whether the whole plan touches what
+    another run created by the record's ``created`` entries, which each caller refuses in its own words (``OTHER_RUN``)."""
+    plan: dict[str, Any] = decode_json(text, refusal, dict)
+    verdict = judge(plan, state, created, run_id, destroys=destroys, gone=gone)
+    if verdict == NOT_WHOLE:
+        raise refusal()
+    return plan, verdict != ACCEPTED
+
+
+def read_state(run: RunBinding) -> dict[str, Any]:
+    """Terraform's reply for the run's state, for a caller that only looks for the host."""
+    state: dict[str, Any] = decode_json(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS), not_strict("the run's state JSON"), dict)
+    return state
+
+
+def shown_state(run: RunBinding) -> dict[str, Any]:
+    """The run's whole state as Terraform shows it, for a caller that judges what a run created. A reply that does not show exactly the managed resources of
+    the state file is refused, so a partial one is never read as "nothing is there"."""
+    state = read_state(run)
+    whole = names_format(state)
+    if not whole or sorted((item["address"], identifier(item)) for item in managed_resources(state)) != local_state.managed_identities(Path(run.state_keys[0])):
+        raise FixedWrapperError("Terraform's reply does not show the whole state that the state file holds, so it was not used: run the command again")
+    return state
 
 
 def state_json(run: RunBinding, configuration: dict[str, str]) -> dict[str, Any]:
-    """The run's current Terraform state, read from its local state file."""
+    """The run's current Terraform state, read from its local state file, for a caller that must reach the host whatever the creation record holds, to stop
+    it for example."""
     preflight(run, configuration)
     with state_session(run, "state read"):
         initialise(run, configuration)
-        state: dict[str, Any] = decode_json(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS), not_strict("the run's state JSON"), dict)
-    return state
+        return read_state(run)
+
+
+def settled_state(run: RunBinding, configuration: dict[str, str]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The run's whole state and what each run created in it, after the creation record is completed, for a caller that judges ownership."""
+    preflight(run, configuration)
+    with state_session(run, "state read"):
+        initialise(run, configuration)
+        return settle_record(run)
+
+
+def creation_record(run: RunBinding) -> Record:
+    """The creation record beside the run's state file, which every run and checkout of the environment shares."""
+    return record_at(state_folder_of(run), lambda: FixedWrapperError(RECORD_NOT_STRICT))
+
+
+def pending_intent(run: RunBinding) -> Intent | None:
+    """The intent of an apply whose creations the record does not hold yet."""
+    return creation_record(run).intent
+
+
+def settle_record(run: RunBinding) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Complete the creation record from the whole state and return both: the entries that the state no longer holds leave it, the entry of a moved resource
+    takes its new address, what the pending intent is proven to have created is added under the run that applied, and the intent is removed, in one write.
+    The caller holds the state lock.
+
+    A state that Terraform could not save where the intent's apply ran is moved to the recovery folder first, whichever checkout that was, and the record is
+    not completed while a state waits there: the state file is then the older one. When that configuration folder is gone, such a state is lost. A folder
+    that cannot be read is not gone: its error stops the command and the intent stays."""
+    folder, record = state_folder_of(run), creation_record(run)
+    lost = False
+    if record.intent is not None:
+        source = Path(record.intent.configuration)
+        lost = mode_at(source, follow=False) is None
+        local_state.keep_errored(source, folder)
+    problem = local_state.errored_problem(folder)
+    if problem:
+        raise LocalStateError(f"refused before Terraform starts: {problem}")
+    state = shown_state(run)
+    complete = settled(record, state)
+    if complete != record:
+        write_record(folder, complete)
+    if lost:
+        sys.stdout.write(
+            f"run {run.run_id}: the configuration folder of an apply that was stopped is gone, so a state that Terraform could not save there is lost: "
+            "the creation record was completed from the state file\n"
+        )
+    return state, complete.created
+
+
+def write_intent(run: RunBinding, plan: dict[str, Any], state: dict[str, Any]) -> None:
+    """Record what the apply of the whole ``plan`` to ``state`` is about to create. The caller has completed the record of an earlier apply."""
+    intent = intent_of(run.run_id, configuration_folder(run), plan, state)
+    write_record(state_folder_of(run), replace(creation_record(run), intent=intent))
+
+
+def close_failed_apply(run: RunBinding) -> None:
+    """Seal the state that a failed, timed-out or interrupted apply left and complete the creation record. What fails here is kept privately and never
+    replaces the apply's own error: the intent stays, and the next command completes the record."""
+    try:
+        seal_applied_state(run)
+        if pending_intent(run) is not None:
+            settle_record(run)
+    except Exception as error:
+        kept_note(run.run_id, "failed_apply_record.txt", f"{describe_error(error)}\n", "reason why the creation record is not complete")
+
+
+def refreshed_deletes(run: RunBinding, variables: list[str], folder: Path, refusal: Callable[[], Exception]) -> list[list[str]]:
+    """What a refresh-only plan says was deleted outside Terraform, as the type, service ID and deposed key of each object. The pinned Terraform leaves
+    such an object out of a destroy plan and writes no drift into it, so this is its only word for an object of the state that the destroy plan does not
+    delete. The plan changes nothing and is not kept."""
+    candidate = folder / "destroy_refresh_candidate.tfplan"
+    try:
+        terraform(run, ["plan", "-refresh-only", "-input=false", "-no-color", *variables, f"-out={candidate}"], PLAN_TIMEOUT_SECONDS)
+        reply = terraform(run, ["show", "-json", str(candidate)], PLAN_TIMEOUT_SECONDS)
+    finally:
+        candidate.unlink(missing_ok=True)
+    gone = deleted_outside(decode_json(reply, refusal, dict))
+    if gone is None:
+        raise refusal()
+    return gone
 
 
 def plan_label(action: str, *, changes: int, reviewed_exists: bool) -> str:
@@ -492,7 +641,8 @@ def plan_changes(plan: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def save_plan(run: RunBinding, configuration: dict[str, str], action: str) -> int:
-    """Save the plan with its text, JSON and binding, print its changes and return how many resources and outputs change."""
+    """Save the plan with its text, JSON and binding, print its changes and return how many resources and outputs change. The binding of a destroy plan
+    also keeps, as ``gone``, each object of the state that a refresh-only plan names as deleted outside Terraform."""
     if run.status != "verified":
         raise FixedWrapperError("the run's bucket is not verified: run the state bootstrap step")
     inputs = heavy_inputs()
@@ -506,6 +656,7 @@ def save_plan(run: RunBinding, configuration: dict[str, str], action: str) -> in
         folder.chmod(0o700)
         candidate = folder / f"{action}_candidate.tfplan"
         initialise(run, configuration, inputs)
+        state, created = settle_record(run)
         missing = sorted(key for key in TAILSCALE_KEYS if not configuration.get(key))
         if missing:
             raise FixedWrapperError(f".env: missing values for: {', '.join(missing)}")
@@ -520,7 +671,19 @@ def save_plan(run: RunBinding, configuration: dict[str, str], action: str) -> in
             run, ["plan", "-input=false", "-no-color", *(["-destroy"] if action == "destroy" else []), *variables, f"-out={candidate}"], PLAN_TIMEOUT_SECONDS
         )
         plan_json = terraform(run, ["show", "-json", str(candidate)], PLAN_TIMEOUT_SECONDS)
-        plan_document = decode_json(plan_json, not_strict("the JSON of the saved plan"), dict)
+        destroys = action == "destroy"
+        partial = "no confirmation code: the JSON of the saved plan does not show the whole plan, so it was not used: save the plan again"
+        gone: list[list[str]] = []
+        if destroys and judge(decode_json(plan_json, lambda: FixedWrapperError(partial), dict), state, created, run.run_id, destroys=True) == NOT_WHOLE:
+            gone = refreshed_deletes(run, variables, folder, lambda: FixedWrapperError(partial))
+        plan_document, other = read_plan(plan_json, lambda: FixedWrapperError(partial), state, created, run.run_id, destroys=destroys, gone=gone)
+        if other:
+            raise FixedWrapperError(f"no confirmation code: {OTHER_RUN}")
+        for item in managed_resources(state):
+            if [item["type"], identifier(item), item.get("deposed_key", "")] in gone:
+                sys.stdout.write(
+                    f"deleted outside Terraform, so the destroy plan leaves it out and the teardown still checks that it is gone: {item['address']}\n"
+                )
         # The figure has no effect when the host is destroyed, so a destroy plan is not checked. For an up plan this notice only spares a confirmation code that
         # apply_plan would refuse. It writes no state: the check that matters runs on the plan that is applied.
         overridden = overridden_inputs_problem(plan_document) if action == "apply" else None
@@ -531,15 +694,15 @@ def save_plan(run: RunBinding, configuration: dict[str, str], action: str) -> in
         for actions, address in plan_changes(plan_document):
             counts[actions] = counts.get(actions, 0) + 1
             sys.stdout.write(f"{actions}: {address}\n")
-        label = plan_label(action, changes=sum(counts.values()), reviewed_exists=(folder / f"{action}.tfplan").is_file())
+        label = plan_label(action, changes=sum(counts.values()), reviewed_exists=is_file(folder / f"{action}.tfplan"))
         plan_file = folder / f"{label}.tfplan"
         plan = candidate.read_bytes()
         candidate.unlink()
-        write_private(plan_file, plan)
-        write_private(folder / f"{label}.txt", terraform(run, ["show", "-no-color", str(plan_file)], PLAN_TIMEOUT_SECONDS))
-        write_private(folder / f"{label}.json", plan_json)
-        saved = plan_binding(run, plan, action) | {"state_sha256": state_sha256(run)}
-        (folder / f"{label}_binding.json").write_text(json.dumps(saved, indent=2) + "\n")
+        write_private(folder, f"{label}.tfplan", plan)
+        write_private(folder, f"{label}.txt", terraform(run, ["show", "-no-color", str(plan_file)], PLAN_TIMEOUT_SECONDS))
+        write_private(folder, f"{label}.json", plan_json)
+        saved = plan_binding(run, plan, action) | {"state_sha256": state_sha256(run)} | ({"gone": gone} if destroys else {})
+        write_private(folder, f"{label}_binding.json", json.dumps(saved, indent=2) + "\n")
         summary = ", ".join(f"{count} to {name}" for name, count in sorted(counts.items())) or "no change"
         sys.stdout.write(f"run {run.run_id}, {action} plan: {summary}\nfull plan text: {(folder / f'{label}.txt').relative_to(ROOT)}\n")
         if counts and action == "apply":
@@ -559,7 +722,7 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str] | None 
         folder = ROOT / "runs" / run.run_id / "plans"
         plan_file = folder / "apply.tfplan"
         binding_file = folder / "apply_binding.json"
-        if not plan_file.is_file() or not binding_file.is_file():
+        if not is_file(plan_file) or not is_file(binding_file):
             raise FixedWrapperError("no saved apply plan for this run: run plan first")
         plan = plan_file.read_bytes()
         saved = read_json(binding_file, not_strict("the saved apply binding"), dict)
@@ -570,6 +733,8 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str] | None 
                 action = f"the saved plan is for the action {saved['action']!r}, and this command applies\n"
                 note = "; " + kept_note(run.run_id, PLAN_ACTION_FILE, action, "record of the plan's action")
             raise FixedWrapperError("refused before any change: " + "; ".join(problems) + note).coded(*(problem.code for problem in problems))
+        # The state of a killed apply has moved, so its record is completed before the plan can be refused as outdated.
+        state, created = settle_record(run)
         changed = state_moved_problem(run, saved)
         if changed:
             raise FixedWrapperError(f"refused before any change: {changed}")
@@ -577,11 +742,11 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str] | None 
         try:
             # The checks on the plan that is applied read its own JSON, from the exact bytes that were checked: the three numbers the loader gives now, the
             # pinned image of a created host and the region of the run's binding.
-            applied_plan = decode_json(
-                terraform(run, ["show", "-json", str(approved)], PLAN_TIMEOUT_SECONDS),
-                lambda: FixedWrapperError("refused before any change: the JSON of the saved plan cannot be read, so its heavy inputs are unknown"),
-                dict,
-            )
+            partial = "refused before any change: the JSON of the saved plan does not show the whole plan, so it was not used: save a new plan"
+            reply = terraform(run, ["show", "-json", str(approved)], PLAN_TIMEOUT_SECONDS)
+            applied_plan, other = read_plan(reply, lambda: FixedWrapperError(partial), state, created, run.run_id, destroys=False)
+            if other:
+                raise FixedWrapperError(f"refused before any change: {OTHER_RUN}")
             stale = stale_inputs_problem(applied_plan)
             if stale:
                 kept = kept_note(run.run_id, "stale_limits.txt", stale, "record of the figures")
@@ -595,24 +760,21 @@ def apply_plan(run: RunBinding, code: str, configuration: dict[str, str] | None 
             if moved:
                 kept = kept_note(run.run_id, "stale_pin.txt", moved, "record of the figures")
                 raise FixedWrapperError(f"refused before any change: {STALE_PIN}; {kept}")
+            write_intent(run, applied_plan, state)
             try:
                 output = terraform(run, ["apply", "-input=false", "-no-color", str(approved)], APPLY_TIMEOUT_SECONDS)
-            finally:
-                seal_applied_state(run)
+            except BaseException:
+                close_failed_apply(run)
+                raise
+            seal_applied_state(run)
             kept = kept_note(run.run_id, "apply_output.txt", output, "raw output")
             sys.stdout.write(next((line for line in output.splitlines() if line.startswith("Apply complete")), "the apply finished") + f"; {kept}\n")
         finally:
-            approved.unlink(missing_ok=True)
-        record_created(run, applied_plan)
+            # A copy that cannot be removed hides no error of the apply. The next command that prepares the folder removes it.
+            with contextlib.suppress(OSError):
+                approved.unlink(missing_ok=True)
+        settle_record(run)
         return 0
-
-
-def record_created(run: RunBinding, applied_plan: dict[str, Any]) -> None:
-    """Add what the applied plan created to the run's creation record, read from the state the apply left."""
-    target = ROOT / "runs" / run.run_id / "created.json"
-    recorded = read_json(target, not_strict("the run's creation record"), list) if target.is_file() else []
-    state: dict[str, Any] = decode_json(terraform(run, ["show", "-json"], PLAN_TIMEOUT_SECONDS), not_strict("the run's state JSON"), dict)
-    target.write_text(json.dumps(merge_created(recorded, created_entries(applied_plan, state)), indent=2) + "\n")
 
 
 @operator_command

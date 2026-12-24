@@ -28,7 +28,6 @@
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0644"
-  register: airbyte_route_socket_file
 
 - name: Install the service that forwards those connections to the server's local address
   ansible.builtin.copy:
@@ -48,4 +47,3 @@
     owner: "{{ airbyte_owner }}"
     group: "{{ airbyte_group }}"
     mode: "0644"
-  register: airbyte_route_service_file

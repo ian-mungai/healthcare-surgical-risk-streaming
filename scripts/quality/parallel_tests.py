@@ -11,6 +11,11 @@ problem with its output and, last, one line with the counts and the longest modu
 interrupt first, so that a test ends its own programs, and then with a kill. A worker that had to be killed is named: a program that its test started in a
 session of its own is not this run's to signal, so it can still run.
 
+``--shard 1/2`` runs one part of the group, for machines that share a group. Each part does the whole discovery. The parts are dealt from the test files on disk
+and the tracked times of the group (``MODULE_SECONDS``) alone, so the parts of one commit hold each file once whatever a machine saved, however many workers
+it has and whatever a module gives there, and a new module needs no entry. What a package itself gives is in every part. Without readable tracked times, or when
+the discovery leaves out one of the files, a part fails and runs nothing. A pass of one part proves its own files only.
+
 A pass proves what a pass of the single process proves, with these limits:
 
 1. The tests of the other shares did not run before a test, so a failure that needs what an earlier module's tests left behind can stay hidden. One run in a
@@ -35,6 +40,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -57,6 +63,9 @@ PATTERN = "test*.py"
 DEADLINE_SECONDS = 3600
 # The folder of local records, which Git ignores: it keeps the times of each group for the next run.
 RUNS = Path("runs")
+# In the folder of a group that runs in parts: the seconds of each module, tracked, so that every machine deals the same parts. A module that it does not name
+# counts as much as the mean of the others. A run of the whole group writes such a file under runs/ (test_times_<group>.json): copy that file to refresh it.
+MODULE_SECONDS = "module_seconds.json"
 # The time that an interrupted worker has to end its own programs before its process group is killed: longer than one stop of the cleanup engine, which holds
 # the interrupt back until it has ended.
 INTERRUPT_SECONDS = cleanup_engine.STOP_SECONDS + 5
@@ -105,16 +114,31 @@ def described(entry):
     held = tests(entry)
     module, _, method = held[0] if held else ("a module without tests", "", "")
     return method if module == "unittest.loader" else module, [".".join(names) for names in held]
-def deal(labels):
-    with open(times) as saved:
-        known = json.load(saved)
-    cost = [max(known.get(name, 1), 0.1) for name in labels]
-    held, dealt = [(0, 0, number) for number in range(len(workers))], [0] * len(labels)
-    for position in sorted(range(len(labels)), key=lambda position: (-cost[position], position)):
+def spread(cost, bins):
+    held, dealt = [(0, 0, number) for number in range(bins)], {}
+    for position in sorted(cost, key=lambda position: (-cost[position], position)):
         seconds, count, number = min(held)
         held[number] = (seconds + cost[position], count + 1, number)
         dealt[position] = number
     return dealt
+def deal(rows):
+    with open(times) as saved:
+        known, files = json.load(saved)
+    (index, count), own = given["part"], range(len(rows))
+    if count > 1:
+        if missing := sorted(set(files) - set(Files.found)):
+            sys.exit(f"the discovery left out {', '.join(missing)}, so the parts cannot be told")
+        parts = spread(files, count)
+        own = [position for position, (path, _) in enumerate(zip(Files.found, rows, strict=True)) if parts.get(path, index - 1) == index - 1]
+    shares = spread({position: max(known.get(rows[position][0], 1), 0.1) for position in own}, len(workers))
+    return [shares.get(position) for position in range(len(rows))]
+class Files(unittest.TestLoader):
+    found = []
+    def _find_test_path(self, full_path, *given):
+        entry = super()._find_test_path(full_path, *given)
+        if entry[0] is not None:
+            self.found.append(os.path.relpath(full_path))
+        return entry
 told = [0, 0, 0]
 def news(result):
     bad = result.failures, result.errors, result.unexpectedSuccesses
@@ -137,7 +161,7 @@ class Shares(unittest.TextTestRunner):
     def run(self, suite):
         entries = list(suite)
         rows = [described(entry) for entry in entries]
-        dealt = deal([label for label, _ in rows])
+        dealt = deal(rows)
         give(table=[[*row, number] for row, number in zip(rows, dealt)])
         sys.stdout.flush()
         sys.stderr.flush()
@@ -195,7 +219,8 @@ def copied():
     if writer is not None:
         os.close(writer)
     lines, writer = open(os.devnull, "w"), None
-result = unittest.main(None, testRunner=Shares, exit=False).result
+loader = Files() if given["part"][1] > 1 else unittest.defaultTestLoader
+result = unittest.main(None, testRunner=Shares, testLoader=loader, exit=False).result
 give(end=True, problems=news(result))
 if writer is not None:
     os.close(writer)
@@ -259,7 +284,7 @@ class Run:
             for number, handler in earlier.items():
                 signal.signal(number, handler)
 
-    def program(self, group: Path, workers: int, times: Path) -> tuple[Outcome, list[Outcome], str | None]:
+    def program(self, group: Path, workers: int, times: Path, part: tuple[int, int]) -> tuple[Outcome, list[Outcome], str | None]:
         """Run the program in a process group of its own. Give how it ended, how each worker ended and what it left behind."""
         if self.over():
             return Outcome(problem="it did not start"), [], None
@@ -270,7 +295,7 @@ class Run:
             folders = [stack.enter_context(temporary_folder()) for _ in range(workers + 1)]
             fds = [file.fileno() for file in files]
             places = [[own, log, folder] for own, log, folder in zip(fds[::2], fds[1::2], folders, strict=True)]
-            given = {"times": str(times), "group": str(group), "interrupt": INTERRUPT_SECONDS, "lines": fds[0], "workers": places[1:]}
+            given = {"times": str(times), "group": str(group), "part": part, "interrupt": INTERRUPT_SECONDS, "lines": fds[0], "workers": places[1:]}
             command = [sys.executable, "-u", "-c", PROGRAM, json.dumps(given)]
             environment = {**os.environ, "TMPDIR": folders[0], "PYTHONDONTWRITEBYTECODE": "1"}
             try:
@@ -356,10 +381,10 @@ def session(child: Popen[bytes]) -> list[int]:
         return [child.pid]
 
 
-def known_times(name: str) -> dict[str, float]:
-    """The seconds that each module took last time, or nothing when the file is missing or damaged."""
+def known_times(path: Path) -> dict[str, float]:
+    """The seconds that each module took, or nothing when the file is missing or damaged."""
     try:
-        times = {str(module): float(seconds) for module, seconds in json.loads((RUNS / name).read_text(encoding="utf-8")).items()}
+        times = {str(module): float(seconds) for module, seconds in json.loads(path.read_text(encoding="utf-8")).items()}
         return times if all(map(math.isfinite, times.values())) else {}
     except OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError:
         return {}
@@ -421,8 +446,9 @@ def judged(program: Outcome, outcomes: list[Outcome]) -> tuple[list[Any], dict[i
         reasons = [reason for reason in [worker_problem(outcome)] if reason is not None]
         for line in outcome.results:
             position = line["position"]
-            if table[position][2] != share:
-                reasons.append(f"it gave a result for {named(table, position)}, which is in the share of worker {table[position][2] + 1}")
+            if (holder := table[position][2]) != share:
+                place = "another part" if holder is None else f"the share of worker {holder + 1}"
+                reasons.append(f"it gave a result for {named(table, position)}, which is in {place}")
             elif position in results:
                 reasons.append(f"it gave more than one result for {named(table, position)}")
             else:
@@ -435,20 +461,28 @@ def judged(program: Outcome, outcomes: list[Outcome]) -> tuple[list[Any], dict[i
     return table, results, problems
 
 
-def run_group(group: Path, workers: int, seconds: float) -> int:
-    """Run the group in the current folder and return 0 when every test that discovery finds ran and passed, 1 when not, or 128 and the stop signal."""
+def run_group(group: Path, workers: int, seconds: float, part: tuple[int, int] = (1, 1)) -> int:
+    """Run the group, or one part of it, in the current folder and return 0 when every test that discovery finds there ran and passed, 1 when not, or 128
+    and the stop signal."""
+    tracked = known_times(group / MODULE_SECONDS) if part[1] > 1 else {}
+    if part[1] > 1 and not tracked:
+        sys.stdout.write(f"== the parts: {group / MODULE_SECONDS} gives no time of a module, so the parts could hold a module twice or not at all\n")
+        return 1
     began = time.monotonic()
     run = Run(seconds)
     settings = shared_core_settings()
-    unseen = sorted(path for path in list_folder(group, PATTERN, recursive=True) if path.parent != group or not VALID_MODULE_NAME.match(path.name))
+    paths = list_folder(group, PATTERN, recursive=True)
+    unseen = [path for path in paths if path.parent != group or not VALID_MODULE_NAME.match(path.name)]
     problems = [Problem(str(path), f"no run sees this file: put it in {group} and give it the name of a Python module") for path in unseen]
     times_file = f"test_times_{group.name}.json"
-    times = known_times(times_file)
+    times = known_times(RUNS / times_file)
+    mean = sum(tracked.values()) / max(len(tracked), 1)
+    files = {str(path): max(tracked.get(".".join(path.with_suffix("").parts), mean), 0.1) for path in paths if path not in unseen}
     with run.stopping(), temporary_folder() as folder:
         # A module can change the saved times while it is loaded.
         copy = Path(folder) / times_file
-        copy.write_text(json.dumps(times), encoding="utf-8")
-        program, outcomes, left = run.program(group, workers, copy)
+        copy.write_text(json.dumps([tracked | times, files]), encoding="utf-8")
+        program, outcomes, left = run.program(group, workers, copy, part)
     table, results, found = judged(program, outcomes)
     problems += found + ([Problem("the run", left)] if left else [])
     ran, skipped = (sum(line[key] for line in results.values()) for key in ("ran", "skipped"))
@@ -465,8 +499,11 @@ def run_group(group: Path, workers: int, seconds: float) -> int:
         sys.stdout.write(f"== {problem.where}: {problem.what}\n" + (f"{problem.output[-SHOWN_CHARACTERS:].strip()}\n\n" if problem.output.strip() else ""))
     count = f"{len(problems)} problem{'' if len(problems) == 1 else 's'}"
     longest = ", ".join(f"{label} {took[label]:g} s" for label in list(took)[: -LONGEST_SHOWN - 1 : -1])
-    held = [len(ids) for _, ids, _ in table if ids]
-    counts = f"{ran} of {sum(held)} tests ran in {len(held)} modules, {skipped} skipped, {count}, {time.monotonic() - began:.0f} s with {workers} workers"
+    held = [len(ids) for _, ids, share in table if ids and share is not None]
+    modules = f"{len(held)} modules"
+    if part[1] > 1:
+        modules += f" (part {part[0]} of {part[1]} of a group of {sum(bool(ids) for _, ids, _ in table)} modules)"
+    counts = f"{ran} of {sum(held)} tests ran in {modules}, {skipped} skipped, {count}, {time.monotonic() - began:.0f} s with {workers} workers"
     sys.stdout.write(f"{counts}{f'; the longest: {longest}' if longest else ''}\n")
     return 128 + run.signals[0] if run.signals else int(bool(problems))
 
@@ -478,13 +515,21 @@ def deadline_seconds(text: str) -> float:
     return seconds
 
 
+def part_of_group(text: str) -> tuple[int, int]:
+    found = re.fullmatch(r"(\d+)/(\d+)", text, re.ASCII)
+    if found is None or not 1 <= int(found[1]) <= int(found[2]):
+        raise ValueError
+    return int(found[1]), int(found[2])
+
+
 def main(arguments: list[str]) -> int:
     parser = QuietParser(description="Run a group of unittest modules in parallel and prove that no test was missed.")
     parser.add_argument("group", type=Path, help="the folder of the group, for example tests/fast")
     parser.add_argument("--workers", type=int, default=4, choices=range(1, 65), metavar="N", help="how many processes share the modules")
     parser.add_argument("--deadline", type=deadline_seconds, default=DEADLINE_SECONDS, metavar="SECONDS", help="when the run is stopped and fails")
+    parser.add_argument("--shard", type=part_of_group, default=(1, 1), metavar="INDEX/COUNT", help="run one part of the group, for example 1/2")
     options = parser.parse_args(arguments)
-    return run_group(options.group, options.workers, options.deadline)
+    return run_group(options.group, options.workers, options.deadline, options.shard)
 
 
 if __name__ == "__main__":

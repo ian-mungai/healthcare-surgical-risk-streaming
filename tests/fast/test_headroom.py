@@ -40,13 +40,15 @@ def run_of(minutes: dict[str, float] | None = None) -> list[dict[str, Any]]:
 
 
 class ExpectedLimitsTest(unittest.TestCase):
-    def test_every_job_and_every_guard_shard_has_its_own_name_and_limit(self) -> None:
-        self.assertEqual(len(EXPECTED), 14, sorted(EXPECTED))
+    def test_every_job_and_every_shard_has_its_own_name_and_limit(self) -> None:
+        self.assertEqual(len(EXPECTED), 15, sorted(EXPECTED))
         self.assertEqual(EXPECTED[GUARDS_LEG], 90)
         self.assertEqual(
             [name for name in EXPECTED if name.startswith("Planted faults")],
             [f"Planted faults through the real commit path, shard {n} of 8" for n in range(1, 9)],
         )
+        slow = [name for name in EXPECTED if name.startswith("The slow tests")]
+        self.assertEqual([name.split(":")[0] for name in slow], ["The slow tests, part 1 of 2", "The slow tests, part 2 of 2"])
         self.assertTrue(all(limit for limit in EXPECTED.values()))
 
     def test_a_job_without_a_timeout_has_no_limit(self) -> None:

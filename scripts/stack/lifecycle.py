@@ -11,9 +11,9 @@ The live check reads the bucket's configuration in the form that S3 returns it. 
 ``Disabled``, or when it is on, it expires current objects (``Expiration`` with days or a date) and its scope can reach the warehouse prefix. A scope
 that cannot be shown to stay clear is a problem too: a rule with no filter, and a filter of tags or a size only. A rule that only aborts incomplete
 uploads, expires old versions or delete markers, or moves objects between storage classes expires no live object, so it passes. "No configuration" is
-accepted only when the CLI's error output holds exactly one line of the CLI's error form, for the code ``NoSuchLifecycleConfiguration`` and the operation
-that was asked for, with no control character in it; every other error, and every successful answer that is not a JSON object with a list of rules, is a
-failure.
+accepted only when the CLI's error output is exactly one line of the CLI's error form, for the code ``NoSuchLifecycleConfiguration`` and the operation
+that was asked for (``proves_absence`` of the shared client), with no other text beside it; every other error, and every successful answer that is not a
+JSON object with a list of rules, is a failure.
 
 ``.venv/bin/python -m scripts.stack.lifecycle check`` runs both under the project profile in ``.env``.
 It exits 0 when no rule reaches the warehouse, and 1 naming each problem, or when the bucket cannot be read.
@@ -25,12 +25,11 @@ from __future__ import annotations
 import os
 import re
 import sys
-import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from scripts.aws_cli import RAW_ERRORS, Aws, AwsError
+from scripts.aws_cli import RAW_ERRORS, Aws, AwsError, proves_absence
 from scripts.ingestion.closed import QuietParser
 from scripts.ingestion.folder import raise_error
 from scripts.ingestion.notice import Problem, Refusal
@@ -41,14 +40,12 @@ from scripts.stack.warehouse import WAREHOUSE_PREFIX
 INFRA_FOLDER = ROOT / "infra"
 PROTECTED_PREFIX = f"{WAREHOUSE_PREFIX}/"
 NO_CONFIGURATION_CODE = "NoSuchLifecycleConfiguration"
-READ_OPERATION = "GetBucketLifecycleConfiguration"
+READ_COMMAND = ("s3api", "get-bucket-lifecycle-configuration")
 STATUSES = ("Enabled", "Disabled")
 DECLARATION_WORDS = ("aws_s3_bucket_lifecycle_configuration", "lifecycle_rule")
 DECLARATION_ENDINGS = (".tf", ".tf.json")
 # The kinds of the problems are kept in runs/local, one code each; the command shows its one row.
 PROBLEMS_FILE = "lifecycle_problems.txt"
-ERROR_LINE_START = "An error occurred ("
-ERROR_LINE = re.compile(r"An error occurred \(([A-Za-z0-9.]+)\) when calling the ([A-Za-z0-9]+) operation: ")
 RAW_TEXT_PATH = re.compile(r"its full error text is in (\S+)$")
 
 
@@ -123,20 +120,6 @@ def live_rules(document: Any) -> dict[str, Any]:
     return dict(document)
 
 
-def no_configuration(stderr: str) -> bool:
-    """Whether the CLI's error output is exactly one error line, in the CLI's form, for the code ``NoSuchLifecycleConfiguration`` and the operation asked for.
-
-    Lines are split on line feeds only, and one carriage return at the end of a line is removed, so CRLF output reads as it was written. A line counts as an
-    error line when it begins with ``An error occurred (``, and the accepted line holds no control character. Zero such lines, more than one, another code,
-    another operation and a mention of the code anywhere else in the text are not "no configuration": each is a failed read.
-    """
-    lines = [line.removesuffix("\r") for line in stderr.split("\n") if line.startswith(ERROR_LINE_START)]
-    if len(lines) != 1 or any(unicodedata.category(character) == "Cc" for character in lines[0]):
-        return False
-    found = ERROR_LINE.match(lines[0])
-    return found is not None and found.groups() == (NO_CONFIGURATION_CODE, READ_OPERATION)
-
-
 def raw_error_text(error: AwsError) -> str | None:
     """The CLI's whole error output, which the shared client keeps in a file and names at the end of its message, or None when it cannot be found or read.
 
@@ -157,10 +140,10 @@ def raw_error_text(error: AwsError) -> str | None:
 def read_live(aws: Aws, bucket: str) -> dict[str, Any] | None:
     """The bucket's lifecycle configuration, or None when the error output is exactly the one error for no configuration. Any other error or answer raises."""
     try:
-        document = aws.call("s3api", "get-bucket-lifecycle-configuration", "--bucket", bucket)
+        document = aws.call(*READ_COMMAND, "--bucket", bucket)
     except AwsError as error:
         text = raw_error_text(error)
-        if text is not None and no_configuration(text):
+        if text is not None and proves_absence(text, READ_COMMAND, (NO_CONFIGURATION_CODE,)):
             return None
         raise AwsError(f"{error}; the error output is not exactly one error line for no configuration, so the read failed") from error
     return live_rules(document)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -50,6 +51,7 @@ from scripts.infra.terraform_wrapper import (
     state_location,
     write_private,
 )
+from scripts.ingestion.closed import ClosedInputError
 
 RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "local", "us-west-2", "example-project", "default", ["/srv/run/terraform.tfstate"], "verified")
 ENVIRONMENT = RunBinding("20260101t0000-abcdef", "c0ffee", "environment", "us-west-2", "example-project", "default", [str(state_file("dev"))], "verified")
@@ -282,7 +284,7 @@ class PrivateFilesTest(unittest.TestCase):
                 Path(next(item for item in arguments if item.startswith("-out="))[5:]).write_bytes(b"plan")
             if arguments[0] == "show" and len(arguments) == 3 and arguments[1] == "-json":
                 return json.dumps(plan_with(HEAVY_INPUTS))
-            return {"workspace": f"{RUN.workspace}\n", "show": "{}"}.get(arguments[0], "")
+            return {"workspace": f"{RUN.workspace}\n", "show": '{"format_version": "1.0"}'}.get(arguments[0], "")
 
         configuration = {
             "AWS_PROFILE": "example_project_dev",
@@ -329,8 +331,31 @@ class PrivateFilesTest(unittest.TestCase):
         target.parent.mkdir()
         target.write_text("older")
         target.chmod(0o644)
-        write_private(target, "plan text with private values")
+        write_private(target.parent, target.name, "plan text with private values")
         self.assertEqual(("plan text with private values", 0o600), (target.read_text(), stat.S_IMODE(target.stat().st_mode)))
+
+    def test_a_write_that_fails_leaves_the_earlier_file_whole(self) -> None:
+        """Review 4. On a full disk the earlier file stays: a file is replaced only by a whole new one."""
+        target = self.root / "plans" / "destroy.tfplan"
+        target.parent.mkdir()
+        target.write_text("the approval that is on disk")
+        with mock.patch("os.fdopen", side_effect=OSError(errno.ENOSPC, "no space left on the device")), self.assertRaises((OSError, ClosedInputError)):
+            write_private(target.parent, target.name, "a newer approval")
+        self.assertEqual("the approval that is on disk", target.read_text())
+        self.assertEqual(["destroy.tfplan"], sorted(path.name for path in target.parent.iterdir() if not path.name.startswith(".")))
+
+
+# The JSON of a saved plan that changes nothing on an empty state, with each member that Terraform 1.16 always writes.
+WHOLE_PLAN: dict[str, object] = {
+    "format_version": "1.2",
+    "terraform_version": "1.16.4",
+    "timestamp": "2026-01-01T00:00:00Z",
+    "planned_values": {"root_module": {}},
+    "configuration": {},
+    "applyable": False,
+    "complete": True,
+    "errored": False,
+}
 
 
 def plan_document(*, resources: tuple[str, ...] = (), outputs: dict[str, str] | None = None) -> dict[str, object]:
@@ -363,11 +388,11 @@ class PlanChangesTest(unittest.TestCase):
 
 
 def plan_with(inputs: Mapping[str, object] | None, *, region: object = None) -> dict[str, object]:
-    """A plan's JSON with a ``variables`` section holding the given heavy inputs and, when given, the region it was made for, or none."""
+    """A whole plan's JSON with a ``variables`` section holding the given heavy inputs and, when given, the region it was made for, or an empty document."""
     if inputs is None:
         return {}
     variables = {name: {"value": value} for name, value in inputs.items()}
-    return {"variables": variables | ({"aws_region": {"value": region}} if region is not None else {})}
+    return WHOLE_PLAN | {"variables": variables | ({"aws_region": {"value": region}} if region is not None else {})}
 
 
 class StaleInputsTest(unittest.TestCase):
@@ -452,15 +477,17 @@ OTHER_AMI = "ami-pinned-before"
 
 
 def host_plan(ami: object, *, region: object = "us-west-2", actions: tuple[str, ...] = ("create",)) -> dict[str, object]:
-    """A plan's JSON that changes the host instance with the given actions and AMI, made for the given region."""
+    """A whole plan's JSON that changes the host instance with the given actions and AMI, made for the given region."""
     change = {
         "address": "module.host[0].aws_instance.host",
+        "mode": "managed",
         "type": "aws_instance",
         "name": "host",
         "change": {"actions": list(actions), "after": {"ami": ami}},
     }
     variables = {name: {"value": value} for name, value in HEAVY_INPUTS.items()} | {"aws_region": {"value": region}}
-    return {"variables": variables, "resource_changes": [change]}
+    planned = {"root_module": {"resources": [{name: change[name] for name in ("address", "mode", "type")}]}}
+    return WHOLE_PLAN | {"variables": variables, "resource_changes": [change], "planned_values": planned}
 
 
 def write_pin(root: Path, amis: object) -> None:
@@ -569,11 +596,14 @@ class ConfirmedPlanTest(unittest.TestCase):
 
         def fake_terraform(run: RunBinding, arguments: list[str], timeout: float) -> str:
             self.calls.append(arguments[0])
+            if arguments == ["show", "-json"]:
+                return '{"format_version": "1.0"}'
             return "Apply complete! Resources: 0 added, 0 changed, 0 destroyed." if arguments[0] == "apply" else self.plan_text
 
         self.enterContext(mock.patch.object(terraform_wrapper, "bucket_problem", return_value=None))
         self.enterContext(mock.patch.object(terraform_wrapper, "terraform", side_effect=fake_terraform))
-        self.enterContext(mock.patch.object(terraform_wrapper, "record_created"))
+        self.enterContext(mock.patch.object(terraform_wrapper, "write_intent"))
+        self.enterContext(mock.patch.object(terraform_wrapper, "settle_record", return_value=({}, [])))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
     def test_a_plan_made_with_the_current_limits_is_applied(self) -> None:
@@ -605,20 +635,20 @@ class ConfirmedPlanTest(unittest.TestCase):
             "a list": "[]",
             "a number": "5",
             "an empty object": "{}",
-            "variables missing keys": json.dumps({"variables": {}}),
-            "variables one key": json.dumps({"variables": {"host_reserve_mib": {"value": 4096}}}),
-            "variables a list": json.dumps({"variables": []}),
-            "variables null": json.dumps({"variables": None}),
-            "variables text": json.dumps({"variables": "text"}),
-            "an entry that is a number": json.dumps({"variables": good | {"spark_limit_mib": 4096}}),
-            "an entry with no value": json.dumps({"variables": good | {"spark_limit_mib": {}}}),
-            "a null value": json.dumps({"variables": good | {"spark_limit_mib": {"value": None}}}),
-            "a text value": json.dumps({"variables": good | {"spark_limit_mib": {"value": "4096"}}}),
-            "a boolean value": json.dumps({"variables": good | {"spark_limit_mib": {"value": True}}}),
-            "a fractional value": json.dumps({"variables": good | {"spark_limit_mib": {"value": 4096.5}}}),
-            "a whole float value": json.dumps({"variables": good | {"spark_limit_mib": {"value": 4096.0}}}),
-            "a nested value": json.dumps({"variables": good | {"spark_limit_mib": {"value": {"value": 4096}}}}),
-            "another number": json.dumps({"variables": good | {"host_reserve_mib": {"value": 1}}}),
+            "variables missing keys": json.dumps(WHOLE_PLAN | {"variables": {}}),
+            "variables one key": json.dumps(WHOLE_PLAN | {"variables": {"host_reserve_mib": {"value": 4096}}}),
+            "variables a list": json.dumps(WHOLE_PLAN | {"variables": []}),
+            "variables null": json.dumps(WHOLE_PLAN | {"variables": None}),
+            "variables text": json.dumps(WHOLE_PLAN | {"variables": "text"}),
+            "an entry that is a number": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": 4096}}),
+            "an entry with no value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {}}}),
+            "a null value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {"value": None}}}),
+            "a text value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {"value": "4096"}}}),
+            "a boolean value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {"value": True}}}),
+            "a fractional value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {"value": 4096.5}}}),
+            "a whole float value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {"value": 4096.0}}}),
+            "a nested value": json.dumps(WHOLE_PLAN | {"variables": good | {"spark_limit_mib": {"value": {"value": 4096}}}}),
+            "another number": json.dumps(WHOLE_PLAN | {"variables": good | {"host_reserve_mib": {"value": 1}}}),
             "a truncated file": '{"variables": {"host_reserve_mib": {"val',
             "nothing": "",
         }
@@ -659,7 +689,7 @@ class ConfirmedPlanTest(unittest.TestCase):
 
     def test_a_plan_whose_json_names_no_text_region_is_refused_before_any_apply(self) -> None:
         good = {name: {"value": value} for name, value in HEAVY_INPUTS.items()}
-        documents: dict[str, object] = {
+        documents: dict[str, dict[str, object]] = {
             "no region": {"variables": good},
             "a null region": {"variables": good | {"aws_region": {"value": None}}},
             "a region entry that is text": {"variables": good | {"aws_region": "us-west-2"}},
@@ -669,7 +699,7 @@ class ConfirmedPlanTest(unittest.TestCase):
         for label, document in documents.items():
             with self.subTest(plan=label):
                 self.calls.clear()
-                self.plan_text = json.dumps(document)
+                self.plan_text = json.dumps(WHOLE_PLAN | document)
                 with self.assertRaisesRegex(WrapperError, "the plan was made for another region than the run is bound to; save a new plan"):
                     apply_plan(RUN, CODE, ENV)
                 self.assertRegex(self.kept("plan_region.txt"), "the plan was made for the region .* save a new plan")
@@ -752,8 +782,16 @@ class SavedPlanTest(unittest.TestCase):
         if arguments[0] == "plan":
             Path(next(item for item in arguments if item.startswith("-out="))[5:]).write_bytes(b"plan bytes")
         if arguments[0] == "show" and arguments[1] == "-json" and len(arguments) == 3:
-            document = plan_with(self.plan_inputs) | {"resource_changes": [{"address": "aws_thing.a", "change": {"actions": ["create"]}}]}
-            return json.dumps(document)
+            thing = {"address": "aws_thing.a", "mode": "managed", "type": "aws_thing"}
+            creates = {
+                "resource_changes": [thing | {"change": {"actions": ["create"], "before": None}}],
+                "planned_values": {"root_module": {"resources": [thing]}},
+            }
+            # The state of these cases holds no resource, so a destroy plan deletes none: the output that it removes is its one change.
+            removes: dict[str, object] = {"output_changes": {"heavy_memory_mib": {"actions": ["delete"]}}}
+            return json.dumps(plan_with(self.plan_inputs) | (removes if any("-destroy" in call for call in self.calls) else creates))
+        if arguments == ["show", "-json"]:
+            return '{"format_version": "1.0"}'
         return {"workspace": f"{RUN.workspace}\n", "show": "text"}.get(arguments[0], "")
 
     def test_a_plan_made_with_the_loaders_numbers_is_saved_and_gives_its_confirmation_code(self) -> None:

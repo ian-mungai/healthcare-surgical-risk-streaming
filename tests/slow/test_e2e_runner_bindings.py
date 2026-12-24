@@ -51,6 +51,7 @@ from tests.e2e import run_record
 from tests.e2e.run_record import CREATE_STEP, StepTimedOut, named_bucket, read_binding, settle_binding, timed_command
 from tests.fast import data_cache, run_minimal, run_registry
 from tests.fast import test_e2e_step_deadlines as base
+from tests.fast.aws_answers import answer_of
 from tests.fast.temporary_folders import private_tempdir
 from tests.fast.test_runner_tool_checks import listed_classes
 
@@ -69,7 +70,7 @@ def done(code: int = 0, text: str = "") -> subprocess.CompletedProcess[str]:
 
 
 # What the binding of a finished create says: the run made the bucket, and the create call's own reply named it. A removal needs both.
-CREATED_BINDING = {"bucket": TEST_BUCKET, "bucket_creation": "created", "bucket_location": f"/{TEST_BUCKET}"}
+CREATED_BINDING = {"bucket": TEST_BUCKET, "bucket_mode": "short_lived", "bucket_creation": "created", "bucket_location": f"/{TEST_BUCKET}"}
 
 
 def verified_binding() -> dict[str, Any]:
@@ -708,7 +709,7 @@ class EnvironmentBindingTest(MinimalBinding, BindingCase):
     def run_with(self, create: str, removal: Any = None) -> tuple[int, mock.Mock]:
         self.create = create
         cleanup = mock.Mock(**({"side_effect": AssertionError("no cleanup")} if removal is None else {"return_value": removal}))
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []), mock.patch.object(self.module, "remove_test_bucket", cleanup):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []), mock.patch.object(self.module, "remove_test_bucket", cleanup):
             return self.run_main(), cleanup
 
     def answer(self, program: str, args: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
@@ -723,7 +724,7 @@ class EnvironmentBindingTest(MinimalBinding, BindingCase):
         cleanup.assert_not_called()
 
     def patched_run(self) -> int:
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []):
             return self.run_main()
 
     def test_a_create_whose_own_call_timed_out_keeps_the_binding_although_s3_then_reports_no_such_bucket(self) -> None:
@@ -752,7 +753,7 @@ class EnvironmentBindingTest(MinimalBinding, BindingCase):
 
     def test_a_binding_without_state_keys_is_kept_and_the_bucket_is_not_touched_because_its_own_entries_cannot_be_told_from_others(self) -> None:
         self.create = "keyless"
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []):
             code = self.run_main()
         self.assertEqual(1, code)
         self.assert_kept_with_resources_that_may_remain()
@@ -832,6 +833,7 @@ def state_command(folder: Path, command: str, *, blocks_off: tuple[str, ...] = (
         "get-bucket-tagging": {"TagSet": tags},
     }
     aws = mock.Mock(call=mock.Mock(side_effect=lambda *arguments, **_: replies[arguments[1]]))
+    aws.answer.side_effect = lambda *arguments, **options: answer_of(aws.call(*arguments, **options))
     errors = io.StringIO()
     with mock.patch.object(state_bootstrap, "RUNS", folder), mock.patch.object(sys, "stderr", errors), mock.patch.object(sys, "stdout", io.StringIO()):
         if command == "verify":
@@ -1024,7 +1026,7 @@ class EnvironmentRefusalTest(OccupiedPaths, base.MinimalRunnerCase):
     paths = ("binding_environment_plan_{token}.json", "binding_environment_plan_refusal_{token}.json")
 
     def reaches_its_create(self) -> contextlib.AbstractContextManager[object]:
-        return mock.patch.object(self.module, "expected_creates", lambda environment: [])
+        return mock.patch.object(self.module, "EXPECTED_CREATES", [])
 
     seen: dict[str, Any] = {}
 
@@ -1067,7 +1069,7 @@ class EnvironmentRefusalTest(OccupiedPaths, base.MinimalRunnerCase):
         return [{"address": address, "type": kind, "change": {"actions": ["no-op"], "after": after}} for address, (kind, after) in shaped.items()]
 
     def refusal_outcomes(self) -> dict[str, bool]:
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []), mock.patch.object(self.module, "remove_test_bucket", mock.Mock()):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []), mock.patch.object(self.module, "remove_test_bucket", mock.Mock()):
             self.run_main()
         return {item["case"]: item["passed"] for item in self.saved()["observations"] if item["case"] in ("wrong confirmation code", "other state location")}
 
@@ -1084,7 +1086,7 @@ class EnvironmentRefusalTest(OccupiedPaths, base.MinimalRunnerCase):
             return listing if arguments[1] == "list-object-versions" else {}
 
         self.aws.call.side_effect = call
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []), mock.patch.object(self.module.time, "sleep", lambda _: None):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []), mock.patch.object(self.module.time, "sleep", lambda _: None):
             self.run_main()
         return sent
 
@@ -1129,7 +1131,7 @@ class EnvironmentRefusalTest(OccupiedPaths, base.MinimalRunnerCase):
         folder.mkdir(parents=True)
         (folder / "earlier").write_text("another run's")
         with (
-            mock.patch.object(self.module, "expected_creates", lambda environment: []),
+            mock.patch.object(self.module, "EXPECTED_CREATES", []),
             mock.patch.object(self.module, "remove_test_bucket", lambda *_: ("x", True)),
         ):
             self.assertEqual(1, self.run_main())
@@ -1177,7 +1179,7 @@ class EnvironmentRefusalTest(OccupiedPaths, base.MinimalRunnerCase):
                     self.assertEqual({name: name != case for name in ("wrong confirmation code", "other state location")}, self.refusal_outcomes())
 
     def test_the_wrong_state_location_refusal_runs_on_a_binding_of_its_own_and_a_timeout_keeps_the_genuine_binding_unaltered(self) -> None:
-        with mock.patch.object(self.module, "expected_creates", lambda environment: []), mock.patch.object(self.module, "remove_test_bucket", mock.Mock()):
+        with mock.patch.object(self.module, "EXPECTED_CREATES", []), mock.patch.object(self.module, "remove_test_bucket", mock.Mock()):
             code = self.run_main()
         self.assertEqual(1, code)
         (genuine,) = [path for path in (self.root / "runs").glob("binding_environment_plan_*.json") if "refusal" not in path.name]
@@ -1192,7 +1194,7 @@ class EnvironmentRefusalTest(OccupiedPaths, base.MinimalRunnerCase):
 
 LIVE_HOST = {"type": "aws_instance", "service_id": "i-1", "address": "module.host[0].aws_instance.host"}
 LIVE_EVIDENCE = {
-    "inventory.json": json.dumps({"run_id": LIVE_RUN_ID, "created": [LIVE_HOST]}),
+    "inventory.json": json.dumps({"run_id": LIVE_RUN_ID, "created": [LIVE_HOST], "not_created_by_this_run": []}),
     "created.json": "[]",
     "plans/destroy_binding.json": json.dumps({"run_id": LIVE_RUN_ID, "plan_sha256": "a" * 64}),
     "teardown/approved_inventory.json": json.dumps({"application": []}),
@@ -1227,7 +1229,10 @@ class LiveRunWorld:
         folder = self.root / "runs" / run_id
         module, command = args[1], args[2]
         if module == "scripts.infra.inventory":
-            (folder / "inventory.json").write_text(json.dumps({"run_id": run_id, "created": [LIVE_HOST]}))
+            # The creation record beside the state names the live run as the one that created the host, so a copy of its folder under another run ID owns
+            # nothing.
+            owned, others = ([LIVE_HOST], []) if run_id == LIVE_RUN_ID else ([], [LIVE_HOST])
+            (folder / "inventory.json").write_text(json.dumps({"run_id": run_id, "created": owned, "not_created_by_this_run": others}))
         elif module == "scripts.evidence.export":
             (folder / "export").mkdir(exist_ok=True)
             (folder / "export" / "evidence.tar.gz").write_text(run_id)

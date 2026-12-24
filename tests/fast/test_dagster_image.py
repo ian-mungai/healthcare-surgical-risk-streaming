@@ -45,8 +45,8 @@ class PlantedDefectTest(unittest.TestCase):
     def test_an_image_without_a_digest_or_a_tag_is_named(self) -> None:
         text = DOCKERFILE.read_text()
         for old, new in (
-            (re.search(r"docker:29\.10\.0-cli@sha256:[0-9a-f]{64}", text), "docker:29.10.0-cli"),
-            (re.search(r"docker:29\.10\.0-cli@sha256:[0-9a-f]{64}", text), "docker:latest"),
+            (re.search(r"docker:29\.10\.2-cli@sha256:[0-9a-f]{64}", text), "docker:29.10.2-cli"),
+            (re.search(r"docker:29\.10\.2-cli@sha256:[0-9a-f]{64}", text), "docker:latest"),
             (re.search(r"python:3\.14\.10-slim-trixie@sha256:[0-9a-f]{64}", text), "python:3.14.10-slim-trixie"),
         ):
             self.assertIsNotNone(old)

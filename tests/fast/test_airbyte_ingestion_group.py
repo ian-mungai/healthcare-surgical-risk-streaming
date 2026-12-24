@@ -72,7 +72,7 @@ def compose_command() -> list[str]:
     folder = {"compose_stack_compose_directory": "/opt/platform/compose"}
     folder["compose_stack_profiles_file"] = jinja2.Environment(autoescape=True).from_string(str(variables["compose_stack_profiles_file"])).render(folder)
     command = [jinja2.Environment(autoescape=True).from_string(str(word)).render(folder) for word in variables["compose_stack_command"]]
-    values = {"compose_stack_environment_unset": variables["compose_stack_environment_unset"], "compose_stack_command": command, "compose_stack_project": ""}
+    values = {"compose_stack_clean_environment": variables["compose_stack_clean_environment"], "compose_stack_command": command, "compose_stack_project": ""}
     return list(evaluate(str(variables["compose_stack_docker"]), values))
 
 
@@ -99,7 +99,9 @@ class GroupCommandTest(unittest.TestCase):
 
     def test_the_stop_is_the_group_command_down_in_a_named_removed_one_off_with_a_deadline_inside_it_and_no_dependency_or_pull(self) -> None:
         self.assertEqual(self.expected("group_stop.yml", "down"), self.argv("group_stop.yml"))
-        self.assertEqual(["env", "-u"], compose_command()[:2])
+        clean = [str(word) for word in group_variables()["compose_stack_clean_environment"]]
+        self.assertLessEqual({"env", "-i"}, set(" ".join(clean).split()))
+        self.assertEqual(clean, compose_command()[: len(clean)])
         self.assertIn("/opt/platform/compose/host.env", compose_command())
 
     def test_the_start_is_the_group_command_up_which_asks_the_admission_check_with_a_wait_for_readiness_that_ends_inside_the_containers_deadline(self) -> None:

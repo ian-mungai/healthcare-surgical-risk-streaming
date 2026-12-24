@@ -34,6 +34,7 @@ from tests.fast import (
 from tests.fast.gate_stand_in import bare, bare_words
 from tests.fast.runner_import import import_runner, present
 from tests.fast.test_run_registry import Engine
+from tests.fast.test_start_guard import ansible_basic
 
 RUN = "a1b2c3"
 HOST = "unix:///synthetic/selected.sock"
@@ -774,6 +775,8 @@ class PlatformRunners(Base):
 
     def test_the_host_streaming_runs_cleanup_and_stack_commands_get_the_resolved_environment(self) -> None:
         host = import_runner("stream_host")
+        # The listing loads the deploy's own module, and with it Ansible, which makes its folder under the home of its first import.
+        ansible_basic()
         stack = host.HostStack.__new__(host.HostStack)
         stack.registry = self.registry
         with resolved(), mock.patch.object(host, "run_command", self.commands), mock.patch.object(host, "broker_command", lambda *words: list(words)):
@@ -826,6 +829,7 @@ class TheDaemonUnderSudo(Base):
     @unittest.skipUnless(present("stream_host"), "the runner is not on this computer")
     def test_every_docker_command_of_the_host_streaming_run_reaches_the_runs_daemon(self) -> None:
         host = import_runner("stream_host")
+        ansible_basic()
         stack = host.HostStack.__new__(host.HostStack)
         stack.registry = self.registry
         sampler = host.Sampler(lambda: {}, lambda: {}, {"kafka": "a" * 64}, stack.docker)

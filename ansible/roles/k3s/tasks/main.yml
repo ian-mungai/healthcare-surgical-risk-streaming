@@ -15,7 +15,6 @@
       secrets-encryption: true
       cluster-cidr: "{{ k3s_cluster_cidr }}"
     mode: "0600"
-  register: k3s_configuration
 
 - name: Download the k3s installer of the pinned release, checked against its pinned hash
   ansible.builtin.get_url:
@@ -42,17 +41,21 @@
   changed_when: true
   timeout: 600
 
-- name: Restart k3s when its configuration changed after the install
-  ansible.builtin.systemd_service:
-    name: k3s
-    state: restarted
-  when: k3s_configuration is changed and k3s_installed.rc == 0 and k3s_version in k3s_installed.stdout
-
-- name: Start k3s now and at boot
-  ansible.builtin.systemd_service:
-    name: k3s
-    state: started
-    enabled: true
+# The installer's files are in the list too: a deploy that stopped in the installer, after it replaced the program, finds the pinned version and does not run the installer
+# again. The installer writes the k3s and proxy settings of its environment to k3s.service.env, so that file can hold a secret.
+- name: Start k3s with its configuration
+  ansible.builtin.include_role:
+    name: unit_start
+  vars:
+    unit_start_unit: k3s
+    unit_start_files:
+      - /etc/rancher/k3s/config.yaml
+      - /usr/local/bin/k3s
+      - /etc/systemd/system/k3s.service
+      - /etc/systemd/system/k3s.service.env
+    unit_start_owner: root
+    unit_start_group: root
+    unit_start_seconds: 300
 
 - name: Wait for the k3s node to be ready
   ansible.builtin.include_tasks: wait_ready.yml

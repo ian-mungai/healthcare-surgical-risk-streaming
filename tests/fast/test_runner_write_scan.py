@@ -104,10 +104,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("tests/fast/data_cache.py", "replace_file", "os.replace"): (1, JOURNALED),
     ("tests/fast/data_cache.py", "set_mode", "os.open"): (1, "Opens a folder that the run made to set its mode: it writes no content"),
     ("tests/fast/data_cache.py", "write_text", "write_bytes"): (1, LAYER_CALL),
+    ("tests/fast/git_fixture.py", "tracked_tree", "target.write_bytes"): (1, UNIT_FIXTURE),
+    ("tests/fast/import_probe_walk.py", "run_statement", "script.write_text"): (1, UNIT_FIXTURE),
     ("tests/fast/own_process.py", "Leftovers.end", "self.release.touch"): (1, UNIT_FIXTURE),
     ("tests/fast/process_stand_in.py", "helper", "(folder / 'helper').write_text"): (1, UNIT_FIXTURE),
     ("tests/fast/process_stand_in.py", "peer", "(folder / 'peer').touch"): (1, UNIT_FIXTURE),
     ("tests/fast/process_stand_in.py", "root", "(folder / 'ready').write_text"): (1, UNIT_FIXTURE),
+    ("tests/fast/tool_answers.py", "compose_resolved", "tempfile.NamedTemporaryFile"): (1, UNIT_FIXTURE),
+    ("tests/fast/tool_answers.py", "rendered_copy", "(copy / relative).write_text"): (1, UNIT_FIXTURE),
+    ("tests/fast/tool_answers.py", "rendered_copy", "shutil.copytree"): (1, UNIT_FIXTURE),
+    ("tests/fast/tool_answers.py", "run_compose", "settings_file.write_text"): (1, UNIT_FIXTURE),
     ("tests/fast/local_secrets.py", "LocalSecrets.create", "os.fdopen"): (
         1,
         "A file object around the descriptor that data_cache.create_file made and journaled",
@@ -175,11 +181,13 @@ FOLDER_SITES: dict[str, tuple[int, str]] = {
     "tests/e2e/table_checks.py": (2, RUN_SCRATCH),
     "tests/e2e/teardown_fixtures.py": (1, TOOLS_FOLDER),
     "tests/fast/data_cache.py": (6, LAYER_OWN),
-    "tests/fast/git_fixture.py": (2, UNIT_FIXTURE),
+    "tests/fast/git_fixture.py": (3, UNIT_FIXTURE),
     "tests/fast/local_secrets.py": (1, SECRETS_FOLDER),
+    "tests/fast/read_audit.py": (1, UNIT_FIXTURE),
     "tests/fast/run_registry.py": (2, JOURNALED_AT_ONCE),
     "tests/fast/run_save.py": (3, JOURNALED_AT_ONCE),
     "tests/fast/stream_host_support.py": (1, UNIT_FIXTURE),
+    "tests/fast/tool_answers.py": (1, UNIT_FIXTURE),
 }
 
 # The unit-test classes (``unittest.TestCase`` subclasses) of a file that the scan leaves out, with their reason: only those classes, never the module's other

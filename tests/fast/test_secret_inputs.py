@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import tempfile
 import time
@@ -21,7 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 
-from tests.fast.secret_inputs import FORMS, INPUTS, NOT_SECRET, Marker, derived_files, make_marker, scan_text, scan_tree
+from tests.fast.secret_inputs import FORMS, INPUTS, NOT_SECRET, Marker, derived_files, make_marker, paths_under, scan_text, scan_tree
 
 KEY_ID_FORM = re.compile(r"[A-Z0-9]{16,128}")
 KEY_VALUE_FORM = re.compile(r"[A-Za-z0-9/+=]{20,128}")
@@ -152,6 +153,40 @@ class ScannerTest(unittest.TestCase):
             hits = scan_tree(root, [self.marker], allowed={root / "own" / "secret.file"})
             self.assertEqual(["binary.bin", "deep/er/leak.log"], sorted(hit.path for hit in hits))
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads every folder")
+    def test_a_folder_that_cannot_be_listed_ends_the_search_and_is_never_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            closed = Path(scratch) / "open" / "closed"
+            closed.mkdir(parents=True)
+            (closed / "leak.log").write_text(self.marker.value)
+            closed.chmod(0o000)
+            try:
+                with self.assertRaises(PermissionError):
+                    scan_tree(Path(scratch), [self.marker])
+                with self.assertRaises(PermissionError):
+                    paths_under(Path(scratch))
+            finally:
+                closed.chmod(0o700)
+            self.assertEqual(["open", "open/closed", "open/closed/leak.log"], [path.relative_to(scratch).as_posix() for path in paths_under(Path(scratch))])
+            with self.assertRaises(FileNotFoundError):
+                paths_under(Path(scratch) / "absent")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every folder")
+    def test_a_folder_whose_names_can_be_listed_and_whose_files_cannot_be_reached_ends_the_search(self) -> None:
+        """A folder with mode 0400 gives its names and refuses every read below it, also the read of a file's type."""
+        with tempfile.TemporaryDirectory() as scratch:
+            closed = Path(scratch) / "open" / "closed"
+            closed.mkdir(parents=True)
+            (closed / "leak.log").write_text(self.marker.value)
+            closed.chmod(0o400)
+            try:
+                for label, search in (("the files", lambda: scan_tree(Path(scratch), [self.marker])), ("the paths", lambda: paths_under(Path(scratch)))):
+                    with self.subTest(label), self.assertRaises(PermissionError):
+                        search()
+            finally:
+                closed.chmod(0o700)
+            self.assertEqual(["open/closed/leak.log"], [hit.path for hit in scan_tree(Path(scratch), [self.marker])])
+
     def test_a_link_in_a_tree_is_not_followed(self) -> None:
         with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as elsewhere:
             (Path(elsewhere) / "outside.txt").write_text(self.marker.value)
@@ -174,6 +209,12 @@ class InventoryTest(unittest.TestCase):
         stale = [f"{entry.name}: {path}" for entry in INPUTS for path in sorted(entry.paths()) if path not in files]
         self.assertEqual([], stale)
         self.assertEqual([], [path for path in NOT_SECRET if path not in files])
+
+    def test_the_record_of_the_AIStor_step_is_named_by_its_file_and_not_by_its_mounted_folder(self) -> None:
+        """A sweep of the host lists files, so an entry that names a folder leaves the file inside it to be taken for a secret."""
+        self.assertIn("aistor_state/state", derived_files())
+        self.assertNotIn("aistor_state", derived_files())
+        self.assertIn("aistor_state/state", NOT_SECRET)
 
     def test_a_fictitious_path_added_to_a_valid_line_is_found_by_that_check(self) -> None:
         files = derived_files()

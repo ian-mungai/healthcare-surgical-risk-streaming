@@ -14,9 +14,9 @@ from pathlib import Path
 
 from scripts.process import run_command
 from scripts.project_config import ROOT
-from tests.slow.ansible_support import included_roles, load_list, role_order, run_task_file
+from tests.slow.ansible_support import ROLES, included_roles, load_list, role_order, run_task_file
 
-ROLE = ROOT / "ansible" / "roles" / "metadata_guard"
+ROLE = ROLES / "metadata_guard"
 SCRIPT = ROLE / "files" / "metadata_guard.sh"
 GROUP_VARIABLES = ROOT / "ansible" / "group_vars" / "all.yml"
 ADDRESS = "169.254.169.254"
@@ -148,7 +148,8 @@ class RoleContractTest(unittest.TestCase):
 
     def test_the_guard_runs_before_the_roles_that_start_workloads(self) -> None:
         roles = role_order("host.yml")
-        self.assertEqual(["metadata_guard", "docker", "pod_guard", "k3s", "workload_access", "unlock_key", "compose_stack", "runner_checkout"], roles)
+        expected = ["metadata_guard", "docker", "pod_guard", "k3s", "workload_access", "unlock_key", "compose_stack", "runner_checkout", "host_starter"]
+        self.assertEqual(expected, roles)
 
     def test_the_stack_playbook_that_follows_the_host_playbook_and_the_intake_starts_the_rest_of_the_workloads_after_the_guard(self) -> None:
         self.assertEqual(["compose_stack", "airbyte"], [name for name, _ in included_roles("stack.yml")])
@@ -199,11 +200,11 @@ class RuntimeDependencyTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertRegex(output, r"changed=0\b")
 
-    def test_the_role_writes_them_and_reloads_systemd_when_they_change(self) -> None:
+    def test_the_role_writes_them_and_then_reloads_systemd_on_every_deploy(self) -> None:
         tasks = (ROLE / "tasks" / "main.yml").read_text()
         self.assertIn("ansible.builtin.include_tasks: runtime_dependency.yml", tasks)
-        self.assertIn("metadata_guard_runtime_dropins is changed", tasks)
         self.assertLess(tasks.index("runtime_dependency.yml"), tasks.index("Enable the metadata guard at boot"))
+        self.assertIn("daemon_reload: true\n", tasks.partition("Enable the metadata guard at boot")[2].partition("- name:")[0])
 
 
 LOADED = """table inet metadata_guard {

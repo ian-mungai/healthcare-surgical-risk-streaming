@@ -18,7 +18,7 @@ Failure modes covered here:
 - The refusal of a workload is read as AccessDenied from any text that holds the word, so another code (``InvalidRequest``) or another operation passes.
 - The job gets no deadline of 3 seconds, or the workload checks mount the folder of the other workload, or the probe key that is listed is not the one that
   was written, and the case still passes.
-- An SSH warning on the standard error of a call is read as part of an answer (the key count, the identity).
+- An SSH warning on the standard error of a call is read as part of an answer (the key count).
 - The message of the job that cannot work with Nessie is any text with those words, and not the job's own row of the result table.
 - A listing answer with no ``KeyCount``, or with ``Contents``, is taken for an empty listing.
 - A client that a signal ended (a negative exit code) is taken as the answer of a creation, and its entry reads back as clean by a listing.
@@ -48,12 +48,15 @@ from scripts.stack.job_workloads import service_of
 from scripts.stack.nessie import NessieError
 from scripts.stack.trino import TrinoError
 from spark import launcher
-from tests.fast import gate_issued, proven_gate, run_minimal, run_registry
+from tests.fast import gate_issued, proven_gate, run_minimal, run_registry, workload_storage
 from tests.fast.engine_one_off import OneOffEngine
 from tests.fast.host_nessie_stand_in import HostNessie
 from tests.fast.runner_import import import_runner
+from tests.fast.test_aistor_workload_grants import file_access
+from tests.fast.test_dagster_image import AWS_CLI_REFERENCE
 from tests.fast.test_run_registry import Engine
 from tests.fast.test_runner_verified_merges import job_reply
+from tests.fast.test_workload_storage import DENIED
 
 E2E = Path(__file__).resolve().parents[1] / "e2e"
 BUCKET = "bucket-x"
@@ -167,7 +170,9 @@ class Stack:
         # connection: every read of the engine after it fails the same way (``lost``).
         key = str(id(self))
         STACKS[key] = self
-        self.target = SimpleNamespace(remove_file=lambda path: None, run=lambda *a, **k: (0, "", ""), via=["stand-in", key], python="python3")
+        self.target = SimpleNamespace(
+            remove_file=lambda path: None, run=lambda *a, **k: (0, "", ""), via=["stand-in", key], python="python3", project="surgical_risk"
+        )
         self.engine = OneOffEngine(lambda words, _stdin: self.docker_split(*words), other=self.lost, remote_lost=255)
 
     def lost(self, words: list[str]) -> tuple[int, str, str]:
@@ -377,8 +382,8 @@ def rendered_config(trino: str | None, spark: str | None) -> str:
     return json.dumps({"name": "p", "services": services})
 
 
-DENIED_LIST = "An error occurred (AccessDenied) when calling the ListObjectsV2 operation: User is not authorized to perform: s3:ListBucket\n"
-DENIED_PUT = "An error occurred (AccessDenied) when calling the PutObject operation: User is not authorized to perform: s3:PutObject\n"
+# What the pinned AWS command line writes for AIStor's refusals: an empty line, then its own name and level, the code and the operation.
+DENIED_LIST, DENIED_PUT, DENIED_DELETE = (DENIED.format(operation) for operation in ("ListObjectsV2", "PutObject", "DeleteObject"))
 # A synthetic version ID of the form that S3 gives an object of a versioned bucket.
 VERSION_ID = "3sL4kqtJlcpXroDTVmqk.0xK_9j1ZzQp"
 # The version of a probe key that was in the bucket before the run's write.
@@ -386,21 +391,16 @@ PRIOR_VERSION = "priorVersionOfTheKey.0000000000"
 PARAMETER = "aws: [ERROR]: An error occurred (ParamValidation): Error parsing parameter '--body': Blob values must be a path to a file.\n"
 # What S3 answers to a ListObjectsV2 of a key that holds no object (the stand-in adds the ``Prefix`` asked for and the ``ContinuationToken`` sent).
 EMPTY_ANSWER: dict[str, Any] = {"IsTruncated": False, "Name": BUCKET, "MaxKeys": 1000, "KeyCount": 0}
-# The configuration that the host mode reads (``.env``), synthetic: the workload roles are named ``<project>_workload_<workload>_<environment>``
-# (``infra/modules/workload_roles``), and STS names an assumed role's session after the role.
-ACCOUNT, OTHER_ACCOUNT = "1" * 12, "2" * 12
-CONFIGURATION = {"S3_BUCKET": BUCKET, "AWS_ACCOUNT_ID": ACCOUNT, "PROJECT_NAME": "synthetic_project", "ENVIRONMENT": "dev"}
-
-
-def role_arn(workload: str) -> str:
-    """What ``sts get-caller-identity --query Arn --output text`` prints for ``workload``'s role, in STS's form for an assumed role."""
-    return f"arn:aws:sts::{ACCOUNT}:assumed-role/synthetic_project_workload_{workload}_dev/botocore-session-1700000000\n"
+# The AWS command line of the workload one-offs, as the Dagster image pins it, and the grants of the deploy.
+CLI_IMAGE = AWS_CLI_REFERENCE
+GRANTS = file_access()
+# The configuration that the host mode reads (``.env``), synthetic.
+CONFIGURATION = {"S3_BUCKET": BUCKET}
 
 
 def workload_cases(module: ModuleType, proof: Any) -> None:
-    """The workload cases of the host mode with the synthetic configuration."""
-    with mock.patch.object(module, "load_configuration", lambda: CONFIGURATION):
-        module.workload_cases(proof, BUCKET)
+    """The workload cases of the host mode on the synthetic bucket."""
+    module.workload_cases(proof, BUCKET)
 
 
 def printed_listing(after: list[str], answer: dict[str, Any]) -> str:
@@ -426,7 +426,8 @@ class AwsOfTheHost:
         self,
         *,
         accept_write: bool = False,
-        state_error: str = DENIED_LIST,
+        other_error: str = DENIED_LIST,
+        delete_error: str = DENIED_DELETE,
         write_error: str = DENIED_PUT,
         warning: str = "",
         empty_listing: dict[str, Any] | None = None,
@@ -437,11 +438,12 @@ class AwsOfTheHost:
         version: str = VERSION_ID,
         listed_version: str = VERSION_ID,
         pages: Callable[[str], dict[str, dict[str, Any]]] | None = None,
-        identity: Callable[[str], str] = role_arn,
+        sessions: dict[str, str] | None = None,
         warehouse: Callable[[str, str], tuple[int, str]] | None = None,
     ) -> None:
-        # What the identity call prints for a workload, and the answer of a warehouse listing for a workload and its prefix (``None``: S3's own page).
-        self.identity = identity
+        # The workload whose session each workload's folder holds, when it is not its own, and the answer of a warehouse listing for a workload and its prefix
+        # (``None``: the store's own page).
+        self.sessions = sessions or {}
         self.warehouse = warehouse
         # The pages of the Trino probe key's listing by the continuation token that asks for each ("" for the first), made from the key; and each token asked.
         self.pages = pages
@@ -463,7 +465,8 @@ class AwsOfTheHost:
         self.listing_error = listing_error
         self.accept_write = accept_write
         self.bucket: set[str] = set()
-        self.state_error = state_error
+        self.other_error = other_error
+        self.delete_error = delete_error
         self.write_error = write_error
         self.warning = warning
         self.calls: list[tuple[str, str]] = []
@@ -476,7 +479,9 @@ class AwsOfTheHost:
         workload = re.search(r"/run/workload_access/(maintenance|trino):", text)
         if workload is None:
             raise AssertionError(text)
-        after = words[words.index("public.ecr.aws/aws-cli/aws-cli:2.37.10") + 1 :]
+        # Every one-off of the cases names AIStor and nothing else, or the stand-in answers nothing.
+        workload_storage.require_aistor(words, "surgical_risk", workload.group(1), CLI_IMAGE)
+        after = words[words.index(CLI_IMAGE) + 1 :]
         script = " ".join(after[after.index("-c") + 1 :]) if "sh" in words and "-c" in after else ""
         if "--entrypoint" in words:
             if "sh" not in words or after[:1] != ["-c"]:
@@ -485,6 +490,10 @@ class AwsOfTheHost:
         else:
             code, out, err = self.cli(after, workload.group(1))
         return code, out, err + self.warning
+
+    def holds(self, workload: str, mode: str, prefix: str) -> bool:
+        """Whether the session in the folder of ``workload`` may make the call, by the grants of the deploy."""
+        return workload_storage.holds(GRANTS[self.sessions.get(workload, workload)], mode, prefix)
 
     def versions_of(self, key: str) -> list[str]:
         return self.versions.get(key, [PRIOR_VERSION] if key in self.bucket else [])
@@ -503,11 +512,12 @@ class AwsOfTheHost:
         self.at_put(put.group(2))
         if put.group(3) == "/dev/null" or "printf" not in script or f"> {put.group(3)}" not in script:
             return 252, "", PARAMETER
-        if workload == "maintenance":
-            # The write into raw_records, which the bucket refuses. The planted answers of these cases are the Trino write's.
+        prefix = put.group(2).rpartition("/")[0]
+        if workload == "maintenance" and not self.holds(workload, "write", prefix):
+            # The write into raw_records, which AIStor refuses. The planted answers of these cases are the Trino write's.
             return 254, "", DENIED_PUT
         self.put_key = put.group(2)
-        if self.accept_write:
+        if self.accept_write or self.holds(workload, "write", prefix):
             self.versions[self.put_key] = [*self.versions_of(self.put_key), self.listed_version]
             self.bucket.add(self.put_key)
             asked = "--query VersionId --output text" in script
@@ -515,11 +525,11 @@ class AwsOfTheHost:
         return self.write_exit, "", self.write_error
 
     def cli(self, after: list[str], workload: str) -> tuple[int, str, str]:
-        if after[:2] == ["sts", "get-caller-identity"]:
-            self.calls.append((workload, "identity"))
-            return 0, self.identity(workload), ""
         if after[:2] == ["s3api", "put-object"]:
             return 252, "", PARAMETER
+        if after[:2] == ["s3api", "delete-object"] and after[after.index("--key") + 1].startswith("records_input/"):
+            self.calls.append((workload, "delete elsewhere"))
+            return (0, "", "") if self.holds(workload, "delete", "records_input") else (254, "", self.delete_error)
         if after[:2] == ["s3api", "delete-object"]:
             self.calls.append((workload, "delete"))
             self.deletes.append(after)
@@ -538,9 +548,11 @@ class AwsOfTheHost:
             prefix = after[after.index("--prefix") + 1]
             sent = after[after.index("--continuation-token") + 1] if "--continuation-token" in after else ""
             asked = {"Prefix": prefix, **({"ContinuationToken": sent} if sent else {})}
-            if prefix.startswith("state/"):
-                self.calls.append((workload, "state list"))
-                return 254, "", self.state_error
+            if prefix == "landing/":
+                self.calls.append((workload, "other list"))
+                if not self.holds(workload, "read", "landing"):
+                    return 254, "", self.other_error
+                return 0, printed_listing(after, {**asked, **EMPTY_ANSWER}), ""
             if "write_probe" in prefix:
                 self.calls.append((workload, "probe list"))
                 if workload == "maintenance":
@@ -558,6 +570,8 @@ class AwsOfTheHost:
                 held = {**EMPTY_ANSWER, "KeyCount": 1, "Contents": [{"Key": prefix}]}
                 return 0, printed_listing(after, {**asked, **(held if prefix in self.bucket else self.empty_listing)}), ""
             self.calls.append((workload, "warehouse list"))
+            if not self.holds(workload, "read", "warehouse"):
+                return 254, "", DENIED_LIST
             if self.warehouse is not None:
                 return (*self.warehouse(workload, prefix), "")
             page = {**EMPTY_ANSWER, **asked, "MaxKeys": 1, "KeyCount": 1, "IsTruncated": True, "NextContinuationToken": "synthetic-token"}
@@ -573,7 +587,7 @@ class ProbeObjectOwnership(unittest.TestCase):
         stack = Stack(aws=aws)
         proof = proof_of(module, stack)
         if leftover:
-            aws.bucket.add(f"warehouse/catalog_proof_trino_write_probe_{proof.suffix}")
+            aws.bucket.add(f"warehouse/catalog_proof/trino_write_probe_{proof.suffix}")
         registered: list[list[str]] = []
         aws.at_put = lambda key: registered.append([entry.name for entry in proof.registry.entries("object") if entry.name == key])
         workload_cases(module, proof)
@@ -723,10 +737,11 @@ class ProbeListingPages(unittest.TestCase):
 
 
 class WorkloadAccessExact(unittest.TestCase):
-    """Fix round 7 item 5 and rules S6 and S7: the identity is compared whole with the workload's role, each listing is S3's own page of the bucket, prefix
+    """Fix round 7 item 5 and rules S6 and S7: each workload's session is proved by its grants, each listing is the store's own page of the bucket, prefix
     and token asked for, and a write is refused only by the exit of a service error with its AccessDenied line."""
 
     SPARK, TRINO = "the Spark job's workload's own access", "the Trino workload's own access"
+    RAW = "the Spark job's workload and the raw_records prefix"
 
     def failures(self, aws: AwsOfTheHost) -> tuple[list[str], Any, Any, Stack]:
         module, proof, stack, _ = ProbeObjectOwnership().run_case(aws)
@@ -735,20 +750,59 @@ class WorkloadAccessExact(unittest.TestCase):
     def test_the_real_forms_pass(self) -> None:
         self.assertEqual([], self.failures(AwsOfTheHost())[0])
 
-    def test_an_identity_that_is_not_exactly_the_workload_s_role_fails(self) -> None:
-        for label, identity in (
-            ("a user whose name holds the role's", lambda w: f"arn:aws:iam::{ACCOUNT}:user/workload_{w}_unrelated\n"),
-            ("a role whose name holds the role's", lambda w: role_arn(w).replace(f"_{w}_dev/", f"_{w}_dev_unrelated/")),
-            ("the other workload's role", lambda w: role_arn("trino" if w != "trino" else "maintenance")),
-            ("another account", lambda w: role_arn(w).replace(ACCOUNT, OTHER_ACCOUNT)),
-            ("another environment", lambda w: role_arn(w).replace("_dev/", "_prod/")),
-            ("another project", lambda w: role_arn(w).replace("synthetic_project", "other_project")),
-            ("no session", lambda w: role_arn(w).replace("/botocore-session-1700000000", "")),
-            ("no newline", lambda w: role_arn(w).removesuffix("\n")),
-            ("the line twice", lambda w: role_arn(w) * 2),
+    def test_a_session_of_another_workload_in_the_folder_fails_the_case_of_that_workload(self) -> None:
+        """AIStor has no call that names the caller, so each case proves the session by the grants. The one session that no answer tells apart, trino's in the
+        folder of the Spark job's workload, cannot write the proof table, which the Spark jobs of the same run do."""
+        for holder, case in (("maintenance", self.SPARK), ("trino", self.TRINO)):
+            for session in file_access():
+                if (holder, session) not in (("maintenance", "maintenance"), ("trino", "trino"), ("maintenance", "trino")):
+                    with self.subTest(folder=holder, session=session):
+                        failures = self.failures(AwsOfTheHost(sessions={holder: session}))[0]
+                        self.assertTrue({case, self.RAW} & set(failures) if holder == "maintenance" else case in failures, failures)
+
+    def test_the_refused_calls_are_ones_that_another_workload_s_grants_hold(self) -> None:
+        module = runner()
+        for mode, prefix in (
+            ("read", module.OTHER_READ),
+            ("delete", module.OTHER_DELETE),
+            ("write", "warehouse/raw_records"),
+            ("write", "warehouse/catalog_proof"),
         ):
-            with self.subTest(identity=label):
-                self.assertIn(self.SPARK, self.failures(AwsOfTheHost(identity=identity))[0])
+            holders = {name for name, access in file_access().items() if workload_storage.holds(access, mode, prefix)}
+            with self.subTest(mode=mode, prefix=prefix):
+                self.assertTrue(holders)
+                self.assertNotIn("trino", holders)
+                self.assertEqual(prefix == "warehouse/catalog_proof", "maintenance" in holders)
+
+    def test_no_call_is_sent_when_the_tracked_grants_do_not_give_the_expected_answers(self) -> None:
+        """Each expected answer comes from the grants file: a refusal of a call that no other workload holds, or that the workload itself holds, proves
+        nothing, and neither does a control that the file does not grant."""
+        real = file_access()
+        changes: dict[str, dict[str, dict[str, list[str]]]] = {
+            "the control is not granted": {"trino": {"warehouse/bronze": ["read"]}},
+            "the workload may list the other prefix": {"trino": {**real["trino"], "landing": ["read"]}},
+            "the workload may delete the read copies": {"maintenance": {**real["maintenance"], "records_input": ["delete"]}},
+            "the workload may write the other folder": {"maintenance": {**real["maintenance"], "warehouse/raw_records": ["write"]}},
+            "no other workload deletes the read copies": {"orchestrator": {**real["orchestrator"], "records_input": ["read"]}},
+            "no other workload writes the loaded tables": {"records": {"records_input": ["read"]}},
+            "the Spark job's workload may not write the proof table": {
+                "maintenance": {name: modes for name, modes in real["maintenance"].items() if name != "warehouse/catalog_proof"}
+            },
+        }
+        for label, change in changes.items():
+            with self.subTest(label), mock.patch.object(workload_storage, "workload_grants", lambda change=change: {**real, **change}):
+                aws = AwsOfTheHost()
+                failures, _, proof, _ = self.failures(aws)
+                self.assertEqual(([], [], 1), (aws.calls, proof.registry.entries("object"), len(failures)))
+        gone = {name: access for name, access in real.items() if name != "trino"}
+        with mock.patch.object(workload_storage, "workload_grants", lambda: gone):
+            aws = AwsOfTheHost()
+            self.assertEqual((1, []), (len(self.failures(aws)[0]), aws.calls))
+
+    def test_a_refused_delete_counts_only_as_aistor_s_own_answer(self) -> None:
+        for text in (DENIED_PUT, DENIED_DELETE.replace("AccessDenied", "NoSuchBucket"), "ssh: connection reset\n", ""):
+            with self.subTest(text=text):
+                self.assertEqual([self.SPARK, self.TRINO], self.failures(AwsOfTheHost(delete_error=text))[0])
 
     def test_a_warehouse_listing_that_is_not_s3_s_page_of_the_prefix_fails(self) -> None:
         def page(**changes: Any) -> Callable[[str, str], tuple[int, str]]:
@@ -938,7 +992,7 @@ class UnresolvedEnds(unittest.TestCase):
     def test_an_aws_container_whose_connection_was_lost_stays_unresolved(self) -> None:
         module = runner()
         proof = proof_of(module, Stack(aws=lambda _: (255, "", "TimeoutExpired")))
-        module.workload_aws(proof.stack, proof.registry, "trino", "sts", "get-caller-identity")
+        module.workload_aws(proof.stack, proof.registry, "trino", "s3api", "list-buckets")
         self.assertEqual(["container"], [entry.kind for entry in proof.registry.unresolved()])
 
     def test_an_aws_container_is_marked_before_it_runs_so_that_the_host_teardown_removes_a_survivor_of_a_lost_answer(self) -> None:
@@ -954,7 +1008,7 @@ class UnresolvedEnds(unittest.TestCase):
             return module.AMBIGUOUS_EXIT, "", "TimeoutExpired"
 
         proof = proof_of(module, Stack(aws=lost))
-        module.workload_aws(proof.stack, proof.registry, "trino", "sts", "get-caller-identity")
+        module.workload_aws(proof.stack, proof.registry, "trino", "s3api", "list-buckets")
         (entry,) = proof.registry.entries("container")
         self.assertEqual([True], marked)
         cleaner = run_registry.Cleaner(proof.registry, engine)
@@ -980,7 +1034,7 @@ class UnresolvedEnds(unittest.TestCase):
 
         stack = Stack(aws=host)
         proof = proof_of(module, stack)
-        key = f"warehouse/catalog_proof_trino_write_probe_{RUN_HEX}"
+        key = f"warehouse/catalog_proof/trino_write_probe_{RUN_HEX}"
         entry = proof.registry.add("object", key)
         # The bucket refused the probe write and the gate's listings show no new version: the run made nothing (``refused_write``).
         refused_write(proof.registry, entry)
@@ -1017,7 +1071,7 @@ class UnresolvedEnds(unittest.TestCase):
 
         stack = Stack(aws=host)
         proof = proof_of(module, stack)
-        key = f"warehouse/catalog_proof_trino_write_probe_{RUN_HEX}"
+        key = f"warehouse/catalog_proof/trino_write_probe_{RUN_HEX}"
         entry = proof.registry.add("object", key)
         # The bucket refused the probe write and the gate's listings show no new version: the run made nothing (``refused_write``).
         refused_write(proof.registry, entry)
@@ -1041,7 +1095,7 @@ class UnresolvedEnds(unittest.TestCase):
         for code in (-15, -9, -2):
             with self.subTest(code=code):
                 proof = proof_of(module, Stack(aws=lambda _, code=code: (code, "", "")))
-                module.workload_aws(proof.stack, proof.registry, "trino", "sts", "get-caller-identity")
+                module.workload_aws(proof.stack, proof.registry, "trino", "s3api", "list-buckets")
                 self.assertEqual(["container"], [entry.kind for entry in proof.registry.unresolved()], "a signal exit ended the creation")
                 self.assertFalse(proof.registry.ended(proof.registry.entries("container")[0]))
 
@@ -1064,7 +1118,7 @@ class TrinoWorkloadWrite(unittest.TestCase):
         stack = Stack(aws=aws)
         proof = proof_of(module, stack)
         if leftover:
-            aws.bucket.add(f"warehouse/catalog_proof_trino_write_probe_{proof.suffix}")
+            aws.bucket.add(f"warehouse/catalog_proof/trino_write_probe_{proof.suffix}")
         workload_cases(module, proof)
         return proof.record, stack
 
@@ -1084,7 +1138,7 @@ class TrinoWorkloadWrite(unittest.TestCase):
     def test_the_probe_key_that_is_listed_is_the_key_that_was_written(self) -> None:
         aws = AwsOfTheHost()
         run, _ = self.run_case(aws)
-        self.assertTrue(aws.put_key.startswith("warehouse/catalog_proof_trino_write_probe_"))
+        self.assertTrue(aws.put_key.startswith("warehouse/catalog_proof/trino_write_probe_"))
         self.assertEqual(aws.listed_keys, [aws.put_key])
         self.assertIn("probe key absent: True", observation(run, "the Trino workload's own access").observed)
 
@@ -1150,14 +1204,16 @@ class TrinoWorkloadWrite(unittest.TestCase):
         self.assertEqual(
             aws.calls,
             [
-                ("maintenance", "identity"),
                 ("maintenance", "warehouse list"),
-                ("maintenance", "state list"),
+                ("maintenance", "other list"),
+                ("maintenance", "delete elsewhere"),
                 ("maintenance", "version list"),
                 ("maintenance", "put"),
                 ("maintenance", "version list"),
                 ("maintenance", "probe list"),
                 ("trino", "warehouse list"),
+                ("trino", "other list"),
+                ("trino", "delete elsewhere"),
                 ("trino", "version list"),
                 ("trino", "put"),
                 ("trino", "version list"),
@@ -1179,7 +1235,7 @@ class TrinoWorkloadWrite(unittest.TestCase):
         self.assertEqual(failed(run), [])
         self.assertIn("probe key absent: True", observation(run, "the Trino workload's own access").observed)
 
-    def test_a_refusal_with_another_code_does_not_pass_for_the_state_prefix(self) -> None:
+    def test_a_refusal_with_another_code_does_not_pass_for_another_workload_s_prefix(self) -> None:
         for text in (
             "An error occurred (InvalidRequest) when calling the ListObjectsV2 operation: AccessDenied was the cause\n",
             "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied\n",
@@ -1187,8 +1243,8 @@ class TrinoWorkloadWrite(unittest.TestCase):
             "AccessDenied\n",
         ):
             with self.subTest(text=text):
-                run, _ = self.run_case(AwsOfTheHost(state_error=text))
-                self.assertEqual(failed(run), ["the Spark job's workload's own access"])
+                run, _ = self.run_case(AwsOfTheHost(other_error=text))
+                self.assertEqual(failed(run), ["the Spark job's workload's own access", "the Trino workload's own access"])
 
     def test_a_refusal_with_another_code_does_not_pass_for_the_trino_write(self) -> None:
         for text in (
@@ -1209,7 +1265,7 @@ class TrinoWorkloadWrite(unittest.TestCase):
                 return code, out + err, ""
 
         run, _ = self.run_case(OnStdout())
-        self.assertEqual(failed(run), ["the Spark job's workload's own access"])
+        self.assertEqual(failed(run), ["the Spark job's workload's own access", "the Trino workload's own access"])
 
     def test_the_observation_holds_exit_codes_and_flags_only(self) -> None:
         run, _ = self.run_case(AwsOfTheHost())
@@ -1219,7 +1275,8 @@ class TrinoWorkloadWrite(unittest.TestCase):
         self.assertRegex(
             observed,
             r"^warehouse page whole: (True|False), refusal is AccessDenied: (True|False), probe key absent: (True|False), "
-            r"list exit code: \d+, write exit code: \d+$",
+            r"list refusal is AccessDenied: (True|False), delete refusal is AccessDenied: (True|False), "
+            r"list exit code: \d+, write exit code: \d+, landing list exit code: \d+, delete exit code: \d+$",
         )
 
 
@@ -1729,7 +1786,7 @@ class LateLaunchAtTheReadBack(unittest.TestCase):
 
         stack = Stack(aws=host)
         proof = proof_of(module, stack)
-        key = f"warehouse/catalog_proof_trino_write_probe_{RUN_HEX}"
+        key = f"warehouse/catalog_proof/trino_write_probe_{RUN_HEX}"
         entry = proof.registry.add("object", key)
         refused_write(proof.registry, entry)
         stack.probes[key] = SimpleNamespace(entry=entry, workload="trino", bucket=BUCKET)
@@ -1777,6 +1834,24 @@ class HostOneOffImage(unittest.TestCase):
         if passed is not None:
             passed.extend(item.case for item in held.record.observations if item.passed)
         return failed(held.record), reached, printed.getvalue()
+
+    def test_the_cli_image_is_the_release_and_digest_that_the_dagster_image_pins(self) -> None:
+        self.assertEqual(AWS_CLI_REFERENCE, runner().CLI_IMAGE)
+        self.assertRegex(AWS_CLI_REFERENCE, r"@sha256:[0-9a-f]{64}$")
+
+    def test_a_storage_call_without_aistor_s_address_never_starts(self) -> None:
+        module = runner()
+        aws = AwsOfTheHost()
+        proof = proof_of(module, Stack(aws=aws))
+        whole = workload_storage.access_words("surgical_risk", "trino")
+        at = whole.index("AWS_ENDPOINT_URL_S3=http://aistor:9000")
+        with (
+            mock.patch.object(module, "access_words", lambda _project, _workload: [*whole[: at - 1], *whole[at + 1 :]]),
+            self.assertRaises(workload_storage.StorageRefused),
+        ):
+            module.workload_aws(proof.stack, proof.registry, "trino", "s3api", "list-buckets")
+        self.assertRaises(workload_storage.StorageRefused, module.workload_aws, proof.stack, proof.registry, "trino", "sts", "get-caller-identity")
+        self.assertEqual([], aws.calls)
 
     def test_an_absent_cli_image_refuses_the_host_run_by_name_before_any_case(self) -> None:
         module = runner()

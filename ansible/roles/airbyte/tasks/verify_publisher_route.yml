@@ -1,0 +1,25 @@
+# Reads airbyte_bridge_address, airbyte_publisher_proxy_port and airbyte_publisher_deadline_seconds. systemd starts the proxy of the publisher's bucket at the first connection, so a
+# started socket does not show that the script runs. This request names no bucket, so the proxy refuses it by itself with a 403 and its own header (REFUSAL_HEADER of
+# publisher_proxy.py) and asks the publisher nothing: the answer proves the start and needs no network beyond the host. No redirect is followed, and a 403 without the header is
+# another server's. It runs after the readiness check of Airbyte, whose pods are up then, and with them the k3s bridge that has the address. A slow first start is asked again until
+# the one deadline: no request starts after it, and each takes at most 8 seconds. A check run started no unit, so it asks nothing.
+- name: Ask the publisher's proxy for a page that it refuses by itself
+  when: not ansible_check_mode
+  block:
+    - name: Set the deadline of the proxy's first answer
+      ansible.builtin.set_fact:
+        airbyte_publisher_deadline: "{{ now().timestamp() + airbyte_publisher_deadline_seconds | int }}"
+
+    - name: Ask the publisher's proxy on the bridge address, which shows that its service starts
+      ansible.builtin.uri:
+        url: "http://{{ airbyte_bridge_address }}:{{ airbyte_publisher_proxy_port }}/"
+        status_code: 403
+        follow_redirects: none
+        timeout: 5
+        use_proxy: false
+      register: airbyte_publisher_answer
+      failed_when: airbyte_publisher_answer.status | default(0) != 403 or airbyte_publisher_answer.x_publisher_proxy | default('') != 'refused'
+      until: airbyte_publisher_answer is succeeded or now().timestamp() + 5 >= airbyte_publisher_deadline | float
+      retries: 10
+      delay: 5
+      timeout: 8

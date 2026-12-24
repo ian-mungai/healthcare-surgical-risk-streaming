@@ -1945,6 +1945,18 @@ class CommandFailures(Marked):
             ["--phase", "copy={json}", "--phase", "retry={text}", "--output", "{new}"],
             reach="scripts.stack.disk_summary:summarize",
         )
+        # The existing-machine adapter: a name in no usual form is refused before anything starts, and a usual one reaches the program or the settings.
+        machine = ["--address", "vm.example", "--user", "operator"]
+        approved = [*machine, "--host-key-fingerprint", f"SHA256:{'A' * 43}"]
+        credentials = "scripts.infra.vm_deploy:refuse_credentials"
+        add("scripts.infra.vm_deploy up", ["up", "--address", f"{MARKER}/x", "--user", MARKER], ["up", *machine], reach=credentials, by_sys_argv=True)
+        add("scripts.infra.vm_deploy up", ["up", *approved], reach="scripts.infra.vm_deploy:vm_configuration", by_sys_argv=True)
+        add("scripts.infra.vm_deploy check", ["check", *machine], ["check", *approved], reach="child", by_sys_argv=True)
+        for sub in ("start", "stop"):
+            add(f"scripts.infra.vm_deploy {sub}", [sub, "--address", MARKER, "--user", MARKER], reach=credentials, by_sys_argv=True)
+        starter = ["--requests", "{folder}", "--results", "{folder}"]
+        add("scripts.stack.host_starter", starter, reach="scripts.stack.host_starter:run_once")
+        add("scripts.stack.host_starter", [*starter, "--one-offs"], reach="scripts.stack.host_starter:run_jobs_once")
         compose = ["--compose-directory", "{folder}", "--available-mib", "1"]
         add("scripts.stack.groups up", ["up", MARKER, *compose, "--wait-seconds", "0"], reach="scripts.stack.groups:admit", child=child_quiet_success)
         add("scripts.stack.groups up", ["up", MARKER, *compose], reach="child")

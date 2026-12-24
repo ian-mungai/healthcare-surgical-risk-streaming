@@ -45,7 +45,18 @@ from scripts.infra import host
 from scripts.process import TimeoutExpired, run_command
 from scripts.stack import spark_slot
 from tests.e2e.run_record import ROOT
-from tests.fast import admitted_launch, local_secrets, own_process, proven_gate, run_minimal, run_registry, run_save, slot_teardown, test_local_secrets
+from tests.fast import (
+    admitted_launch,
+    host_target,
+    local_secrets,
+    own_process,
+    proven_gate,
+    run_minimal,
+    run_registry,
+    run_save,
+    slot_teardown,
+    test_local_secrets,
+)
 from tests.fast.engine_one_off import OneOffEngine, docker_words
 from tests.fast.gate_stand_in import bare, bare_words
 from tests.fast.gate_stand_in import record as gate_record
@@ -252,7 +263,7 @@ def apart(docker: Callable[[list[str]], tuple[int, str]]) -> Callable[[list[str]
     return lambda words: (*docker(words), "")
 
 
-# The whole page of S3 that lists no key under the probe key of the catalog's host run (``catalog_proof.probe_page``).
+# The whole page of S3 that lists no key under the probe key of the catalog's host run (``workload_storage.listing_page``).
 EMPTY_PROBE_LISTING = json.dumps({"Name": "synthetic", "Prefix": f"synthetic/probe_{RUN}", "KeyCount": 0, "IsTruncated": False}) + "\n"
 
 
@@ -1093,7 +1104,7 @@ class RunnerLaunches(AdmittedMarks):
             mock.patch.object(module, "recorded_state", return_value=("1" * 40, "2" * 64)),
             mock.patch.object(sys, "argv", ["catalog_proof", "host"]),
             mock.patch.object(run_minimal.MinimalRun, "__init__", configured),
-            mock.patch.object(module, "Remote", return_value=SimpleNamespace(run=command, via=("ssh", "synthetic"))),
+            mock.patch.object(module, "Remote", return_value=SimpleNamespace(run=command, via=("ssh", "synthetic"), project="synthetic")),
             mock.patch.object(proven_gate, "run_command", CreateAnswers(command)),
             mock.patch.object(module, "load_configuration", return_value={"S3_BUCKET": "synthetic"}),
             # The stand-in host holds the images of the run's one-offs.
@@ -1130,7 +1141,7 @@ class RunnerLaunches(AdmittedMarks):
             answer, text = engine(words[1:])
             return answer, text, ""
 
-        self.catalog_host(command, lambda proof, _: module.workload_aws(proof.stack, proof.registry, "synthetic"))
+        self.catalog_host(command, lambda proof, _: module.workload_aws(proof.stack, proof.registry, "synthetic", "s3api", "list-buckets"))
         return codes, engine.removed(), len(engine.held)
 
     @unittest.skipUnless(present("catalog_proof"), SKIPPED)
@@ -1213,7 +1224,7 @@ class RunnerLaunches(AdmittedMarks):
             answer, text = engine(args)
             return answer, text, ""
 
-        self.catalog_host(command, lambda proof, _: module.workload_aws(proof.stack, proof.registry, "synthetic"))
+        self.catalog_host(command, lambda proof, _: module.workload_aws(proof.stack, proof.registry, "synthetic", "s3api", "list-buckets"))
         self.assertEqual(([], [], True), (launches, engine.removed(), ("container", name) in engine.held))
 
     @unittest.skipUnless(present("catalog_proof"), SKIPPED)
@@ -1340,7 +1351,7 @@ class RunnerLaunches(AdmittedMarks):
                 return 0, "", ""
             return (*engine(args), "")
 
-        run = self.catalog_host(command, lambda proof, _: module.workload_aws(proof.stack, proof.registry, "synthetic"))
+        run = self.catalog_host(command, lambda proof, _: module.workload_aws(proof.stack, proof.registry, "synthetic", "s3api", "list-buckets"))
         (entry,) = run.registry.entries("container")
         return len(launches), run.registry.sent(entry), bool(engine.removed()), (entry.kind, entry.name) in engine.held
 
@@ -1609,11 +1620,11 @@ class QuietSsh(unittest.TestCase):
         readers: dict[str, Callable[[], tuple[int, str, str]]] = {}
         if present("stack_monitoring"):
             remote = import_runner("stack_monitoring").Remote.__new__(import_runner("stack_monitoring").Remote)
-            remote.run_id, remote.address = "synthetic", address
+            remote.machine = host_target.Machine(address, "synthetic")
             readers["stack_monitoring"] = lambda: remote.read_apart(["docker", "ps"])
         if present("stack_groups"):
             groups = import_runner("stack_groups").GroupRemote.__new__(import_runner("stack_groups").GroupRemote)
-            groups.run_id, groups.address = "synthetic", address
+            groups.machine = host_target.Machine(address, "synthetic")
             readers["stack_groups"] = lambda: groups.streams(["docker", "ps"])
         if present("catalog_proof"):
             # The catalog proof's host, which the Bronze host batch also reads through (``docker_split``).
@@ -1622,7 +1633,8 @@ class QuietSsh(unittest.TestCase):
             readers["catalog_proof"] = lambda: catalog.run(["docker", "ps"])
         if present("stack_kafka"):
             kafka = import_runner("stack_kafka").Remote.__new__(import_runner("stack_kafka").Remote)
-            kafka.run_id, kafka.address, kafka.errors = "synthetic", address, []
+            kafka.machine = host_target.Machine(address, "synthetic")
+            kafka.errors = []
             readers["stack_kafka"] = lambda: kafka.read_apart(["docker", "ps"], timeout=BOUND)
         return readers
 
@@ -1922,8 +1934,8 @@ def again(registry, entry, docker, command, retry):
             return registry.entries()
 
         def workload(registry: run_registry.Registry) -> list[run_registry.Entry]:
-            stack = SimpleNamespace(target=SimpleNamespace(via=("ssh", "synthetic")))
-            import_runner("catalog_proof").workload_aws(stack, registry, "workload")
+            stack = SimpleNamespace(target=SimpleNamespace(via=("ssh", "synthetic"), project="synthetic"))
+            import_runner("catalog_proof").workload_aws(stack, registry, "workload", "s3api", "list-buckets")
             return registry.entries()
 
         def decode(registry: run_registry.Registry) -> list[run_registry.Entry]:
@@ -1986,13 +1998,14 @@ class NoPendingWithoutStart(unittest.TestCase):
     def test_a_dagster_schedule_start_whose_ssh_cannot_start_leaves_no_pending_change(self) -> None:
         module = import_runner("stack_dagster")
         remote = module.Remote.__new__(module.Remote)
-        remote.address, remote.run_id, remote.project = "192.0.2.1", "synthetic", ""
+        remote.machine = host_target.Machine("192.0.2.1", "synthetic")
+        remote.project = ""
         remote.compose_directory = remote.secrets_directory = "/nonexistent"
         host = module.Stack(remote, record_of("stack_dagster"), [])
         host.port = 3000
         with (
             mock.patch.object(process, "resolve", side_effect=FileNotFoundError("the synthetic SSH program is missing")),
-            mock.patch.object(module, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             run_save.stop_rule(),
             self.assertRaises(FileNotFoundError),
         ):

@@ -9,6 +9,8 @@ from __future__ import annotations
 import copy
 import posixpath
 import re
+import tempfile
+import traceback
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -17,21 +19,25 @@ from typing import Any
 from scripts.images import pins
 from scripts.infra.host import PROJECT_WORKLOAD_GIDS
 from scripts.stack import groups
-from scripts.stack.limits import load_limits, variable_name
-from scripts.stack.yaml_text import load_yaml
-
-COMPOSE = Path(__file__).resolve().parents[2] / "compose"
-ROOT_FILE = COMPOSE / "compose.yml"
-SERVICES = COMPOSE / "services"
-# Trino, the replay, the orchestration services and the streaming job use the lake. The connection step starts them only on a check of the bucket in the same
-# run, so Docker must not start them on its own when its daemon starts or a container exits (ansible/group_vars/all.yml).
-GROUP_VARIABLES: Any = load_yaml((COMPOSE.parent / "ansible" / "group_vars" / "all.yml").read_text())
-GATED_SERVICES: frozenset[str] = frozenset(
-    GROUP_VARIABLES["compose_stack_lake_services"] + GROUP_VARIABLES["compose_stack_orchestration_services"] + GROUP_VARIABLES["compose_stack_stream_services"]
+from scripts.stack.limits import variable_name
+from tests.fast.git_fixture import ScanRefusal
+from tests.fast.scan_forms import yaml_document
+from tests.fast.test_vm_target_switches import scratch_ansible, snapshot, track
+from tests.fast.tool_answers import (
+    DEFAULT_HOST,
+    HOST_RENDERED_NAMES,
+    HOST_SETTINGS,
+    compose_model,
+    compose_resolved,
+    file_model,
+    host_variables,
+    short_volume,
+    staged_limits,
+    synthetic_image,
 )
+
 IMAGE = re.compile(r"^[a-z0-9./_-]+:(?!latest@)[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 PROJECT_IMAGE = re.compile(r"^\$\{(IMAGE_[A-Z0-9_]+):\?render the image pins first\}$")
-PROJECT_VARIABLES = {pins.variable_name(image["name"]) for image in pins.load_images()}
 PROJECT_SERVICE_IMAGES = {
     "dagster_code_location": "IMAGE_DAGSTER",
     "dagster_daemon": "IMAGE_DAGSTER",
@@ -56,11 +62,68 @@ DOCKER_SOCKET = "/var/run/docker.sock:/var/run/docker.sock"
 HOST_PATH_VOLUMES = {"caddy": {"/var/run/tailscale:/var/run/tailscale:ro"}, "dagster_code_location": {DOCKER_SOCKET}}
 
 
-def load(path: Path) -> dict[str, Any]:
-    document = load_yaml(path.read_text())
+def gated_services() -> frozenset[str]:
+    """Trino, the replay, the orchestration services and the streaming job use the lake. The connection step starts them only on a check of the bucket in
+    the same run, so Docker must not start them on its own when its daemon starts or a container exits: the three lists as Ansible gives them to the
+    default host of the snapshot (``host_variables``)."""
+    variables = host_variables(snapshot(), *DEFAULT_HOST)
+    lists = ("compose_stack_lake_services", "compose_stack_orchestration_services", "compose_stack_stream_services")
+    return frozenset(service for name in lists for service in variables[name])
+
+
+def compose() -> Path:
+    """The compose folder of the staged snapshot (``snapshot``): every file that these checks read is what the index holds, never the work tree."""
+    return snapshot() / "compose"
+
+
+def services_folder() -> Path:
+    return compose() / "services"
+
+
+def root_file() -> dict[str, Any]:
+    """The root Compose file as it is written, read by the strict reader: the list of files that it includes is a rule of the repository's layout."""
+    document = yaml_document("compose/compose.yml", (compose() / "compose.yml").read_bytes())
     if not isinstance(document, dict):
-        raise TypeError(f"{path.name} is not a mapping")
+        raise ScanRefusal("compose/compose.yml: not a mapping, which the reader does not read")
     return document
+
+
+def written_model() -> dict[str, Any]:
+    """Compose's model of the snapshot with each field as the files write it (``compose_model``, not interpolated)."""
+    return compose_model(snapshot(), interpolate=False)
+
+
+def service_document(name: str) -> dict[str, Any]:
+    """One service of Compose's own model of the snapshot (every ``include`` and ``extends`` resolved by Compose), in the form that the property checks
+    read: the service's fields as written, each volume entry as ``source:target`` (``:ro`` when read-only) and each secret that keeps its default target
+    as its name; and the project's declared volumes, secrets and configs as Compose resolves them (their paths interpolated and resolved by Compose)."""
+    model = written_model()
+    if name not in model["services"]:
+        raise ScanRefusal(f"compose/services/{name}.yml: a service that Compose does not load, which the checks do not read")
+    service = copy.deepcopy(model["services"][name])
+    if "volumes" in service:
+        service["volumes"] = [short_volume(entry) for entry in service["volumes"]]
+    if "secrets" in service:
+        service["secrets"] = [short_secret(entry) for entry in service["secrets"]]
+    loaded = compose_model(snapshot())
+    return {"services": {name: service}, **{key: copy.deepcopy(loaded.get(key) or {}) for key in ("volumes", "secrets", "configs")}}
+
+
+def short_secret(entry: object) -> object:
+    """A secret of the written model as its name when it keeps Compose's default target, as the short form writes it."""
+    if isinstance(entry, dict) and set(entry) == {"source", "target"} and entry["target"] == f"/run/secrets/{entry['source']}":
+        return entry["source"]
+    return entry
+
+
+def staged_images() -> list[dict[str, Any]]:
+    """The project images of ``compose_stack_built_images`` as Ansible loads it from the snapshot (``host_variables``)."""
+    return list(host_variables(snapshot(), *DEFAULT_HOST)["compose_stack_built_images"])
+
+
+def project_variables() -> set[str]:
+    """The ``IMAGE_<NAME>`` setting of each project image of the snapshot's catalog."""
+    return {pins.variable_name(image["name"]) for image in staged_images()}
 
 
 def host_mount_allowed(name: str, volume: object) -> bool:
@@ -70,8 +133,24 @@ def host_mount_allowed(name: str, volume: object) -> bool:
     return text in HOST_PATH_VOLUMES.get(name, set()) or (len(parts) == 3 and parts[2] == "ro" and parts[0] in READ_ONLY_HOST_SOURCES.get(name, set()))
 
 
+def effective_environment(name: str) -> dict[str, Any]:
+    """The whole environment that Compose gives the service ``name`` in its full model of the snapshot (``compose_model``, resolved with the host's
+    synthetic settings): its ``environment`` and every setting of its ``env_file`` files, each name and value as Compose interpolates it for the
+    project. The credential check reads it beside the written environment, and the names of the files that the host renders (``HOST_RENDERED_NAMES``)
+    are the host's settings, which the role's tests hold."""
+    return dict((compose_model(snapshot())["services"].get(name) or {}).get("environment") or {})
+
+
+def settings(environment: object) -> dict[str, Any]:
+    """A service's ``environment`` as written, in either of Compose's forms: a mapping, or a list of ``NAME=value`` (a name alone has no value)."""
+    if isinstance(environment, list):
+        return {str(entry).partition("=")[0]: str(entry).partition("=")[2] or None for entry in environment}
+    return dict(environment) if isinstance(environment, dict) else {}
+
+
 def service_problems(name: str, document: dict[str, Any]) -> list[str]:
-    """Each way that one service file departs from the design, as a sentence that names the property."""
+    """Each way that one service file departs from the design, as a fixed sentence that names the property and the service file: never a setting's
+    name or value, which Compose can interpolate from a settings file."""
     problems: list[str] = []
     services = document.get("services")
     if not isinstance(services, dict) or list(services) != [name]:
@@ -82,7 +161,7 @@ def service_problems(name: str, document: dict[str, Any]) -> list[str]:
     batch = isinstance(profiles, list) and len(profiles) == 1 and re.fullmatch(r"batch_[a-z][a-z0-9_]*", str(profiles[0])) is not None
     project = PROJECT_IMAGE.match(image)
     if image.startswith("${"):
-        if project is None or project.group(1) not in PROJECT_VARIABLES:
+        if project is None or project.group(1) not in project_variables():
             problems.append(f"{name}: image must name a project image through the one setting of the pin file (IMAGE_<NAME>), and the list must name the image")
         elif PROJECT_SERVICE_IMAGES.get(name) != project.group(1):
             problems.append(
@@ -101,9 +180,10 @@ def service_problems(name: str, document: dict[str, Any]) -> list[str]:
         problems.append(f"{name}: healthcheck must set {', '.join(sorted(HEALTHCHECK_FIELDS))}")
     if batch and service.get("restart") != "no":
         problems.append(f"{name}: a batch job's restart must be no")
-    if name in GATED_SERVICES and service.get("restart") != "no":
+    gated = name in gated_services()
+    if gated and service.get("restart") != "no":
         problems.append(f"{name}: a service that uses the lake starts only from the gated start, so its restart must be no")
-    if not batch and name not in GATED_SERVICES and service.get("restart") not in RESTART_POLICIES:
+    if not batch and not gated and service.get("restart") not in RESTART_POLICIES:
         problems.append(f"{name}: restart must be one of {', '.join(sorted(RESTART_POLICIES))}")
     volumes = service.get("volumes") or []
     declared = document.get("volumes") or {}
@@ -115,46 +195,155 @@ def service_problems(name: str, document: dict[str, Any]) -> list[str]:
     for port in service.get("ports") or []:
         if not isinstance(port, str) or not re.match(r"127\.0\.0\.1:", port):
             problems.append(f"{name}: every published port must bind 127.0.0.1")
-    for key, value in (service.get("environment") or {}).items():
-        if re.search(r"PASSWORD|SECRET|TOKEN|KEY|LICEN[CS]E", str(key)) and not str(key).endswith("_FILE") and str(value):
-            problems.append(f"{name}: {key} must come from a secrets file, not a value in the file")
-    for secret in service.get("secrets") or []:
-        source = secret if isinstance(secret, str) else secret.get("source")
-        if source not in (document.get("secrets") or {}):
-            problems.append(f"{name}: secret {source} is not declared in the file")
+    written = settings(service.get("environment"))
+    effective = effective_environment(name)
+    place = f"{name} (compose/services/{name}.yml)"
+    if any(
+        re.search(r"PASSWORD|SECRET|TOKEN|KEY|LICEN[CS]E", str(key))
+        and not str(key).endswith("_FILE")
+        and (written.get(key) or (key not in HOST_RENDERED_NAMES and effective.get(key)))
+        for key in {*written, *effective}
+    ):
+        problems.append(f"{place}: a setting whose name marks a credential must come from a secrets file, not a value in the file")
+    declared_secrets = document.get("secrets") or {}
+    if any((secret if isinstance(secret, str) else secret.get("source")) not in declared_secrets for secret in service.get("secrets") or []):
+        problems.append(f"{place}: a secret that the service mounts is not declared in the file")
     return problems
 
 
 class ServiceFilesTest(unittest.TestCase):
+    def test_the_checks_read_the_compose_files_of_the_staged_snapshot_and_never_the_work_tree(self) -> None:
+        self.assertEqual(snapshot() / "compose", compose())
+        self.assertFalse(compose().is_relative_to(Path(__file__).resolve().parents[2]))
+
     def test_the_root_file_names_the_project_and_includes_every_service_file_and_nothing_else(self) -> None:
-        root = load(ROOT_FILE)
+        root = root_file()
         self.assertRegex(str(root.get("name")), r"^[a-z][a-z0-9_]*$")
-        self.assertEqual(sorted(f"services/{path.name}" for path in SERVICES.glob("*.yml")), sorted(root["include"]))
+        self.assertEqual(sorted(f"services/{path.name}" for path in services_folder().glob("*.yml")), sorted(root["include"]))
         self.assertEqual({"name", "include"}, set(root))
 
-    def test_every_service_file_holds_the_designed_properties(self) -> None:
-        files = sorted(SERVICES.glob("*.yml"))
+    def test_each_service_file_defines_its_namesake_service_and_no_other(self) -> None:
+        """Compose's model of each service file alone: two files that swap their services hold the same set of services, so only this check fails."""
+        files = sorted(services_folder().glob("*.yml"))
         self.assertTrue(files)
+        defined = {path.stem: sorted(file_model(snapshot(), f"compose/services/{path.name}")["services"]) for path in files}
+        self.assertEqual({path.stem: [path.stem] for path in files}, defined)
+
+    def test_two_staged_service_files_that_swap_their_services_fail_the_namesake_check(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            for stem, other in (("loki", "postgres"), ("postgres", "loki")):
+                path = ansible.parent / "compose" / "services" / f"{stem}.yml"
+                text = path.read_text()
+                self.assertTrue(text.startswith(f"services:\n  {stem}:\n"))
+                track(path, text.replace(f"services:\n  {stem}:\n", f"services:\n  {other}:\n", 1))
+            with self.assertRaises(AssertionError):
+                self.test_each_service_file_defines_its_namesake_service_and_no_other()
+
+    def test_every_service_file_holds_the_designed_properties(self) -> None:
+        files = sorted(services_folder().glob("*.yml"))
+        self.assertTrue(files)
+        self.assertEqual(sorted(path.stem for path in files), sorted(written_model()["services"]), "each service file defines one service, named like the file")
+        built = host_variables(snapshot(), *DEFAULT_HOST).get("compose_stack_built_images") or []
+        catalog = {pins.variable_name(str(image.get("name"))) for image in built if isinstance(image, dict)}
+        self.assertEqual([], sorted(set(PROJECT_SERVICE_IMAGES.values()) - catalog), "the image catalog has no image that a service reads")
+        loaded = compose_model(snapshot())["services"]
+        for service, variable in PROJECT_SERVICE_IMAGES.items():
+            with self.subTest(image=service):
+                self.assertTrue(loaded[service]["image"] == synthetic_image(variable.removeprefix("IMAGE_").lower()), "Compose gives another image")
         for path in files:
             with self.subTest(service=path.stem):
-                self.assertEqual([], service_problems(path.stem, load(path)))
+                self.assertEqual([], service_problems(path.stem, service_document(path.stem)))
 
     def test_the_compose_services_and_the_limits_file_name_the_same_services(self) -> None:
-        in_compose = {path.stem for path in SERVICES.glob("*.yml")}
-        in_limits = {name for name, entry in load_limits().services.items() if entry.runtime == "compose"}
-        self.assertEqual([], sorted(in_compose - in_limits), "a Compose service has no entry in the limits file")
-        self.assertEqual([], sorted(in_limits - in_compose), "a Compose entry in the limits file has no service")
+        limits = staged_limits(snapshot())
+        written = set(written_model()["services"])
+        in_limits = {name for name, entry in limits.services.items() if entry.runtime == "compose"}
+        self.assertEqual([], sorted(written - in_limits), "a Compose service has no entry in the limits file")
+        self.assertEqual([], sorted(in_limits - written), "a Compose entry in the limits file has no service")
+        loaded = compose_model(snapshot())["services"]
+        for name in sorted(in_limits):
+            with self.subTest(service=name):
+                self.assertTrue(int(loaded[name]["mem_limit"]) == limits.services[name].memory_limit_mib * 1024 * 1024, "Compose gives another limit")
+
+    def test_a_staged_limits_file_without_a_service_fails_the_limits_test_when_the_work_tree_copy_is_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            limits = ansible.parent / "compose" / "limits.yml"
+            original = limits.read_text()
+            track(limits, original.replace("  postgres:\n    runtime: compose\n    group: supporting\n    memory_limit_mib: 1024\n", ""))
+            limits.write_text(original)
+            name = "test_the_compose_services_and_the_limits_file_name_the_same_services"
+            with self.assertRaises(AssertionError) as failed:
+                getattr(ServiceFilesTest(name), name)()
+        self.assertIn("a Compose service has no entry in the limits file", str(failed.exception))
+
+    def test_a_service_file_whose_key_repeats_or_whose_tag_does_not_load_is_refused_by_its_place_and_never_by_its_text(self) -> None:
+        for planted, line in (("    image: a\n    image: plantedsecretvalue\n", 4), ("    image: !!int plantedsecretvalue\n", 3)):
+            with self.subTest(planted=planted), tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+                track(ansible.parent / "compose" / "services" / "postgres.yml", f"services:\n  postgres:\n{planted}")
+                try:
+                    service_document("postgres")
+                except Exception as error:
+                    printed = "".join(traceback.format_exception(error))
+                    self.assertIsInstance(error, ScanRefusal, "a refusal of another kind")
+                else:
+                    self.fail("a service file that does not load was read")
+                self.assertIn(f"compose/services/postgres.yml:{line}", printed)
+                self.assertFalse("plantedsecretvalue" in printed, "the refusal shows the file's text")
+
+    def test_a_staged_image_catalog_without_an_image_that_a_service_reads_fails_the_properties_test_when_the_work_tree_copy_is_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            variables = ansible / "group_vars" / "all.yml"
+            original = variables.read_text()
+            dagster = original[original.index("  - tag: surgical-risk-dagster") : original.index("  - tag: surgical-risk-spark")]
+            track(variables, original.replace(dagster, ""))
+            variables.write_text(original)
+            name = "test_every_service_file_holds_the_designed_properties"
+            with self.assertRaises(AssertionError) as failed:
+                getattr(ServiceFilesTest(name), name)()
+        self.assertIn("the image catalog has no image that a service reads", str(failed.exception))
+
+    def test_a_staged_limits_file_with_a_tag_that_does_not_load_is_refused_by_its_place_and_never_by_its_value(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            limits = ansible.parent / "compose" / "limits.yml"
+            original = limits.read_text()
+            track(limits, original.replace("memory_limit_mib: 1024", "memory_limit_mib: !!int plantedsecretvalue", 1))
+            limits.write_text(original)
+            name = "test_the_compose_services_and_the_limits_file_name_the_same_services"
+            try:
+                getattr(ServiceFilesTest(name), name)()
+            except Exception as error:
+                text = "".join(traceback.format_exception(error))
+                self.assertIsInstance(error, ScanRefusal, "a refusal of another kind")
+            else:
+                self.fail("a limits file that does not load was read")
+        self.assertIn("compose/limits.yml:7", text)
+        self.assertFalse("plantedsecretvalue" in text, "the refusal shows the staged value")
+
+    def test_a_property_that_a_staged_extends_gives_a_service_is_held_to_the_design(self) -> None:
+        """Loki extends a staged base service that builds its image: Compose gives Loki the build, which the design forbids."""
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            loki = ansible.parent / "compose" / "services" / "loki.yml"
+            original = loki.read_text()
+            track(loki.parent.parent / "planted_base.yml", "services:\n  base:\n    build: .\n")
+            track(loki, original.replace("  loki:\n", "  loki:\n    extends:\n      file: ../planted_base.yml\n      service: base\n", 1))
+            loki.write_text(original)
+            name = "test_every_service_file_holds_the_designed_properties"
+            with self.assertRaises(AssertionError):
+                getattr(ServiceFilesTest(name), name)()
 
     def test_every_published_port_variable_has_a_default_so_a_service_starts_without_one(self) -> None:
-        for path in SERVICES.glob("*.yml"):
-            for port in load(path)["services"][path.stem].get("ports") or []:
+        for path in services_folder().glob("*.yml"):
+            for port in service_document(path.stem)["services"][path.stem].get("ports") or []:
                 with self.subTest(service=path.stem, port=port):
                     self.assertRegex(port, r"^127\.0\.0\.1:(\d+|\$\{[A-Z_]+:-\d+\}):\d+$")
 
 
+CREDENTIAL_REASON = "postgres (compose/services/postgres.yml): a setting whose name marks a credential must come from a secrets file, not a value in the file"
+
+
 class HostNetworkExceptionTest(unittest.TestCase):
     def caddy(self) -> dict[str, Any]:
-        return copy.deepcopy(load(SERVICES / "caddy.yml"))
+        return copy.deepcopy(service_document("caddy"))
 
     def test_the_real_caddy_file_has_no_problem(self) -> None:
         self.assertEqual([], service_problems("caddy", self.caddy()))
@@ -170,10 +359,10 @@ class HostNetworkExceptionTest(unittest.TestCase):
         self.assertIn("named volumes", service_problems("caddy", document)[0])
 
     def test_another_service_on_the_host_network_or_with_the_socket_folder_is_named(self) -> None:
-        document = copy.deepcopy(load(SERVICES / "postgres.yml"))
+        document = copy.deepcopy(service_document("postgres"))
         document["services"]["postgres"]["network_mode"] = "host"
         self.assertIn("network_mode", service_problems("postgres", document)[0])
-        document = copy.deepcopy(load(SERVICES / "postgres.yml"))
+        document = copy.deepcopy(service_document("postgres"))
         document["services"]["postgres"]["volumes"].append("/var/run/tailscale:/var/run/tailscale:ro")
         self.assertIn("named volumes", service_problems("postgres", document)[0])
 
@@ -195,7 +384,7 @@ class PublishedPortTest(unittest.TestCase):
     """Two services that publish the same default host port cannot both start on one host."""
 
     def documents(self) -> dict[str, dict[str, Any]]:
-        return {path.stem: copy.deepcopy(load(path)) for path in sorted(SERVICES.glob("*.yml"))}
+        return {path.stem: copy.deepcopy(service_document(path.stem)) for path in sorted(services_folder().glob("*.yml"))}
 
     def test_no_two_services_publish_the_same_default_host_port(self) -> None:
         documents = self.documents()
@@ -212,7 +401,7 @@ class CollectorMountTest(unittest.TestCase):
     """Alloy reads the container runtimes' sockets and the kernel's folders from the host, read-only, and nothing else of the host."""
 
     def alloy(self) -> dict[str, Any]:
-        return copy.deepcopy(load(SERVICES / "alloy.yml"))
+        return copy.deepcopy(service_document("alloy"))
 
     def test_the_real_alloy_file_has_no_problem_and_mounts_both_sockets_read_only_as_volumes_not_as_secrets(self) -> None:
         document = self.alloy()
@@ -221,7 +410,9 @@ class CollectorMountTest(unittest.TestCase):
         host_volumes = sorted(str(volume) for volume in service["volumes"] if str(volume).startswith("/"))
         self.assertEqual(["/run/containerd/containerd.sock:/run/containerd/containerd.sock:ro", "/var/run/docker.sock:/var/run/docker.sock:ro"], host_volumes)
         self.assertEqual({"postgres_alloy_password"}, set(service["secrets"]))
-        self.assertEqual({"postgres_alloy_password"}, set(document["secrets"]))
+        self.assertEqual(
+            {"postgres_alloy_password"}, set(file_model(snapshot(), "compose/services/alloy.yml").get("secrets") or {}), "the secrets alloy.yml declares"
+        )
 
     def test_each_named_host_path_is_allowed_read_only_and_a_control_passes(self) -> None:
         for source in ("/var/run/docker.sock", "/run/containerd/containerd.sock", "/proc", "/sys"):
@@ -254,7 +445,7 @@ class CollectorMountTest(unittest.TestCase):
     def test_no_other_service_may_read_a_host_path_that_alloy_may(self) -> None:
         for name in ("postgres", "grafana", "loki"):
             with self.subTest(service=name):
-                document = copy.deepcopy(load(SERVICES / f"{name}.yml"))
+                document = copy.deepcopy(service_document(name))
                 document["services"][name]["volumes"].append("/proc:/host/proc:ro")
                 self.assertIn("named volumes", service_problems(name, document)[0])
 
@@ -263,7 +454,7 @@ class DockerSocketExceptionTest(unittest.TestCase):
     """The owner's decision: the Docker socket is mounted into the Dagster container that runs the jobs, and into no other container."""
 
     def code_location(self) -> dict[str, Any]:
-        return copy.deepcopy(load(SERVICES / "dagster_code_location.yml"))
+        return copy.deepcopy(service_document("dagster_code_location"))
 
     def test_the_real_code_location_file_mounts_the_socket_and_has_no_problem(self) -> None:
         document = self.code_location()
@@ -273,8 +464,8 @@ class DockerSocketExceptionTest(unittest.TestCase):
     def test_no_other_service_file_mounts_the_socket(self) -> None:
         """The collector is the one other holder, by the owner's decision, and reads it read-only."""
         expected = {"dagster_code_location": [DOCKER_SOCKET], "alloy": ["/var/run/docker.sock:/var/run/docker.sock:ro"]}
-        for path in SERVICES.glob("*.yml"):
-            mounted = [volume for volume in load(path)["services"][path.stem].get("volumes") or [] if "docker.sock" in str(volume)]
+        for path in services_folder().glob("*.yml"):
+            mounted = [volume for volume in service_document(path.stem)["services"][path.stem].get("volumes") or [] if "docker.sock" in str(volume)]
             with self.subTest(service=path.stem):
                 self.assertEqual(expected.get(path.stem, []), mounted)
 
@@ -282,18 +473,21 @@ class DockerSocketExceptionTest(unittest.TestCase):
         service = self.code_location()["services"]["dagster_code_location"]
         self.assertEqual("10001:10001", service["user"])
         self.assertEqual(["${DOCKER_SOCKET_GID:?write the host settings first}", "20105"], service["group_add"])
-        self.assertEqual([{"path": "../host.env", "required": False}, {"path": "../heavy.env", "required": True}], service["env_file"])
+        self.assertEqual([{"path": "host.env", "required": False}, {"path": "heavy.env", "required": True}], service["env_file"], "paths of the project folder")
 
     def test_the_code_location_reaches_the_k3s_api_on_the_host_with_the_service_account_files_as_secrets(self) -> None:
         document = self.code_location()
         service = document["services"]["dagster_code_location"]
         self.assertEqual(["k3s_api:host-gateway"], service["extra_hosts"])
         self.assertEqual({"k3s_token", "k3s_ca"}, set(service["secrets"]) & {"k3s_token", "k3s_ca"})
-        self.assertEqual("${SECRETS_DIR:?render the host settings first}/k3s/dagster.token", document["secrets"]["k3s_token"]["file"])
-        self.assertEqual("${SECRETS_DIR:?render the host settings first}/k3s/ca.crt", document["secrets"]["k3s_ca"]["file"])
+        self.assertEqual(f"{HOST_SETTINGS['SECRETS_DIR']}/k3s/dagster.token", document["secrets"]["k3s_token"]["file"])
+        self.assertEqual(f"{HOST_SETTINGS['SECRETS_DIR']}/k3s/ca.crt", document["secrets"]["k3s_ca"]["file"])
+        written = file_model(snapshot(), "compose/services/dagster_code_location.yml")["secrets"]
+        self.assertEqual("${SECRETS_DIR:?render the host settings first}/k3s/dagster.token", written["k3s_token"]["file"])
+        self.assertEqual("${SECRETS_DIR:?render the host settings first}/k3s/ca.crt", written["k3s_ca"]["file"])
 
     def test_the_socket_in_another_service_is_named(self) -> None:
-        document = copy.deepcopy(load(SERVICES / "postgres.yml"))
+        document = copy.deepcopy(service_document("postgres"))
         document["services"]["postgres"]["volumes"].append(DOCKER_SOCKET)
         self.assertIn("named volumes", service_problems("postgres", document)[0])
 
@@ -316,11 +510,11 @@ CREDENTIAL_READERS = {
     "spark_records": ("records", 20111),
     "spark_stream": ("stream", 20109),
 }
-EXTRA_GROUPS = {"dagster_code_location": ["<DOCKER_SOCKET_GID>"]}
+EXTRA_GROUPS = {"dagster_code_location": [HOST_SETTINGS["DOCKER_SOCKET_GID"]]}
 """The services that read a credential folder, each bound to its folder and its workload group. The table is fixed here, not derived from the mount, so a
 change of folder and group together is still a change this test names. A service has exactly its own entry and nothing else; a service that is not in the
-table has no credential folder and no workload group. ``EXTRA_GROUPS`` is the one group, as the check resolves it, that a reader may have besides its
-workload's: the code location also reaches the Docker socket through the socket's group (project standard)."""
+table has no credential folder and no workload group. ``EXTRA_GROUPS`` is the one group, as Compose resolves it from the host's synthetic settings, that a
+reader may have besides its workload's: the code location also reaches the Docker socket through the socket's group (project standard)."""
 ACCESS_ROOT = "/run/workload_access"
 OWN_MOUNT = re.compile(r"[a-z][a-z0-9_]*:/run/workload_access:ro")
 
@@ -335,7 +529,6 @@ HOST_RENDERED_GROUPS = {"dagster_code_location": {"DOCKER_SOCKET_GID"}}
 """The variables that a service's user and group fields may name without a default, each rendered into the host settings file by the Ansible role from the
 host itself (the group of the Docker socket). Their value is the host's, so each stands for one group that is not a workload group. No other field and no
 other service may name a variable without a default."""
-HOST_SETTINGS_RENDERER = COMPOSE.parent / "ansible" / "roles" / "compose_stack" / "tasks" / "render_environment.yml"
 
 
 def resolve(text: str, rendered: frozenset[str] | set[str] = frozenset()) -> str:
@@ -392,66 +585,107 @@ def volume_source(entry: object) -> str:
     return text
 
 
-def credential_mounts(
-    service: dict[str, Any], document: dict[str, Any], literal: Callable[[str, str], str | None]
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Each volume entry of the service whose bind source is at or under ``/run/workload_access/``, as the folder and the entry as written, and each whose
-    source is a folder above it, as the path and the entry. A named volume counts by the device that the file declares for it. ``literal`` resolves a field's
-    text, or says it cannot and returns None."""
+def named_source(source: str) -> bool:
+    """Whether a volume source names a volume of the project rather than a host path, as Compose reads the short form."""
+    return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", source) is not None
+
+
+def field_place(name: str, field: str) -> str:
+    """``file:line`` of the first line of the staged service file ``name`` that writes ``field`` (line 0 when it writes none): the place of a refusal,
+    never the field's text."""
+    path = compose() / "services" / f"{name}.yml"
+    lines = path.read_text().splitlines() if path.is_file() else []
+    key = {"the user": "user", "a group_add entry": "group_add"}.get(field, "volumes")
+    return f"compose/services/{name}.yml:{next((number for number, line in enumerate(lines, start=1) if line.strip().startswith(f'{key}:')), 0)}"
+
+
+def resolved_access(name: str, document: dict[str, Any], found: list[str]) -> tuple[str, list[str], list[tuple[str, str]]]:
+    """The user, the groups and each volume entry's resolved source (with the entry as written) of the service ``name`` of ``document``, as Compose
+    resolves them with the host's synthetic settings: for the snapshot's own service, from Compose's full model (``compose_model``, every file and every
+    settings source of the project); for a planted copy, from a render of that service (``compose_resolved``). A field that names a variable with no
+    default, other than a host-rendered group variable of its own service, is left out and named in ``found`` by its place, never by its text. A named
+    volume counts by the device that the document declares for it."""
+    service = document["services"][name]
+    rendered = HOST_RENDERED_GROUPS.get(name, set())
     declared = document.get("volumes") or {}
-    inside, above = [], []
-    for entry in service.get("volumes") or []:
+
+    def resolvable(text: str, field: str, allowed: set[str] | frozenset[str] = frozenset()) -> bool:
+        try:
+            resolve(text, allowed)
+        except Unresolvable:
+            found.append(f"{field_place(name, field)}: {name}: {field}: this field must be a literal or a resolvable default")
+            return False
+        return True
+
+    kept = []
+    for index, entry in enumerate(service.get("volumes") or []):
         source = volume_source(entry)
-        if source in declared:
-            source = str(((declared[source] or {}).get("driver_opts") or {}).get("device", ""))
-        resolved = literal(source, "a volume source")
-        if resolved is None:
-            continue
-        if (folder := credential_folder(resolved)) is not None:
-            inside.append((folder, str(entry)))
-        elif includes_credential_root(resolved):
-            above.append((normal_path(resolved), str(entry)))
-    return inside, above
+        if resolvable(str(((declared.get(source) or {}).get("driver_opts") or {}).get("device", "")) if source in declared else source, "a volume source"):
+            kept.append(index)
+    entries = [service["volumes"][index] for index in kept]
+    user = str(service.get("user", ""))
+    groups = [str(group) for group in service.get("group_add") or [] if resolvable(str(group), "a group_add entry", rendered)]
+    user_resolves = resolvable(user, "the user", rendered)
+    if document == service_document(name):
+        full = compose_model(snapshot())
+        resolved = dict(full["services"][name])
+        resolved["volumes"] = [(resolved.get("volumes") or [])[index] for index in kept]
+        resolved["group_add"] = [
+            group for group, written in zip(resolved.get("group_add") or [], service.get("group_add") or [], strict=True) if str(written) in groups
+        ]
+        resolved["user"] = resolved.get("user", "") if user_resolves else ""
+        devices = full.get("volumes") or {}
+    else:
+        fields: dict[str, Any] = {"image": "example.invalid/access@sha256:" + "0" * 64, "group_add": groups, "volumes": entries}
+        if user_resolves and user:
+            fields["user"] = user
+        sources = {volume_source(entry) for entry in entries}
+        volumes = {source: declared.get(source) or {} for source in sorted(sources) if source in declared or named_source(source)}
+        resolved, devices = compose_resolved(snapshot(), name, fields, volumes)
+    mounts = []
+    for entry, written in zip(resolved.get("volumes") or [], entries, strict=True):
+        source = str(entry.get("source", ""))
+        if entry.get("type") == "volume":
+            source = str(((devices.get(source) or {}).get("driver_opts") or {}).get("device", ""))
+        mounts.append((source, short_volume(written)))
+    return str(resolved.get("user", "")), [str(group) for group in resolved.get("group_add") or []], mounts
 
 
 def access_problems(name: str, document: dict[str, Any]) -> list[str]:
     """Each way that one service departs from the table of credential readers: a folder or a workload group that is not its own, or its own written wrongly,
-    or a field that the check needs and cannot resolve."""
-    service = document["services"][name]
+    or a field that the check needs and cannot resolve. The values are Compose's own (``resolved_access``): a variable that the host's settings give is
+    read as the host gives it, never as the default written beside it. Each problem names the service file's line and a fixed reason: a folder is named
+    only when it is a workload of the project's fixed list (``PROJECT_WORKLOAD_GIDS``), never by the text that the file writes."""
     own = CREDENTIAL_READERS.get(name)
     found: list[str] = []
-
-    def literal(text: str, field: str, rendered: set[str] = frozenset()) -> str | None:  # type: ignore[assignment]
-        try:
-            return resolve(text, rendered)
-        except Unresolvable:
-            found.append(f"{name}: {field} `{text}`: this field must be a literal or a resolvable default")
-            return None
-
-    mounts, above = credential_mounts(service, document, literal)
-    found.extend(f"{name}: mounts {path}, which includes the credential root {ACCESS_ROOT}" for path, _ in above)
+    user, supplementary, sources = resolved_access(name, document, found)
+    mounted, groups, account = (f"{field_place(name, field)}: {name}" for field in ("a volume source", "a group_add entry", "the user"))
+    mounts = []
+    for source, entry in sources:
+        if (folder := credential_folder(source)) is not None:
+            mounts.append((folder, entry))
+        elif includes_credential_root(source):
+            found.append(f"{mounted}: mounts a folder that includes the credential root {ACCESS_ROOT}")
     for folder, entry in mounts:
         if own is None:
-            found.append(f"{name}: is not in the table of services that may read a credential folder and mounts {folder or 'the whole folder'}")
+            found.append(f"{mounted}: is not in the table of services that may read a credential folder and mounts one")
         elif folder != own[0]:
-            found.append(f"{name}: may read only the credential folder of {own[0]}, not {folder or 'the whole folder'}")
+            other = folder if folder in PROJECT_WORKLOAD_GIDS else "the whole folder" if not folder else "a folder that no workload has"
+            found.append(f"{mounted}: may read only the credential folder of {own[0]}, not {other}")
         elif not OWN_MOUNT.fullmatch(entry):
-            found.append(f"{name}: the credential folder of {folder} must be mounted read-only at /run/workload_access")
+            found.append(f"{mounted}: the credential folder of {own[0]} must be mounted read-only at /run/workload_access")
     if own is not None and own[0] not in [folder for folder, _ in mounts]:
-        found.append(f"{name}: must mount the credential folder of {own[0]}")
-    rendered = HOST_RENDERED_GROUPS.get(name, set())
-    user = literal(str(service.get("user", "")), "the user", rendered)
-    primary = (user or "").partition(":")[2]
-    supplementary = [group for group in (literal(str(entry), "a group_add entry", rendered) for entry in service.get("group_add") or []) if group is not None]
+        found.append(f"{mounted}: must mount the credential folder of {own[0]}")
+    primary = user.partition(":")[2]
     workload_groups = {str(group) for group in PROJECT_WORKLOAD_GIDS.values()}
     if own is None:
         if workload_groups & {primary, *supplementary}:
-            found.append(f"{name}: is not in the table of services that may read a credential folder and runs in a workload group")
+            found.append(f"{groups}: is not in the table of services that may read a credential folder and runs in a workload group")
     else:
         if sorted(supplementary) != sorted([str(own[1]), *EXTRA_GROUPS.get(name, [])]):
-            found.append(f"{name}: must run in the group {own[1]} of the workload {own[0]} and in no other group but {EXTRA_GROUPS.get(name, 'none')}")
+            found.append(f"{groups}: must run in the group {own[1]} of the workload {own[0]} and in no other group but {EXTRA_GROUPS.get(name, 'none')}")
         if primary in workload_groups:
-            found.append(f"{name}: must not take a workload group as its primary group")
+            found.append(f"{account}: must not take a workload group as its primary group")
     return found
 
 
@@ -460,43 +694,104 @@ class WorkloadAccessTest(unittest.TestCase):
     folder for root and the workload's group, mode 0750, and the credentials 0640, so a container outside the group cannot read them."""
 
     def replay(self) -> dict[str, Any]:
-        return copy.deepcopy(load(SERVICES / "replay.yml"))
+        return copy.deepcopy(service_document("replay"))
 
     def test_every_service_with_a_credential_folder_mounts_it_read_only_and_runs_in_its_group_and_no_other_does_either(self) -> None:
         readers = []
-        for path in sorted(SERVICES.glob("*.yml")):
+        for path in sorted(services_folder().glob("*.yml")):
             with self.subTest(service=path.stem):
-                self.assertEqual([], access_problems(path.stem, load(path)))
+                self.assertEqual([], access_problems(path.stem, service_document(path.stem)))
             if "/run/workload_access/" in path.read_text():
                 readers.append(path.stem)
         self.assertEqual(sorted(CREDENTIAL_READERS), readers)
 
     def test_the_replay_runs_under_an_init_process_so_a_stop_before_its_handler_is_set_ends_it_at_once(self) -> None:
-        self.assertIs(True, load(SERVICES / "replay.yml")["services"]["replay"].get("init"))
+        self.assertIs(True, service_document("replay")["services"]["replay"].get("init"))
 
     def test_the_fixed_table_agrees_with_the_project_workload_groups(self) -> None:
         for name, (workload, group) in CREDENTIAL_READERS.items():
             self.assertEqual(group, PROJECT_WORKLOAD_GIDS[workload], name)
 
     def test_the_code_location_reads_the_orchestrator_credentials_through_the_same_interface_as_the_other_readers(self) -> None:
-        document = load(SERVICES / "dagster_code_location.yml")
+        document = service_document("dagster_code_location")
         service = document["services"]["dagster_code_location"]
         self.assertEqual("/etc/workload_access/client_config", service["environment"]["AWS_CONFIG_FILE"])
         self.assertEqual("true", service["environment"]["AWS_EC2_METADATA_DISABLED"])
         self.assertIn("workload_access_orchestrator:/run/workload_access:ro", service["volumes"])
         self.assertEqual({"source": "dagster_aws_client_config", "target": "/etc/workload_access/client_config"}, service["configs"][-1])
-        self.assertEqual("${AWS_CLIENT_CONFIG_FILE:-/etc/workload_access/client_config}", document["configs"]["dagster_aws_client_config"]["file"])
+        self.assertEqual("/etc/workload_access/client_config", document["configs"]["dagster_aws_client_config"]["file"])
+        self.assertEqual("/run/workload_access/orchestrator", document["volumes"]["workload_access_orchestrator"]["driver_opts"]["device"])
+        written = file_model(snapshot(), "compose/services/dagster_code_location.yml")
+        self.assertEqual("${AWS_CLIENT_CONFIG_FILE:-/etc/workload_access/client_config}", written["configs"]["dagster_aws_client_config"]["file"])
         self.assertEqual(
-            "${ORCHESTRATOR_ACCESS_DIR:-/run/workload_access/orchestrator}", document["volumes"]["workload_access_orchestrator"]["driver_opts"]["device"]
+            "${ORCHESTRATOR_ACCESS_DIR:-/run/workload_access/orchestrator}", written["volumes"]["workload_access_orchestrator"]["driver_opts"]["device"]
         )
 
     def test_the_socket_group_is_the_only_group_besides_the_workload_s_that_a_reader_may_have(self) -> None:
-        document = copy.deepcopy(load(SERVICES / "dagster_code_location.yml"))
+        document = copy.deepcopy(service_document("dagster_code_location"))
         service = document["services"]["dagster_code_location"]
         service["group_add"] = [*service["group_add"], "20107"]
         self.assertEqual(1, len(access_problems("dagster_code_location", document)))
         service["group_add"] = ["${DOCKER_SOCKET_GID:?write the host settings first}"]
         self.assertEqual(1, len(access_problems("dagster_code_location", document)))
+
+    def test_a_group_that_the_host_settings_give_is_read_as_compose_gives_it_and_never_as_the_default_written_beside_it(self) -> None:
+        """Compose resolves ``${DOCKER_SOCKET_GID:-20104}`` to the host's socket group, so the replay would run outside its workload group."""
+        document = self.replay()
+        document["services"]["replay"]["group_add"] = ["${DOCKER_SOCKET_GID:-20104}"]
+        problems = access_problems("replay", document)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("must run in the group 20104", problems[0])
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            replay = ansible.parent / "compose" / "services" / "replay.yml"
+            original = replay.read_text()
+            track(replay, original.replace('group_add: ["20104"]', 'group_add: ["${DOCKER_SOCKET_GID:-20104}"]', 1))
+            replay.write_text(original)
+            name = "test_every_service_with_a_credential_folder_mounts_it_read_only_and_runs_in_its_group_and_no_other_does_either"
+            with self.assertRaises(AssertionError):
+                getattr(WorkloadAccessTest(name), name)()
+
+    def test_a_group_that_a_settings_file_of_the_full_model_gives_is_read_from_the_full_model(self) -> None:
+        """A variable that only the whole project sets (a ``.env`` beside an included file, or an include's ``env_file``) gives the replay group 20999 in
+        Compose's model; a render of the service alone would read the default written beside it."""
+        for form in ("a .env beside the included file", "an include's env_file"):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+                folder = ansible.parent / "compose"
+                replay = folder / "services" / "replay.yml"
+                track(replay, replay.read_text().replace('group_add: ["20104"]', 'group_add: ["${PLANTED_GROUP:-20104}"]', 1))
+                if form == "a .env beside the included file":
+                    track(folder / "services" / ".env", "PLANTED_GROUP=20999\n")
+                else:
+                    track(folder / "services" / "planted.env", "PLANTED_GROUP=20999\n")
+                    root = folder / "compose.yml"
+                    text = root.read_text().replace("  - services/replay.yml\n", "  - path: services/replay.yml\n    env_file: services/planted.env\n", 1)
+                    track(root, text)
+                self.assertEqual(["20999"], [str(group) for group in compose_model(snapshot())["services"]["replay"]["group_add"]])
+                problems = access_problems("replay", service_document("replay"))
+                self.assertEqual(1, len(problems), problems)
+                self.assertIn("must run in the group 20104", problems[0])
+
+    def test_a_staged_wrong_credential_folder_is_named_by_its_file_and_line_and_never_by_the_folder_it_names(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            replay = ansible.parent / "compose" / "services" / "replay.yml"
+            original = replay.read_text()
+            self.assertIn("/run/workload_access/replay}", original)
+            track(replay, original.replace("/run/workload_access/replay}", "/run/workload_access/plantedsecretvalue}", 1))
+            replay.write_text(original)
+            problems = access_problems("replay", service_document("replay"))
+        self.assertTrue(problems, "the wrong folder is not named")
+        self.assertNotIn("plantedsecretvalue", "\n".join(problems))
+        for problem in problems:
+            self.assertRegex(problem, r"^compose/services/replay\.yml:[0-9]+: replay: ")
+
+    def test_a_field_that_does_not_resolve_is_named_by_its_file_and_line_and_never_by_its_text(self) -> None:
+        document = self.replay()
+        document["services"]["replay"]["group_add"] = ["${plantedsecretvalue}"]
+        problems = access_problems("replay", document)
+        unresolvable = [problem for problem in problems if "this field must be a literal or a resolvable default" in problem]
+        self.assertEqual(1, len(unresolvable), problems)
+        self.assertRegex(unresolvable[0], r"^compose/services/replay\.yml:[1-9][0-9]*: ")
+        self.assertNotIn("plantedsecretvalue", "\n".join(problems))
 
     def test_a_folder_and_group_changed_together_is_named(self) -> None:
         document = self.replay()
@@ -625,7 +920,7 @@ class WorkloadAccessTest(unittest.TestCase):
                 document = self.replay()
                 document["volumes"]["workload_access_replay"]["driver_opts"]["device"] = source
                 expected = [] if "replay" in source else ["must mount the credential folder of replay"]
-                self.assertEqual(expected, [problem.split(": ", 1)[1] for problem in access_problems("replay", document)])
+                self.assertEqual(expected, [problem.split(": replay: ", 1)[1] for problem in access_problems("replay", document)])
 
     def test_a_group_given_as_a_default_is_read_as_its_default_in_user_and_group_add(self) -> None:
         for label, field, value, expected in (
@@ -667,10 +962,10 @@ class WorkloadAccessTest(unittest.TestCase):
                     self.assertEqual(1, len(unresolvable), problems)
 
     def test_only_the_host_rendered_group_variable_of_its_own_service_may_have_no_default(self) -> None:
-        code_location = copy.deepcopy(load(SERVICES / "dagster_code_location.yml"))
+        code_location = copy.deepcopy(service_document("dagster_code_location"))
         self.assertEqual([], access_problems("dagster_code_location", code_location))
         for variable in HOST_RENDERED_GROUPS["dagster_code_location"]:
-            self.assertIn(f"{variable}=", HOST_SETTINGS_RENDERER.read_text())
+            self.assertIn(f"{variable}=", (compose().parent / "ansible" / "roles" / "compose_stack" / "tasks" / "render_environment.yml").read_text())
         code_location["services"]["dagster_code_location"]["group_add"] = ["20105", "${OTHER_GID:?no value}"]
         problems = access_problems("dagster_code_location", code_location)
         self.assertEqual(1, len([problem for problem in problems if "this field must be a literal or a resolvable default" in problem]), problems)
@@ -696,7 +991,7 @@ class WorkloadAccessTest(unittest.TestCase):
         ):
             for name, form in (("replay", "short"), ("replay", "long"), ("replay", "named"), ("postgres", "short"), ("postgres", "long")):
                 with self.subTest(source=source, service=name, form=form):
-                    document = copy.deepcopy(load(SERVICES / f"{name}.yml"))
+                    document = copy.deepcopy(service_document(name))
                     if form == "short":
                         document["services"][name]["volumes"].append(f"{source}:/elsewhere:ro")
                     elif form == "long":
@@ -730,7 +1025,7 @@ class WorkloadAccessTest(unittest.TestCase):
             "./run",
         ):
             with self.subTest(source=source):
-                document = copy.deepcopy(load(SERVICES / "postgres.yml"))
+                document = copy.deepcopy(service_document("postgres"))
                 document["services"]["postgres"]["volumes"].append(f"{source}:/elsewhere:ro")
                 self.assertEqual([], access_problems("postgres", document))
 
@@ -743,7 +1038,7 @@ class WorkloadAccessTest(unittest.TestCase):
         )
         for label, change in changes:
             with self.subTest(change=label):
-                document = copy.deepcopy(load(SERVICES / "postgres.yml"))
+                document = copy.deepcopy(service_document("postgres"))
                 self.assertEqual([], access_problems("postgres", document))
                 change(document["services"]["postgres"])
                 problems = access_problems("postgres", document)
@@ -756,8 +1051,8 @@ class ProjectImageTest(unittest.TestCase):
 
     def project_services(self) -> dict[str, str]:
         found: dict[str, str] = {}
-        for path in sorted(SERVICES.glob("*.yml")):
-            (service,) = load(path)["services"].values()
+        for path in sorted(services_folder().glob("*.yml")):
+            (service,) = service_document(path.stem)["services"].values()
             if str(service["image"]).startswith("${"):
                 found[path.stem] = str(service["image"])
         return found
@@ -769,39 +1064,39 @@ class ProjectImageTest(unittest.TestCase):
                 "tag": f"{repository}:{image['name']}-{image['tag'].partition(':')[2]}-0123456789ab",
                 "digest": f"{repository}@sha256:{str(index) * 64}",
             }
-            for index, image in enumerate(pins.load_images(), start=1)
+            for index, image in enumerate(staged_images(), start=1)
         }
 
     def test_every_image_of_the_list_is_named_by_a_service_and_every_project_setting_is_one_of_the_list(self) -> None:
         used = {PROJECT_IMAGE.match(image).group(1) for image in self.project_services().values()}  # type: ignore[union-attr]
-        self.assertEqual(PROJECT_VARIABLES, used)
+        self.assertEqual(project_variables(), used)
 
     def test_each_project_service_reads_its_own_image_and_no_other_service_reads_one(self) -> None:
         self.assertEqual(PROJECT_SERVICE_IMAGES, {service: PROJECT_IMAGE.match(image).group(1) for service, image in self.project_services().items()})  # type: ignore[union-attr]
 
     def test_the_settings_that_the_group_commands_keep_out_of_the_shell_are_the_ones_that_the_services_read(self) -> None:
-        self.assertEqual(PROJECT_VARIABLES, set(groups.PROJECT_IMAGE_SETTINGS))
-        self.assertEqual(PROJECT_VARIABLES, set(PROJECT_SERVICE_IMAGES.values()))
+        self.assertEqual(project_variables(), set(groups.PROJECT_IMAGE_SETTINGS))
+        self.assertEqual(project_variables(), set(PROJECT_SERVICE_IMAGES.values()))
 
     def test_the_rendered_setting_of_every_project_service_is_the_digest_of_that_service_s_own_pin_and_no_service_names_a_tag_of_the_project(self) -> None:
         found = self.complete_pins()
-        rendered = dict(line.split("=", 1) for line in pins.render_environment(found, [image["name"] for image in pins.load_images()]).splitlines())
+        rendered = dict(line.split("=", 1) for line in pins.render_environment(found, [image["name"] for image in staged_images()]).splitlines())
         self.assertEqual(len(found), len({value["digest"] for value in found.values()}), "each pin has its own digest, so a wrong binding is seen")
         for service, image in self.project_services().items():
             variable = PROJECT_IMAGE.match(image).group(1)  # type: ignore[union-attr]
             with self.subTest(service=service):
                 self.assertEqual(found[PROJECT_SERVICE_IMAGES[service].removeprefix("IMAGE_").lower()]["digest"], rendered[variable])
-        for path in sorted(SERVICES.glob("*.yml")):
-            (service,) = load(path)["services"].values()
+        for path in sorted(services_folder().glob("*.yml")):
+            (service,) = service_document(path.stem)["services"].values()
             with self.subTest(file=path.name):
                 self.assertNotIn("surgical-risk-", str(service["image"]))
                 self.assertNotIn("build", service)
 
     def test_a_tracked_pin_file_with_entries_gives_every_project_service_its_own_digest(self) -> None:
-        found = pins.load(pins.PIN_FILE)
+        found = pins.load(compose() / "image_pins.yml")
         if not found:
             self.skipTest("nothing was pushed yet: the pin file is empty")
-        rendered = dict(line.split("=", 1) for line in pins.render_environment(found, [image["name"] for image in pins.load_images()]).splitlines())
+        rendered = dict(line.split("=", 1) for line in pins.render_environment(found, [image["name"] for image in staged_images()]).splitlines())
         for service, image in self.project_services().items():
             with self.subTest(service=service):
                 variable = PROJECT_IMAGE.match(image).group(1)  # type: ignore[union-attr]
@@ -810,7 +1105,7 @@ class ProjectImageTest(unittest.TestCase):
 
 class PlantedDefectTest(unittest.TestCase):
     def good(self) -> dict[str, Any]:
-        return copy.deepcopy(load(SERVICES / "postgres.yml"))
+        return copy.deepcopy(service_document("postgres"))
 
     def defect(self, mutate: Any) -> list[str]:
         document = self.good()
@@ -833,7 +1128,7 @@ class PlantedDefectTest(unittest.TestCase):
                 self.assertIn("mem_limit", problems[0])
 
     def project_defect(self, name: str, mutate: Any) -> list[str]:
-        document = copy.deepcopy(load(SERVICES / f"{name}.yml"))
+        document = copy.deepcopy(service_document(name))
         mutate(document, document["services"][name])
         return service_problems(name, document)
 
@@ -902,12 +1197,12 @@ class PlantedDefectTest(unittest.TestCase):
             self.assertIn("restart", problems[0])
 
     def test_a_gated_service_that_docker_restarts_on_its_own_is_named_and_the_list_is_every_service_that_uses_the_lake(self) -> None:
-        self.assertEqual({"trino", "replay", "dagster_code_location", "dagster_daemon", "dagster_webserver", "spark_stream"}, set(GATED_SERVICES))
-        self.assertEqual(set(groups.GATED_SERVICES), set(GATED_SERVICES))
-        for name in sorted(GATED_SERVICES):
+        self.assertEqual({"trino", "replay", "dagster_code_location", "dagster_daemon", "dagster_webserver", "spark_stream"}, set(gated_services()))
+        self.assertEqual(set(groups.GATED_SERVICES), set(gated_services()))
+        for name in sorted(gated_services()):
             for policy in ("unless-stopped", "always", "on-failure", None):
                 with self.subTest(name=name, policy=policy):
-                    document = load(SERVICES / f"{name}.yml")
+                    document = copy.deepcopy(service_document(name))
                     service = document["services"][name]
                     if policy is None:
                         service.pop("restart")
@@ -935,23 +1230,56 @@ class PlantedDefectTest(unittest.TestCase):
                 self.assertIn("named volumes", problems[0])
 
     def test_a_password_value_in_the_environment_is_named_and_a_file_reference_is_not(self) -> None:
-        problems = self.defect(lambda _document, service: service["environment"].update({"POSTGRES_PASSWORD": "x"}))
-        self.assertEqual(1, len(problems))
-        self.assertIn("POSTGRES_PASSWORD", problems[0])
+        problems = self.defect(lambda _document, service: service["environment"].update({"POSTGRES_PASSWORD": "x", "PLANTED_TOKEN": "y"}))
+        self.assertEqual([CREDENTIAL_REASON], problems)
         self.assertEqual([], self.defect(lambda _document, service: service["environment"].update({"OTHER_PASSWORD_FILE": "/run/secrets/x"})))
+
+    def test_a_password_setting_that_a_staged_settings_file_gives_the_service_is_named_and_never_by_its_value(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            compose_folder = ansible.parent / "compose"
+            track(compose_folder / "planted.env", "PLANTED_PASSWORD=plantedsecretvalue\n")
+            postgres = compose_folder / "services" / "postgres.yml"
+            track(postgres, postgres.read_text().replace("  postgres:\n", "  postgres:\n    env_file: [../planted.env]\n", 1))
+            problems = service_problems("postgres", service_document("postgres"))
+            name = "test_every_service_file_holds_the_designed_properties"
+            with self.assertRaises(AssertionError):
+                getattr(ServiceFilesTest(name), name)()
+        self.assertEqual([CREDENTIAL_REASON], problems)
+
+    def test_a_password_setting_whose_name_compose_interpolates_from_a_staged_settings_file_is_named_and_never_by_its_value(self) -> None:
+        """The setting's name is a variable that the included file's folder sets (``compose/services/.env``): only Compose's full model of the project
+        holds the name that the service gets."""
+        with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
+            folder = ansible.parent / "compose" / "services"
+            loki = folder / "loki.yml"
+            original = loki.read_text()
+            self.assertNotIn("    environment:", original)
+            track(loki, original.replace("  loki:\n", '  loki:\n    environment:\n      - "${PLANTED_NAME:-PLANTED_DEBUG}=plantedsecretvalue"\n', 1))
+            loki.write_text(original)
+            track(folder / ".env", "PLANTED_NAME=PLANTED_PASSWORD\n")
+            problems = service_problems("loki", service_document("loki"))
+            name = "test_every_service_file_holds_the_designed_properties"
+            with self.assertRaises(AssertionError) as failed:
+                getattr(ServiceFilesTest(name), name)()
+        self.assertEqual([CREDENTIAL_REASON.replace("postgres", "loki")], problems)
+        shown = "".join(traceback.format_exception(failed.exception))
+        self.assertIn(CREDENTIAL_REASON.replace("postgres", "loki"), shown)
+        self.assertNotIn("plantedsecretvalue", shown)
+        self.assertNotIn("PLANTED_PASSWORD", shown, "the failure shows the name that the staged settings file sets")
 
     def test_a_licence_value_in_the_environment_is_named_in_both_spellings_and_a_file_reference_is_not(self) -> None:
         for key in ("MINIO_LICENSE", "AISTOR_LICENCE", "SOME_LICENSE_TEXT"):
             with self.subTest(key=key):
                 problems = self.defect(lambda _document, service, key=key: service["environment"].update({key: "x"}))
-                self.assertEqual(1, len(problems))
-                self.assertIn(key, problems[0])
+                self.assertEqual([CREDENTIAL_REASON], problems)
         self.assertEqual([], self.defect(lambda _document, service: service["environment"].update({"MINIO_LICENSE_FILE": "/run/secrets/x"})))
 
     def test_a_secret_that_the_file_does_not_declare_is_named(self) -> None:
         problems = self.defect(lambda document, _service: document.pop("secrets"))
         self.assertEqual(1, len(problems))
         self.assertIn("not declared", problems[0])
+        problems = self.defect(lambda _document, service: service["secrets"].append("plantedsecretvalue"))
+        self.assertEqual(["postgres (compose/services/postgres.yml): a secret that the service mounts is not declared in the file"], problems)
 
     def test_a_service_named_differently_from_its_file_is_named(self) -> None:
         document = self.good()

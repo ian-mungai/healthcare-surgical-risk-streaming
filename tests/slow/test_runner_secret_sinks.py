@@ -14,7 +14,7 @@ Failure modes listed before the code:
 4. The saved record holds a value that a command or a service replied.
 5. The bind case passes while no address of this computer could be read, so no other address was probed.
 6. A workload's credential file is read as something else than its credentials, the run writes over it all the same, and the renewal case passes.
-7. A workload that the host lists and the variable file does not name has its permitted call left out with no failed check, or a listed name of another form
+7. A workload that the host lists and the grants file does not name has its permitted call left out with no failed check, or a listed name of another form
    reaches a command.
 8. A one-off container that the run starts on the host holds no name and label of the run, is not registered before it is started, or is taken as made or as
    gone after a call that gave no answer of its own.
@@ -37,6 +37,7 @@ import re
 import tempfile
 import time
 import unittest
+from collections.abc import Iterable
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,17 +45,30 @@ from typing import Any, cast
 from unittest import mock
 from urllib.parse import quote
 
-from scripts.process import TimeoutExpired
 from scripts.process import run_command as launch
 from scripts.project_config import ROOT
 from tests.e2e import commit_guards, run_record
-from tests.fast import data_cache, inherited_workloads, local_secrets, proven_gate, run_minimal, run_registry
+from tests.fast import (
+    data_cache,
+    inherited_workloads,
+    local_secrets,
+    proven_gate,
+    run_minimal,
+    run_registry,
+    run_settings,
+    test_workload_storage,
+    workload_storage,
+)
 from tests.fast.runner_import import ABSENT, import_runner, present
+from tests.fast.secret_inputs import NOT_SECRET
 from tests.fast.temporary_folders import private_tempdir
+from tests.fast.test_aistor_workload_grants import file_access
 from tests.fast.test_postgres_accounts import accounts
 from tests.fast.test_run_registry import Engine
 from tests.fast.test_runner_secret_sinks_fixes import RENEWED, credentials
+from tests.fast.test_workload_storage import aistor_answer, lets_through
 from tests.fast.tool_reply import DeadlineStatus
+from tests.slow.test_run_settings import owner_differences
 
 RUN_HEX = "0a1b2c3d"
 OTHER_PROJECT = "p2-sinks-ffffffff"
@@ -88,6 +102,7 @@ class LocalRun(unittest.TestCase):
         self.runs = folder / "runs"
         self.sent: list[list[str]] = []
         self.playbooks: list[dict[str, Any]] = []
+        self.texts: list[str] = []
         self.lines_at_first_playbook: list[str] = []
         # What gives the secret files, starts services or needs OpenBao, in order; the given files with their owner, mode and text; each playbook's settings.
         self.events: list[str] = []
@@ -156,6 +171,7 @@ class LocalRun(unittest.TestCase):
         values = json.loads(Path(words[words.index("--extra-vars") + 1].removeprefix("@")).read_text())
         text = Path(words[-1]).read_text()
         self.playbooks.append(values)
+        self.texts.append(text)
         for found in re.finditer(r"tasks_from: (\w+)\.yml\n(?:      vars: (.*)\n)?", text):
             if found[1] == "start":
                 self.events.append("start " + " ".join(json.loads(found[2])["compose_stack_start_services"]))
@@ -207,7 +223,8 @@ class LocalRun(unittest.TestCase):
         composed = [words for words in self.sent if words[:2] == ["docker", "compose"]]
         self.assertTrue(composed)
         self.assertEqual({project}, {words[words.index("--project-name") + 1] for words in composed})
-        self.assertEqual(sorted(made), sorted(engine.removed()))
+        trial = {name for _, name in made_resources(f"{project}-guardtrial")}
+        self.assertEqual(sorted(made | trial), sorted(engine.removed()), "the names of the project and of the guard's trial project, and no other")
         self.assertEqual({name for _, name in FOREIGN}, {name for _, name in engine.held})
         self.assertEqual(run_minimal.CLEAN, self.record()["cleanup"])
 
@@ -225,10 +242,27 @@ class LocalRun(unittest.TestCase):
     def test_every_playbook_mounts_the_given_folder_and_the_role_keeps_its_own(self) -> None:
         self.run_local_mode(Engine())
         self.assertGreaterEqual(len(self.playbooks), 5)
-        for environment, values in zip(self.environments, self.playbooks, strict=True):
-            self.assertEqual(str(self.given_folder), environment["SECRETS_DIR"])
-            self.assertEqual(str(self.given_folder / "openbao" / "unlock.env"), environment["OPENBAO_UNLOCK_KEY_FILE"])
+        settings = {"SECRETS_DIR": str(self.given_folder), "OPENBAO_UNLOCK_KEY_FILE": str(self.given_folder / "openbao" / "unlock.env")}
+        for environment, values, text in zip(self.environments, self.playbooks, self.texts, strict=True):
+            self.assertEqual(set(), environment.keys() & run_settings.compose_names(ROOT / "compose"), "the start reads the scratch host.env alone")
             self.assertNotEqual(str(self.given_folder), values["compose_stack_secrets_directory"])
+            if "tasks_from: render_environment.yml" in text:
+                render = text.index("tasks_from: render_environment.yml")
+                (put,) = re.finditer(r"~ run_settings_lines(?:.*\n)+?        run_settings_lines: !unsafe (.*)\n", text)
+                self.assertTrue(render < put.start() < text.index("tasks_from: start.yml"), "the run's lines stand before the first start")
+                found = dict(line.split("=", 1) for line in json.loads(put[1]).splitlines())
+                self.assertTrue(found.pop("GRAFANA_HOST_PORT").isdigit() and found.pop("NESSIE_HOST_PORT").isdigit())
+                self.assertEqual(settings, found)
+                self.assertEqual(1, text.count("tasks_from: render_environment.yml"))
+        self.assertEqual(1, sum("tasks_from: render_environment.yml" in text for text in self.texts), "a later render would put the role's lines last")
+
+    def test_the_start_checks_each_mounted_file_against_the_owner_that_the_run_gave_it(self) -> None:
+        self.run_local_mode(Engine())
+        for values in self.playbooks:
+            self.assertEqual({}, owner_differences(self.given_owners(), ("postgres", "openbao", "grafana", "nessie"), values))
+
+    def given_owners(self) -> dict[str, str]:
+        return {relative: owner for relative, (owner, _, _) in self.given.items()}
 
     def test_a_secret_file_that_keeps_another_owner_starts_no_deploy(self) -> None:
         self.differing = ["grafana"]
@@ -241,7 +275,8 @@ class LocalRun(unittest.TestCase):
         self.deploy_code = 2
         self.assertNotEqual(0, self.run_local_mode(engine))
         project = self.playbooks[0]["compose_stack_project"]
-        self.assertEqual(sorted(name for _, name in made_resources(project)), sorted(engine.removed()))
+        both = [*made_resources(project), *made_resources(f"{project}-guardtrial")]
+        self.assertEqual(sorted(name for _, name in both), sorted(engine.removed()))
         self.assertEqual({name for _, name in FOREIGN}, {name for _, name in engine.held})
         self.assertEqual(run_minimal.CLEAN, self.record()["cleanup"])
 
@@ -695,6 +730,28 @@ class ListingsAndSecretReads(unittest.TestCase):
                 self.runner.HostValues(stack).secret_files()
                 self.assertEqual(failed, bool(stack.failures))
 
+    def held_files(self, paths: Iterable[str]) -> dict[str, str]:
+        """What ``secret_files`` keeps of a host that holds ``paths`` below its secrets folder, each with a value of its own."""
+        stack = self.stack((0, "", ""))
+        folder = stack.target.secrets_directory = "/opt/platform/secrets"
+        files = {f"{folder}/{path}": f"synthetic-value-of-{path}\n" for path in paths}
+        stack.target.run = lambda _args: (0, "\n".join(files) + f"\n\n{self.runner.VOLUME_SEARCH_END}\n")
+        stack.target.read_text = {**files, "/opt/platform/.env": "OPENBAO_UNLOCK_KEY=synthetic-unlock-value\n"}.__getitem__
+        found: dict[str, str] = self.runner.HostValues(stack).secret_files()
+        self.assertEqual([], stack.failures)
+        self.assertEqual("synthetic-unlock-value", found.pop("/opt/platform/.env"))
+        return {path.removeprefix(f"{folder}/"): value for path, value in found.items()}
+
+    def test_every_file_that_holds_no_secret_is_left_out_of_the_secrets_of_the_host(self) -> None:
+        """``aistor_state/state`` holds the word ``started``, too short for the scanner: a sweep that takes it for a secret ends with an error."""
+        import_runner("secret_sinks")
+        self.assertIn("aistor_state/state", NOT_SECRET)
+        self.assertEqual(["grafana/admin.password"], list(self.held_files([*NOT_SECRET, "grafana/admin.password"])))
+
+    def test_a_secret_with_the_last_name_of_a_file_that_holds_none_is_kept(self) -> None:
+        planted = [f"other/{path}" for path in NOT_SECRET] + [f"other/{path.rsplit('/', 1)[-1]}" for path in NOT_SECRET] + ["aistor_state/other"]
+        self.assertEqual(sorted(planted), sorted(self.held_files([*NOT_SECRET, *planted])))
+
     def test_a_listing_of_the_host_s_secret_files_that_did_not_finish_fails_the_run(self) -> None:
         """A value that the runner never learned is one that no later search looks for."""
         names, end = "/opt/platform/secrets/one.password\n", f"\n{import_runner('secret_sinks').VOLUME_SEARCH_END}\n"
@@ -877,8 +934,23 @@ class Host:
     compose_directory = "/nonexistent/compose"
     project = "p2-sinks-none"
 
-    def __init__(self, credentials: str, *, run_reply: tuple[int, str] | None = None, runs: Path | None = None) -> None:
+    def __init__(
+        self,
+        credentials: str,
+        *,
+        run_reply: tuple[int, str] | None = None,
+        runs: Path | None = None,
+        sessions: dict[str, str] | None = None,
+        grants: dict[str, dict[str, list[str]]] | None = None,
+    ) -> None:
         self.file = credentials
+        self.grants = GRANTS if grants is None else grants
+        # The delete markers that AIStor holds, by key, and the calls whose answer is lost after AIStor took them, by the verb of the call.
+        self.markers: dict[str, list[str]] = {}
+        self.lost = ""
+        self.registry_at_delete: list[str] = []
+        # The workload whose session each workload's credential folder holds, when it is not its own.
+        self.sessions = sessions or {}
         self.sent: list[list[str]] = []
         self.written: list[str] = []
         self.run_reply = run_reply
@@ -892,12 +964,6 @@ class Host:
 
     def run(self, args: list[str], *, stdin: str | None = None, **_options: Any) -> tuple[int, str]:
         self.sent.append(list(args))
-        if args[:2] == ["docker", "run"]:
-            if self.runs is not None:
-                self.registry_at_run.append(next(self.runs.glob(f"*/{run_registry.REGISTRY_FILE}")).read_text())
-            if self.run_reply is not None:
-                return self.run_reply
-            return 0, json.dumps({"Arn": "arn:aws:sts::<ACCOUNT>:assumed-role/x_bronze_dev/session"})
         if args[:2] == ["sh", "-c"] and args[3:4] == ["sh"]:
             self.written.append(str(stdin))
             self.staged = str(stdin)
@@ -911,22 +977,33 @@ class Host:
         return 0, ""
 
     def capture(self, args: list[str], **_options: Any) -> tuple[int, str, str]:
-        """A read of the host's Docker through the run's one runner: no name of a one-off is there before its launch."""
+        """A command through the run's one runner: AIStor answers a one-off by the grants of the session that its folder holds, and no name of a one-off is
+        there before its launch."""
         self.sent.append(list(args))
+        if args[:2] == ["docker", "run"]:
+            if self.runs is not None:
+                self.registry_at_run.append(next(self.runs.glob(f"*/{run_registry.REGISTRY_FILE}")).read_text())
+            if self.run_reply is not None:
+                return *self.run_reply, ""
+            mount = next(word for word in args if word.startswith("/run/workload_access/"))
+            holder = mount.removeprefix("/run/workload_access/").partition(":")[0]
+            program = args[args.index(IMAGE) + 1 :]
+            if program[1] == "delete-object" and self.runs is not None:
+                self.registry_at_delete.append(next(self.runs.glob(f"*/{run_registry.REGISTRY_FILE}")).read_text())
+            answer = aistor_answer(program, "bucket", self.grants[self.sessions.get(holder, holder)], self.markers)
+            return (255, "", "ssh: connection reset\n") if program[1] == self.lost else answer
         if args[2:3] == ["inspect"]:
             return 1, "", f"Error response from daemon: No such {args[1]}: {args[-1]}\n"
         return 0, "", ""
-
-    def ask(self, args: list[str], asks: tuple[str, ...], **_options: Any) -> tuple[int, str, tuple[bool, ...]]:
-        code, out = self.run(args)
-        return (254, out, tuple(True for _ in asks)) if self.run_reply is None else (code, out, tuple(False for _ in asks))
 
     def read_text(self, path: str) -> str:
         return self.staged if ".renewal." in path else self.file
 
 
 WORKLOAD = {"name": "bronze", "gid": 10001}
-GRANTS = {"bronze": {"landing": ["read"]}}
+GRANTS = file_access()
+LISTED = [{"name": name, "gid": 10001 + number} for number, name in enumerate(sorted(GRANTS))]
+IMAGE = "image@sha256:" + "a" * 64
 HELD = credentials()
 
 
@@ -943,8 +1020,149 @@ class WorkloadCases(unittest.TestCase):
 
     def aws_cases(self, run: Any, host: Host, workloads: list[dict[str, Any]], grants: dict[str, Any]) -> None:
         self.runner.Stack(host, run.record, run.log)
-        with mock.patch.object(self.runner, "committed_reference", lambda _name: "image@sha256:" + "a" * 64):
-            self.runner.workload_aws_cases(run, host, workloads, "bucket", grants)
+        with mock.patch.object(self.runner, "committed_reference", lambda _name: IMAGE):
+            self.runner.workload_storage_cases(run, host, workloads, "bucket", grants)
+
+    def access_checks(self, host: Host, name: str = "bronze", grants: dict[str, dict[str, list[str]]] | None = None) -> dict[str, bool]:
+        """The storage checks of one workload whose credential file is bound to it, and the binding of its fields in the record."""
+        run = self.started()
+        self.runner.Stack(host, run.record, run.log)
+        held = GRANTS if grants is None else grants
+        listed = [item for item in LISTED if item["name"] in held]
+        self.runner.workload_access_case(run, host, {"name": name, "gid": 10001}, listed, IMAGE, "bucket", held)
+        self.assertFalse(run_minimal.form_problem(run.record))
+        return cases_of(run.record)
+
+    def test_a_workload_with_no_permitted_call_or_with_no_refused_call_of_a_mode_fails_that_case_and_its_identity(self) -> None:
+        """With no call that was let through nothing shows that the session works at all, so a list of no calls is no proof."""
+        for label, access, case in (
+            ("nothing to list", {"warehouse/bronze": ["write"]}, "workload permitted call"),
+            ("no delete that only another workload holds", {**GRANTS["bronze"], "records_input": ["delete"]}, "workload refused delete"),
+        ):
+            changed = {**{name: held for name, held in GRANTS.items() if name in ("silver", "replay", "records")}, "bronze": access}
+            if case == "workload refused delete":
+                changed = {name: {prefix: [mode for mode in modes if mode != "delete"] for prefix, modes in held.items()} for name, held in changed.items()}
+                changed["bronze"] = access
+            with self.subTest(label):
+                self.setUp()
+                checks = self.access_checks(Host(HELD, grants=changed), grants=changed)
+                self.assertEqual((False, False), (checks.get(case), checks["workload identity"]), checks)
+
+    def marked_delete(self, host: Host) -> tuple[Any, dict[str, bool], bool]:
+        """The orchestrator's cases, whose refused delete names a key alone, with the run's one cleanup after them: the run, its checks and whether the
+        read-back is clean."""
+        run = self.started()
+        stack = self.runner.Stack(host, run.record, run.log)
+        grants = {name: GRANTS[name] for name in GRANTS}
+        with mock.patch.object(self.runner, "committed_reference", lambda _name: IMAGE):
+            self.runner.workload_storage_cases(run, host, [item for item in LISTED if item["name"] in ("orchestrator", "bronze")], "bucket", grants)
+        for entry in run.registry.entries("object"):
+            self.runner.sinks_cleaner(stack, run.registry).remove(entry)
+        clean = self.runner.sinks_cleaner(stack, run.registry).objects_clear(()) and not [
+            entry for entry in run.registry.unresolved() if entry.kind == "object"
+        ]
+        self.assertFalse(run_minimal.form_problem(run.record))
+        return run, cases_of(run.record), clean
+
+    def marked_host(self, **options: Any) -> Host:
+        return Host(credentials(Workload="orchestrator"), runs=self.folder / "runs", **options)
+
+    def test_a_delete_that_names_a_key_alone_is_registered_before_it_is_sent_and_a_refused_one_reads_back_clean(self) -> None:
+        host = self.marked_host()
+        run, _, clean = self.marked_delete(host)
+        (entry,) = run.registry.entries("object")
+        self.assertRegex(entry.name, rf"^warehouse/bronze/workload_probe_{RUN_HEX}$")
+        self.assertEqual([True], [f'"name": "{entry.name}"' in text for text in host.registry_at_delete if "object" in text])
+        self.assertEqual((True, {}, None), (clean, host.markers, run.registry.version_of(entry)))
+
+    def test_a_delete_that_a_wrong_session_was_let_through_is_settled_by_its_marker_and_fails_the_case_and_the_cleanup(self) -> None:
+        """The session of bronze deletes in its own folder. Its delete leaves a marker, which that session has no grant to remove: the run knows the marker,
+        asks for exactly that version and says that it is still there."""
+        host = self.marked_host(sessions={"orchestrator": "bronze"})
+        run, _, clean = self.marked_delete(host)
+        (entry,) = run.registry.entries("object")
+        self.assertEqual({entry.name: ["syntheticMarker0"]}, host.markers)
+        self.assertEqual("syntheticMarker0", run.registry.version_of(entry))
+        removal = self.one_off_runs(host)[-2]
+        self.assertEqual(["--key", entry.name, "--version-id", "syntheticMarker0"], removal[-4:])
+        self.assertFalse(clean)
+        refused = [item.passed for item in run.record.observations if item.case == "workload refused delete"]
+        self.assertIn(False, refused)
+
+    def test_a_marker_that_the_session_may_remove_is_removed_and_the_listing_after_it_proves_that(self) -> None:
+        host = self.marked_host(sessions={"orchestrator": "wide"}, grants={**GRANTS, "wide": GRANTS["bronze"]})
+        real = lets_through
+        with mock.patch.object(test_workload_storage, "lets_through", lambda access, program: "delete-object" in program or real(access, program)):
+            run, _, clean = self.marked_delete(host)
+        (entry,) = run.registry.entries("object")
+        self.assertEqual(("syntheticMarker0", []), (run.registry.version_of(entry), host.markers[entry.name]))
+        self.assertTrue(clean)
+
+    def test_a_delete_whose_answer_was_lost_or_whose_listing_failed_is_never_clean(self) -> None:
+        for lost in ("delete-object", "list-object-versions"):
+            with self.subTest(lost=lost):
+                self.setUp()
+                host = self.marked_host()
+                host.lost = lost
+                run, _, clean = self.marked_delete(host)
+                sent = [args for args in self.one_off_runs(host) if "delete-object" in args and "--version-id" not in args]
+                # With no listing before it the delete is never sent, so there is nothing to clean.
+                self.assertEqual((1, False) if lost == "delete-object" else (0, True), (len(sent), clean))
+                self.assertIn(False, [item.passed for item in run.record.observations if item.case == "workload refused delete"])
+
+    def test_each_workloads_own_session_passes_every_check_of_its_access(self) -> None:
+        for name in GRANTS:
+            with self.subTest(name):
+                self.setUp()
+                checks = self.access_checks(Host(credentials(Workload=name)), name)
+                self.assertEqual({True}, set(checks.values()), checks)
+                self.assertEqual(
+                    {
+                        "workload permitted call",
+                        "workload refused read",
+                        "workload refused write",
+                        "workload refused delete",
+                        "workload identity",
+                    },
+                    set(checks),
+                )
+
+    def test_another_workloads_session_in_the_folder_fails_the_identity(self) -> None:
+        for name, other in (("bronze", "silver"), ("silver", "bronze"), ("replay", "ingestion_check"), ("trino", "maintenance"), ("orchestrator", "replay")):
+            with self.subTest(name, session=other):
+                self.setUp()
+                self.assertFalse(self.access_checks(Host(credentials(Workload=name), sessions={name: other}), name)["workload identity"])
+
+    def test_a_credential_file_that_is_bound_to_another_workload_or_to_none_fails_the_identity(self) -> None:
+        for label, held in (("another workload", credentials(Workload="silver")), ("no binding", credentials(Issuer=None, Workload=None)), ("no document", "")):
+            with self.subTest(label):
+                self.setUp()
+                self.assertFalse(self.access_checks(Host(held))["workload identity"])
+
+    def test_the_sessions_that_the_limit_names_are_the_ones_that_no_call_tells_apart(self) -> None:
+        alike = {name: workload_storage.proof_plan(name, GRANTS).alike for name in GRANTS}
+        self.assertEqual({name: others for name, others in alike.items() if others}, self.runner.ALIKE_SESSIONS)
+        for name, others in self.runner.ALIKE_SESSIONS.items():
+            for word in (name, *others):
+                self.assertIn(word, self.runner.IDENTITY_LIMIT)
+
+    def test_every_storage_call_names_aistor_and_a_call_that_does_not_never_starts(self) -> None:
+        host = Host(HELD)
+        self.access_checks(host)
+        for words in self.one_off_runs(host):
+            workload_storage.require_aistor(words, host.project, "bronze", IMAGE)
+        self.setUp()
+        host = Host(HELD)
+        whole = workload_storage.access_words
+
+        def no_endpoint(project: str, workload: str) -> list[str]:
+            words = whole(project, workload)
+            at = words.index("AWS_ENDPOINT_URL_S3=http://aistor:9000")
+            return [*words[: at - 1], *words[at + 1 :]]
+
+        with mock.patch.object(self.runner, "access_words", no_endpoint), self.assertRaises(workload_storage.StorageRefused):
+            self.access_checks(host)
+        self.assertEqual([], self.one_off_runs(host))
 
     def test_a_credential_file_that_is_not_read_as_credentials_is_never_written_over_and_fails_the_renewal(self) -> None:
         for label, held in (("not JSON", "cat: input/output error"), ("blank", ""), ("no access key", json.dumps({"Expiration": "2000-01-01T00:00:00Z"}))):
@@ -963,9 +1181,9 @@ class WorkloadCases(unittest.TestCase):
         self.assertTrue(cases_of(run.record)[self.runner.RENEWAL_CASE])
         self.assertFalse(run_minimal.form_problem(run.record))
 
-    def test_a_listed_workload_that_the_variable_file_does_not_name_or_that_has_another_form_fails_and_reaches_no_command(self) -> None:
+    def test_a_listed_workload_that_the_grants_file_does_not_name_or_that_has_another_form_fails_and_reaches_no_command(self) -> None:
         for label, listed in (
-            ("not in the variable file", [{"name": "stranger", "gid": 10009}]),
+            ("not in the grants file", [{"name": "stranger", "gid": 10009}]),
             ("a name of another form", [{"name": "bronze; reboot", "gid": 10001}]),
             ("a group of another form", [{"name": "bronze", "gid": "10001 --privileged"}]),
             ("no name", [{"gid": 10001}]),
@@ -974,8 +1192,9 @@ class WorkloadCases(unittest.TestCase):
             ("not a list", "bronze"),
         ):
             with self.subTest(label=label):
-                self.assertEqual([], self.runner.known_workloads(listed, GRANTS))
-        self.assertEqual([WORKLOAD], self.runner.known_workloads([WORKLOAD], GRANTS))
+                self.assertEqual([], self.runner.known_workloads(listed, {"bronze": GRANTS["bronze"]}))
+        self.assertEqual([WORKLOAD], self.runner.known_workloads([WORKLOAD], {"bronze": GRANTS["bronze"]}))
+        self.assertEqual([], self.runner.known_workloads([WORKLOAD], GRANTS), "the host lists fewer workloads than the grants file")
 
     def one_off_runs(self, host: Host) -> list[list[str]]:
         return [args for args in host.sent if args[:2] == ["docker", "run"]]
@@ -985,7 +1204,7 @@ class WorkloadCases(unittest.TestCase):
         host = Host(HELD, runs=self.folder / "runs")
         self.aws_cases(run, host, [WORKLOAD], GRANTS)
         sent = self.one_off_runs(host)
-        self.assertGreaterEqual(len(sent), 3)
+        self.assertGreaterEqual(len(sent), 4)
         names = [args[args.index("--name") + 1] for args in sent]
         self.assertEqual(len(names), len(set(names)))
         self.assertTrue(all(re.fullmatch(rf"secret_sinks-{RUN_HEX}-[0-9a-f]{{8}}", name) for name in names), names)
@@ -1020,11 +1239,27 @@ class WorkloadCases(unittest.TestCase):
     def test_a_one_off_that_raises_is_the_run_s_to_remove_by_its_name(self) -> None:
         run = self.started()
         host = Host(HELD)
-        self.runner.Stack(host, run.record, run.log)
-        with mock.patch.object(host, "run", side_effect=TimeoutExpired(["docker"], 1.0)), self.assertRaises(TimeoutExpired):
+        answer = host.capture
+
+        def broken(args: list[str], **options: Any) -> tuple[int, str, str]:
+            if args[:2] == ["docker", "run"]:
+                raise RuntimeError("synthetic error after the launch")
+            return answer(args, **options)
+
+        with mock.patch.object(host, "capture", broken), self.assertRaises(RuntimeError):
             self.aws_cases(run, host, [WORKLOAD], GRANTS)
         (entry,) = run.registry.entries("container")
         self.assertEqual((True, []), (run.registry.cleared(entry), run.registry.unresolved()))
+
+
+@unittest.skipUnless(present("secret_sinks"), ABSENT)
+class CommandsOfTheHostModes(unittest.TestCase):
+    def test_the_text_of_the_runner_gives_the_whole_command_of_each_host_mode_that_starts_the_ingestion_group(self) -> None:
+        runner: Any = import_runner("secret_sinks")
+        text = str(runner.__doc__)
+        given = set(re.findall(r"``(\.venv/bin/python -m tests\.e2e\.secret_sinks host (?:sweep|workload)[^`]*)``", text))
+        self.assertEqual({runner.MANAGED_RERUNS["host sweep"], runner.RENEW_RERUNS[True]}, given)
+        self.assertRegex(" ".join(text.split()), r"--start-and-stop-group ingestion.*which the owner allows before each run")
 
 
 @unittest.skipUnless(present("secret_sinks"), ABSENT)

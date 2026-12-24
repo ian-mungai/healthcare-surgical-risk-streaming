@@ -10,7 +10,9 @@ Each case makes a small synthetic group in a temporary folder and starts the rea
    neighbouring modules give methods of one class, and its fixtures run once for each of them.
 2. Two workers share a process or a temporary folder, a temporary folder is reached through a link, or more workers than asked for run at once.
 3. The shares follow saved times that a module changed during the run, the longest module does not get the emptiest share, or a times file that is
-   missing or damaged fails the run.
+   missing or damaged fails the run. The parts of a group (``--shard``) leave a module out or hold one twice: they follow the machine's saved times or the
+   number of workers, or what a module gives (its tests, their module, an error at import) on one machine and not on another, a module without a tracked
+   time is in no part, or a part runs although its tracked times cannot be read or the discovery left a file out. A part is not named.
 4. A run passes although a test failed, the discovery ended early, a module has no result, two results or one of another share's worker, a worker ended early
    (behind the summary of an inner run, in the middle of a line, after its last module) or with another status than its results give, no test ran, a test file
    sits where discovery does not see it, or the deadline ended or can never come. A copy of a worker that a test made gives the results that the worker
@@ -417,6 +419,121 @@ class ShareTest(SyntheticGroup):
                 self.assertEqual(shares, self.workers_of("abcd"))
                 self.assertEqual({f"tests.fast.test_{name}" for name in "abcd"}, set(json.loads(times.read_text(encoding="utf-8"))))
 
+    def test_the_parts_of_a_group_hold_each_module_once_whatever_the_workers_and_the_saved_times(self) -> None:
+        for name in "abcde":
+            self.add(f"test_{name}.py", CASE + NOTE.format(name=name, meets="", hold=0))
+        self.add("module_seconds.json", '{"tests.fast.test_a": 9, "tests.fast.test_b": 3, "tests.fast.test_c": 3, "tests.fast.test_d": 3}')
+        (self.root / "runs").mkdir()
+        # The module without a tracked time (e) counts as much as the mean of the others, 4.5 s.
+        for index, workers, saved, wanted in (
+            (1, "1", '{"tests.fast.test_e": 100}', "a"),
+            (2, "2", '{"tests.fast.test_b": 100}', "de"),
+            (3, "4", "{}", "bc"),
+        ):
+            with self.subTest(part=index):
+                for note in self.notes.iterdir():
+                    note.unlink()
+                (self.root / "runs" / "test_times_fast.json").write_text(saved, encoding="utf-8")
+                result = self.run_group("--workers", workers, "--shard", f"{index}/3")
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual(wanted, "".join(sorted(path.name for path in self.notes.iterdir() if path.suffix != ".began")))
+                many = len(wanted)
+                self.assertIn(f"{many} of {many} tests ran in {many} modules (part {index} of 3 of a group of 5 modules), 0 skipped, 0 problems", result.stdout)
+
+    def test_a_module_that_gives_other_tests_on_another_machine_moves_no_module_to_another_part(self) -> None:
+        for name in "acd":
+            self.add(f"test_{name}.py", CASE + NOTE.format(name=name, meets="", hold=0))
+        seconds = {"tests.fast.test_a": 5, "tests.fast.test_b": 4, "tests.fast.test_c": 3, "tests.fast.test_d": 2}
+        self.add("module_seconds.json", json.dumps(seconds))
+        gives = "\n\ndef load_tests(loader, tests, pattern):\n    return {} if 'OTHER' in os.environ else tests\n"
+        for label, other in {
+            "no test": gives.format("unittest.TestSuite()"),
+            "the tests of another module": "\n\nfrom tests.fast import test_c\n" + gives.format("loader.loadTestsFromTestCase(test_c.T)"),
+            "an error at import": "\n\nif 'OTHER' in os.environ:\n    raise ImportError('planted error')\n",
+            "a skip at import": "\n\nif 'OTHER' in os.environ:\n    raise unittest.SkipTest('planted skip')\n",
+        }.items():
+            self.add("test_b.py", CASE + NOTE.format(name="b", meets="", hold=0) + other)
+            for index, wanted in ((1, "ad"), (2, "bc")):
+                for machine in ({}, {"OTHER": "1"}):
+                    with self.subTest(module=label, part=index, machine=machine):
+                        for note in self.notes.iterdir():
+                            note.unlink()
+                        self.env = {name: value for name, value in self.env.items() if name != "OTHER"} | machine
+                        result = self.run_group("--shard", f"{index}/2")
+                        ran = {path.name for path in self.notes.iterdir() if path.suffix != ".began"}
+                        self.assertEqual(set(wanted) - {"b"}, ran - {"b"}, result.stdout + result.stderr)
+
+    def test_a_file_that_the_discovery_leaves_out_fails_the_part_and_nothing_runs(self) -> None:
+        dropped = "\n\ndef load_tests(loader, tests, pattern):\n    return None\n"
+        for number, (label, (name, text, missing)) in enumerate(
+            {
+                "a module that gives None": ("test_b.py", CASE + NOTE.format(name="b", meets="", hold=0) + dropped, "b"),
+                "a package that skips itself": ("__init__.py", "import unittest\n\nraise unittest.SkipTest('planted skip')\n", "abcd"),
+                "a package that does not load": ("__init__.py", "raise ImportError('planted error')\n", "abcd"),
+                "a package that chooses its tests": ("__init__.py", CHOICE, "abcd"),
+            }.items()
+        ):
+            self.make_group(f"group_{number}")
+            for module in "abcd":
+                self.add(f"test_{module}.py", CASE + NOTE.format(name=module, meets="", hold=0))
+            self.add(name, text)
+            self.add("module_seconds.json", '{"tests.fast.test_a": 1}')
+            for index in (1, 2):
+                with self.subTest(group=label, part=index):
+                    result = self.run_group("--shard", f"{index}/2")
+                    self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                    files = ", ".join(f"tests/fast/test_{module}.py" for module in missing)
+                    self.assertIn(f"the discovery left out {files}, so the parts cannot be told", result.stdout)
+                    self.assertEqual([], list(self.notes.iterdir()))
+
+    def test_a_folder_that_skips_itself_on_another_machine_moves_no_module_to_another_part(self) -> None:
+        for name in "abcd":
+            self.add(f"test_{name}.py", CASE + NOTE.format(name=name, meets="", hold=0))
+        self.add("module_seconds.json", json.dumps({f"tests.fast.test_{name}": 0.1 for name in "abcd"}))
+        self.add("more/__init__.py", "import os, unittest\n\nif 'OTHER' in os.environ:\n    raise unittest.SkipTest('planted skip')\n")
+        (self.root / "tests" / "fast" / "more" / "sub").mkdir()
+        self.add("more/sub/__init__.py", "")
+        for index, wanted in ((1, "ac"), (2, "bd")):
+            for machine in ({}, {"OTHER": "1"}):
+                with self.subTest(part=index, machine=machine):
+                    for note in self.notes.iterdir():
+                        note.unlink()
+                    self.env = {name: value for name, value in self.env.items() if name != "OTHER"} | machine
+                    result = self.run_group("--shard", f"{index}/2")
+                    self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                    self.assertEqual(set(wanted), {path.name for path in self.notes.iterdir() if path.suffix != ".began"})
+
+    def test_the_modules_of_a_part_are_shared_out_by_the_tracked_times_when_the_machine_saved_none(self) -> None:
+        for name in "abcd":
+            self.add(f"test_{name}.py", CASE + NOTE.format(name=name, meets="", hold=0))
+        self.add("test_e.py", FAILS)
+        seconds = {"tests.fast.test_a": 9, "tests.fast.test_b": 3, "tests.fast.test_c": 3, "tests.fast.test_d": 3, "tests.fast.test_e": 18}
+        self.add("module_seconds.json", json.dumps(seconds))
+        result = self.run_group("--workers", "2", "--shard", "2/2")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual({"a", "bcd"}, self.workers_of("abcd"))
+        failing = self.run_group("--workers", "2", "--shard", "1/2")
+        self.assertEqual(1, failing.returncode, failing.stdout + failing.stderr)
+        self.assertIn("tests.fast.test_e (position 6): it failed\n", failing.stdout)
+
+    def test_a_part_whose_tracked_times_cannot_be_read_fails_and_runs_nothing(self) -> None:
+        self.add("test_a.py", CASE + NOTE.format(name="a", meets="", hold=0))
+        for text in (None, '{"tests.fast.test_a": 9', '{"tests.fast.test_a": "soon"}', '{"tests.fast.test_a": NaN}', "{}"):
+            with self.subTest(times=text):
+                if text is not None:
+                    self.add("module_seconds.json", text)
+                result = self.run_group("--shard", "1/2")
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn("== the parts: tests/fast/module_seconds.json gives no time of a module", result.stdout)
+                self.assertEqual([], list(self.notes.iterdir()))
+
+    def test_a_part_that_does_not_exist_is_refused(self) -> None:
+        self.add("test_a.py", CASE + NOTE.format(name="a", meets="", hold=0))
+        for shard in ("0/2", "3/2", "1", "a/b", "1/0", "-1/2", "1/2/2"):
+            with self.subTest(shard=shard):
+                self.assertEqual(2, self.run_group(f"--shard={shard}").returncode)
+                self.assertEqual([], list(self.notes.iterdir()))
+
     def test_times_that_change_during_the_run_change_no_share(self) -> None:
         for name in "abcd":
             self.add(f"test_{name}.py", CASE + NOTE.format(name=name, meets="", hold=0) + (CHANGES_TIMES if name == "a" else ""))
@@ -625,9 +742,9 @@ class StopTest(SyntheticGroup):
 
     def test_a_worker_that_cannot_start_fails_the_run_and_ends_the_others(self) -> None:
         self.add("test_z.py", PASSES + REFUSES.format("pass"))
-        self.add(
-            "test_hangs.py", CASE + "    def test_it(self):\n        Path(os.environ['NOTES'], 'hangs').write_text(str(os.getpid()))\n        time.sleep(60)\n"
-        )
+        # The file gets its name once it holds the whole process ID, so a worker that is stopped while it writes leaves no empty file of that name.
+        hangs = "    def test_it(self):\n        note = Path(os.environ['NOTES'], 'hangs_written')\n        note.write_text(str(os.getpid()))\n"
+        self.add("test_hangs.py", CASE + hangs + "        note.rename(note.with_name('hangs'))\n        time.sleep(60)\n")
         result = self.run_group("--workers", "3", "--deadline", "30")
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn("the run: its program exited with 1\n", result.stdout)
@@ -639,7 +756,8 @@ class StopTest(SyntheticGroup):
 
     def test_a_worker_that_ignores_the_interrupt_after_a_refused_start_is_killed_and_the_refusal_is_shown(self) -> None:
         stubborn = "    def test_it(self):\n        import signal\n        signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
-        stubborn += "        Path(os.environ['NOTES'], 'stubborn').write_text(str(os.getpid()))\n        time.sleep(60)\n"
+        stubborn += "        note = Path(os.environ['NOTES'], 'stubborn_written')\n        note.write_text(str(os.getpid()))\n"
+        stubborn += "        note.rename(note.with_name('stubborn'))\n        time.sleep(60)\n"
         # The third start is refused only when worker 2 ignores the interrupt and worker 1 has given its last line, so worker 1 always keeps its result.
         waits = "end, lines = time.monotonic() + 30, sys.modules['__main__'].given['workers'][0][0]\n        while time.monotonic() < end:\n"
         waits += "            if Path(os.environ['NOTES'], 'stubborn').exists() and b'\"end\": true' in os.pread(lines, 100_000, 0):\n"

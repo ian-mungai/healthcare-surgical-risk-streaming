@@ -6,20 +6,26 @@ Applying the document to a running Airbyte needs the cluster and is proven in th
 
 from __future__ import annotations
 
+import http.server
 import json
 import re
 import shutil
+import socket
+import stat
 import tempfile
+import threading
+import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from scripts.process import run_command
-from scripts.project_config import ROOT
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.ansible_paths import group_variables
-from tests.slow.ansible_support import PLAYBOOK_SECONDS, environment, run_playbook
+from tests.slow.ansible_support import PLAYBOOK_SECONDS, ansible_command, environment, run_playbook, staged_ansible
 from tests.slow.test_airbyte_role import GROUP, OWNER, ROLE, flatten, role_tasks, run_tasks
+from tests.slow.test_publisher_proxy import load_module
 
 BUCKET = "imungai-example-project"
 FULL_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
@@ -80,7 +86,7 @@ class PlacementTest(unittest.TestCase):
         self.assertNotIn("aws_key.yml", names)
 
     def test_the_connection_playbook_runs_the_connection_tasks_of_the_role_as_root_on_the_host_and_has_a_valid_syntax(self) -> None:
-        playbook = load_yaml((ROOT / "ansible" / "connection.yml").read_text())
+        playbook = load_yaml((staged_ansible() / "connection.yml").read_text())
         if not isinstance(playbook, list):
             self.fail("the playbook must be a list")
         (play,) = playbook
@@ -104,13 +110,15 @@ class PlacementTest(unittest.TestCase):
             {"name": "compose_stack", "tasks_from": "start_orchestration.yml"}, start["ansible.builtin.include_role"], "the code location starts last"
         )
         self.assertEqual(ready, start["when"], "nothing that uses the lake starts without the bucket check of this run")
-        result = run_command(
-            str(ROOT / ".venv" / "bin" / "ansible-playbook"),
-            ["--syntax-check", "connection.yml"],
-            cwd=ROOT / "ansible",
-            env=environment(Path(tempfile.mkdtemp(prefix="connection_syntax_"))) | {"ANSIBLE_CONFIG": "ansible.cfg"},
-            timeout=PLAYBOOK_SECONDS,
-        )
+        with tempfile.TemporaryDirectory(prefix="connection_syntax_") as scratch:
+            result = ansible_command(
+                "ansible-playbook",
+                ["--syntax-check", "connection.yml"],
+                cwd=staged_ansible(),
+                env=environment(Path(scratch)) | {"ANSIBLE_CONFIG": "ansible.cfg"},
+                timeout=PLAYBOOK_SECONDS,
+                places=(Path(scratch),),
+            )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_the_connection_tasks_place_no_key_and_read_the_saved_bridge_before_they_render_the_document(self) -> None:
@@ -324,11 +332,15 @@ class AistorRouteTest(unittest.TestCase):
         self.assertIn("ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:9000\n", service)
 
     def test_the_target_is_the_port_that_the_aistor_service_publishes_on_the_local_address_and_no_deploy_file_moves_it(self) -> None:
-        document: Any = load_yaml((ROOT / "compose" / "services" / "aistor.yml").read_text())
+        document: Any = load_yaml((staged_ansible().parent / "compose" / "services" / "aistor.yml").read_text())
         published = document["services"]["aistor"]["ports"]
         self.assertEqual([f"127.0.0.1:${{AISTOR_HOST_PORT:-{group_variables()['airbyte_aistor_target_port']}}}:9000"], published)
-        texts = [path for path in (ROOT / "ansible").rglob("*") if path.is_file() and path.suffix in (".yml", ".yaml", ".j2", ".py", ".cfg", ".sh")]
-        setters = [str(path.relative_to(ROOT)) for path in texts if "AISTOR_HOST_PORT" in path.read_text()]
+        texts = [
+            path
+            for path in (staged_ansible().parent / "ansible").rglob("*")
+            if path.is_file() and path.suffix in (".yml", ".yaml", ".j2", ".py", ".cfg", ".sh")
+        ]
+        setters = [str(path.relative_to(staged_ansible().parent)) for path in texts if "AISTOR_HOST_PORT" in path.read_text()]
         self.assertEqual([], setters, "the published port is Compose's default, so the route's target is that default")
 
 
@@ -342,10 +354,16 @@ class PublisherRouteTest(unittest.TestCase):
             "airbyte_directory": str(folder / "airbyte"),
             "airbyte_bridge_address": "10.42.9.1",
             "airbyte_postgres_unit_directory": str(folder / "units"),
+            "airbyte_publisher_proxy_script": str(folder / "sbin" / "publisher_proxy"),
             "airbyte_publisher_proxy_unit": "airbyte-publisher-route",
             "airbyte_publisher_proxy_port": 9100,
         }
         return run_tasks(["publisher_route_units.yml"], variables | (extra or {}))
+
+    @staticmethod
+    def make_folders(folder: Path) -> None:
+        for name in ("units", "sbin", "airbyte"):
+            (folder / name).mkdir()
 
     def test_the_route_is_made_before_the_release_and_after_the_bridge_address_is_known(self) -> None:
         tasks = load_yaml((ROLE / "tasks" / "main.yml").read_text())
@@ -364,24 +382,44 @@ class PublisherRouteTest(unittest.TestCase):
     def test_the_units_listen_on_the_bridge_address_start_the_script_by_socket_activation_and_the_script_is_placed_as_it_is(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
-            (folder / "units").mkdir()
+            self.make_folders(folder)
             code, output = self.units(folder)
-            socket = (folder / "units" / "airbyte-publisher-route.socket").read_text()
+            listener = (folder / "units" / "airbyte-publisher-route.socket").read_text()
             service = (folder / "units" / "airbyte-publisher-route.service").read_text()
-            placed = (folder / "airbyte" / "publisher_proxy.py").read_bytes()
+            placed = (folder / "sbin" / "publisher_proxy").read_bytes()
+            mode = stat.S_IMODE((folder / "sbin" / "publisher_proxy").stat().st_mode)
         self.assertEqual(0, code, output)
         self.assertEqual((ROLE / "files" / "publisher_proxy.py").read_bytes(), placed)
-        self.assertIn("ListenStream=10.42.9.1:9100\n", socket)
-        self.assertIn("FreeBind=true\n", socket)
-        self.assertRegex(service, rf"ExecStart=/usr/bin/python3 -I {re.escape(str(folder))}/airbyte/publisher_proxy\.py\n")
+        self.assertEqual(0o755, mode, "the service's throwaway user reads the script as one of the others")
+        self.assertIn("ListenStream=10.42.9.1:9100\n", listener)
+        self.assertIn("FreeBind=true\n", listener)
+        self.assertRegex(service, rf"ExecStart=/usr/bin/python3 -I {re.escape(str(folder))}/sbin/publisher_proxy\n")
         for line in ("DynamicUser=yes", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes"):
             self.assertIn(line + "\n", service)
         self.assertNotIn("socket-proxyd", service)
 
+    def test_the_script_has_the_place_and_the_owner_of_the_hosts_other_helpers(self) -> None:
+        variables = group_variables()
+        self.assertEqual("/usr/local/sbin/publisher_proxy", variables.get("airbyte_publisher_proxy_script"))
+        self.assertEqual(("root", "root"), (variables["airbyte_owner"], variables["airbyte_group"]))
+
+    def test_the_copy_of_an_earlier_deploy_is_removed_and_the_folder_and_its_other_files_stay(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            self.make_folders(folder)
+            for name in ("publisher_proxy.py", "values.yaml"):
+                (folder / "airbyte" / name).write_text("kept\n")
+            code, output = self.units(folder)
+            self.assertEqual(0, code, output)
+            self.assertEqual(["values.yaml"], [path.name for path in (folder / "airbyte").iterdir()])
+            code, output = self.units(folder)
+        self.assertEqual(0, code, output)
+        self.assertRegex(output, r"changed=0\s")
+
     def test_a_second_run_changes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             folder = Path(scratch)
-            (folder / "units").mkdir()
+            self.make_folders(folder)
             self.units(folder)
             code, output = self.units(folder)
         self.assertEqual(0, code, output)
@@ -396,11 +434,151 @@ class PublisherRouteTest(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change), tempfile.TemporaryDirectory() as scratch:
                 folder = Path(scratch)
-                (folder / "units").mkdir()
+                self.make_folders(folder)
                 code, output = self.units(folder, change)
                 self.assertNotEqual(0, code, output)
                 self.assertIn("the publisher route's unit name", output)
                 self.assertEqual([], list((folder / "units").iterdir()))
+
+
+class PublisherRouteAnswerTest(unittest.TestCase):
+    """systemd starts the proxy at the first connection, so a started socket does not show that the script runs: the deploy sends one request through it. The
+    request is one that the proxy refuses by itself (its 403 and its own header), so the check asks nothing of the publisher. The real script answers here, on a
+    local socket. Failure modes: no answer, another status, a 403 of another server, a redirect to the proxy, a first start that takes longer than one request
+    waits, an answer that never comes, and a check run, which must ask nothing because it started nothing."""
+
+    def verify(self, port: int, seconds: int = 1) -> tuple[int, str]:
+        variables: dict[str, object] = {"airbyte_bridge_address": "127.0.0.1", "airbyte_publisher_proxy_port": port}
+        return run_tasks(["verify_publisher_route.yml"], variables | {"airbyte_publisher_deadline_seconds": seconds})
+
+    @staticmethod
+    def proxy_server(listener: socket.socket) -> http.server.ThreadingHTTPServer:
+        proxy = load_module()
+        made: http.server.ThreadingHTTPServer = proxy.make_server(listener, proxy.Upstream(host="127.0.0.1", port=9, secure=False, timeout=5.0))
+        return made
+
+    @staticmethod
+    @contextmanager
+    def serving(server: http.server.HTTPServer) -> Iterator[int]:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield int(server.server_address[1])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+
+    def test_the_check_runs_after_the_readiness_check_when_the_pods_and_so_the_bridge_are_up(self) -> None:
+        tasks = load_yaml((ROLE / "tasks" / "main.yml").read_text())
+        if not isinstance(tasks, list):
+            self.fail("the task list must be a list")
+        names = [str(task.get("ansible.builtin.include_tasks")) for task in tasks if isinstance(task, dict)]
+        self.assertEqual("verify_publisher_route.yml", names[names.index("verify.yml") + 1])
+
+    def test_the_proxys_own_refusal_passes_changes_nothing_and_asks_the_publisher_nothing(self) -> None:
+        proxy = load_module()
+        listener = socket.create_server(("127.0.0.1", 0))
+        with socket.create_server(("127.0.0.1", 0)) as publisher:
+            publisher.setblocking(False)
+            upstream = proxy.Upstream(host="127.0.0.1", port=publisher.getsockname()[1], secure=False, timeout=5.0)
+            with self.serving(proxy.make_server(listener, upstream)) as port:
+                code, output = self.verify(port)
+            with self.assertRaises(BlockingIOError):
+                publisher.accept()
+        self.assertEqual(0, code, output)
+        self.assertIn('"status": 403', output)
+        self.assertRegex(output, r"changed=0\s+unreachable=0\s+failed=0\s")
+
+    def test_a_script_that_does_not_start_and_an_answer_that_is_not_the_proxys_stop_the_deploy(self) -> None:
+        class Closed(http.server.BaseHTTPRequestHandler):
+            """What a client sees when the service ends before it answers: a connection that closes with no reply."""
+
+            def handle(self) -> None:
+                return
+
+        with self.subTest(answer="none"), self.serving(http.server.HTTPServer(("127.0.0.1", 0), Closed)) as port:
+            code, output = self.verify(port)
+            self.assertNotEqual(0, code, output)
+            self.assertIn("Ask the publisher's proxy", output)
+            self.assertRegex(output, r"failed=1\s")
+        with self.subTest(answer="another status"), self.serving(http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)) as port:
+            code, output = self.verify(port)
+            self.assertNotEqual(0, code, output)
+            self.assertIn("Status code was 501 and not [403]", output)
+
+    def test_a_refusal_of_another_server_and_a_redirect_to_the_proxy_stop_the_deploy(self) -> None:
+        class Refusing(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_error(403)
+
+        with self.serving(http.server.HTTPServer(("127.0.0.1", 0), Refusing)) as port:
+            code, output = self.verify(port)
+        self.assertNotEqual(0, code, output)
+        self.assertRegex(output, r"failed=1\s")
+        with self.serving(self.proxy_server(socket.create_server(("127.0.0.1", 0)))) as target:
+
+            class Redirecting(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{target}/")
+                    self.end_headers()
+
+            with self.serving(http.server.HTTPServer(("127.0.0.1", 0), Redirecting)) as port:
+                code, output = self.verify(port)
+            self.assertNotEqual(0, code, output)
+            self.assertIn("Status code was 302 and not [403]", output)
+            self.assertEqual(0, self.verify(target)[0], "the control: the target of the redirect is the proxy")
+
+    def test_a_first_start_that_is_slower_than_one_request_passes_within_the_deadline(self) -> None:
+        """The socket takes the connections at once, as systemd's does, and the script answers them only after the first request gave up."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = int(listener.getsockname()[1])
+        started: list[http.server.HTTPServer] = []
+
+        def start() -> None:
+            started.append(self.proxy_server(listener))
+            started[0].serve_forever()
+
+        timer = threading.Timer(25, start)
+        timer.start()
+        try:
+            code, output = self.verify(port, seconds=60)
+        finally:
+            timer.join(timeout=0.1)
+            for server in started:
+                server.shutdown()
+            timer.cancel()
+            timer.join(timeout=10)
+            listener.close()
+        self.assertEqual(0, code, output)
+        self.assertIn("FAILED - RETRYING", output)
+
+    def test_a_script_that_never_answers_stops_the_deploy_at_the_deadline(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            began = time.monotonic()
+            code, output = self.verify(int(listener.getsockname()[1]), seconds=5)
+        self.assertNotEqual(0, code, output)
+        self.assertLess(time.monotonic() - began, 45, "one request after the deadline is not started")
+        self.assertRegex(output, r"failed=1\s")
+        self.assertEqual(60, group_variables()["airbyte_publisher_deadline_seconds"])
+
+    def test_a_check_run_asks_nothing(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryDirectory() as scratch:
+            listener.setblocking(False)
+            folder = Path(scratch).resolve()
+            playbook = folder / "check.yml"
+            tasks = staged_ansible() / "roles" / "airbyte" / "tasks" / "verify_publisher_route.yml"
+            playbook.write_text(f"- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n    - ansible.builtin.include_tasks: {tasks}\n")
+            variables = {
+                "airbyte_bridge_address": "127.0.0.1",
+                "airbyte_publisher_proxy_port": listener.getsockname()[1],
+                "airbyte_publisher_deadline_seconds": 1,
+            }
+            result = run_playbook(folder, playbook, ["--check", "-i", "localhost,", "--extra-vars", json.dumps(variables)])
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
 
 class RetireProjectKeyTest(unittest.TestCase):
@@ -461,6 +639,7 @@ class FlattenTest(unittest.TestCase):
             "aistor_route.yml",
             "publisher_route.yml",
             "publisher_route_units.yml",
+            "verify_publisher_route.yml",
             "retire_project_key.yml",
         ):
             for task in flatten(role_tasks()[name]):

@@ -1,7 +1,8 @@
 """The wrapper keeps Terraform's state in the environment's local state folder, with the seal, the lock and the backups of ``scripts.infra.local_state``.
 
 Each case runs the real ``save_plan``, ``apply_plan`` and ``state_json`` against a stand-in ``terraform`` program that only does what a local backend does:
-``init`` records the backend path it was given, ``plan`` writes a plan file, ``show`` prints a plan or the state, and ``apply`` writes the next state file.
+``init`` records the backend path it was given, ``plan`` writes a plan file, ``show`` prints the state or a plan that names each resource of the state, and
+``apply`` writes the next state file.
 The stand-in also records every call, and whether the project lock was held at that moment. It substitutes for Terraform, so these cases prove the wrapper's
 own rules and never what real Terraform does with a state file.
 """
@@ -27,6 +28,7 @@ from scripts.infra import local_state, state_bootstrap, terraform_wrapper
 from scripts.infra.local_state import LocalStateError
 from scripts.infra.state_bootstrap import RunBinding
 from scripts.infra.terraform_wrapper import WrapperError, apply_plan, save_plan, state_json
+from tests.fast.test_terraform_wrapper import WHOLE_PLAN
 
 STANDIN = """#!PYTHON_PATH
 import fcntl, json, os, sys, time
@@ -62,9 +64,16 @@ elif command == "workspace":
 elif command == "plan":
     Path(next(item for item in arguments if item.startswith("-out="))[5:]).write_bytes(b"plan")
 elif command == "show" and "-json" in arguments and len(arguments) == 3:
-    print((home / "plan.json").read_text())
+    held = json.loads(state_path.read_text())["resources"] if state_path and state_path.exists() else []
+    kept = [{"address": f"{item['type']}.{item['name']}", "mode": item["mode"], "type": item["type"]} for item in held]
+    changes = [named | {"change": {"actions": ["no-op"], "before": item["instances"][0]["attributes"]}} for named, item in zip(kept, held)]
+    plan = json.loads((home / "plan.json").read_text())
+    print(json.dumps(plan | {"resource_changes": changes, "planned_values": {"root_module": {"resources": kept}}}))
 elif command == "show" and "-json" in arguments:
-    print(state_path.read_text() if state_path and state_path.exists() else "{}")
+    held = json.loads(state_path.read_text()) if state_path and state_path.exists() else {"resources": []}
+    shown = [{"address": f"{item['type']}.{item['name']}", "mode": item["mode"], "type": item["type"], "values": item["instances"][0]["attributes"]}
+             for item in held["resources"]]
+    print(json.dumps({"format_version": "1.0"} | ({"values": {"root_module": {"resources": shown}}} if shown else {})))
 elif command == "show":
     print("plan text")
 elif command == "apply" and setup.get("errored") == "after_a_partial_write":
@@ -78,7 +87,7 @@ elif command == "apply" and setup.get("errored"):
 elif command == "apply":
     time.sleep(setup.get("slow_apply", 0))
     serial = json.loads(state_path.read_text())["serial"] + 1 if state_path.exists() else 1
-    resources = [{"type": "aws_instance", "name": "host", "instances": [{}]}]
+    resources = [{"mode": "managed", "type": "aws_instance", "name": "host", "instances": [{"attributes": {"id": "i-0aaa"}}]}]
     state_path.write_text(json.dumps({"version": 4, "serial": serial, "lineage": setup["lineage"], "resources": resources}))
     if setup.get("fail_apply"):
         print("apply failed", file=sys.stderr)
@@ -129,6 +138,8 @@ CONFIGURATION = {
     "TAILSCALE_CLIENT_ID": "example-id",
     "TAILSCALE_AUDIENCE": "example-audience",
 }
+# One resource as Terraform's state file holds it.
+HELD = {"mode": "managed", "type": "aws_instance", "name": "host", "instances": [{"attributes": {"id": "i-0aaa"}}]}
 LINEAGE = "11111111-2222-3333-4444-555555555555"
 
 
@@ -156,7 +167,8 @@ class StateWrapperCase(unittest.TestCase):
         self.folder = local_state.state_folder("dev")
         self.state = self.folder / local_state.STATE_NAME
         self.setup_standin()
-        plan = {"variables": {name: {"value": value} for name, value in HEAVY_INPUTS.items()} | {"aws_region": {"value": "us-west-2"}}, "resource_changes": []}
+        variables = {name: {"value": value} for name, value in HEAVY_INPUTS.items()} | {"aws_region": {"value": "us-west-2"}}
+        plan = WHOLE_PLAN | {"variables": variables}
         (self.root / "standin" / "plan.json").write_text(json.dumps(plan))
 
     def setup_standin(self, **changes: object) -> None:
@@ -191,7 +203,7 @@ class StateWrapperCase(unittest.TestCase):
     def sealed_state(self, serial: int = 4, lineage: str = LINEAGE) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.folder.chmod(0o700)
-        self.state.write_text(json.dumps({"version": 4, "serial": serial, "lineage": lineage, "resources": [{"instances": [{}]}]}))
+        self.state.write_text(json.dumps({"version": 4, "serial": serial, "lineage": lineage, "resources": [HELD]}))
         local_state.seal(self.folder)
 
 
@@ -247,7 +259,7 @@ class RefusalTest(StateWrapperCase):
         self.refused_before_terraform(self.run_binding(), "another lineage")
 
     def sealed_state_file_with(self, serial: int, lineage: str = LINEAGE) -> None:
-        self.state.write_text(json.dumps({"version": 4, "serial": serial, "lineage": lineage, "resources": [{"instances": [{}]}]}))
+        self.state.write_text(json.dumps({"version": 4, "serial": serial, "lineage": lineage, "resources": [HELD]}))
 
     def test_an_approved_first_use_is_accepted_once_and_the_first_sealed_apply_consumes_it(self) -> None:
         run = self.run_binding()

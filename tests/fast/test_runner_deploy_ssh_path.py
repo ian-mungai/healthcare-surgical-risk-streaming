@@ -9,7 +9,7 @@ Failure modes (written before the code), each of which a case here refuses:
    Each is refused before any SSH.
 2. The planted wrong host passes, or counts as refused only because the check could not run at all.
 3. The rendered deployment inventory names another host than the one asked for. Refused before any SSH.
-4. SSH is not the protected runner's: it uses a key, a password or the operator's SSH configuration, none of which the deploy job holds, or another login.
+4. SSH is not the protected runner's: it uses a key, a password or the operator's SSH configuration, none of which the check's job holds, or another login.
 5. SSH fails, or answers as another login, and the run passes.
 6. The Terraform configuration of the run provisions a host or does not keep a local state file.
 7. The record holds a value that the network or the machine answered, or the saved host key (which names the host) stays in the run folder.

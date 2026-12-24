@@ -92,7 +92,7 @@ from scripts.stack.groups import main as group_command
 from scripts.stack.groups_k3s import SCALED
 from scripts.stack.limits import load_limits
 from tests.e2e import run_record
-from tests.fast import inherited_workloads, run_minimal, run_registry, run_save
+from tests.fast import host_target, inherited_workloads, run_minimal, run_registry, run_save
 from tests.fast.dagster_state_support import launches_bytes
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.inherited_support import rows_reply
@@ -185,8 +185,7 @@ class Host:
         self.created: dict[str, dict[str, Any]] = {}
         self.sync_pod = ""
         self.cleaner = run_registry.Cleaner(self.registry, lambda _words: (1, ""), cluster=lambda words, stdin=None: self.kubectl_out(*words))
-        images = json.dumps({"images": [{"repoTags": ["docker.io/library/busybox:1"]}]})
-        self.stack = SimpleNamespace(target=SimpleNamespace(run=lambda *args, **kwargs: (0, images), streams=self.target_streams))
+        self.stack = SimpleNamespace(target=SimpleNamespace(streams=self.target_streams))
 
     def target_streams(self, args: list[str], **kwargs: Any) -> tuple[int, str, str]:
         """The host's own shell, which runs a ``kubectl`` command of the run's cleaner: its standard output and an empty standard error."""
@@ -1133,7 +1132,8 @@ class HostOutputOfTheGroupRunner(unittest.TestCase):
             mock.patch.object(self.runner, "ROOT", folder),
             mock.patch.object(self.runner, "recorded_state", lambda _root: ("no commit", "")),
             mock.patch.object(run_record, "ROOT", folder),
-            mock.patch.object(self.runner, "Remote", lambda: remote),
+            mock.patch.object(host_target.HostTarget, "machine", return_value=None),
+            mock.patch.object(self.runner, "GroupRemote", lambda _machine: remote),
             mock.patch.object(self.runner, "run_host", side_effect=RuntimeError(f"cannot read {MARKER}")),
             mock.patch.object(sys, "argv", ["stack_groups", "host"]),
             contextlib.redirect_stdout(io.StringIO()) as out,
@@ -1355,8 +1355,6 @@ class PolicyTarget(ProbeTarget):
             if words[2:3] == ["run"] and not args[2].endswith(" 2>/dev/null"):
                 raise AssertionError("a reply that a proof reads is kubectl's standard output alone")
             return self.host.kubectl_out(*words[2:])
-        if args[:2] == ["k3s", "crictl"]:
-            return 0, json.dumps({"images": [{"repoTags": ["docker.io/library/busybox:1"]}]})
         return super().run(args, **options)
 
     def request(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
@@ -1571,8 +1569,8 @@ def main_on_the_host(test: unittest.TestCase, runner: Any, make: Any, *arguments
         mock.patch.object(runner, "ROOT", folder),
         mock.patch.object(runner, "recorded_state", lambda _root: ("no commit", "")),
         mock.patch.object(run_record, "ROOT", folder),
-        mock.patch.object(runner, "Remote", lambda: remote),
-        mock.patch.object(runner, "GroupRemote", lambda: remote, create=True),
+        mock.patch.object(host_target.HostTarget, "machine", return_value=None),
+        mock.patch.object(runner, "GroupRemote", lambda _machine: remote),
         mock.patch.object(runner, "HostGroups", view),
         mock.patch.object(sys, "argv", ["stack_groups", "host", *arguments]),
         contextlib.redirect_stdout(io.StringIO()),
@@ -1795,13 +1793,13 @@ class TokenReadOfTheGroupRunner(unittest.TestCase):
 
         remote_class = getattr(runner, "GroupRemote", runner.Remote)
         remote = remote_class.__new__(remote_class)
-        remote.run_id, remote.address, remote.project = "0a1b2c3d", "203.0.113.7", ""
+        remote.machine = host_target.Machine("203.0.113.7", "0a1b2c3d")
+        remote.project = ""
         remote.compose_directory, remote.secrets_directory = "/opt/platform/compose", "/opt/platform/secrets"
         with (
             mock.patch.object(runner, "run_command", ssh),
             mock.patch.object(dagster, "run_bytes", launches_bytes(ssh)),
-            mock.patch.object(runner, "ssh_arguments", lambda _run: ["-o", "BatchMode=yes"], create=True),
-            mock.patch.object(dagster, "ssh_arguments", lambda _run: ["-o", "BatchMode=yes"]),
+            mock.patch.object(host_target, "ssh_arguments", return_value=["-o", "BatchMode=yes"]),
         ):
             groups = real_groups(runner, remote, "QuietStack")
             runner.k3s_access(groups)

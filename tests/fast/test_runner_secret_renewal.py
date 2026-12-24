@@ -73,8 +73,10 @@ class RenewalNeedsTheFlag(unittest.TestCase):
     def setUp(self) -> None:
         self.module = runner()
         self.enterContext(mock.patch.object(self.module, "parse_json", lambda text: eval(text)))  # noqa: S307 - the stand-in's own repr of a dict
-        self.enterContext(mock.patch.object(self.module, "whole_credentials", lambda document: set(document) == set(FRESH)))
-        self.enterContext(mock.patch.object(self.module, "fresh_credentials", lambda document: set(document) == set(FRESH) and document["Expiration"] > "2050"))
+        self.enterContext(mock.patch.object(self.module, "whole_credentials", lambda document, _name: set(document) == set(FRESH)))
+        self.enterContext(
+            mock.patch.object(self.module, "fresh_credentials", lambda document, _name: set(document) == set(FRESH) and document["Expiration"] > "2050")
+        )
 
     def case(self, target: FakeTarget) -> tuple[Any, str]:
         record = run_minimal.MinimalRecord("fast test", "secret_sinks", "none", sources=(Path(__file__), Path(str(self.module.__file__))))

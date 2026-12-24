@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -304,9 +305,9 @@ class WrapperTerraformReplyTest(Folder):
 
     def test_a_plan_that_terraform_shows_as_anything_but_strict_json_of_an_object_is_refused_and_no_plan_is_saved(self) -> None:
         for reply in self.BAD:
-            with self.subTest(reply=reply[:12]):
+            with self.subTest(reply=reply[:12]), mock.patch.object(terraform_wrapper, "settle_record", return_value=({}, [])):
                 self.reply = reply
-                with self.assertRaises(terraform_wrapper.FixedWrapperError):
+                with self.assertRaisesRegex(terraform_wrapper.FixedWrapperError, "^no confirmation code: .*does not show the whole plan"):
                     terraform_wrapper.save_plan(self.RUN, self.CONFIGURATION, "apply")
         self.assertEqual([], sorted((self.folder / "runs" / self.RUN.run_id / "plans").glob("apply*.json")))
 
@@ -330,23 +331,24 @@ class WrapperTerraformReplyTest(Folder):
                 mock.patch.object(terraform_wrapper, "state_moved_problem", return_value=None),
                 mock.patch.object(terraform_wrapper, "approved_plan_copy", return_value=self.folder / "approved.tfplan"),
                 mock.patch.object(terraform_wrapper, "seal_applied_state") as sealed,
+                mock.patch.object(terraform_wrapper, "settle_record", return_value=({}, [])),
             ):
                 self.reply = reply
-                with self.assertRaises(terraform_wrapper.FixedWrapperError):
+                with self.assertRaisesRegex(terraform_wrapper.FixedWrapperError, "^refused before any change: .*does not show the whole plan"):
                     terraform_wrapper.apply_plan(self.RUN, "abcdef012345", self.CONFIGURATION)
                 sealed.assert_not_called()
 
     def test_a_creation_record_or_a_state_that_is_not_strict_json_is_refused_after_an_apply(self) -> None:
-        self.write(f"runs/{self.RUN.run_id}/created.json", repeated("a", "b", "c"))
-        self.reply = "{}"
-        with self.assertRaises(terraform_wrapper.FixedWrapperError):
-            terraform_wrapper.record_created(self.RUN, {})
-        self.write(f"runs/{self.RUN.run_id}/created.json", "[]")
+        run = replace(self.RUN, state_keys=[str(self.folder / "terraform.tfstate")])
+        for content in (repeated("created", "a", "b").encode(), b'{"created": [], "intent": null, "x": "' + NOT_UTF8 + b'"}', b"[]"):
+            self.write("creation_record.json", content)
+            with self.subTest(content=content[:20]), self.assertRaisesRegex(terraform_wrapper.FixedWrapperError, "restore creation_record.json"):
+                terraform_wrapper.settle_record(run)
         for reply in self.BAD:
             with self.subTest(reply=reply[:12]):
                 self.reply = reply
                 with self.assertRaises(terraform_wrapper.FixedWrapperError):
-                    terraform_wrapper.record_created(self.RUN, {})
+                    terraform_wrapper.shown_state(run)
 
     def test_inputs_that_the_limits_loader_gives_as_anything_but_strict_json_of_an_object_are_refused(self) -> None:
         for reply in self.BAD:
@@ -380,13 +382,13 @@ class InventoryRecordTest(Folder):
             mock.patch.object(inventory, "ROOT", self.folder),
             mock.patch.object(inventory, "load_configuration", return_value={}),
             mock.patch.object(inventory, "load_run", return_value=binding),
-            mock.patch.object(inventory, "state_json", return_value={}),
-            mock.patch.object(inventory, "run_inventory", return_value=([], [])),
+            mock.patch.object(inventory, "settled_state", return_value=({}, [])),
+            mock.patch.object(inventory, "run_inventory", return_value=([], [], [])),
         ):
             inventory.write_inventory(Path("binding"))
 
     def test_a_record_of_the_run_that_names_a_key_twice_or_is_not_utf8_is_refused(self) -> None:
-        for name in ("retained.json", "created.json", "device.json"):
+        for name in ("retained.json", "device.json"):
             for content in (b'[{"a": 1, "a": 2}]', b'["' + NOT_UTF8 + b'"]'):
                 with self.subTest(name=name, content=content[:10]), self.assertRaises(terraform_wrapper.WrapperError):
                     if name == "device.json":
@@ -552,7 +554,7 @@ class SessionTimeoutWinsTest(unittest.TestCase):
     """A session that ran out of time says so, also when its answer's program was stopped by the end of that time and failed for it."""
 
     @staticmethod
-    def timed_out(run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float) -> host.Session:
+    def timed_out(run_id: str, address: str, command: list[str], ready: str, answer: Any, seconds: float, connection: object = None) -> host.Session:
         answer(process.Deadline(0.0))
         return host.Session(False, external_intake.TIMED_OUT, "")
 
