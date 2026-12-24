@@ -14,11 +14,13 @@ ARG ICEBERG_RUNTIME_SHA256=3123c3798af642dd537230923548e013ef41cc28b6626e5225808
 ARG ICEBERG_AWS_BUNDLE_SHA256=dd7e49ffa4ac9b215bed846581991259e3aec9bb2fa08d6cec029c46cd66d957
 # The Kafka connector of Spark 4.1.4 and its compile dependencies that the distribution does not hold, as its pom lists them (Maven Central, read Nov 23 2026).
 # The distribution already holds scala-parallel-collections 1.2.0 (dev/deps/spark-deps-hadoop-3-hive-2.3 of the v4.1.4 tag), so it is not added again.
-ARG KAFKA_CLIENTS_VERSION=3.9.2
+# The Kafka client is newer than the pom's 3.9.1: CVE-2026-111108 and CVE-2026-111115 have no fix in 3.9, 4.0 or 4.1, and 4.2.2 is the first fixed version.
+# Client 4 has no Consumer.poll(long). The connector calls it only with spark.sql.streaming.kafka.useDeprecatedOffsetFetching=true, so that setting stays off.
+ARG KAFKA_CLIENTS_VERSION=4.2.2
 ARG COMMONS_POOL_VERSION=2.12.1
 ARG SPARK_KAFKA_SHA256=94f9514f64b319aa31c3b2061bf2fb75700f82e14845fda71337a13696855710
 ARG SPARK_KAFKA_PROVIDER_SHA256=b641257bf720279865206a9cd8d69691c8004bc18e653829c6e1aa1d748c6716
-ARG KAFKA_CLIENTS_SHA256=014b4ef36884478a932641818b080c36a8f8e2e92dc771e800c9d2694f4f83d8
+ARG KAFKA_CLIENTS_SHA256=109b6c65c134fd65a424563c8377510f4d42e278e9fef0961d0450173e65496a
 ARG COMMONS_POOL_SHA256=5273c8bc8c0dca2211175c0d27efbd7228efae99689aac001a8e1ef8e872e9ef
 
 FROM --platform=linux/amd64 ${JRE_IMAGE} AS jre
