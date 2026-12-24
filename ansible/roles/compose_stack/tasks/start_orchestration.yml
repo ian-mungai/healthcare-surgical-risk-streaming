@@ -4,8 +4,9 @@
 # start only now, in the connection playbook, after the Airbyte role made the five files of its API client that the code location mounts as Compose secrets (the others exist before),
 # so a clean host deploys in one pass. A file that a run replaced is a new file for the host, and a running container keeps the file it was started with: the
 # stale check of start.yml (stale_services) finds a service whose configuration or secret file is newer than its container and recreates it.
-# The code location then gives Nessie's main branch its first commit, which it can only do once it runs. The streaming job starts last: it subscribes to its topic,
-# which the stack playbook made, and it makes its branch from that commit. Before Compose starts it, the code location runs the admission check of its group, the
+# The code location then gives Nessie's main branch its first commit, which it can only do once it runs, and the replay registers the message
+# formats (formats.yml). The streaming job starts last: it subscribes to its topic, which the stack playbook made, it makes its branch from that commit and it
+# refuses a registry that lacks a format. Before Compose starts it, the code location runs the admission check of its group, the
 # always-on group, over the limits it mounts, and names the streaming job as starting: the start below can start it, or replace a running one (Compose for a
 # changed definition, the stale check for a newer mounted file), so its limit is counted on every deploy. The reserve, that limit and the limits of the other
 # always-on services that do not run must fit in the host's available memory, else the deploy stops with the check's one row of a wait for memory (exit status 75, no figure on the screen), and a
@@ -36,6 +37,9 @@
 
 - name: Give Nessie's main branch its first commit
   ansible.builtin.include_tasks: nessie.yml
+
+- name: Register the message formats
+  ansible.builtin.include_tasks: formats.yml
 
 - name: Check that the streaming job fits in the host's available memory before it starts
   ansible.builtin.command:

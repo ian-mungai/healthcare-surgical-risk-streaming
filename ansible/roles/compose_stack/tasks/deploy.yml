@@ -7,7 +7,7 @@
 # the replay), then the orchestration services (the code location and what waits for it) start from start_orchestration.yml, which the connection playbook runs
 # after the Airbyte role and the key placement and only on its own check of the bucket in the same run (aistor_bucket_ready.yml: the bucket exists with
 # versioning Enabled), never on a marker that an earlier run left: the code location mounts files that only they can make, and it gives Nessie's main branch its
-# first commit. The streaming job starts after that commit, last.
+# first commit. The replay then registers the message formats. The streaming job starts after both, last.
 # A second run changes nothing.
 - name: Create the Grafana password file
   ansible.builtin.include_tasks: grafana_password.yml

@@ -152,10 +152,17 @@ class JoinedStackSteps(unittest.TestCase):
                 self.assertLess(alone, files.index(("openbao", "bootstrap.yml")))
                 self.assertLess(files.index(("openbao", "bootstrap.yml")), files.index(("compose_stack", "grafana_password.yml")))
 
+    def test_the_run_ends_with_the_deploy_s_own_orchestration_start_after_the_topics_and_the_registry_rules(self) -> None:
+        """The later services start from the task file of the deploy, so the run proves its order. The first start leaves each of them out."""
+        files = [(role, file) for role, file, _ in self.steps("deploy_steps")]
+        self.assertEqual([("compose_stack", name) for name in ("kafka.yml", "registry.yml", "start_orchestration.yml")], files[-3:])
+        self.assertEqual(["trino", "replay", "dagster_code_location", "dagster_daemon", "dagster_webserver", "spark_stream"], self.runner.LATER_SERVICES)
+        self.assertEqual(sorted(self.runner.START_SERVICES), sorted([*self.runner.FIRST_SERVICES, *self.runner.LATER_SERVICES]))
+
     def test_the_last_start_names_every_service_that_the_run_waits_for_and_no_storage_service(self) -> None:
         """The guarded start selects the services of an empty list without a profile, so the lake's services start only when the run names them."""
         self.assertLessEqual({"replay", "dagster_code_location", "dagster_daemon", "dagster_webserver"}, set(self.runner.START_SERVICES))
-        for name, services in (("deploy_steps", self.runner.START_SERVICES), ("old_order_steps", self.runner.ALWAYS_ON)):
+        for name, services in (("deploy_steps", self.runner.FIRST_SERVICES), ("old_order_steps", self.runner.ALWAYS_ON)):
             starts = [step[2] for step in self.steps(name) if step[1] == "start.yml"]
             with self.subTest(order=name):
                 self.assertIn(f"compose_stack_start_services: {json.dumps(services)}\n", starts[-1])
@@ -1043,7 +1050,7 @@ class JoinedStackSecretFiles(unittest.TestCase):
                 ]
             )
         )
-        last = f"start {json.dumps(self.runner.START_SERVICES)}"
+        last = f"start {json.dumps(self.runner.FIRST_SERVICES)}"
         self.assertEqual([first, 'start ["openbao"]', "give grafana/admin.password", 'start ["postgres"]', "accounts", last], self.events)
         plan = [
             *local_secrets.host_plan(self.folder, ("alloy", "apicurio", "dagster", "nessie")),

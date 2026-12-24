@@ -204,8 +204,8 @@ compose_stack_nessie_namespace: surgical_risk
 # The services that start last, in the connection playbook, after the Airbyte role made the files of its API client that the code location mounts as Compose secrets
 # (Airbyte writes the instance's client credentials only when it first starts, and its release needs PostgreSQL): the code location and every service that waits for it.
 compose_stack_orchestration_services: [dagster_code_location, dagster_daemon, dagster_webserver]
-# The streaming job starts after them: it subscribes to its topic, which the stack playbook makes, and it branches from Nessie's main, whose first commit the code
-# location gives.
+# The streaming job starts after them: it subscribes to its topic, which the stack playbook makes, it branches from Nessie's main, whose first commit the code
+# location gives, and it needs the message formats, which the replay registers.
 compose_stack_stream_services: [spark_stream]
 # The always-on services that read the lake on AIStor and wait for no other service: Trino and the replay. They start in the connection playbook too, before
 # the orchestration services and only when the connection playbook's own check of the bucket in the same run found it with versioning Enabled, so no startup

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import configparser
 import itertools
+import json
 import re
 import tempfile
 import traceback
@@ -28,6 +29,7 @@ from typing import Any
 
 import yaml
 
+from replay.service.run_record import parse_run_record
 from scripts.stack.groups import GATED_SERVICES
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.git_fixture import ScanRefusal
@@ -401,19 +403,40 @@ class DeployOrderTest(unittest.TestCase):
         if any(set(service.get("depends_on") or {}) & orchestration for name, service in model.items() if name not in orchestration):
             raise AssertionError(f"{place}: a service outside the orchestration variable waits for one inside it")
 
-    def test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_and_nessie_s_first_commit_exist(self) -> None:
-        """The job subscribes to its topic and branches from Nessie's main when it starts; the topics and rules are made by the stack playbook and the first
-        commit only after the code location runs, so a start with the rest of the stack would fail the deploy's wait for health."""
+    def test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_nessie_s_first_commit_and_the_message_formats_exist(self) -> None:
+        """The job subscribes to its topic, branches from Nessie's main and refuses to start when the registry lacks a message format; the topics and rules
+        are made by the stack playbook, the first commit only after the code location runs and the formats only after the replay runs, so a start with the rest
+        of the stack would fail the deploy's wait for health."""
         if variable(STREAM_NAME) != ["spark_stream"]:
             raise AssertionError(f"{variable_place(STREAM_NAME)}: the stream variable names other services than the streaming job")
         events = playbook_events()
         starts = start_positions(events)
         positions = {(event.role, event.file): index for index, event in reversed(list(enumerate(events)))}
-        for task in ("kafka.yml", "registry.yml", "nessie.yml"):
+        for task in ("kafka.yml", "registry.yml", "nessie.yml", "formats.yml"):
             with self.subTest(task):
                 self.assertGreater(starts["spark_stream"], positions[("compose_stack", task)])
         named = [index for index, event in enumerate(events) if event.file == "start.yml" and "spark_stream" in (named_services(event) or [])]
         self.assertEqual([starts["spark_stream"]], named)
+
+    def test_the_replay_registers_the_message_formats_after_its_start_and_after_the_registry_rules(self) -> None:
+        """Nothing else in a deploy registers them. The replay image holds them, and its command refuses a registry without the global rule."""
+        events = playbook_events()
+        positions = {(event.role, event.file): index for index, event in reversed(list(enumerate(events)))}
+        held(("compose_stack", "formats.yml") in positions, "ansible/connection.yml:0", "no task of the deploy registers the message formats")
+        self.assertGreater(positions[("compose_stack", "formats.yml")], positions[("compose_stack", "registry.yml")])
+        self.assertGreater(positions[("compose_stack", "formats.yml")], start_positions(events)["replay"])
+        place = task_place("roles/compose_stack/tasks/formats.yml", 0)
+        (task,) = file_tasks("roles/compose_stack/tasks/formats.yml")
+        held(task["action"] == "ansible.builtin.command", place, "the registration is not a command task")
+        command = ["python", "-m", "replay.service", "formats", "--run-record", "/dev/stdin"]
+        held(task["vars"]["compose_stack_formats_command"] == command, place, "the registration runs another command")
+        argv = "{{ compose_stack_docker + ['exec', '-T', 'replay'] + compose_stack_formats_command }}"
+        held(task["args"]["argv"] == argv, place, "the registration does not run its command in the replay container")
+        held(task["args"]["stdin"] == "{{ compose_stack_formats_record | to_json }}", place, "the registration gets another run record")
+        held(not {"ignore_errors", "failed_when", "when"} & set(task), place, "a refused registration would not stop the deploy")
+        record = parse_run_record(json.dumps(task["vars"]["compose_stack_formats_record"]))
+        reader = compose_model(snapshot(), interpolate=False)["services"]["spark_stream"]["environment"]
+        held(record.registry_url == reader["REGISTRY_URL"], place, "the formats go to another registry than the one that the streaming job reads")
 
     def test_the_stream_s_start_comes_right_after_the_admission_check_of_the_always_on_group_with_the_limits_that_the_code_location_mounts(self) -> None:
         tasks = file_tasks("roles/compose_stack/tasks/start_orchestration.yml")
@@ -436,7 +459,9 @@ class DeployOrderTest(unittest.TestCase):
         tasks = file_tasks("roles/compose_stack/tasks/start_orchestration.yml")
         included = [task["args"]["_raw_params"] for task in tasks if task.get("action") == "ansible.builtin.include_tasks"]
         orchestration = "ansible/roles/compose_stack/tasks/start_orchestration.yml:0"
-        held(included == ["start.yml", "start.yml", "nessie.yml", "start.yml"], orchestration, "the orchestration start includes other task files")
+        held(
+            included == ["start.yml", "start.yml", "nessie.yml", "formats.yml", "start.yml"], orchestration, "the orchestration start includes other task files"
+        )
         held("--force-recreate" not in (roles() / "compose_stack" / "tasks" / "start_orchestration.yml").read_text(), orchestration, "it forces a recreate")
         start = (roles() / "compose_stack" / "tasks" / "start.yml").read_text()
         held("stale_services" in start, "ansible/roles/compose_stack/tasks/start.yml:0", "the start runs no stale check")
@@ -523,7 +548,7 @@ class StagedReadTest(unittest.TestCase):
                 getattr(DeployOrderTest(name), name)()
 
     def test_a_stream_variable_that_names_another_service_fails_by_a_fixed_reason_with_its_place_and_never_names_a_member(self) -> None:
-        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_and_nessie_s_first_commit_exist"
+        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_nessie_s_first_commit_and_the_message_formats_exist"
         with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
             settings = ansible / "group_vars" / "all.yml"
             original = settings.read_text()
@@ -571,7 +596,7 @@ class StagedReadTest(unittest.TestCase):
 
     def test_a_stream_variable_that_the_inventory_declares_for_the_host_is_named_by_the_inventory_s_line(self) -> None:
         """The inventory's host variables outrank ``group_vars/all.yml``, so the failure names the declaration that Ansible used."""
-        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_and_nessie_s_first_commit_exist"
+        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_nessie_s_first_commit_and_the_message_formats_exist"
         with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
             inventory = ansible / "inventory.yml"
             original = inventory.read_text()
@@ -590,7 +615,7 @@ class StagedReadTest(unittest.TestCase):
         """Two groups of one depth: Ansible merges them by ``ansible_group_priority`` and then by name, so the file of the higher priority or else of
         the later name is the one it uses; and of ``<name>``, ``<name>.yml``, ``<name>.yaml`` and ``<name>.json`` it loads only the first that exists.
         The failure names the declaration that ``ansible-inventory`` used."""
-        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_and_nessie_s_first_commit_exist"
+        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_nessie_s_first_commit_and_the_message_formats_exist"
         planted = f"{STREAM_NAME}: [spark_stream, {PLANTED}]\n"
         clean = f"{STREAM_NAME}: [spark_stream]\n"
         configured = "yaml_valid_extensions = .yaml, .yml, .json\n"
@@ -681,7 +706,7 @@ class VariablePlaceTest(unittest.TestCase):
     """A failed check of a variable names the declaration that Ansible uses for the host."""
 
     def test_a_variable_that_a_top_level_group_of_the_inventory_declares_is_named_by_that_group_s_file(self) -> None:
-        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_and_nessie_s_first_commit_exist"
+        name = "test_the_streaming_job_starts_last_after_its_topics_the_registry_rules_nessie_s_first_commit_and_the_message_formats_exist"
         with tempfile.TemporaryDirectory() as scratch, scratch_ansible(Path(scratch)) as ansible:
             inventory = ansible / "inventory.yml"
             staged(inventory, inventory.read_text(), inventory.read_text() + "\nplanted_group:\n  hosts:\n    platform:\n")
@@ -843,7 +868,7 @@ class GatedServicesTest(unittest.TestCase):
         tasks = written_tasks("roles/compose_stack/tasks/start_orchestration.yml")
         self.assertEqual([], [task for task in tasks if "ansible.builtin.set_fact" in task])
         includes = [task for task in tasks if "ansible.builtin.include_tasks" in task]
-        self.assertEqual(4, len(includes))
+        self.assertEqual(5, len(includes))
         for task in includes:
             with self.subTest(task=task["name"]):
                 self.assertNotIn("compose_stack_docker", task.get("vars") or {})

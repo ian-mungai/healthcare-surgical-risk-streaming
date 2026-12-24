@@ -1,7 +1,7 @@
 # The streaming job as an always-on service: it reads the replayed events from Kafka and writes the feature rows to the lake and the feature-ready topic until it is
 # stopped. Its Kafka offsets and keyed state are in the checkpoint volume, so a restart resumes from its last committed batch, and a lock on that folder keeps a
-# second copy (docker compose run, or exec) from writing it (spark/streaming/checkpoint.py). It starts only after the topics, the registry's rules and Nessie's
-# first commit exist and after the admission check (ansible/roles/compose_stack/tasks/start_orchestration.yml). It runs beside the one batch Spark job and never
+# second copy (docker compose run, or exec) from writing it (spark/streaming/checkpoint.py). It starts only after the topics, the registry's rules, Nessie's
+# first commit and the message formats exist and after the admission check (ansible/roles/compose_stack/tasks/start_orchestration.yml). It runs beside the one batch Spark job and never
 # holds its slot, so its limit is part of the always-on sum. Its health check passes only while its query is active (spark/streaming/health.py). It mounts no
 # warehouse volume, because every Spark service runs as one numeric user: with a local file warehouse its table files would stay in its own container.
 services:

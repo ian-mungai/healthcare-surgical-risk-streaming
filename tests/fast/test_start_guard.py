@@ -107,6 +107,10 @@ ALLOWED_COMMANDS = {
         "{{ compose_stack_docker + ['exec', '-T', 'dagster_code_location'] + compose_stack_nessie_command }}",
     ): "runs the Nessie client in the running code location",
     (
+        "roles/compose_stack/tasks/formats.yml",
+        "{{ compose_stack_docker + ['exec', '-T', 'replay'] + compose_stack_formats_command }}",
+    ): "registers the message formats from the running replay container",
+    (
         "roles/compose_stack/tasks/start_orchestration.yml",
         "{{ compose_stack_docker + ['exec', '-T', 'dagster_code_location'] + compose_stack_admission_command }}",
     ): "runs the admission check in the running code location",
@@ -199,6 +203,10 @@ ALLOWED = {
         "roles/compose_stack/tasks/nessie.yml",
         "argv: \"{{ compose_stack_docker + ['exec', '-T', 'dagster_code_location'] + compose_stack_nessie_command }}\"",
     ): (1, "runs the Nessie client in the running code location"),
+    (
+        "roles/compose_stack/tasks/formats.yml",
+        "argv: \"{{ compose_stack_docker + ['exec', '-T', 'replay'] + compose_stack_formats_command }}\"",
+    ): (1, "registers the message formats from the running replay container"),
     (
         "roles/compose_stack/tasks/start_orchestration.yml",
         "argv: \"{{ compose_stack_docker + ['exec', '-T', 'dagster_code_location'] + compose_stack_admission_command }}\"",
