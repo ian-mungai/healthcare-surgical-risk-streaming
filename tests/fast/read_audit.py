@@ -60,6 +60,9 @@ from pathlib import Path
 from scripts.process import CompletedProcess, run_command
 
 AUDIT_SECONDS = 30
+# The trace file of each run that a call which only reads gets until the tracer leaves a whole trace. A run of modules (the execution form) gets the first
+# one alone: it changes something.
+TRACE_FILES = ("trace", "trace_again")
 TRACE_OPTIONS = ("-f", "-DDD", "--seccomp-bpf", "-q", "-y", "-e", "trace=%file", "-e", "signal=none")
 OUTPUT_TO_FILES = 'exec "$@" > "$0.out" 2> "$0.err"'
 # The entry points of the running interpreter (``ansible``, ``ansible-inventory``, ``ansible-playbook``): never a checkout's ``.venv`` folder, which
@@ -509,7 +512,8 @@ def run_tool(
     """``run_command`` of a tool that reads the snapshot, with the read audit where a tracer works (``audit_trace``): a missing trace or a file opened
     outside ``places`` (with ``cwd`` and the call's own temporary folder), the tool's install and the system's files stops the call with
     ``ReadOutside``. The call ends with its program, also when a process that the program started still runs, and a trace that does not hold the
-    program's end is a missing trace. A call that really runs a play or a stand-in names ``checkouts``, the work trees whose index the snapshot holds,
+    program's end is a missing trace. A call that only reads runs once more when its trace is missing (``TRACE_FILES``), and the second loss stops
+    it. A call that really runs a play or a stand-in names ``checkouts``, the work trees whose index the snapshot holds,
     and gets the execution form: only a file of those work trees outside ``places`` and the tool's install stops it, and no other file is checked (the module's
     text says which). Every call runs with ``TMPDIR`` inside its places: the caller's when it is an existing folder inside them
     (``temporary_folder``), else the call's own new temporary folder, which is gone after the call, so Python's temporary files of the tool and of the
@@ -528,9 +532,12 @@ def run_tool(
         env = {**env, "TMPDIR": temporary_folder(env, [*places, cwd]) or str(temporary)}
         if TRACER is None:
             return run_command(full, args, cwd=cwd, env=env, timeout=timeout)
-        trace = Path(scratch) / "trace"
-        traced = ["-c", OUTPUT_TO_FILES, str(trace), TRACER, *TRACE_OPTIONS, "-o", str(trace), "--", full, *args]
-        result = run_command("/bin/sh", traced, cwd=cwd, env=env, timeout=timeout)
-        result.stdout, result.stderr = (Path(f"{trace}.{stream}").read_text() for stream in ("out", "err"))
-        audit_trace(whole_trace(trace), [*places, cwd, temporary], full, env, checkouts)
+        for file in TRACE_FILES[:1] if checkouts else TRACE_FILES:
+            trace = Path(scratch) / file
+            traced = ["-c", OUTPUT_TO_FILES, str(trace), TRACER, *TRACE_OPTIONS, "-o", str(trace), "--", full, *args]
+            result = run_command("/bin/sh", traced, cwd=cwd, env=env, timeout=timeout)
+            result.stdout, result.stderr = (Path(f"{trace}.{stream}").read_text() for stream in ("out", "err"))
+            if (whole := whole_trace(trace)) is not None:
+                break
+        audit_trace(whole, [*places, cwd, temporary], full, env, checkouts)
     return result

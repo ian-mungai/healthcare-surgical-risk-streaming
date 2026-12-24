@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import os
 import re
 import sys
@@ -700,6 +701,30 @@ class TraceFormTest(unittest.TestCase):
                     self.assertEqual(start + end if whole else None, read_audit.whole_trace(trace, 0.05))
             self.assertIsNone(read_audit.whole_trace(Path(scratch) / "missing", 0.05))
 
+    def test_a_call_that_only_reads_runs_a_second_time_when_the_tracer_left_no_whole_trace_and_a_run_of_modules_never_does(self) -> None:
+        """A tracer that ends early leaves a file without the program's end, about once in some thousand calls. A call that only reads is safe to repeat,
+        so it gets one more try, and a second loss refuses it. The execution form changes something, so its first loss refuses it."""
+        stand_in = (
+            '#!/bin/sh\nwhile [ "$1" != -- ]; do [ "$1" = -o ] && trace=$2; shift; done\nshift\necho called >> {calls}\n'
+            'printf \'77 execve("%s", ["tool"], 0x7ffd /* 0 vars */) = 0\\n\' "$1" > "$trace"\n'
+            '[ "$(wc -l < {calls})" -gt {lost} ] && echo "77 +++ exited with 0 +++" >> "$trace"\n"$@"\n'
+        )
+        program = os.path.realpath("/bin/echo")
+        for lost, checkouts, calls, answers in ((0, False, 1, True), (1, False, 2, True), (2, False, 2, False), (0, True, 1, True), (1, True, 1, False)):
+            with self.subTest(lost=lost, execution=checkouts), tempfile.TemporaryDirectory() as scratch:
+                folder = Path(scratch).resolve()
+                (folder / "tracer").write_text(stand_in.format(calls=folder / "calls", lost=lost))
+                (folder / "tracer").chmod(0o700)
+                named = (folder / "checkout",) if checkouts else ()
+                with (
+                    mock.patch.object(read_audit, "TRACER", str(folder / "tracer")),
+                    mock.patch.object(read_audit, "whole_trace", functools.partial(read_audit.whole_trace, seconds=0.05)),
+                    contextlib.nullcontext() if answers else self.assertRaisesRegex(ReadOutside, "has no trace of the call"),
+                ):
+                    answer = run_tool(program, ["answered"], cwd=folder, env={"PATH": "/usr/bin:/bin"}, timeout=20, places=(folder,), checkouts=named)
+                    self.assertEqual("answered", answer.stdout.strip())
+                self.assertEqual(calls, len((folder / "calls").read_text().splitlines()))
+
 
 class ToolSetupTest(unittest.TestCase):
     def test_the_interpreter_is_allowed_by_its_own_file_and_never_by_the_folder_that_holds_it(self) -> None:
@@ -884,6 +909,11 @@ class StartCheckTest(unittest.TestCase):
 
 @unittest.skipUnless(TRACER, SKIP)
 class AuditedRunTest(unittest.TestCase):
+    def setUp(self) -> None:
+        """These tests name the staged and the checkout's files themselves, so a file of the checkout that is not staged changes no answer of theirs. The
+        start check of the slow tests (``require_staged_checkout``) would stop them, and with them each commit that is made beside an untracked file."""
+        self.enterContext(mock.patch.object(ansible_support, "differing_files", return_value=[]))
+
     def test_a_python_tool_that_makes_temporary_files_and_locks_reads_nothing_outside(self) -> None:
         """The Linux VM refused each Ansible call by the temporary files and semaphores that it made: the call's own temporary folder and a new
         semaphore keep a call that makes them inside."""
