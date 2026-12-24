@@ -20,7 +20,7 @@ from scripts.images import pins
 from scripts.infra.host import PROJECT_WORKLOAD_GIDS
 from scripts.stack import groups
 from scripts.stack.limits import variable_name
-from tests.fast.git_fixture import ScanRefusal
+from tests.fast.git_fixture import ROOT, ScanRefusal, listed_files
 from tests.fast.scan_forms import yaml_document
 from tests.fast.test_vm_target_switches import scratch_ansible, snapshot, track
 from tests.fast.tool_answers import (
@@ -57,6 +57,26 @@ HOST_NETWORK_SERVICES = {"caddy"}
 # metrics and logs, and the kernel's process and system folders. No other service has one, and the target in the container is free.
 READ_ONLY_HOST_SOURCES = {"alloy": {"/var/run/docker.sock", "/run/containerd/containerd.sock", "/proc", "/sys"}}
 DOCKER_SOCKET = "/var/run/docker.sock:/var/run/docker.sock"
+# The folders that each published image declares as volumes (its ``VOLUME`` instructions), as ``docker image inspect --format '{{json .Config.Volumes}}'``
+# answers for the digest. Docker makes a volume without a name for each one that no mount of the service covers, and the start guard refuses such a volume.
+IMAGE_VOLUMES: dict[str, tuple[str, ...]] = {
+    "apache/kafka:4.4.0@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b": (
+        "/etc/kafka/secrets",
+        "/mnt/shared/config",
+        "/var/lib/kafka/data",
+    ),
+    "apicurio/apicurio-registry:3.3.5@sha256:1b58c48774500fa41ed676a72bc5e60b5fc7de9c0473488732c5b83d579b45d1": (),
+    "caddy:2.11.9@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424": (),
+    "ghcr.io/projectnessie/nessie:0.110.1@sha256:47c198849a6fa2be9273ddb9e25f9131a5486301b63c72859961369022e25db9": (),
+    "grafana/alloy:v1.22.0@sha256:f520f92be9ec37af83df426692d578411f039b0663e0456812c8f39015af8f8f": (),
+    "grafana/grafana:13.3.1@sha256:1c88285f1dd391a62232c010e6c224846e6a73bdc583b3365be2eba614b7919e": (),
+    "grafana/loki:3.7.10@sha256:6d789ab9a603ee4429d0fdc4d11512bf2423e8a8c5fc898a9e5aa2d8471ce459": (),
+    "openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9": (),
+    "postgres:18.7@sha256:ec003ee60c23d320d1b81868f255a6fc724ac06d8f1ced4468532f7d8593f357": ("/var/lib/postgresql",),
+    "prom/prometheus:v3.16.0@sha256:89c1a644817e9ad70fa2af76c84898e327c1de7063735f962e8313b1e28672c3": ("/prometheus",),
+    "quay.io/minio/aistor/minio:RELEASE.2026-09-19T17-05-25Z@sha256:a94e1fe399bd050fe6d6148839597a4995350c0e62c9e83f0cec8b5630ed0a1e": ("/data",),
+    "trinodb/trino:484@sha256:2704eb53935af5e582d63d6033e9bf99d20c325e9b0e30b1016ef59a4773979f": (),
+}
 # The exact host paths that the design names for a service: the Tailscale socket folder for the gateway and, by the owner's decision, the Docker socket for the
 # code location that runs the jobs.
 HOST_PATH_VOLUMES = {"caddy": {"/var/run/tailscale:/var/run/tailscale:ro"}, "dagster_code_location": {DOCKER_SOCKET}}
@@ -339,6 +359,37 @@ class ServiceFilesTest(unittest.TestCase):
 
 
 CREDENTIAL_REASON = "postgres (compose/services/postgres.yml): a setting whose name marks a credential must come from a secrets file, not a value in the file"
+
+
+def uncovered_volumes(service: dict[str, Any]) -> list[str]:
+    """The folders that the service's published image declares as volumes and that no volume or tmpfs mount of the service covers."""
+    mounts = [str(entry).split(":")[1] for entry in service.get("volumes") or []] + [str(entry).split(":")[0] for entry in service.get("tmpfs") or []]
+    return sorted(set(IMAGE_VOLUMES[str(service["image"])]) - {posixpath.normpath(mount) for mount in mounts})
+
+
+class ImageVolumesTest(unittest.TestCase):
+    def published(self) -> dict[str, dict[str, Any]]:
+        services = {path.stem: service_document(path.stem)["services"][path.stem] for path in services_folder().glob("*.yml")}
+        return {name: service for name, service in services.items() if not str(service["image"]).startswith("${")}
+
+    def test_the_table_names_the_published_image_of_every_service_and_no_other(self) -> None:
+        self.assertEqual(sorted(IMAGE_VOLUMES), sorted({str(service["image"]) for service in self.published().values()}))
+
+    def test_every_folder_that_an_image_declares_as_a_volume_is_covered_by_a_mount_of_its_service(self) -> None:
+        for name, service in sorted(self.published().items()):
+            with self.subTest(service=name):
+                self.assertEqual([], uncovered_volumes(service), "Docker makes a volume without a name for it, and the start guard refuses the start")
+
+    def test_a_declared_folder_without_its_mount_is_named_and_a_mount_above_it_does_not_cover_it(self) -> None:
+        service = self.published()["postgres"]
+        self.assertEqual(["/var/lib/postgresql"], uncovered_volumes(service | {"volumes": []}))
+        self.assertEqual(["/var/lib/postgresql"], uncovered_volumes(service | {"volumes": ["postgres_data:/var/lib"]}))
+        self.assertEqual([], uncovered_volumes(service | {"volumes": [], "tmpfs": ["/var/lib/postgresql:ro"]}))
+
+    def test_no_project_image_declares_a_volume(self) -> None:
+        files = listed_files(ROOT, "--", "*Dockerfile*")
+        self.assertTrue(files)
+        self.assertEqual([], [name for name in files if re.search(r"(?mi)^\s*VOLUME\b", (snapshot() / name).read_text())])
 
 
 class HostNetworkExceptionTest(unittest.TestCase):

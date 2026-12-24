@@ -32,6 +32,11 @@ services:
       KAFKA_JMX_OPTS: -Djava.awt.headless=true
     volumes:
       - kafka_data:/var/lib/kafka/data
+    # The image declares these two folders as volumes, and Docker would make a volume without a name for each, which the start guard refuses. Kafka reads no
+    # file from them here, so each is an empty folder that nothing can write.
+    tmpfs:
+      - /etc/kafka/secrets:ro
+      - /mnt/shared/config:ro
     ports:
       - 127.0.0.1:${KAFKA_HOST_PORT:-9094}:9094
     healthcheck:
