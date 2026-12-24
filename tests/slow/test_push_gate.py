@@ -10,7 +10,8 @@ scans the dependencies when a lock file changes. Failure modes covered here, eac
 - The changed-file selection: a lock file adds the dependency scan, a Python file adds its formatters, linters and type check, a Terraform file its formatter,
   and every quick test module is selected by every repository file that it imports, through any depth of imports, and by a path that it names.
 - A selection can be the whole quick group: its deadline holds the measured group at least twice, so a healthy first push of a large branch is not refused,
-  and it stays bounded. A selection of more than half of the group runs the whole group in several processes; a smaller one runs alone in one process.
+  and it stays bounded. A selection of more than a tenth of the group runs the whole group in several processes; a smaller one runs alone in one
+  process.
 """
 
 from __future__ import annotations
@@ -257,19 +258,19 @@ class QuickDeadlineTest(unittest.TestCase):
                 self.assertGreaterEqual(check.timeout, 2 * MEASURED_QUICK_GROUP_SECONDS)
                 self.assertLessEqual(check.timeout, LONGEST_QUICK_WAIT_SECONDS)
 
-    def test_a_selection_of_more_than_half_of_the_group_runs_the_whole_group(self) -> None:
-        """Dec 23 2026: one process ran the whole group past the deadline (13,603 tests, about 1,300 s of tests), so the gate refused a correct commit."""
-        with tempfile.TemporaryDirectory(prefix="push_gate_half_") as folder:
-            root = Path(folder)
-            names = [f"tests/fast/test_{letter}.py" for letter in "abcd"]
-            for name in ("tests/__init__.py", "tests/fast/__init__.py", *names):
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text("X = 1\n")
-            for count, whole in ((1, False), (2, False), (3, True), (4, True)):
-                with self.subTest(changed=count):
-                    [quick] = [check for check in push_gate.changed_file_checks(root, names[:count]) if check.name == push_gate.QUICK]
-                    modules = () if whole else ("-m", "unittest", *(name.removesuffix(".py").replace("/", ".") for name in names[:count]))
-                    self.assertEqual((quick.whole_group, quick.arguments), (whole, modules))
+    def test_a_selection_of_more_than_a_tenth_of_the_group_runs_the_whole_group(self) -> None:
+        """Dec 23 2026: one process ran the whole group past the deadline (13,603 tests, about 1,300 s of tests), so the gate refused a correct commit. Dec 24
+        2026: so did 85 of 496 modules, with about 1,280 s of tests, while the whole group takes about 10 minutes in its processes."""
+        for modules, count, whole in ((20, 1, False), (20, 2, False), (20, 3, True), (20, 11, True), (20, 20, True), (19, 1, False), (19, 2, True)):
+            with self.subTest(modules=modules, changed=count), tempfile.TemporaryDirectory(prefix="push_gate_tenth_") as folder:
+                root = Path(folder)
+                names = [f"tests/fast/test_{letter}.py" for letter in "abcdefghijklmnopqrst"[:modules]]
+                for name in ("tests/__init__.py", "tests/fast/__init__.py", *names):
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text("X = 1\n")
+                [quick] = [check for check in push_gate.changed_file_checks(root, names[:count]) if check.name == push_gate.QUICK]
+                wanted = () if whole else ("-m", "unittest", *(name.removesuffix(".py").replace("/", ".") for name in names[:count]))
+                self.assertEqual((quick.whole_group, quick.arguments), (whole, wanted))
 
 
 class ConfigurationTest(unittest.TestCase):

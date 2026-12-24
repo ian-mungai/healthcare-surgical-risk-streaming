@@ -10,7 +10,7 @@ branch holds. It stops at the first check that fails and names it: ``push gate s
 4. Every pushed commit that has working-tree checks to run is the checked-out HEAD.
 5. The privacy scan of every file that Git does not ignore.
 6. The changed files' own checks: Ruff's formatter and linter, MyPy, Terraform's formatter and the quick test modules that cover the changed files.
-   A rename or a delete of a Python file runs the whole quick group, and so does a selection of more than half of it.
+   A rename or a delete of a Python file runs the whole quick group, and so does a selection of more than a tenth of it.
 7. The dependency scan (the pinned Trivy) of each lock file that changed.
 
 The pushed commits are what Git's lines send, read conservatively because the receiver's history is not known: every commit of the local sha that is
@@ -62,12 +62,14 @@ ZERO_SHA = re.compile(r"0+")
 CHECK_TIMEOUT_SECONDS = 120
 # A selection can be the whole quick group, so this deadline holds the whole group at least twice: 12,189 tests took 467 s in four processes on Dec 22 2026
 # while the computer did other work. Measure the group again when it nears half of this deadline. The modules of 13,603 tests took about 1,300 s one after
-# another on Dec 23 2026, so one process holds at most half of them within it.
+# another on Dec 23 2026, and 85 of the 496 modules about 1,280 s on Dec 24 2026, so one process runs only a small selection (``QUICK_SHARE``).
 QUICK_TIMEOUT_SECONDS = 1200
 GIT_TIMEOUT_SECONDS = 60
 QUICK_FOLDER = "tests/fast"
 # The processes of the whole group, as many as in the commit hook.
 QUICK_WORKERS = 4
+# One process runs a selection of at most one module in this many of the group.
+QUICK_SHARE = 10
 UNPUSHED = ("HEAD", "--not", "--remotes")
 SKIPPED_FOLDERS = {".venv", ".tools", ".git", ".mypy_cache", ".ruff_cache", "node_modules", "runs"}
 MIN_MENTION = 4
@@ -304,7 +306,7 @@ def select_tests(root: Path, changed: list[str]) -> list[str]:
 def changed_file_checks(repo: Path, changed: list[str], tools: Path = ROOT, deleted: tuple[str, ...] = ()) -> list[Check]:
     """The checks of the changed files' own tools, run in ``repo`` with the pinned tools of ``tools``. Python gets Ruff and, in the folders that the
     repository's MyPy configuration checks, MyPy; Terraform gets its formatter; the quick test modules that cover the changed and deleted files run together,
-    all of them when a Python file was renamed or deleted or when they are more than half of the group."""
+    all of them when a Python file was renamed or deleted or when they are more than a tenth of the group."""
     checks: list[Check] = []
     python = python_files(changed)
     if python:
@@ -320,7 +322,7 @@ def changed_file_checks(repo: Path, changed: list[str], tools: Path = ROOT, dele
     if (repo / QUICK_FOLDER).is_dir():
         modules = sorted(import_graph(repo)) if python_files(list(deleted)) else select_tests(repo, [*changed, *deleted])
     if modules:
-        whole = 2 * len(modules) > len(import_graph(repo))
+        whole = QUICK_SHARE * len(modules) > len(import_graph(repo))
         checks.append(
             Check(QUICK, "", (), QUICK_TIMEOUT_SECONDS, whole_group=True)
             if whole
