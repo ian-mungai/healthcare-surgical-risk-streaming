@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import re
 import shutil
@@ -776,7 +777,7 @@ class JoinedStackLookups(unittest.TestCase):
                 self.runner.nessie_first_commit(stack)
                 self.assertEqual(expected, stack.record.observations[-1].passed)
 
-    def proof(self, main: str, branch: str, hashes: list[str], error: str | None = None) -> bool:
+    def proof(self, main: str, branch: str, hashes: list[str], error: str | None = None, launch: Callable[..., tuple[int, str, str]] | None = None) -> bool:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="joined_proof_")))
         registry = run_registry.Registry(folder, RUN)
         stack = self.stack()
@@ -787,11 +788,25 @@ class JoinedStackLookups(unittest.TestCase):
         nessie = types.SimpleNamespace(reference=lambda name: types.SimpleNamespace(hash=main if name == "main" else branch))
         with (
             mock.patch.object(self.runner, "NessieClient", return_value=nessie),
-            mock.patch.object(self.runner, "launch_in_slot", return_value=(0, output, results.line("exited_0") if error is None else error)),
+            mock.patch.object(self.runner, "launch_in_slot", launch or (lambda *_: (0, output, results.line("exited_0") if error is None else error))),
             mock.patch.object(run_registry, "local_docker", lambda _: Engine()),
         ):
             self.runner.spark_proof(stack)
         return self.passed(stack, "Spark catalog proof job") if any(item.case == "Spark catalog proof job" for item in stack.record.observations) else False
+
+    def test_the_spark_proof_s_launch_adds_no_progress_line_to_the_job_s_reply(self) -> None:
+        commands: list[list[str]] = []
+
+        def launch(_run: Any, command: list[str], *_args: Any, **_options: Any) -> tuple[int, str, str]:
+            commands.append(command)
+            return 0, "", ""
+
+        self.proof("1" * 64, "2" * 64, ["2" * 64], launch=launch)
+        self.assertEqual(1, len(commands))
+        words = commands[0]
+        before, job = words[: words.index("run")], words[words.index("run") + 1 : words.index(self.runner.service_of(self.runner.PROOF_JOB))]
+        self.assertIn(("--progress", "quiet"), list(itertools.pairwise(before)), "Compose writes its own lines before the job's reply")
+        self.assertIn(("--env", self.runner.progress_off()[1]), list(itertools.pairwise(job)), "Spark writes its progress bar beside the job's reply")
 
     def test_the_spark_proof_needs_one_result_and_hashes_in_their_form(self) -> None:
         main, branch = "1" * 64, "2" * 64
@@ -1176,7 +1191,9 @@ class JoinedStackSecretFiles(unittest.TestCase):
             return types.SimpleNamespace(status=status, body=body)
 
         self.assertTrue(passed(reply(200, '{"starting": false}')))
-        self.assertEqual([("127.0.0.1", self.stack.ports["caddy"], "local.test.ts.net", "/v1/info")], asked)
+        self.assertEqual([("127.0.0.1", self.stack.ports["caddy"], self.runner.GATEWAY_NAME, "/v1/info")], asked)
+        # Caddy asks the Tailscale daemon for the certificate of a name under ts.net, and the run starts no daemon.
+        self.assertFalse(self.runner.GATEWAY_NAME.endswith(".ts.net"))
         for name, answer in (
             ("the forwarded headers are refused", reply(406, "")),
             ("a refusal with a good body", reply(406, '{"starting": false}')),
