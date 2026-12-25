@@ -2,15 +2,17 @@
 admits it from Compose's own resolved model of the files that it passes, and sends exactly that command (rule M4.4 adds its closed environment and the exact
 guard: ``tests/fast/test_exact_launch.py``).
 
-Each case is offline: Docker is a stand-in engine with a stand-in Compose, and a job's process is a stub program. Every value is synthetic. The expected words
-and hashes are written here by hand from Compose v5.8.0's own source (``internal/confighash/hash.go``, ``pkg/compose/reconcile.go``), not read from the code
-under test.
+Each case is offline: Docker is a stand-in engine with a stand-in Compose, and a job's process is a stub program. One class (``RealCompose``) lets the real
+command-line tool print the model and the service list of a synthetic file, with no daemon, so that the stand-in's replies keep the tool's form. Every value
+is synthetic. The expected words and hashes are written here by hand from Compose v5.8.0's own source (``internal/confighash/hash.go``,
+``pkg/compose/reconcile.go``), not read from the code under test.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import stat
 import tempfile
 import threading
@@ -26,9 +28,11 @@ from scripts.process import TimeoutExpired
 from scripts.stack import spark_slot
 from tests.fast import admitted_launch, compose_model, run_registry, run_save
 from tests.fast.gate_stand_in import through_the_gate
+from tests.fast.read_audit import run_tool
 from tests.fast.runner_import import import_runner
 from tests.fast.test_run_registry import Engine
 from tests.fast.test_runner_built_images import Survivors, survivor
+from tests.fast.tool_answers import TOOL_SECONDS, scratch_environment
 
 RUN = "a1b2c3"
 OWNER = "0123456789abcdef0123456789abcdef"
@@ -70,7 +74,8 @@ class World(Engine):
             if "config" in words and "--services" in words:
                 return 0, "".join(f"{name}\n" for name in self.all_services), ""
             if "config" in words:
-                return self.config_reply or (0, json.dumps(self.model, indent=2) + "\n", "")
+                # As the real command writes it: no line break after the document (Compose v5.8.1 on Linux and macOS, read Dec 24 2026).
+                return self.config_reply or (0, json.dumps(self.model, indent=2), "")
             raise AssertionError("unexpected compose command")
         if words[0] == "ps" and f'{{{{.Label "{SERVICE_LABEL}"}}}}' in words:
             self.commands.append(list(words))
@@ -603,6 +608,42 @@ class SlotRead(Case):
         self.assertFalse(self.ran.exists())
         self.assertEqual([run_registry.RegistrySealed], [type(item) for item in outcomes])
         self.assertTrue(admitted_launch.settled(0))
+
+
+class RealCompose(unittest.TestCase):
+    """The two reads of the admission that ask no daemon, as the real Compose answers them: a stand-in that ended the model with a line break hid that every
+    typed launch was refused on a real host (Dec 24 2026)."""
+
+    PROJECT = "synthetic_real"
+
+    def setUp(self) -> None:
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="typed_compose_"))).resolve()
+        other = {"image": "synthetic:1", "networks": ["inner"], "volumes": ["held:/held"]}
+        service = {"image": "synthetic:1", "depends_on": ["other"]}
+        document = {"services": {SERVICE: service, "other": other}, "networks": {"inner": {}}, "volumes": {"held": {}, "unused": {}}}
+        (self.folder / "compose.yml").write_text(json.dumps(document))
+        self.target = compose_model.ComposeTarget(self.PROJECT, str(self.folder))
+
+    def answer(self, built: compose_model.Built) -> tuple[int, str, str]:
+        docker = shutil.which("docker")
+        if docker is None:
+            raise RuntimeError("the Docker command-line tool is not installed")
+        environment = scratch_environment(self.folder) | {"DOCKER_CONFIG": str(self.folder), "DOCKER_HOST": f"unix://{self.folder}/no_daemon.sock"}
+        result = run_tool(docker, built.words[1:], cwd=self.folder, env=environment, timeout=TOOL_SECONDS, places=(self.folder,))
+        return result.returncode, result.stdout, result.stderr
+
+    def test_the_model_that_compose_prints_is_read_as_one_whole_reply(self) -> None:
+        code, out, err = self.answer(compose_model.model_words(self.target, SERVICE))
+        self.assertEqual((0, ""), (code, err))
+        model = compose_model.parse_model(out, project=self.PROJECT, services=(SERVICE,), target=self.target)
+        self.assertEqual({SERVICE, "other"}, set(model.services))
+        named = {(resource.kind, resource.name) for resource in model.managed()}
+        self.assertEqual({("network", f"{self.PROJECT}_default"), ("network", f"{self.PROJECT}_inner"), ("volume", f"{self.PROJECT}_held")}, named)
+        self.assertIsNone(model.inputs)
+
+    def test_the_service_list_that_compose_prints_is_read_as_a_whole_listing(self) -> None:
+        listed = admitted_launch.lines_of(*self.answer(compose_model.services_words(self.target)))
+        self.assertEqual({SERVICE, "other"}, set(listed))
 
 
 if __name__ == "__main__":

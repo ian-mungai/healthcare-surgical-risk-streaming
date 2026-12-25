@@ -298,10 +298,10 @@ def resources_of(document: Mapping[str, Any], kind: str, section: str) -> list[R
 
 
 def parse_model(out: str, *, project: str, services: Collection[str], target: ComposeTarget | None = None) -> Model:
-    """The model in one whole reply: it ends with its line break, it is one strict JSON object (no key twice, no number that JSON lacks), it is the project
-    ``project`` and it holds ``services``. Anything else is a ``ValueError``. With ``target``, ``Model.inputs`` says what Compose would read that the target
-    did not name (``undeclared_inputs``)."""
-    document = strict_document(out) if out.endswith("\n") else None
+    """The model in one whole reply: it is one strict JSON object (no key twice, no number that JSON lacks, no text beside it), which a cut reply never is
+    (Compose writes no line break after it, so none is asked for), it is the project ``project`` and it holds ``services``. Anything else is a
+    ``ValueError``. With ``target``, ``Model.inputs`` says what Compose would read that the target did not name (``undeclared_inputs``)."""
+    document = strict_document(out)
     if not isinstance(document, dict) or document.get("name") != project:
         raise ValueError("the model is not one whole document of the project")
     held = document.get("services")
