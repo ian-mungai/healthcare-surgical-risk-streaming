@@ -21,13 +21,18 @@ Failure modes listed before the code:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
+import itertools
 import json
+import re
+import signal
+import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -36,8 +41,10 @@ from unittest import mock
 from scripts.process import run_command as launch
 from scripts.project_config import ROOT
 from tests.e2e import commit_guards, run_record
-from tests.fast import run_minimal
+from tests.fast import run_minimal, run_registry, run_save
 from tests.fast.runner_import import ABSENT, import_runner, present
+from tests.fast.secret_inputs import make_marker
+from tests.fast.test_run_registry import Engine
 
 RUN_HEX = "0a1b2c3d"
 MARKER = "synthetic-marker-value-1f2e3d4c"
@@ -82,6 +89,12 @@ class WorkloadHost:
 
     def read_text(self, path: str) -> str:
         return str(self.stack.read_secret(path))
+
+
+def ledger_lines(stack: Any) -> list[tuple[str, bool, bool]]:
+    """The label of each line of the reads, whether the read was made and whether it held, in the order of the record."""
+    rows = [item for item in stack.record.observations if "the read was made" in item.values.get("flags", {})]
+    return [(item.case, item.values["flags"]["the read was made"], item.passed) for item in rows]
 
 
 @unittest.skipUnless(present("secret_sinks"), ABSENT)
@@ -148,7 +161,7 @@ class WholeRun(WholeRunSupport):
         self.assertTrue(any(args[:3] == ["docker", "container", "inspect"] for args in host.sent), "the teardown read the container")
         self.assertFalse(self.verdict(record))
         self.assertNotEqual(0, code)
-        self.assertNotIn(MARKER, json.dumps(record) + log)
+        self.assertTrue(MARKER not in json.dumps(record) + log, "the marker is in the saved record or log")
 
     def test_a_run_whose_every_command_and_cleanup_read_is_silent_passes_the_verdict_once(self) -> None:
         def aws(run: Any, *_arguments: Any) -> None:
@@ -215,7 +228,7 @@ class ContainerListings(unittest.TestCase):
         return stack
 
     def reads_of_containers(self, target: Recording) -> list[list[str]]:
-        return [args for args in target.sent if "inspect" in args or "exec" in args or "top" in args]
+        return [args for args in target.sent if "inspect" in args or "exec" in args or "top" in args or args[:2] == ["docker", "logs"]]
 
     def test_a_listing_with_one_good_row_and_one_cut_row_gives_no_row_at_all(self) -> None:
         for label, text in (
@@ -248,14 +261,134 @@ class ContainerListings(unittest.TestCase):
     def test_a_cut_listing_sends_no_inspect_and_no_read_of_a_container_in_the_local_and_the_host_sweep(self) -> None:
         runner: Any = import_runner("secret_sinks")
         text = f"postgres {ONE} running\nopenbao\n"
-        for label, collect in (("local", runner.collect_local), ("host", runner.collect_host)):
+        sweeps: tuple[tuple[str, Callable[[Any], Any]], ...] = (
+            ("local", lambda stack: runner.local_sources(stack, runner.observe(stack))),
+            ("host", lambda stack: runner.host_sources(stack, runner.observe(stack), runner.read_model(stack))),
+        )
+        for label, planned in sweeps:
             with self.subTest(sweep=label):
                 target = Recording(text)
                 stack = self.stack(target)
-                with mock.patch.object(runner, "time", SimpleNamespace(sleep=lambda _seconds: None, monotonic=time.monotonic)):
-                    _, failed = collect(stack)
+                sources = planned(stack)
+                with mock.patch.object(runner, "time", SimpleNamespace(sleep=lambda _seconds: None, monotonic=time.monotonic)), runner.Reads(stack) as reads:
+                    reads.run(sources)
                 self.assertEqual([], self.reads_of_containers(target))
-                self.assertTrue(failed)
+                self.assertFalse(reads.close())
+
+    def test_a_source_that_was_not_read_has_its_line_also_when_an_error_ends_the_sweep(self) -> None:
+        runner: Any = import_runner("secret_sinks")
+        stack = self.stack(Recording(""))
+        held = runner.Proof(True, True, True)
+        asked: list[str] = []
+
+        def ended() -> Any:
+            asked.append("ended")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt), runner.Reads(stack) as reads:
+            reads.run([(runner.JOURNAL, lambda: held), (runner.SUDO_LOGS, None), (runner.RENDERED_FILES, ended), (runner.PODS, lambda: asked.append("later"))])
+        unread = (runner.SUDO_LOGS, runner.RENDERED_FILES, runner.PODS)
+        expected = [(runner.JOURNAL, True, True), *((label, False, False) for label in unread)]
+        self.assertEqual((["ended"], expected), (asked, ledger_lines(stack)))
+        self.assertEqual((True, False, False), (reads.held(runner.JOURNAL), reads.held(runner.PODS), reads.held(runner.CONTAINER_LIST)))
+        self.assertFalse(reads.close())
+        self.assertEqual(expected, ledger_lines(stack), "the end wrote the reads again")
+        with self.assertRaises(RuntimeError):
+            reads.run([(runner.JOURNAL, lambda: held)])
+        with runner.Reads(stack) as none:
+            none.run([])
+        self.assertFalse(none.close(), "a sweep with no source held")
+
+    def test_the_sources_that_a_listing_names_stand_below_it_before_its_own_proof_counts(self) -> None:
+        runner: Any = import_runner("secret_sinks")
+        held, not_whole = runner.Proof(True, True, True), runner.Proof(True, False, True)
+        stack = self.stack(Recording(""))
+        with runner.Reads(stack) as reads:
+            named = [(runner.OTHER_LOG, lambda: held), (runner.SAVED_FILE, lambda: not_whole)]
+            reads.run([(runner.PODS, lambda: runner.Listed(held, named)), (runner.JOURNAL, lambda: held)])
+            self.assertFalse(reads.held(runner.PODS), "a read held before the end wrote its line")
+        expected = [(runner.PODS, True, True), (runner.OTHER_LOG, True, True), (runner.SAVED_FILE, True, False), (runner.JOURNAL, True, True)]
+        self.assertEqual((expected, False), (ledger_lines(stack), reads.close()))
+
+        class Cut(list[Any]):
+            def __iter__(self) -> Any:
+                raise KeyboardInterrupt
+
+        stack = self.stack(Recording(""))
+        with self.assertRaises(KeyboardInterrupt), runner.Reads(stack) as cut:
+            cut.run([(runner.PODS, lambda: runner.Listed(held, Cut()))])
+        self.assertEqual([(runner.PODS, False, False)], ledger_lines(stack), "a listing held although what it names has no line")
+
+    def test_a_label_of_two_lines_held_only_when_both_did_and_no_read_starts_another(self) -> None:
+        runner: Any = import_runner("secret_sinks")
+        held = runner.Proof(True, True, True)
+        stack = self.stack(Recording(""))
+        with runner.Reads(stack) as reads:
+            reads.run([(runner.SAVED_FILE, lambda: held), (runner.SAVED_FILE, lambda: runner.Proof(False, False, False))])
+        self.assertFalse(reads.held(runner.SAVED_FILE))
+        with self.assertRaises(RuntimeError), runner.Reads(self.stack(Recording(""))) as nested:
+            nested.run([(runner.PODS, lambda: nested.run([]))])
+
+    def test_a_ledger_is_opened_once_and_never_beside_an_open_one_whose_guard_stays(self) -> None:
+        runner: Any = import_runner("secret_sinks")
+        held = runner.Proof(True, True, True)
+
+        def used(stack: Any, stopped: bool) -> Any:
+            reads = runner.Reads(stack)
+            with contextlib.suppress(KeyboardInterrupt), reads:
+                reads.run([(runner.JOURNAL, lambda: held)])
+                if stopped:
+                    raise KeyboardInterrupt
+            return reads
+
+        beside: tuple[tuple[str, Callable[[Any, Any], Any]], ...] = (
+            ("another one of the same stack", lambda stack, _outer: runner.Reads(stack)),
+            ("the open one itself", lambda _stack, outer: outer),
+        )
+        for label, other in beside:
+            with self.subTest(beside_an_open_one=label):
+                target = Recording("")
+                stack = self.stack(target)
+                with run_save.stop_rule() as run, runner.Reads(stack) as outer:
+                    with self.assertRaises(RuntimeError), other(stack, outer) as inner:
+                        inner.run([(runner.PODS, lambda: held)])
+                    self.assertEqual([outer.end], run.cleanups, "the refused ledger left a cleanup in the run")
+                    if label == "another one of the same stack":
+                        refused = other(stack, outer)
+                        with self.assertRaises(RuntimeError):
+                            refused.__enter__()
+                        for ledger in (refused, runner.Reads(stack)):
+                            with self.assertRaises(RuntimeError):
+                                ledger.close()
+                            self.assertTrue(stack.ledger is outer, "the end of a ledger that was never opened took the guard of the open one")
+                        self.assertEqual([outer.end], run.cleanups, "the end of a ledger that was never opened changed the cleanups of the run")
+                    with self.assertRaises(RuntimeError):
+                        stack.docker("inspect", ONE)
+                    self.assertEqual([], target.sent, "a command beside the reads of the open ledger was sent")
+                    outer.run([(runner.JOURNAL, lambda: held)])
+                self.assertEqual([(runner.JOURNAL, True, True)], ledger_lines(stack))
+                self.assertTrue(outer.close())
+        for label, stopped in (("after its block", False), ("after an error in its block", True)):
+            with self.subTest(opened_again=label):
+                stack = self.stack(Recording(""))
+                reads = used(stack, stopped)
+                with self.assertRaises(RuntimeError), reads:
+                    reads.run([(runner.PODS, lambda: held)])
+                self.assertIsNone(stack.ledger, "a refused ledger holds the guard of the stack")
+                self.assertEqual([(runner.JOURNAL, True, True)], ledger_lines(stack), "a read of an ended ledger has no line")
+                with runner.Reads(stack) as next_one:
+                    with self.assertRaises(RuntimeError), reads:
+                        pass
+                    next_one.run([(runner.PODS, lambda: held)])
+                self.assertTrue(next_one.close())
+        stack = self.stack(Recording(""))
+        early = runner.Reads(stack)
+        with self.assertRaises(RuntimeError):
+            early.close()
+        with early:
+            early.run([(runner.JOURNAL, lambda: held)])
+        self.assertTrue(early.close(), "a refused end took the end of the ledger's own block")
+        self.assertEqual([(runner.JOURNAL, True, True)], ledger_lines(stack))
 
     def test_a_service_with_no_container_is_not_read_as_a_container_named_none(self) -> None:
         target = Recording("")
@@ -284,6 +417,197 @@ class ContainerListings(unittest.TestCase):
             runner.binds_case(stack, {"postgres": 58000})
         self.assertEqual([], sent)
         self.assertEqual([False], [item.passed for item in record.observations])
+
+
+class LocalProject(Recording):
+    """The local project as its engine shows it: ``containers`` gives the service, the ID and the volumes of each container. Every read of a container gives a
+    line of text, and the search of the volumes finds no marker."""
+
+    project = "p2-sinks-ab12cd34"
+
+    def __init__(self, end: str, containers: list[tuple[str, str, tuple[str, ...]]]) -> None:
+        super().__init__("".join(f"{service} {identifier} running\n" for service, identifier, _ in containers))
+        self.end = f"\n{end}\n"
+        self.volumes = {identifier: volumes for _, identifier, volumes in containers}
+        self.engine = Engine()
+
+    def described(self, identifier: str) -> dict[str, Any]:
+        mounts = [{"Type": "volume", "Name": name, "Destination": f"/{number}"} for number, name in enumerate(self.volumes[identifier])]
+        state = {"Status": "running", "StartedAt": "2000-01-01T00:00:00Z"}
+        bind = {"Type": "bind", "Source": "/a", "Destination": "/b"}
+        return {"Id": identifier, "Config": {"Env": ["A=b"]}, "RestartCount": 0, "State": state, "Mounts": [*mounts, bind]}
+
+    def capture(self, args: list[str], **options: Any) -> tuple[int, str, str]:
+        code, out, err = super().capture(args, **options)
+        if out:
+            return code, out, err
+        if args[:2] == ["docker", "inspect"]:
+            return 0, json.dumps([self.described(identifier) for identifier in args[2:]]) + "\n", ""
+        if "config" in args:
+            return 0, json.dumps({"services": {service: {"image": "x"} for service in LOCAL}}) + "\n", ""
+        if "logs" in args:
+            return 0, "a line of a log\n", ""
+        if "exec" in args:
+            return 0, ("1 0:0\n" if any("ls -nd" in word for word in args) else "a line of a process\n") + self.end, "<1>\n"
+        if args[1:2] == ["run"]:
+            return 0, self.end.lstrip("\n"), ""
+        return (0, "null\n", "") if args[1:3] == ["image", "inspect"] else self.engine.apart(args[1:])
+
+    def searched(self) -> list[str]:
+        """The names of the volumes that the search of the data volumes mounted."""
+        return [word.partition(":")[0] for args in self.sent if args[1:2] == ["run"] for option, word in itertools.pairwise(args) if option == "--volume"]
+
+
+LOCAL = ("postgres", "openbao", "grafana", "nessie")
+IDENTIFIERS = {service: digit * 64 for service, digit in zip(LOCAL, "abcd", strict=True)}
+OWN_VOLUMES = {service: f"{LocalProject.project}_{service}_data" for service in LOCAL}
+
+
+@unittest.skipUnless(present("secret_sinks"), ABSENT)
+class ReadsOfTheLocalSweep(unittest.TestCase):
+    """The whole search of the local run: its sources are the containers and the volumes of the reading that it judged, and each one has its own line."""
+
+    def setUp(self) -> None:
+        self.runner: Any = import_runner("secret_sinks")
+        self.containers: list[tuple[str, str, tuple[str, ...]]] = [(service, IDENTIFIERS[service], (OWN_VOLUMES[service],)) for service in LOCAL]
+
+    def swept(self, during: Callable[[Any], Any] = lambda _stack: contextlib.nullcontext()) -> tuple[LocalProject, Any]:
+        """The target and the stack of one search, with ``during`` around it."""
+        target = LocalProject(self.runner.VOLUME_SEARCH_END, self.containers)
+        record = run_minimal.MinimalRecord(feature="test", slug="secret_sinks", rerun="none", sources=(Path(str(self.runner.__file__)), Path(__file__)))
+        stack = self.runner.Stack(target, record, [])
+        stack.remember("canary", make_marker("urlsafe").value)
+        registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sinks_run_"))), "ab12cd34")
+        for project in run_registry.guarded_projects(target.project):
+            for service in LOCAL:
+                registry.add("volume", f"{project}_{service}_data", f"{run_registry.COMPOSE_LABEL}={project}")
+        with mock.patch.object(self.runner, "read_final_server", lambda _stack: (True, 0, "", "")), during(stack):
+            self.runner.sink_search(stack, registry, None, {}, {})
+        return target, stack
+
+    def test_every_container_of_the_judged_listing_has_its_three_lines_and_is_asked_by_its_id(self) -> None:
+        kinds = ("logs", "command lines", "environment")
+        others = tuple(f"{kind} of a service that this file does not name" for kind in kinds)
+        cases: tuple[tuple[str, list[tuple[str, str, tuple[str, ...]]], tuple[str, ...]], ...] = (
+            ("the four services", [], ()),
+            ("a fifth service", [("fifth", "e" * 64, ())], others),
+            ("two containers of one service", [("postgres", "e" * 64, ())], tuple(f"{kind} of postgres" for kind in kinds)),
+        )
+        for label, added, wanted in cases:
+            with self.subTest(label):
+                self.setUp()
+                self.containers += added
+                target, stack = self.swept()
+                found = [(case, held) for case, _, held in ledger_lines(stack) if case.startswith(kinds) and "(host)" not in case]
+                expected = [*(f"{kind} of {service}" for kind in kinds for service in LOCAL), *wanted]
+                self.assertEqual(sorted((case, True) for case in expected), sorted(found))
+                by_name = [args for args in target.sent if "compose" in args and ("logs" in args or "exec" in args)]
+                self.assertEqual([], by_name, "a container is asked by the name of its service")
+                asked = {word for args in target.sent if args[:2] == ["docker", "exec"] for word in args if word in target.volumes}
+                self.assertEqual(set(target.volumes), asked)
+
+    def test_the_search_of_the_volumes_takes_them_from_the_judged_containers(self) -> None:
+        unnamed, unknown = "f" * 64, f"{LocalProject.project}_fifth_data"
+        for label, service, volumes, held in (
+            ("those that the run registered", "grafana", (OWN_VOLUMES["grafana"],), True),
+            ("one that Docker made for the image", "grafana", (OWN_VOLUMES["grafana"], unnamed), True),
+            ("a named one that no list knows", "grafana", (OWN_VOLUMES["grafana"], unknown), False),
+            ("one that no container mounts", "grafana", (), False),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                self.containers = [(name, one, volumes if name == service else own) for name, one, own in self.containers]
+                target, stack = self.swept()
+                mounted = {name for own in target.volumes.values() for name in own}
+                self.assertEqual(sorted(mounted), sorted(target.searched()), "the search did not mount the volumes of the judged containers")
+                self.assertEqual([("data volumes", True, held)], [line for line in ledger_lines(stack) if line[0] == "data volumes"])
+                self.assertFalse(any(name in json.dumps([item.case, item.observed]) for item in stack.record.observations for name in mounted))
+
+    def test_an_inspection_that_does_not_give_the_mounts_of_a_container_is_not_whole(self) -> None:
+        for label, mounts in (
+            ("no list", None),
+            ("a volume with no name", [{"Type": "volume", "Destination": "/a"}]),
+            ("a name of another form", [{"Type": "volume", "Name": "a:/b", "Destination": "/a"}]),
+            ("a mount with no type", [{"Name": "a"}]),
+        ):
+            described = LocalProject.described
+
+            def changed(target: LocalProject, identifier: str, described: Any = described, mounts: Any = mounts) -> dict[str, Any]:
+                return {**described(target, identifier), "Mounts": mounts}
+
+            with self.subTest(label), mock.patch.object(LocalProject, "described", changed):
+                target, stack = self.swept()
+                failed = [case for case, _, held in ledger_lines(stack) if not held]
+                self.assertEqual((["docker inspect", "data volumes"], []), (failed, target.searched()))
+
+    def test_a_stop_at_the_second_line_of_the_end_leaves_every_line_and_is_then_handed_on(self) -> None:
+        whole = ledger_lines(self.swept()[1])
+        self.assertGreater(len(whole), 10)
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            kept: list[Any] = []
+
+            @contextlib.contextmanager
+            def stopped(stack: Any, number: int = number, kept: list[Any] = kept) -> Iterator[None]:
+                kept.append(stack)
+                check, lines = stack.record.check, list[str]()
+
+                def counted(case: str, *words: Any, flags: dict[str, bool], **options: Any) -> bool:
+                    if "the read was made" in flags:
+                        lines.append(case)
+                        if len(lines) == 2:
+                            signal.raise_signal(number)
+                    return bool(check(case, *words, flags=flags, **options))
+
+                with mock.patch.object(stack.record, "check", counted):
+                    yield
+
+            with self.subTest(signal=number.name):
+                with self.assertRaises(run_save.Stopped), run_save.stop_rule():
+                    self.swept(stopped)
+                self.assertEqual(whole, ledger_lines(kept[0]))
+                self.assertNotIn("no marker outside its file", [item.case for item in kept[0].record.observations])
+
+    def test_a_stop_at_any_line_from_the_last_read_to_the_first_line_of_the_end_loses_no_line(self) -> None:
+        """The run ends as a runner's does (``run_save.StopController.finish``), so what a stop kept from running there runs in the end of the run."""
+        whole = ledger_lines(self.swept()[1])
+        code = self.runner.Reads.__exit__.__code__
+        for place in range(1, 4):
+            kept: list[Any] = []
+            with self.subTest(event=place), run_save.stop_rule() as controller:
+                seen: list[str] = []
+
+                def keep(stack: Any, kept: list[Any] = kept) -> contextlib.AbstractContextManager[None]:
+                    kept.append(stack)
+                    return contextlib.nullcontext()
+
+                def trace(frame: Any, event: str, _argument: object, seen: list[str] = seen, place: int = place) -> Any:
+                    if frame.f_code is not code:
+                        return None
+                    seen.append(event)
+                    if len(seen) == place:
+                        signal.raise_signal(signal.SIGTERM)
+                    return trace
+
+                before = sys.gettrace()
+                try:
+                    with contextlib.suppress(run_save.Stopped):
+                        sys.settrace(trace)
+                        self.swept(keep)
+                finally:
+                    sys.settrace(before)
+                self.assertGreaterEqual(len(seen), place, "the stop came nowhere")
+                controller.finish(kept[0].record, lambda: 0)
+                self.assertEqual(whole, ledger_lines(kept[0]))
+
+    def test_a_command_beside_the_reads_of_an_open_sweep_ends_it(self) -> None:
+        target = LocalProject(self.runner.VOLUME_SEARCH_END, self.containers)
+        record = run_minimal.MinimalRecord(feature="test", slug="secret_sinks", rerun="none", sources=(Path(str(self.runner.__file__)), Path(__file__)))
+        stack = self.runner.Stack(target, record, [])
+        with self.assertRaises(RuntimeError), self.runner.Reads(stack):
+            stack.docker("inspect", IDENTIFIERS["postgres"])
+        self.assertEqual([], target.sent, "the command was sent")
+        stack.docker("inspect", IDENTIFIERS["postgres"])
+        self.assertEqual(1, len(target.sent), "a command after the end of the sweep is refused")
 
 
 IP_LOOPBACK = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n"
@@ -660,7 +984,7 @@ class CredentialRenewal(unittest.TestCase):
     def test_a_whole_file_is_renewed_by_one_rename_and_leaves_no_temporary_file(self) -> None:
         host, passed = self.renewal(credentials())
         self.assertTrue(passed)
-        self.assertEqual(RENEWED, host.file.read_text())
+        self.assertTrue(host.file.read_text() == RENEWED, "the file does not hold the wanted text")
         self.assertEqual([], [item.name for item in host.file.parent.iterdir() if item.name != "credentials.json"])
         self.assertEqual([], host.shortened)
 
@@ -688,7 +1012,7 @@ class CredentialRenewal(unittest.TestCase):
             with self.subTest(file=label):
                 host, passed = self.renewal(held)
                 self.assertFalse(passed)
-                self.assertEqual(([], held), (host.written, host.file.read_text()))
+                self.assertTrue(([], held) == (host.written, host.file.read_text()), "the file does not hold the wanted text")
                 self.assertEqual([], [args for args in host.sent if args[:2] == ["systemctl", "start"]])
                 self.assertEqual([], host.shortened)
 
@@ -706,14 +1030,14 @@ class CredentialRenewal(unittest.TestCase):
     def test_a_document_that_is_cut_never_replaces_the_valid_file_and_the_helper_is_not_started(self) -> None:
         host, passed = self.renewal(credentials(), cut_write=True)
         self.assertFalse(passed)
-        self.assertEqual(credentials(), host.file.read_text())
+        self.assertTrue(credentials() == host.file.read_text(), "the file does not hold the wanted text")
         self.assertEqual(0, host.starts)
         self.assertEqual([], [item.name for item in host.file.parent.iterdir() if item.name != "credentials.json"])
 
     def test_a_file_that_is_there_beside_the_credential_file_is_neither_overwritten_nor_removed(self) -> None:
         host, passed = self.renewal(credentials(), beside="a file of someone else")
         self.assertTrue(passed)
-        self.assertEqual("a file of someone else", host.file.with_name("credentials.json.renewal").read_text())
+        self.assertTrue(host.file.with_name("credentials.json.renewal").read_text() == "a file of someone else", "the file does not hold the wanted text")
 
     def test_the_staging_name_is_made_for_each_write_and_holds_nothing_that_was_there(self) -> None:
         names: list[str] = []
@@ -750,22 +1074,22 @@ class CredentialRenewal(unittest.TestCase):
         results: list[object] = []
         runner.restore_credentials(SimpleNamespace(check=lambda _step, action: results.append(action())), host)
         self.assertEqual([False], results)
-        self.assertEqual("a file of someone else", theirs.read_text())
+        self.assertTrue(theirs.read_text() == "a file of someone else", "the file does not hold the wanted text")
 
     def test_a_reply_that_is_cut_never_names_a_file_for_the_run_to_remove(self) -> None:
         runner: Any = import_runner("secret_sinks")
         host, passed = self.renewal(credentials(), cut_reply=True, plant_at_cut_name=True)
         self.assertFalse(passed)
         planted = host.planted or Path("not planted")
-        self.assertEqual("a file of someone else", planted.read_text())
+        self.assertTrue(planted.read_text() == "a file of someone else", "the file does not hold the wanted text")
         results: list[object] = []
         runner.restore_credentials(SimpleNamespace(check=lambda _step, action: results.append(action())), host)
-        self.assertEqual("a file of someone else", planted.read_text())
+        self.assertTrue(planted.read_text() == "a file of someone else", "the file does not hold the wanted text")
 
     def test_a_document_whose_version_reads_true_is_not_the_document_that_was_sent_and_never_replaces_the_file(self) -> None:
         host, passed = self.renewal(credentials(), tamper_write=True)
         self.assertFalse(passed)
-        self.assertEqual(credentials(), host.file.read_text())
+        self.assertTrue(credentials() == host.file.read_text(), "the file does not hold the wanted text")
         self.assertEqual(0, host.starts)
         self.assertEqual([], [item.name for item in host.file.parent.iterdir() if item.name != "credentials.json"])
 
@@ -830,14 +1154,16 @@ class CredentialRenewal(unittest.TestCase):
         with mock.patch.object(runner.secrets, "token_hex", return_value=taken):
             host, passed = self.renewal(credentials(), beside="a file of someone else", beside_name=f"credentials.json.renewal.{taken}")
         self.assertFalse(passed)
-        self.assertEqual("a file of someone else", host.file.with_name(f"credentials.json.renewal.{taken}").read_text())
-        self.assertEqual(credentials(), host.file.read_text())
+        self.assertTrue(
+            host.file.with_name(f"credentials.json.renewal.{taken}").read_text() == "a file of someone else", "the file does not hold the wanted text"
+        )
+        self.assertTrue(credentials() == host.file.read_text(), "the file does not hold the wanted text")
         self.assertEqual([], host.temporaries)
 
     def test_a_write_that_is_lost_leaves_the_credential_file_as_it_was_and_fails_the_case(self) -> None:
         host, passed = self.renewal(credentials(), lose_write=True)
         self.assertFalse(passed)
-        self.assertEqual(credentials(), host.file.read_text())
+        self.assertTrue(credentials() == host.file.read_text(), "the file does not hold the wanted text")
         self.assertEqual([], [item.name for item in host.file.parent.iterdir() if item.name != "credentials.json"])
 
     def test_a_reply_that_is_partial_or_that_holds_the_same_key_fails_even_with_a_changed_key_id(self) -> None:
@@ -877,7 +1203,7 @@ class StopAfterTheExpiryWasShortened(WholeRunSupport):
     def test_a_stop_at_the_helper_s_start_has_the_teardown_renew_the_file_and_the_step_holds(self) -> None:
         host, code, record = self.whole_run(stop_at_start=True)
         self.assertEqual(2, host.starts)
-        self.assertEqual(RENEWED, host.file.read_text())
+        self.assertTrue(host.file.read_text() == RENEWED, "the file does not hold the wanted text")
         self.assertEqual([True], self.restore(record))
         self.assertNotEqual(0, code)
 
@@ -885,13 +1211,13 @@ class StopAfterTheExpiryWasShortened(WholeRunSupport):
         host, code, record = self.whole_run(stop_at_start=True, restore_works=False)
         self.assertEqual([False], self.restore(record))
         self.assertNotEqual(0, code)
-        self.assertNotEqual(RENEWED, host.file.read_text())
+        self.assertTrue(host.file.read_text() != RENEWED, "the file holds the renewed text")
 
     def test_a_helper_that_exits_0_and_leaves_the_file_short_fails_the_run(self) -> None:
         host, code, record = self.whole_run(stop_at_start=True, restore_works=False, restore_silent=True)
         self.assertEqual([False], self.restore(record))
         self.assertNotEqual(0, code)
-        self.assertNotEqual(RENEWED, host.file.read_text())
+        self.assertTrue(host.file.read_text() != RENEWED, "the file holds the renewed text")
 
     def test_a_helper_that_leaves_the_session_of_another_workload_fails_the_teardown_step(self) -> None:
         _, code, record = self.whole_run(stop_at_start=True, renewed=credentials("stand-in-new", "2999-01-01T00:00:00Z", Workload="silver"))
@@ -903,6 +1229,105 @@ class StopAfterTheExpiryWasShortened(WholeRunSupport):
         self.assertEqual(1, host.starts)
         self.assertEqual([], self.restore(record))
         self.assertEqual(0, code)
+
+
+# The words in the expression of a path that make its file a secret one, and the calls that take a secret value, with the place of the value.
+SECRET_PATH = re.compile(r"password|secret|token|unlock|licen[cs]e|access_key|credential", re.IGNORECASE)
+SECRET_TAKERS = {"Marker": 1, "remember": 1, "known": 2}
+SHORTEST_SECRET = 6
+# The tests of the secret sink runner and of the jobs and run folders runner.
+RUNNER_TESTS = (
+    "fast/test_runner_secret_sinks*.py",
+    "slow/test_runner_secret_sinks*.py",
+    "fast/test_runner_jobs_records*.py",
+    "slow/test_runner_jobs_records*.py",
+)
+
+
+def shown_secrets(source: str) -> list[int]:
+    """The line of each made-up secret that a test file writes inside an assertion, a subTest title or a failure text: a traceback prints that source line.
+
+    A made-up secret is a text of ``SHORTEST_SECRET`` characters or more, without the white space around it, that the file gives as the value to a call of
+    ``SECRET_TAKERS`` or writes into a file whose path names a secret (``SECRET_PATH``), written there as a string constant or through a module constant.
+    Such a text belongs in one module constant, and an assertion names that constant."""
+    tree = ast.parse(source)
+    named = {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+    }
+
+    def text_of(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else None
+        if isinstance(node, ast.Name):
+            return named.get(node.id)
+        if isinstance(node, ast.FormattedValue):
+            return text_of(node.value) if node.format_spec is None else None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            texts = [text_of(node.left), text_of(node.right)]
+        elif isinstance(node, ast.JoinedStr):
+            texts = [text_of(part) for part in node.values]
+        else:
+            return None
+        return "".join(text or "" for text in texts) if all(text is not None for text in texts) else None
+
+    secrets: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        given: list[ast.AST] = [node.args[SECRET_TAKERS[name]]] if name in SECRET_TAKERS and len(node.args) > SECRET_TAKERS[name] else []
+        if name in ("write_text", "write_bytes") and node.args:
+            path = node.args[0] if len(node.args) > 1 else node.func.value if isinstance(node.func, ast.Attribute) else None
+            given += [node.args[-1]] if path is not None and SECRET_PATH.search(ast.unparse(path)) else []
+        secrets |= {text.strip() for text in map(text_of, given) if text is not None and len(text.strip()) >= SHORTEST_SECRET}
+    shown: set[int] = set()
+    for node in ast.walk(tree):
+        call = (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and (node.func.attr.startswith("assert") or node.func.attr in ("subTest", "fail"))
+        )
+        if call or isinstance(node, ast.Assert):
+            written = [(item.lineno, item.value) for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, str)]
+            shown |= {line for line, text in written if any(secret in text for secret in secrets)}
+    return sorted(shown)
+
+
+class MadeUpSecretsStayOutOfAssertions(unittest.TestCase):
+    """A failing assertion prints its source line, so a made-up password, token or key is never written inside one."""
+
+    BAD = (
+        'def test(self, password):\n    password.write_text("made-up-value\\n")\n    self.assertTrue(password.read_text() == "made-up-value\\n", "changed")\n',
+        'def test(self, stack):\n    stack.remember("label", "made-up-value")\n    self.assertNotIn("made-up-value", stack.log)\n',
+        'def test(self, stack):\n    self.known(stack, "label", "made-up-value")\n    with self.subTest("made-up-value"):\n        pass\n',
+        'VALUE = "made-up-value"\ndef test(self):\n    Marker("label", VALUE)\n    self.fail("it held made-up-value")\n',
+        'VALUE = "made-up-value"\ndef test(self, token):\n    write_text(token, f"{VALUE}\\n")\n    assert token.read_text() == "made-up-value\\n"\n',
+    )
+    GOOD = (
+        'VALUE = "made-up-value"\ndef test(self, password):\n    password.write_text(VALUE + "\\n")\n    self.assertTrue(password.read_text() == VALUE, "x")\n',
+        'def test(self, plan):\n    plan.write_text("made-up-value\\n")\n    self.assertEqual("made-up-value\\n", plan.read_text())\n',
+        'def test(self, stack):\n    stack.remember("a long label", make_marker("urlsafe").value)\n    self.assertIn("a long label", stack.labels)\n',
+    )
+
+    def test_a_made_up_secret_inside_an_assertion_a_title_or_a_failure_text_is_found_and_one_behind_a_constant_is_not(self) -> None:
+        for sample in self.BAD:
+            with self.subTest(kind="bad", sample=self.BAD.index(sample)):
+                self.assertEqual(1, len(shown_secrets(sample)))
+        for sample in self.GOOD:
+            with self.subTest(kind="good", sample=self.GOOD.index(sample)):
+                self.assertEqual([], shown_secrets(sample))
+
+    def test_no_test_of_the_two_runners_writes_a_made_up_secret_inside_an_assertion(self) -> None:
+        files = sorted(path for pattern in RUNNER_TESTS for path in (ROOT / "tests").glob(pattern))
+        self.assertLessEqual(
+            {"test_runner_secret_sinks_fixes.py", "test_runner_secret_sinks.py", "test_runner_secret_sinks_host.py"},
+            {path.name for path in files},
+            "the tests of the sink runner were not found",
+        )
+        found = [f"{path.relative_to(ROOT)}:{line}" for path in files for line in shown_secrets(path.read_text())]
+        self.assertEqual([], found, "name the value once as a module constant and use the name in the assertion")
 
 
 if __name__ == "__main__":

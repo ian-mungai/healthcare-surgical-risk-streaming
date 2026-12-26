@@ -359,8 +359,13 @@ class TheNetworksOfEachProject(GateRun):
                 self.assertEqual([stack.project, "--no-deps"], sent)
                 self.assertTrue(docker_gate.recorded_project(self.registry, stack.project))
         source = (E2E / "stack_caddy.py").read_text()
-        self.assertIn('entry = local.one_off(f"{run_registry.COMPOSE_LABEL}={local.project}")\n', source)
-        self.assertIn('words = ("--progress", "quiet", "run", "--rm", "--no-deps", "-T", "--name", entry.name', source)
+        self.assertTrue(
+            'entry = local.one_off(f"{run_registry.COMPOSE_LABEL}={local.project}")\n' in source, "the runner's one-off entry is not written as listed"
+        )
+        self.assertTrue(
+            'words = ("--progress", "quiet", "run", "--rm", "--no-deps", "-T", "--name", entry.name' in source,
+            "the runner's one-off words are not written as listed",
+        )
 
 
 # Invariant 4: what each kind can do.
@@ -781,7 +786,10 @@ class TheRunRecord(OwnProject):
                     if path.name in listed:
                         self.assertEqual(1, text.count(listed[path.name]), "a listed line is no longer there")
                         text = text.replace(listed[path.name], "")
-                    self.assertNotRegex(text, r"Registry\.load\(|registry\.path\b|REGISTRY_FILE")
+                    self.assertTrue(
+                        re.search(r"Registry\.load\(|registry\.path\b|REGISTRY_FILE", text) is None,
+                        "a form that belongs to the shared module alone is in this file",
+                    )
 
     def test_an_override_that_does_not_name_the_recorded_container_fails_the_gate(self) -> None:
         override = self.root / "recreate.yml"
@@ -1176,7 +1184,10 @@ class TheTypedStarts(OwnProject):
             other = path.stem in launch_scan.OFF_GATE and "docker_gate" not in path.read_text()
             if path.name not in ("docker_gate.py", "gate_stand_in.py") and not path.name.startswith("test_") and not other:
                 with self.subTest(path=path.name):
-                    self.assertNotRegex(path.read_text(), r"(?<!proven_)gate\._|\)\._(send|started)\(|docker_gate\.launcher_of\(|docker_gate\.STARTING\b")
+                    self.assertTrue(
+                        re.search(r"(?<!proven_)gate\._|\)\._(send|started)\(|docker_gate\.launcher_of\(|docker_gate\.STARTING\b", path.read_text()) is None,
+                        "a form that belongs to the shared module alone is in this file",
+                    )
 
 
 # Invariant 5: a word that a closed table decides is in that table, or nothing starts.
@@ -1357,7 +1368,7 @@ class TheClosedTables(OwnProject):
 HOST_ONLY: dict[str, set[tuple[str, ...]]] = {
     "stack_caddy": {(), ("-H", "-tulnp"), ("status", "--json")},
     "stack_dagster": {("ip",), ("k3s",), ("python3",), ("sh",)},
-    "stack_groups": {("cat",), ("k3s",), ("sh",)},
+    "stack_groups": {("k3s",), ("sh",)},
     "stack_kafka": {("cat",)},
     "stack_monitoring": {("cat",), ("docker", "stop", "--time", "30"), ("docker", "start")},
     "stack_nessie": {("cat",), ("stat", "-c")},
@@ -1518,10 +1529,14 @@ class TheTablesAgainstTheSources(unittest.TestCase):
                 forms |= {tuple(built[:1]), tuple(built[:2])} & docker_gate.FORMS
         self.assertEqual(set(), docker_gate.FORMS - forms - {("container", "ls"), ("create",)}, "a form with no call site")
         # The one-off of the proven gate, whose words ``Gate.create`` takes only with the entry's name and label first.
-        self.assertIn("docker_gate.gate(stepped, __name__).create(entry, words, timeout=timeout)", (ROOT / "tests" / "fast" / "proven_gate.py").read_text())
-        self.assertIn(
-            '"container", "ls"',
-            "".join(path.read_text() for path in [*(ROOT / "tests" / "fast").glob("*.py"), *E2E.glob("*.py")] if not path.name.startswith("test_")),
+        self.assertTrue(
+            "docker_gate.gate(stepped, __name__).create(entry, words, timeout=timeout)" in (ROOT / "tests" / "fast" / "proven_gate.py").read_text(),
+            "the listed call site is not there",
+        )
+        self.assertTrue(
+            '"container", "ls"'
+            in "".join(path.read_text() for path in [*(ROOT / "tests" / "fast").glob("*.py"), *E2E.glob("*.py")] if not path.name.startswith("test_")),
+            "the listed call site is not there",
         )
         self.assertEqual(VERBS_WITHOUT_A_SITE, set(docker_gate.EFFECTS) - verbs, "a verb with no call site")
         self.assertEqual(set(), docker_gate.COMPOSE_VALUED - valued, "an option before the verb with no call site")

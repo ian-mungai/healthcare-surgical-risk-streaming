@@ -76,24 +76,43 @@ Listed on Dec 23 2026, before the code: the run's binding names a local state fi
 fails; a state file that is missing, cut or no JSON object, a file that is not the one of the project's rule, a binding that names no state or a backend
 that the sweep does not know passes as read or as nothing to read; a secret in the state file is not found; or the size and the failure name another place
 than the one that was read.
+Listed on Dec 24 2026, before the code, for ``host place``, which runs straight after the first apply: the host has not joined the private network yet, and the
+first connection ends the run with an error that names no cause; the wait for it has no deadline, or its end reads as a file that could not be placed; a
+Tailscale client that cannot be read is waited for to the deadline; a file is written although the host never joined; and one marker is placed, every other
+one fails, and the record says that the markers are placed.
+Listed on Dec 24 2026, before the code, when the sweep took a marker by its look: two markers that stand in each other's place, a marker that was replaced and
+a real value of the same form pass; a sweep without the record of what was placed searches all the same, or does not say what it needs; the record holds a
+value, can be read by others, is exported, or a second placement that placed nothing writes over it. A required container is in the listing that is judged and
+gone from the one whose containers are inspected and read. The first search of the pods comes before the check of the services.
+Listed on Dec 25 2026, before the code, when the sizes of several reads were judged by their sum: the log of one container, of one container of a pod or of
+one local service is read with success and gives nothing, one process of a container gives no environment or command line, or one saved file gives less than
+it holds, and the text of the others hides it; the failed read has no name of its own; or a kernel thread, a process that ended or a file of size 0, which
+hold nothing, fail every sweep.
 """
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import errno
+import gzip
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
 import shlex
 import shutil
 import socket
+import stat
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+import uuid
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -101,11 +120,15 @@ from typing import Any, ClassVar, cast
 from unittest import mock
 
 from scripts import results
+from scripts.evidence.manifest import evidence_files
+from scripts.infra import host as infra_host
 from scripts.infra.state_bootstrap import RunBinding
 from scripts.process import ProcessGroupSurvived, run_command
 from scripts.project_config import ROOT
+from scripts.stack.caddy import GATEWAY_PORT, load_routes
 from scripts.stack.groups_k3s import SCALED
 from scripts.stack.limits import load_limits
+from scripts.stack.yaml_text import load_yaml
 from tests.fast import run_minimal
 from tests.fast.ansible_paths import shared_module
 from tests.fast.inherited_support import rows_reply
@@ -116,7 +139,16 @@ from tests.fast.test_secret_inputs import nested
 from tests.slow.test_airbyte_secrets import secrets as airbyte_secrets
 
 SHELL_LESS = "loki"
+# The made-up value that a state file holds: an assertion names this constant, so no traceback prints the text.
+STATE_CANARY = "canary-value-of-the-state"
+SECRETS = "/opt/platform/secrets/"
+# The record of the placed markers in the folder of the host's run on this computer.
+KEPT = "placed_markers.json"
 TOP_FORM = ["docker", "top"]
+UNLOCK_FILE = "/opt/platform/.env"
+POD_IDENTITIES = "custom-columns=NAME:.metadata.name,UID:.metadata.uid"
+# The pod of Airbyte that a cluster listing of this file holds when a test names none.
+SERVER_POD = "airbyte-server-0"
 INSTANCE = "i-0123456789abcdef0"
 PUBLIC = "203.0.113.7"
 PEER = "100.64.0.9"
@@ -141,8 +173,70 @@ def in_form(record: run_minimal.MinimalRecord) -> bool:
         record.revision = revision
 
 
+# The lines of the inventory that no file of the host's secrets folder holds, or that only an owner's own intake or a workload's session writes.
+NOT_ON_THE_HOST = {"project_key_id", "project_key_secret", "tailscale_client_id", "workload_credentials", "aistor_licence"}
+
+
+def host_values() -> dict[str, str]:
+    """What the secret files of a deployed host hold after ``host place`` and the deploy, by the path on the host: a marker of its form in each file, also in
+    the ones that the deploy issues."""
+    return {
+        f"/opt/platform/{'' if path == '.env' else 'secrets/'}{path}": make_marker(entry.form).value
+        for entry in INPUTS
+        if entry.name not in NOT_ON_THE_HOST
+        for path in sorted(entry.paths())
+    }
+
+
+def digests_of(files: dict[str, str]) -> dict[str, str]:
+    """What ``host place`` keeps of the files that it places with the markers of ``files``: the SHA-256 of the whole text of each (``as_held``), by its path
+    below the secrets folder, and nothing of an issued value."""
+    relative = {path.removeprefix("/opt/platform/").removeprefix("secrets/"): text for path, text in as_held(files).items()}
+    return {path: hashlib.sha256(text.encode()).hexdigest() for path, text in relative.items() if not is_issued(path)}
+
+
+def write_kept(runs: Path, run_id: str, files: dict[str, str]) -> Path:
+    """The record of the placed markers of ``files`` in the folder ``runs``, as ``host place`` leaves it: whole, new and for its owner alone."""
+    kept = runs / run_id / KEPT
+    kept.parent.mkdir(exist_ok=True)
+    kept.unlink(missing_ok=True)
+    kept.write_text(json.dumps(digests_of(files)))
+    kept.chmod(0o600)
+    return kept
+
+
+def as_held(files: dict[str, str]) -> dict[str, str]:
+    """The whole text of each file of ``files`` (its value, by its path) as the host holds it: the unlock file is its one assignment, as ``host place`` and
+    the deploy write it, and every other file is its value alone."""
+    return {path: f"OPENBAO_UNLOCK_KEY={value}\n" if path == UNLOCK_FILE else value for path, value in files.items()}
+
+
+def is_issued(relative: str) -> bool:
+    return relative.startswith(("airbyte_api/", "k3s/")) or (relative.startswith("openbao/") and relative != "openbao/bootstrap.secret_id")
+
+
 def flags_of(item: Any) -> dict[str, bool]:
     return dict(item.values.get("flags", {}))
+
+
+ALL_READ = "every expected read has its own observation and held"
+SERVICE_READS = ("logs of ", "command lines of ", "environment of ")
+
+
+def read_rows(observations: list[Any]) -> list[tuple[str, Any]]:
+    """Each observation of a read of a sink, in the order of the record, by its label. A label that stands more than once gets its place among its own:
+    the containers of one service as ``(container N)``, any other source as ``(N)``."""
+    rows = [item for item in observations if "the read was made" in flags_of(item)]
+    total, seen, named = Counter(item.case for item in rows), Counter[str](), list[tuple[str, Any]]()
+    for item in rows:
+        seen[item.case] += 1
+        place = f" (container {seen[item.case]})" if item.case.startswith(SERVICE_READS) else f" ({seen[item.case]})"
+        named.append((item.case + (place if total[item.case] > 1 else ""), item))
+    return named
+
+
+def failed_reads_of(observations: list[Any]) -> list[str]:
+    return [label for label, item in read_rows(observations) if not item.passed]
 
 
 def is_docker_listing(args: list[str]) -> bool:
@@ -165,6 +259,8 @@ class FakeHost:
     compose_directory = "/opt/platform/compose"
     secrets_directory = "/opt/platform/secrets"
     project = "surgical_risk"
+    run_id = "run"
+    binding = SimpleNamespace(run_id=run_id)
     ports: dict[str, int] = {}
     stack: Any
 
@@ -175,7 +271,21 @@ class FakeHost:
         self.pids = {cid(service): list(numbers) for service, numbers in containers.items()}
         self.health_by_id: dict[str, str] = {}
         self.listing_extra = ""
+        # The services that the listing leaves out, by the number of the listing from which on they are gone.
+        self.gone: dict[str, int] = {}
+        # The services whose container is another one, by the number of the listing from which on it is, and the services whose inspection shows the
+        # facts of ``restart_shows`` changed once more listings than the number were taken.
+        self.replaced: dict[str, int] = {}
+        self.restarted: dict[str, int] = {}
+        self.restart_shows: tuple[str, ...] = ("RestartCount", "StartedAt")
+        self.listings = 0
+        # The whole text of each secret file, by its path, at each listing of the files in turn (the last one stays). Empty: the host holds no file.
+        self.file_texts: list[dict[str, str]] = []
+        self.file_listings = 0
         self.defined: dict[str, str] | None = {"image": "x"}
+        # The services of the model that no container of ``containers`` stands for, and what ends the model's text.
+        self.modelled: tuple[str, ...] = ()
+        self.model_end = "\n"
         self.sent: list[list[str]] = []
         self.process_reads: list[list[str]] = []
         self.top_reply: Callable[[str, int], tuple[int, str]] | None = None
@@ -188,7 +298,39 @@ class FakeHost:
         self.group_reply = rows_reply("groups_up_started", scaled=["airbyte_server"], product="groups: group ingestion is up: started airbyte_server\n")
 
     def service_of(self, identifier: str) -> str:
-        return next(service for service, container, _ in self.rows if container == identifier)
+        return next(service for service, container, _ in self.rows if identifier in (container, cid(f"{service} replaced")))
+
+    def first_id(self, identifier: str) -> str:
+        """The ID under which the stand-in keeps the container ``identifier``, which can be the one that replaced it."""
+        return next(container for service, container, _ in self.rows if identifier in (container, cid(f"{service} replaced")))
+
+    def listed_now(self) -> list[tuple[str, str, str]]:
+        """The rows of the listing that is taken now."""
+        rows = [row for row in self.rows if self.listings < self.gone.get(row[0], self.listings + 1)]
+        return [
+            (service, cid(f"{service} replaced") if self.replaced.get(service, self.listings + 1) <= self.listings else container, state)
+            for service, container, state in rows
+        ]
+
+    def inspected(self, identifier: str) -> dict[str, Any]:
+        """What ``docker inspect`` says of one container now."""
+        service = self.service_of(identifier)
+        again = self.listings > self.restarted.get(service, self.listings)
+        state = next(state for _, container, state in self.rows if container == self.first_id(identifier))
+        return {
+            "Id": identifier,
+            "Config": {"Env": ["A=1"]},
+            "RestartCount": int(again and "RestartCount" in self.restart_shows),
+            "State": {
+                "Status": state,
+                "StartedAt": f"2000-01-0{1 + (again and 'StartedAt' in self.restart_shows)}T00:00:00.000000000Z",
+                "Health": {"Status": self.health_by_id.get(identifier, "healthy")},
+            },
+            "Mounts": [],
+        }
+
+    def files_now(self) -> dict[str, str]:
+        return self.file_texts[min(max(self.file_listings, 1), len(self.file_texts)) - 1]
 
     def group_commands(self) -> list[list[str]]:
         return [args for args in self.sent if "scripts.stack.groups" in args]
@@ -219,7 +361,9 @@ class FakeHost:
             return 0, "", ""
         if args[:2] == ["docker", "compose"]:
             if "ps" in args:
-                return 0, "".join(f"{service} {container} {state}\n" for service, container, state in self.rows) + self.listing_extra, ""
+                rows = self.listed_now()
+                self.listings += 1
+                return 0, "".join(f"{service} {container} {state}\n" for service, container, state in rows) + self.listing_extra, ""
             if "scripts.stack.groups" in args:
                 # The group command is a process of the launcher, as on the host, so its admission marks the group as left running.
                 run_command("true", [], timeout=30, keep_newlines=True)
@@ -233,13 +377,24 @@ class FakeHost:
                 return 0, "", ""
             return (
                 0,
-                json.dumps({"services": {service: self.defined for service in self.containers}}) + "\n" if "config" in args else "text of the project\n",
+                json.dumps({"services": {service: self.defined for service in (*self.containers, *self.modelled)}}) + self.model_end
+                if "config" in args
+                else "text of the project\n",
                 "",
             )
         if args[:3] == ["docker", "image", "inspect"]:
             return self.image_reply
         if args[:2] == ["docker", "inspect"] and "--format" not in args:
-            return 0, json.dumps([{"Id": identifier, "Config": {"Env": ["A=1"]}} for identifier in args[2:]]) + "\n", ""
+            return 0, json.dumps([self.inspected(identifier) for identifier in args[2:]]) + "\n", ""
+        if args[:2] == ["docker", "logs"]:
+            return 0, "a line of a container\n", "a line of a container on standard error\n"
+        if self.file_texts and args[:1] == ["cat"]:
+            return (0, self.files_now()[args[1]], "") if args[1] in self.files_now() else (1, "", "cat: no such file\n")
+        if self.file_texts and args[:2] == ["sh", "-c"] and args[2].startswith(f"find {SECRETS[:-1]} -type f"):
+            self.file_listings += 1
+            return 0, "".join(f"{path}\n" for path in self.files_now() if path.startswith(SECRETS)) + "\nthe search ended\n", ""
+        if POD_IDENTITIES in args:
+            return 0, self.pod_identities(), ""
         if args[:4] == ["docker", "inspect", "--format", "{{.State.Health.Status}}"]:
             return 0, f"{self.health_by_id.get(args[4], 'healthy')}\n", ""
         if args[:2] == TOP_FORM:
@@ -248,9 +403,9 @@ class FakeHost:
             if self.top_reply is not None:
                 code, listed = self.top_reply(self.service_of(container), call)
                 return code, listed, ""
-            if next(state for _, known, state in self.rows if known == container) not in ("running", "paused", "restarting"):
+            if next(state for _, known, state in self.rows if known == self.first_id(container)) not in ("running", "paused", "restarting"):
                 return 1, "", "Error response from daemon: container is not running"
-            return 0, "".join(f"{line}\n" for line in ["PID", *self.pids[container]]), ""
+            return 0, "".join(f"{line}\n" for line in ["PID", *self.pids[self.first_id(container)]]), ""
         if args[:2] == ["sh", "-c"] and len(args) > 5 and ('"$p/environ"' in args[2] or '"$p/cmdline"' in args[2]):
             self.process_reads.append(list(args))
             result = run_command("sh", ["-c", args[2], args[3], str(self.tree), *args[5:]], timeout=30, keep_newlines=True)
@@ -264,6 +419,14 @@ class FakeHost:
     def run(self, args: list[str], *, stdin: str | None = None, timeout: float = 60, marker_source: bool = False) -> tuple[int, str]:
         code, out = self.stack.execute("live host: command", args, stdin=stdin, timeout=timeout, marker_source=marker_source)
         return int(code), str(out)
+
+    def read_text(self, path: str) -> str:
+        return str(self.stack.read_secret(path))
+
+    def pod_identities(self) -> str:
+        """The name and the UID of each pod of Airbyte's namespace, one line for each: the stand-in host without a cluster listing has the one of
+        ``cluster_listing``."""
+        return f"{SERVER_POD} {pod_uid(SERVER_POD)}\n"
 
     def entered(self) -> list[list[str]]:
         """The commands that entered a container, apart from the group command in the code location, which reads nothing."""
@@ -310,16 +473,26 @@ class HostCase(unittest.TestCase):
         stack = self.module.Stack(cast("Any", host), sinks_record(self.module), [])
         return host, stack
 
+    def collect(self, stack: Any) -> tuple[dict[str, bool], list[str]]:
+        """The sinks of the host as the sweep collects them: from one reading of the containers and its one read of the Compose model. Gives whether each
+        read gave text, by its label, and the labels of the reads that failed, from the observations that this collection wrote."""
+        before = len(stack.record.observations)
+        sources = self.module.host_sources(stack, self.module.observe(stack), self.module.read_model(stack))
+        with self.module.Reads(stack) as reads:
+            reads.run(sources)
+        rows = read_rows(stack.record.observations[before:])
+        return {label: flags_of(item)["it gave text"] for label, item in rows}, [label for label, item in rows if not item.passed]
+
 
 class ContainerProcesses(HostCase):
     def test_every_container_is_read_with_no_failure_and_none_is_entered(self) -> None:
         host, stack = self.deployed()
-        sizes, failed = self.module.collect_host(stack)
+        sizes, failed = self.collect(stack)
         self.assertEqual(failed, [])
         self.assertEqual(stack.failures, [])
         for service in (SHELL_LESS, "openbao"):
-            self.assertGreater(sizes[f"command lines of {service}"], 0, service)
-            self.assertGreater(sizes[f"environment of {service}"], 0, service)
+            self.assertTrue(sizes[f"command lines of {service}"], service)
+            self.assertTrue(sizes[f"environment of {service}"], service)
         self.assertEqual(host.entered(), [])
         self.assertEqual(set(host.tops), {cid(SHELL_LESS), cid("openbao")})
 
@@ -327,12 +500,12 @@ class ContainerProcesses(HostCase):
         for fragment, label in (
             ("docker inspect", "docker inspect"),
             (" config ", "compose config"),
-            (" logs --no-color", "compose logs"),
+            ("docker logs", f"logs of {SHELL_LESS}"),
             ("journalctl", "journal"),
             ("sudo-io", "sudo input and output logs"),
             ("auth.log", "authentication log"),
             ("find /opt/platform", "rendered files"),
-            ("kubectl logs", "pod logs"),
+            ("kubectl logs", "log of a container of a pod"),
             ("cmdline", f"command lines of {SHELL_LESS}"),
         ):
             with self.subTest(sink=label):
@@ -345,7 +518,7 @@ class ContainerProcesses(HostCase):
                     return code, out[:-2] if fragment in " ".join(args) else out, err
 
                 with mock.patch.object(host, "capture", cut):
-                    self.assertIn(label, self.module.collect_host(stack)[1])
+                    self.assertIn(label, self.collect(stack)[1])
 
     def test_a_model_without_a_whole_definition_of_each_listed_service_is_a_failed_read(self) -> None:
         nothing: dict[str, str] = {}
@@ -354,7 +527,7 @@ class ContainerProcesses(HostCase):
                 self.reset()
                 host, stack = self.deployed()
                 host.defined = defined
-                self.assertEqual(["compose config"], self.module.collect_host(stack)[1])
+                self.assertEqual(["compose config"], self.collect(stack)[1])
 
     def test_a_secret_in_the_environment_or_the_command_line_of_the_shell_less_container_is_found(self) -> None:
         for keyword, read in (("loki_environment", "environment"), ("line", "command lines")):
@@ -367,7 +540,7 @@ class ContainerProcesses(HostCase):
                 host.process("201")
                 host.process("202")
                 stack.markers.append(marker)
-                self.module.collect_host(stack)
+                self.collect(stack)
                 self.assertTrue(any("canary" in leak for leak in stack.leaks))
 
     def test_the_unlock_key_is_allowed_in_the_environment_of_openbao_only(self) -> None:
@@ -378,7 +551,7 @@ class ContainerProcesses(HostCase):
                     shutil.rmtree(entry)
                 _, stack = self.deployed(**{where: f"KEY={key.value}"})
                 stack.markers.append(key)
-                self.module.collect_host(stack)
+                self.collect(stack)
                 self.assertEqual(bool(stack.leaks), leaked)
                 self.assertEqual(stack.unlock_seen, not leaked)
 
@@ -539,25 +712,25 @@ class ContainerProcesses(HostCase):
 
     def test_the_sweep_counts_the_attempts_of_every_read_by_its_container(self) -> None:
         _, stack = self.deployed()
-        self.module.collect_host(stack)
+        self.collect(stack)
         labels = {f"{read} of {service}" for read in ("command lines", "environment") for service in (SHELL_LESS, "openbao")}
         self.assertEqual(stack.attempts, dict.fromkeys(labels, 1))
 
     def sweep(self, host: FakeHost, archive: Path | None = None) -> dict[str, Any]:
-        """The record's cases of a whole host sweep against the stand-in, with ten values to search for and the saved files of the folder ``archive``."""
-        texts = self.module.archive_text
+        """The record's cases of a whole host sweep against the stand-in, with the values of a deployed host and the saved files of the folder ``archive``."""
+        saved, held_proof = self.module.saved_sources, self.module.Proof(True, True, True)
         host.configuration = {"AWS_PROFILE": "p", "AWS_REGION": "r", "ENVIRONMENT": "dev"}  # type: ignore[attr-defined]
         record = sinks_record(self.module)
-        binding = SimpleNamespace(run_id="run")
-        held = {f"/opt/platform/secrets/{number}": make_marker("urlsafe").value for number in range(10)}
+        held = host_values()
         with (
+            tempfile.TemporaryDirectory(prefix="secret_sinks_runs_") as runs,
+            mock.patch.object(self.module, "RUNS", write_kept(Path(runs).resolve(), host.run_id, held).parents[1]),
             mock.patch.object(self.module, "Remote", lambda: host),
             mock.patch.object(self.module, "inventory_case"),
-            mock.patch.object(self.module, "HostValues", return_value=SimpleNamespace(secret_files=lambda: held)),
+            mock.patch.object(self.module, "HostValues", return_value=SimpleNamespace(secret_files=lambda: as_held(held))),
             mock.patch.object(self.module, "learn_project_key"),
-            mock.patch.object(self.module, "load_run", return_value=binding),
-            mock.patch.object(self.module, "archive_text", lambda _folder: [] if archive is None else texts(archive)),
-            mock.patch.object(self.module, "read_state", return_value=("Terraform state", 5, True)),
+            mock.patch.object(self.module, "saved_sources", lambda stack, _folder: [] if archive is None else saved(stack, archive)),
+            mock.patch.object(self.module, "state_sources", lambda *_: [(self.module.STATE_IN_S3, lambda: held_proof)]),
         ):
             self.module.run_host_sweep(record, [], may_manage_group=True)
         self.assertTrue(in_form(record), record.observations)
@@ -611,7 +784,7 @@ class ContainerProcesses(HostCase):
                     finally:
                         if broken is not None:
                             broken.chmod(mode)
-                    self.assertEqual((label == "readable",) * 2, (sinks.passed, flags_of(sinks)["every read succeeded"]))
+                    self.assertEqual((label == "readable",) * 2, (sinks.passed, flags_of(sinks)[ALL_READ]))
 
     def test_a_survived_process_group_fails_the_whole_sweep_even_when_a_later_read_would_succeed(self) -> None:
         host, _ = self.host(loki=["101"])
@@ -711,20 +884,20 @@ class ContainersByID(HostCase):
 
     def test_both_containers_of_one_service_are_inspected_and_their_processes_read(self) -> None:
         host, stack = self.twins()
-        sizes, failed = self.module.collect_host(stack)
+        sizes, failed = self.collect(stack)
         self.assertEqual(failed, [])
         self.assertEqual(self.inspected(host), [cid("spark_bronze"), cid("later")])
         self.assertEqual(set(host.tops), {cid("spark_bronze"), cid("later")})
-        self.assertEqual(sizes["container list"], 2)
+        self.assertTrue(sizes["container list"])
         for number in (1, 2):
-            self.assertGreater(sizes[f"command lines of spark_bronze (container {number})"], 0)
-            self.assertGreater(sizes[f"environment of spark_bronze (container {number})"], 0)
+            self.assertTrue(sizes[f"command lines of spark_bronze (container {number})"])
+            self.assertTrue(sizes[f"environment of spark_bronze (container {number})"])
 
     def test_a_secret_in_the_environment_of_the_container_listed_first_is_found(self) -> None:
         marker = Marker("canary", make_marker("urlsafe").value)
         _, stack = self.twins(first_environment=f"A={marker.value}")
         stack.markers.append(marker)
-        self.module.collect_host(stack)
+        self.collect(stack)
         self.assertTrue(any("canary" in leak for leak in stack.leaks))
 
     def test_a_retained_stopped_container_is_inspected_and_named_and_has_no_process_to_read(self) -> None:
@@ -733,7 +906,7 @@ class ContainersByID(HostCase):
                 for entry in self.tree.iterdir():
                     shutil.rmtree(entry)
                 host, stack = self.twins(state)
-                _, failed = self.module.collect_host(stack)
+                _, failed = self.collect(stack)
                 self.assertEqual((failed, stack.failures), ([], []))
                 self.assertEqual(self.inspected(host), [cid("spark_bronze"), cid("later")])
                 self.assertEqual(set(host.tops), {cid("spark_bronze")})
@@ -745,7 +918,7 @@ class ContainersByID(HostCase):
                 for entry in self.tree.iterdir():
                     shutil.rmtree(entry)
                 host, stack = self.twins(state)
-                _, failed = self.module.collect_host(stack)
+                _, failed = self.collect(stack)
                 if state == "unheard_of":
                     # A state that Docker does not give makes the whole listing no answer, so no container of it is read.
                     self.assertIn("container list", failed)
@@ -760,10 +933,10 @@ class ContainersByID(HostCase):
                     shutil.rmtree(entry)
                 host, stack = self.twins()
                 host.listing_extra = line
-                self.assertIn("container list", self.module.collect_host(stack)[1])
+                self.assertIn("container list", self.collect(stack)[1])
 
     def unhealthy(self, stack: Any) -> list[str]:
-        return list(self.module.unhealthy_consumers(stack, stack.container_list()[1]))
+        return list(self.module.unhealthy_consumers(self.module.observe(stack)))
 
     def test_a_healthy_consumer_beside_a_retained_stopped_container_is_up(self) -> None:
         host, stack = self.twins("exited")
@@ -798,7 +971,7 @@ class ContainersByID(HostCase):
         host.process("301", environment=f"A={marker.value}")
         host.rows = [("grafana", cid("grafana"), "paused")]
         stack.markers.append(marker)
-        _, failed = self.module.collect_host(stack)
+        _, failed = self.collect(stack)
         self.assertEqual((failed, stack.stopped), ([], []))
         self.assertTrue(any("canary" in leak for leak in stack.leaks))
 
@@ -817,6 +990,11 @@ PODS_READ = ["sh", "-c", "k3s kubectl get pods,configmaps,events --all-namespace
 JOB_LABELS = {"airbyte": "job-pod"}
 
 
+def pod_uid(name: str) -> str:
+    """The UID that the stand-in cluster gives the pod ``name``."""
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, name))
+
+
 def listed_object(
     value: str = "none",
     *,
@@ -826,9 +1004,10 @@ def listed_object(
     namespace: str = "airbyte",
     labels: dict[str, str] | None = None,
     kind: str = "Pod",
+    name: str = "replication-job-1-attempt-0",
 ) -> dict[str, Any]:
     """One object of the cluster listing. The value is a plain environment value of a pod's container, under ``field``, or the data of another object."""
-    metadata = {"name": "replication-job-1-attempt-0", "namespace": namespace, "labels": JOB_LABELS if labels is None else labels}
+    metadata = {"name": name, "namespace": namespace, "labels": JOB_LABELS if labels is None else labels, "uid": pod_uid(name)}
     if kind != "Pod":
         return {"apiVersion": "v1", "kind": kind, "metadata": metadata, "data": {"value": value}, "status": {"phase": phase}}
     spec: dict[str, Any] = {"containers": [{"name": "orchestrator", "env": []}]}
@@ -837,6 +1016,10 @@ def listed_object(
 
 
 def cluster_listing(*items: dict[str, Any]) -> str:
+    """The listing of ``items``. A started Airbyte has a pod, so one that names no pod of it holds ``SERVER_POD`` too."""
+    whole = [item for item in items if isinstance(item, dict) and isinstance(item.get("metadata"), dict)]
+    has_pod = any(item.get("kind") == "Pod" and item["metadata"].get("namespace") == "airbyte" for item in whole)
+    items = items if has_pod else (*items, listed_object(name=SERVER_POD, labels={}))
     return json.dumps({"apiVersion": "v1", "items": list(items), "kind": "List", "metadata": {"resourceVersion": ""}}, indent=4) + "\n"
 
 
@@ -858,6 +1041,17 @@ class PodHost(FakeHost):
         self.listing_code = 0
         self.listing_error = ""
         self.journal = "a line of a sink\n"
+        # The UID that the cluster gives a pod when its identity is read after its log, by the pod's name: None keeps that of the listing.
+        self.later_uids: dict[str, str] = {}
+
+    def pod_identities(self) -> str:
+        """One line for each pod of Airbyte's namespace in the listing as it is now; a listing that is not understood gives none."""
+        try:
+            items = json.loads(self.listing)["items"]
+            pods = [item["metadata"] for item in items if item["kind"] == "Pod" and item["metadata"]["namespace"] == "airbyte"]
+            return "".join(f"{pod['name']}   {self.later_uids.get(pod['name'], pod['uid'])}\n" for pod in pods)
+        except ValueError, TypeError, KeyError:
+            return ""
 
     def capture(
         self, args: list[str], *, stdin: str | None = None, timeout: float = 60, cwd: Path | None = None, env: dict[str, str] | None = None
@@ -874,6 +1068,21 @@ class PodHost(FakeHost):
 
 class SweptCase(HostCase):
     """The stand-in host with a cluster listing of the test's choosing, swept, and the values that the sweep knows."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # What a test changes on the stand-in host and in its secret files before the sweep.
+        self.change_host: Callable[[PodHost], None] = lambda _host: None
+        self.change_files: Callable[[dict[str, str]], None] = lambda _files: None
+        # What the secret files hold when they are read again.
+        self.change_later: Callable[[dict[str, str]], None] = lambda _files: None
+        # The folder of the runs on this computer, and what a test changes in the record of the placed markers there.
+        self.runs = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="secret_sinks_runs_"))).resolve()
+        self.change_kept: Callable[[Path], None] = lambda _file: None
+        # What a test changes in the whole text of the files, as the host holds them and the runner's own reader reads them.
+        self.change_texts: Callable[[dict[str, str]], None] = lambda _texts: None
+        # The folder whose saved files the sweep reads with its own reader: None gives it no saved file.
+        self.saved_folder: Path | None = None
 
     def swept(self) -> tuple[PodHost, Any]:
         for entry in self.tree.iterdir():
@@ -902,44 +1111,64 @@ class SweptCase(HostCase):
         may_manage_group: bool = True,
         state_read: bool = True,
     ) -> tuple[run_minimal.MinimalRecord, list[str], dict[str, str]]:
-        """The host sweep's own entry point on the stand-in host, with the values of its secret files, the cluster listing made from them, and stand-ins
-        for the reads of this computer and of AWS."""
+        """The host sweep's own entry point on the stand-in host, which holds the secret files for the runner's own reader, with the cluster listing made
+        from their values, and stand-ins for the reads of this computer and of AWS."""
         host, _ = self.swept()
         self.last_host = host
         if group_reply is not None:
             host.group_reply = group_reply
         if wanted is not None:
             host.wanted_reply = wanted
-        labels = [*LIMITED, *(f"value of secrets/other/{number}" for number in range(9))]
-        values = {label: make_marker("urlsafe").value for label in labels}
+        self.change_host(host)
+        files = host_values()
+        self.change_kept(write_kept(self.runs, host.run_id, files))
+        self.change_files(files)
+        values = {f"value of {path.removeprefix('/opt/platform/')}": value for path, value in files.items()}
         host.listing = listing(values)
         host.listing_after_start = None if after_start is None else after_start(values)
         host.listing_code = listing_code
         record = sinks_record(self.module)
         log: list[str] = []
-        files = {f"/opt/platform/{label.removeprefix('value of ')}": value for label, value in values.items()}
-        binding = SimpleNamespace(run_id="run")
+        later = dict(files)
+        self.change_later(later)
+        host.file_texts = [as_held(files), as_held(later)]
+        for texts in host.file_texts:
+            self.change_texts(texts)
+        self.searched: list[object] = []
+
+        saved_reader = self.module.saved_sources
+
+        def saved(stack: Any, folder: Path) -> list[Any]:
+            self.searched.append(folder.name)
+            return [] if self.saved_folder is None else saved_reader(stack, self.saved_folder)
+
+        def state(_stack: Any, binding: Any, _configuration: Any) -> list[Any]:
+            self.searched.append(binding.run_id)
+            return [(self.module.STATE_IN_S3, lambda: self.module.Proof(state_read, state_read, True))]
+
         stand_ins: dict[str, Any] = {
             "Remote": lambda: host,
-            "load_run": lambda _binding: binding,
+            "RUNS": self.runs,
+            "load_run": lambda _binding: SimpleNamespace(run_id="another_run"),
             "inventory_case": lambda _stack, _where: None,
             "learn_project_key": lambda _stack, _profile: {},
-            "archive_text": lambda _folder: [],
-            "read_state": lambda *_arguments: ("Terraform state", 5, state_read),
+            "saved_sources": saved,
+            "state_sources": state,
         }
-        with mock.patch.object(self.module.HostValues, "secret_files", lambda _self: files):
-            patches = [mock.patch.object(self.module, name, stand_in) for name, stand_in in stand_ins.items()]
-            for patch in patches:
-                patch.start()
-                self.addCleanup(patch.stop)
-            self.module.run_host_sweep(record, log, may_manage_group=may_manage_group)
-            for patch in patches:
-                patch.stop()
+        patches = [mock.patch.object(self.module, name, stand_in) for name, stand_in in stand_ins.items()]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.module.run_host_sweep(record, log, may_manage_group=may_manage_group)
+        for patch in patches:
+            patch.stop()
         self.assertTrue(in_form(record), record.observations)
         return record, log, values
 
     def passed(self, record: run_minimal.MinimalRecord) -> dict[str, bool]:
-        return {item.case: item.passed for item in record.observations}
+        """The verdict of each case: one that is checked more than once passed only when each of its checks did."""
+        cases = {item.case for item in record.observations}
+        return {case: all(item.passed for item in record.observations if item.case == case) for case in cases}
 
 
 class StateOfTheRun(SweptCase):
@@ -963,6 +1192,16 @@ class StateOfTheRun(SweptCase):
     def binding(self, backend: str, keys: list[str]) -> RunBinding:
         return RunBinding("20261223t1200-abcdef", "0" * 40, backend, "us-west-2", "example-bucket", "default", keys, "verified")
 
+    def state_read(self, stack: Any, binding: RunBinding) -> tuple[str, int, bool]:
+        """The read of the state of ``binding`` as the sweep makes it: the label of its place, the count of its reads that were made and whether there is
+        one and each read held by itself."""
+        before = len(stack.record.observations)
+        with self.module.Reads(stack) as reads:
+            reads.run(self.module.state_sources(stack, binding, self.CONFIGURATION))
+        rows = stack.record.observations[before:]
+        (place,) = {item.case for item in rows}
+        return place, len([item for item in rows if flags_of(item)["the read was made"]]), reads.close()
+
     def read(self, backend: str, keys: list[str]) -> tuple[Any, tuple[str, int, bool]]:
         """The stack and the answer of one read. The file is read by the real program; a call of AWS gets ``object_reply``."""
         _, stack = self.swept()
@@ -976,22 +1215,22 @@ class StateOfTheRun(SweptCase):
             return self.object_reply if words[0] == "aws" else here(words, **options)
 
         stack.local_capture = capture
-        self.known(stack, "canary", "canary-value-of-the-state")
-        return stack, self.module.read_state(stack, self.binding(backend, keys), self.CONFIGURATION)
+        self.known(stack, "canary", STATE_CANARY)
+        return stack, self.state_read(stack, self.binding(backend, keys))
 
     def test_the_environments_state_is_read_from_its_file_and_no_call_goes_to_s3(self) -> None:
         stack, (place, size, read) = self.read("environment", [str(self.file)])
-        self.assertEqual((self.module.STATE_FILES["environment"], len(cast("str", self.content)), True), (place, size, read))
+        self.assertEqual((self.module.STATE_FILES["environment"], 1, True), (place, size, read))
         self.assertEqual([], [words for words in self.asked if words[0] == "aws"])
         self.assertEqual(([], []), (stack.failures, stack.leaks))
         self.assertNotIn("S3", place)
 
     def test_a_secret_in_the_state_file_is_found_and_is_in_no_log(self) -> None:
-        self.content = '{"serial": 1, "value": "canary-value-of-the-state"}'
+        self.content = json.dumps({"serial": 1, "value": STATE_CANARY})
         stack, (_, _, read) = self.read("environment", [str(self.file)])
         self.assertTrue(read)
         self.assertTrue(self.leaked(stack, "canary"))
-        self.assertNotIn("canary-value-of-the-state", "\n".join(stack.log))
+        self.assertFalse(STATE_CANARY in "\n".join(stack.log), "the log holds the value of the state")
         self.assertNotIn(str(self.file), "\n".join(stack.log))
 
     def test_a_state_file_that_is_missing_cut_or_no_json_object_is_a_failed_read_that_names_the_file(self) -> None:
@@ -1015,14 +1254,14 @@ class StateOfTheRun(SweptCase):
             folder.mkdir()
             file = folder / "terraform.tfstate"
             file.write_text('{"serial": 1}')
-            answer = self.module.read_state(stack, self.binding("local", [str(file)]), self.CONFIGURATION)
-            other = self.module.read_state(stack, self.binding("local", [str(self.file)]), self.CONFIGURATION)
-        self.assertEqual(((self.module.STATE_FILES["local"], 13, True), (self.module.STATE_FILES["local"], 0, False)), (answer, other))
+            answer = self.state_read(stack, self.binding("local", [str(file)]))
+            other = self.state_read(stack, self.binding("local", [str(self.file)]))
+        self.assertEqual(((self.module.STATE_FILES["local"], 1, True), (self.module.STATE_FILES["local"], 0, False)), (answer, other))
 
     def test_the_objects_of_an_s3_binding_are_read_as_before_without_the_lock_and_named_as_s3(self) -> None:
         keys = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
         _, answer = self.read("s3", keys)
-        self.assertEqual((self.module.STATE_IN_S3, 13, True), answer)
+        self.assertEqual((self.module.STATE_IN_S3, 1, True), answer)
         self.assertEqual([["aws", "s3", "cp", "s3://example-bucket/state/dev/terraform.tfstate", "-"]], [words[:5] for words in self.asked])
         for reply in ((1, "", "refused"), (0, '{"serial": 1', "")):
             with self.subTest(reply=reply):
@@ -1059,6 +1298,472 @@ class ConsumerListing(SweptCase):
                 self.assertEqual(expected, self.passed(record)["consumers up"])
 
 
+class CheckedBeforeTheSearch(SweptCase):
+    """A sweep proves something only while each required service runs and each expected file holds its value: both are checked by name before a sink is read."""
+
+    SINKS, CONSUMERS = "host sinks", "consumers up"
+
+    def swept_record(self) -> tuple[run_minimal.MinimalRecord, dict[str, bool], list[str], dict[str, str]]:
+        record, log, values = self.sweep(lambda _values: cluster_listing())
+        return record, self.passed(record), log, values
+
+    def test_a_whole_host_passes_each_check_and_every_check_comes_before_the_first_read_of_a_sink(self) -> None:
+        planned, before = self.module.host_sources, list[set[str]]()
+
+        def sources(stack: Any, observation: Any, model: Any) -> Any:
+            before.append({item.case for item in stack.record.observations})
+            return planned(stack, observation, model)
+
+        with mock.patch.object(self.module, "host_sources", sources):
+            _, verdicts, _, _ = self.swept_record()
+        self.assertEqual([], [case for case, passed in verdicts.items() if not passed])
+        expected = {f"required service: {name}" for name in (SHELL_LESS, "openbao")} | {"services of the active Compose profiles"}
+        for path in host_values():
+            relative = path.removeprefix("/opt/platform/").removeprefix("secrets/")
+            expected.add(f"{'issued value' if is_issued(relative) else 'marker'} in its file: {relative}")
+        self.assertEqual([set()], [expected - cases for cases in before])
+        self.assertNotIn(self.SINKS, before[0])
+
+    def test_a_required_service_with_no_running_container_fails_by_name_although_every_listed_container_is_healthy(self) -> None:
+        def missing(host: PodHost) -> None:
+            host.modelled = ("kafka",)
+
+        def stopped(host: PodHost) -> None:
+            host.modelled = ("kafka",)
+            host.add("kafka", cid("kafka"), [], "exited")
+
+        for label, change, consumers in (("no container", missing, True), ("only a stopped one", stopped, False)):
+            with self.subTest(label):
+                self.change_host = change
+                _, verdicts, _, _ = self.swept_record()
+                self.assertEqual(
+                    (False, True, consumers), (verdicts["required service: kafka"], verdicts["required service: openbao"], verdicts[self.CONSUMERS])
+                )
+
+    def test_a_required_service_that_is_gone_from_any_listing_fails_by_name_and_the_searched_containers_are_those_that_were_judged(self) -> None:
+        self.swept_record()
+        listings = self.last_host.listings
+        for first in range(listings):
+
+            def gone(host: PodHost, first: int = first) -> None:
+                host.gone = {SHELL_LESS: first}
+
+            with self.subTest(gone_from_listing=first + 1, of=listings):
+                self.change_host = gone
+                _, verdicts, _, _ = self.swept_record()
+                read = {args[2] for args in self.last_host.sent if args[:2] in (TOP_FORM, ["docker", "logs"])}
+                judged = {cid("openbao")} if first == 0 else {cid(SHELL_LESS), cid("openbao")}
+                self.assertEqual(judged, read, "the containers of the one reading that was judged are the ones that are read")
+                self.assertEqual((False, True), (verdicts[f"required service: {SHELL_LESS}"], verdicts["required service: openbao"]))
+
+    def test_every_check_of_a_file_and_a_service_comes_before_the_first_search_of_the_pods(self) -> None:
+        """The first read of the pods is the first search of a sink: the stand-in host sees it as the runner sends it."""
+        capture, seen, records = PodHost.capture, list[dict[str, bool]](), list[Any]()
+
+        def looked(host: PodHost, args: list[str], **options: Any) -> tuple[int, str, str]:
+            if args == PODS_READ:
+                seen.append(self.passed(host.stack.record))
+                records.append(host.group_commands())
+            return capture(host, args, **options)
+
+        def missing(host: PodHost) -> None:
+            host.modelled = ("kafka",)
+
+        self.change_host = missing
+        with mock.patch.object(PodHost, "capture", looked):
+            self.swept_record()
+        checked = {f"required service: {name}" for name in (SHELL_LESS, "openbao", "kafka")} | {"services of the active Compose profiles"}
+        checked |= set(self.module.MARKER_CASES.values()) | set(self.module.ISSUED_CASES.values())
+        self.assertEqual((2, set()), (len(seen), checked - set(seen[0])))
+        self.assertIs(False, seen[0]["required service: kafka"])
+        self.assertEqual([], records[0], "the pods are listed before the start of the ingestion group")
+
+    def test_aistor_is_required_only_when_the_host_holds_its_licence(self) -> None:
+        def modelled(host: PodHost) -> None:
+            host.modelled = ("aistor",)
+
+        def licensed(files: dict[str, str]) -> None:
+            files["/opt/platform/secrets/aistor/licence"] = make_marker("plain").value
+
+        self.change_host = modelled
+        self.assertNotIn("required service: aistor", self.swept_record()[1])
+        self.change_files = licensed
+        self.assertIs(False, self.swept_record()[1]["required service: aistor"])
+
+    def test_a_model_that_is_not_whole_fails_and_a_service_that_the_table_lacks_still_has_a_check(self) -> None:
+        def cut(host: PodHost) -> None:
+            host.model_end = "}"
+
+        def added(host: PodHost) -> None:
+            host.modelled = ("synthetic_service",)
+
+        def undefined(host: PodHost) -> None:
+            host.defined = {}
+
+        for label, change in (("cut text", cut), ("services without a definition", undefined)):
+            with self.subTest(label):
+                self.change_host = change
+                self.assertIs(False, self.swept_record()[1]["services of the active Compose profiles"])
+        self.change_host = added
+        record, verdicts, log, _ = self.swept_record()
+        self.assertIs(False, verdicts["required service: one that this file does not name"])
+        self.assertNotIn("synthetic_service", json.dumps([[item.case, item.expected, item.observed] for item in record.observations]) + "".join(log))
+
+    def test_each_expected_file_that_is_missing_or_holds_another_value_fails_by_its_path_and_fails_the_search(self) -> None:
+        """Every other file still holds its value, far more than ten. A value of the marker's own form is another value too."""
+        target, whole = SimpleNamespace(secrets_directory="/opt/platform/secrets"), host_values()
+        others = {**host_values(), **{path: "a-real-value-of-a-tool-that-is-no-marker" for path in whole if is_issued(path.removeprefix(SECRETS))}}
+        for path in whole:
+            relative = path.removeprefix("/opt/platform/").removeprefix("secrets/")
+            for lost in (True, False):
+                record, files = sinks_record(self.module), {**whole, path: others[path]}
+                if lost:
+                    files.pop(path)
+                held = self.module.host_values_held(SimpleNamespace(record=record, target=target), as_held(files), digests_of(whole))
+                failed = [item.case for item in record.observations if not item.passed]
+                cases = {f"marker in its file: {relative}", f"issued value in its file: {relative}"} & {item.case for item in record.observations}
+                with self.subTest(path=relative, lost=lost):
+                    self.assertEqual(1, len(cases))
+                    wrong = lost or f"marker in its file: {relative}" in cases
+                    self.assertEqual((not wrong, list(cases) if wrong else []), (held, failed))
+
+    def test_two_markers_that_stand_in_each_others_place_fail_by_their_paths_and_fail_the_search(self) -> None:
+        first, second = "postgres/nessie.password", "postgres/dagster.password"
+
+        def swap(files: dict[str, str]) -> None:
+            files[SECRETS + first], files[SECRETS + second] = files[SECRETS + second], files[SECRETS + first]
+
+        self.change_files = swap
+        _, verdicts, _, _ = self.swept_record()
+        self.assertEqual({f"marker in its file: {first}", f"marker in its file: {second}", self.SINKS}, {case for case, held in verdicts.items() if not held})
+
+    def test_a_value_that_was_renewed_while_the_sinks_were_read_is_searched_for_too(self) -> None:
+        renewed = make_marker("urlsafe").value
+
+        def renew(files: dict[str, str]) -> None:
+            files["/opt/platform/secrets/k3s/dagster.token"] = renewed
+
+        self.change_later = renew
+        for label, line, held in (("no sink holds it", "a line of a sink\n", True), ("the journal holds it", f"a line with {renewed}\n", False)):
+
+            def written(host: PodHost, line: str = line) -> None:
+                host.journal = line
+
+            with self.subTest(label):
+                self.change_host = written
+                _, verdicts, log, _ = self.swept_record()
+                self.assertEqual(held, verdicts[self.SINKS])
+                self.assertFalse(renewed in "".join(log), "the log holds the value that was renewed")
+
+    def test_an_expected_file_that_changed_or_was_gone_when_the_sinks_had_been_read_fails_the_search(self) -> None:
+        placed, issued = SECRETS + "postgres/nessie.password", SECRETS + "k3s/dagster.token"
+
+        def other(files: dict[str, str]) -> None:
+            files[placed] = make_marker("urlsafe").value
+
+        for label, change in (("another marker", other), ("no marker", lambda files: files.pop(placed)), ("no issued value", lambda files: files.pop(issued))):
+            with self.subTest(label):
+                self.change_later = change
+                _, verdicts, _, _ = self.swept_record()
+                self.assertEqual([self.SINKS], [case for case, held in verdicts.items() if not held])
+
+    def test_the_saved_files_and_the_state_are_those_of_the_run_whose_host_is_swept(self) -> None:
+        self.swept_record()
+        self.assertEqual([self.last_host.run_id] * 2, self.searched)
+
+    def test_a_sweep_without_the_whole_record_of_the_placed_markers_is_refused_by_name_before_any_command(self) -> None:
+        def without_one(file: Path) -> None:
+            file.write_text(json.dumps(dict(list(json.loads(file.read_text()).items())[1:])))
+
+        def linked(file: Path) -> None:
+            file.rename(file.with_name("elsewhere"))
+            file.symlink_to(file.with_name("elsewhere"))
+
+        for label, change in (
+            ("no file", Path.unlink),
+            ("cut text", lambda file: file.write_text(file.read_text()[:-1])),
+            ("one path is missing", without_one),
+            ("a value that is no digest", lambda file: file.write_text(json.dumps(dict.fromkeys(json.loads(file.read_text()), "none")))),
+            ("others can read it", lambda file: file.chmod(0o644)),
+            ("a link", linked),
+        ):
+            with self.subTest(label), contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.change_kept = change
+                record, verdicts, log, values = self.swept_record()
+                self.assertEqual({"markers that were placed at the deploy": False}, verdicts)
+                self.assertEqual([], self.last_host.sent)
+                self.assertTrue(errors.getvalue() == self.module.NO_PLACED_MARKERS, "the refusal is not the fixed one, or it repeats a value")
+                self.assertTrue(
+                    "needs the markers that were placed at the deploy" in errors.getvalue(), "the refusal is not the fixed one, or it repeats a value"
+                )
+                written = json.dumps([[item.case, item.expected, item.observed] for item in record.observations]) + "".join(log)
+                self.assertEqual([], [name for name, value in values.items() if value in written])
+
+    def test_a_sweep_with_an_expected_file_that_lost_its_value_fails_that_file_and_the_search_and_shows_no_value(self) -> None:
+        for path in ("/opt/platform/.env", "/opt/platform/secrets/k3s/dagster.token"):
+            relative = path.removeprefix("/opt/platform/").removeprefix("secrets/")
+            for lost in (True, False):
+
+                def change(files: dict[str, str], path: str = path, lost: bool = lost) -> None:
+                    files.pop(path)
+                    if not lost:
+                        files[path] = make_marker("hex64").value
+
+                with self.subTest(path=relative, lost=lost):
+                    self.change_files = change
+                    record, verdicts, log, values = self.swept_record()
+                    marker, issued = f"marker in its file: {relative}", f"issued value in its file: {relative}"
+                    fails = {marker, self.SINKS} if marker in verdicts else {issued, self.SINKS} if lost else set()
+                    # The read of an unlock file that is gone is a failed command of the run too.
+                    fails |= {"no command failed and no marker found"} if lost and relative == ".env" else set()
+                    self.assertEqual(fails, {case for case, passed in verdicts.items() if not passed})
+                    written = json.dumps([[item.case, item.expected, item.observed] for item in record.observations]) + "".join(log)
+                    self.assertEqual([], [label for label, value in values.items() if value in written])
+
+    def test_the_tables_name_every_tracked_service_and_every_expected_file(self) -> None:
+        documents = [cast("dict[str, Any]", load_yaml(path.read_text())) for path in (ROOT / "compose" / "services").glob("*.yml")]
+        services = {name for document in documents for name in document["services"]}
+        self.assertEqual(services, set(self.module.SERVICE_CASES))
+        self.assertEqual(set(self.module.placed_forms()), set(self.module.MARKER_CASES))
+        relative = {path.removeprefix("/opt/platform/").removeprefix("secrets/") for path in host_values()}
+        self.assertEqual(relative, set(self.module.MARKER_CASES) | set(self.module.ISSUED_CASES))
+        texts = [*self.module.SERVICE_CASES.values(), *self.module.MARKER_CASES.values(), *self.module.ISSUED_CASES.values()]
+        self.assertEqual(len(texts), len(set(texts)))
+
+
+class OneReadingIsJudgedAndUsed(SweptCase):
+    """What a sweep judges is what it then reads: one reading of the containers, the whole text of each file, and the pods of its own listing."""
+
+    SINKS, CONSUMERS = "host sinks", "consumers up"
+    SERVICES = (f"required service: {SHELL_LESS}", "required service: openbao")
+
+    def swept_record(self) -> tuple[run_minimal.MinimalRecord, dict[str, bool], list[str], dict[str, str]]:
+        record, log, values = self.sweep(lambda _values: cluster_listing())
+        return record, self.passed(record), log, values
+
+    def test_a_container_that_is_replaced_or_started_again_while_the_sinks_are_read_fails_by_the_name_of_its_service(self) -> None:
+        def another(host: PodHost) -> None:
+            host.replaced = {SHELL_LESS: 1}
+
+        def again(shows: tuple[str, ...]) -> Callable[[PodHost], None]:
+            def change(host: PodHost) -> None:
+                host.restarted, host.restart_shows = {SHELL_LESS: 1}, shows
+
+            return change
+
+        changes = (("another ID", another), ("a restart", again(("RestartCount",))), ("another start time", again(("StartedAt",))))
+        for label, change in changes:
+            with self.subTest(label):
+                self.change_host = change
+                _, verdicts, _, _ = self.swept_record()
+                self.assertEqual((False, True), tuple(verdicts[case] for case in self.SERVICES))
+        with self.subTest("a container that stays is the same one"):
+            self.change_host = lambda _host: None
+            self.assertEqual([], [case for case, held in self.swept_record()[1].items() if not held])
+
+    def test_every_read_of_a_container_asks_by_an_id_of_the_one_reading_that_was_judged(self) -> None:
+        def another(host: PodHost) -> None:
+            host.replaced = {SHELL_LESS: 1}
+
+        self.change_host = another
+        self.swept_record()
+        sent = self.last_host.sent
+        judged = {cid(SHELL_LESS), cid("openbao")}
+        for read in ("logs", "top"):
+            asked = {args[2] for args in sent if args[:2] == ["docker", read]}
+            self.assertEqual(judged, asked, f"docker {read} did not ask for the containers of the judged reading")
+        by_name = [args for args in sent if args[:2] == ["docker", "compose"] and ("logs" in args or ("exec" in args and not is_snapshot(args)))]
+        self.assertEqual([], [args for args in by_name if "scripts.stack.groups" not in args], "a read went to a service by its name")
+        self.assertEqual(2, self.last_host.listings, "the containers are listed once to be judged and once after the last search")
+
+    def test_a_placed_file_that_holds_anything_beside_its_marker_fails_by_its_path(self) -> None:
+        relative = "postgres/nessie.password"
+        for label, change in (("a space after it", "{} "), ("a line break after it", "{}\n"), ("a space before it", " {}"), ("a second line", "{}\nx")):
+
+            def changed(texts: dict[str, str], change: str = change) -> None:
+                texts[SECRETS + relative] = change.format(texts[SECRETS + relative])
+
+            with self.subTest(label):
+                self.change_texts = changed
+                _, verdicts, _, _ = self.swept_record()
+                self.assertEqual({f"marker in its file: {relative}", self.SINKS}, {case for case, held in verdicts.items() if not held})
+        with self.subTest("the files as they were placed"):
+            self.change_texts = lambda _texts: None
+            self.assertEqual([], [case for case, held in self.swept_record()[1].items() if not held])
+
+    def test_an_unlock_file_that_holds_anything_but_its_one_assignment_is_refused_by_name(self) -> None:
+        other = make_marker("hex64").value
+        forms = (
+            ("a second assignment of another value", "{}OPENBAO_UNLOCK_KEY=" + other + "\n"),
+            ("the same assignment twice", "{0}{0}"),
+            ("another line before it", "# a note\n{}"),
+            ("an empty line after it", "{}\n"),
+        )
+        for label, form in forms:
+
+            def changed(texts: dict[str, str], form: str = form) -> None:
+                texts[UNLOCK_FILE] = form.format(texts[UNLOCK_FILE])
+
+            with self.subTest(label):
+                self.change_texts = changed
+                record, verdicts, log, _ = self.swept_record()
+                refused = {"marker in its file: .env", self.SINKS, "no command failed and no marker found"}
+                self.assertEqual(refused, {case for case, held in verdicts.items() if not held})
+                (check,) = [item for item in record.observations if item.case == "marker in its file: .env"]
+                self.assertEqual({"the file holds a value": False, "the whole file is what was placed": False}, flags_of(check))
+                written = json.dumps([[item.case, item.expected, item.observed] for item in record.observations]) + "".join(log)
+                self.assertFalse(other in written, "the record or the log holds a value of the unlock file")
+
+    def test_no_text_is_searched_before_each_file_and_each_service_is_judged(self) -> None:
+        """Each search of a text goes through ``Stack.search``: the test sees every one, from the first command of the sweep on."""
+        search, early, searched, after_a_sink = self.module.Stack.search, list[str](), list[str](), list[bool]()
+        judged = {*self.SERVICES, "services of the active Compose profiles", self.CONSUMERS}
+        judged |= set(self.module.MARKER_CASES.values()) | set(self.module.ISSUED_CASES.values())
+
+        def seen(stack: Any, name: str, stream: str, text: str) -> Any:
+            if name == "compose: config" and name not in searched:
+                after_a_sink.append(any(args[:2] in (TOP_FORM, ["docker", "logs"]) for args in self.last_host.sent))
+            searched.append(name)
+            if not judged <= {item.case for item in stack.record.observations}:
+                early.append(name)
+            return search(stack, name, stream, text)
+
+        def in_the_model(values: dict[str, str]) -> str:
+            self.last_host.defined = {"image": values["value of secrets/postgres/nessie.password"]}
+            return cluster_listing()
+
+        with mock.patch.object(self.module.Stack, "search", seen):
+            record, log, values = self.sweep(in_the_model)
+        self.assertEqual([], sorted(set(early)), "a text was searched before the files and the services were judged")
+        self.assertEqual([False], after_a_sink, "the kept texts of the setup are first searched right after the judgement, before a sink is read")
+        verdicts = self.passed(record)
+        self.assertEqual({self.SINKS, "no command failed and no marker found"}, {case for case, held in verdicts.items() if not held})
+        self.assertEqual([], [label for label, value in values.items() if value in "".join(log)])
+
+    def test_the_logs_are_asked_for_the_pods_of_the_judged_listing_and_their_identity_is_read_again(self) -> None:
+        names = ("airbyte-server-0", "airbyte-worker-7f9c")
+        pods = [listed_object(name=name, labels={}) for name in names]
+        elsewhere = listed_object(name="coredns-1", namespace="kube-system", labels={})
+
+        def listing(_values: dict[str, str]) -> str:
+            return cluster_listing(*pods, elsewhere)
+
+        record, _, _ = self.sweep(listing)
+        logs = [args for args in self.last_host.sent if args[:2] == ["sh", "-c"] and "kubectl logs" in args[2]]
+        self.assertEqual([[name, "orchestrator"] for name in names], [args[4:] for args in logs], "another set of containers is read")
+        self.assertEqual([], [args for args in logs if "get pods" in args[2]], "the script lists the pods itself")
+        self.assertEqual([], [case for case, held in self.passed(record).items() if not held])
+        for label, later in (("another pod under the name", {names[0]: pod_uid("another")}),):
+
+            def replaced(host: PodHost, later: dict[str, str] = later) -> None:
+                host.later_uids = later
+
+            with self.subTest(label):
+                self.change_host = replaced
+                record, _, _ = self.sweep(listing)
+                (sinks,) = [item for item in record.observations if item.case == self.SINKS]
+                self.assertEqual((False, False), (sinks.passed, flags_of(sinks)["the pods whose logs were read were those of the judged listing"]))
+                after = [item.passed for item in record.observations if item.case == "pod of the judged listing, after the logs of its containers"]
+                self.assertEqual([False, True], after, "the pod that was replaced does not fail by its own place")
+
+
+class EachReadIsJudgedByItself(SweptCase):
+    """A read that succeeded and gave nothing fails by its own label, whatever the reads beside it gave."""
+
+    def failed_reads(self, *pods: dict[str, Any], empty: Callable[[list[str]], bool] = lambda _args: False, errors: str = "") -> list[str]:
+        """The labels of the failed reads of a whole sweep, from the observations of its record, which are the lines of its saved log. The reads that
+        ``empty`` picks exit 0 and give no text on standard output, but their fixed last line where they close with one, and ``errors`` on standard error."""
+        prepare = self.change_host
+
+        def change(host: PodHost) -> None:
+            prepare(host)
+            capture = host.capture
+
+            def emptied(args: list[str], **options: Any) -> tuple[int, str, str]:
+                code, out, err = capture(args, **options)
+                return (0, "\nthe search ended\n" if "the search ended" in " ".join(args) else "", errors) if empty(args) else (code, out, err)
+
+            self.enterContext(mock.patch.object(host, "capture", emptied))
+
+        self.change_host = change
+        try:
+            record, _, _ = self.sweep(fixed(cluster_listing(*pods)))
+        finally:
+            self.change_host = prepare
+        named = failed_reads_of(record.observations)
+        (sinks,) = [item for item in record.observations if item.case == "host sinks"]
+        self.assertEqual((not named,) * 2, (sinks.passed, flags_of(sinks)[ALL_READ]))
+        return named
+
+    def test_the_empty_log_of_one_container_fails_by_its_own_label_although_another_gives_text(self) -> None:
+        self.assertEqual([], self.failed_reads())
+        for service in (SHELL_LESS, "openbao"):
+
+            def one(args: list[str], service: str = service) -> bool:
+                return args == ["docker", "logs", cid(service)]
+
+            with self.subTest(service=service):
+                self.assertEqual([f"logs of {service}"], self.failed_reads(empty=one))
+                self.assertEqual([f"logs of {service}"], self.failed_reads(empty=one, errors="\n"))
+                self.assertEqual([], self.failed_reads(empty=one, errors="a line on standard error alone\n"))
+
+    def test_the_empty_log_of_one_of_two_containers_of_a_service_fails_by_that_container(self) -> None:
+        second = cid("the second one")
+        self.change_host = lambda host: host.add("openbao", second, ["201"])
+        self.assertEqual([], self.failed_reads())
+        self.assertEqual(["logs of openbao (container 2)"], self.failed_reads(empty=lambda args: args == ["docker", "logs", second]))
+
+    def test_the_empty_log_of_one_container_of_a_pod_fails_by_its_place_and_names_no_pod(self) -> None:
+        pods = [listed_object(name=name, labels={}) for name in ("airbyte-server-0", "airbyte-worker-0")]
+        pods[1]["spec"]["initContainers"] = [{"name": "init"}]
+        self.assertEqual([], self.failed_reads(*pods))
+        for container, label in (("orchestrator", "log of a container of a pod (2)"), ("init", "log of an init container of a pod")):
+
+            def one(args: list[str], container: str = container) -> bool:
+                return args[4:] == ["airbyte-worker-0", container]
+
+            with self.subTest(container=container):
+                self.assertEqual([label], self.failed_reads(*pods, empty=one))
+
+    def test_a_listing_with_no_pod_of_airbyte_or_a_pod_with_no_named_container_is_a_failed_read(self) -> None:
+        with mock.patch(f"{__name__}.cluster_listing", lambda *_: json.dumps({"apiVersion": "v1", "items": [], "kind": "List", "metadata": {}}) + "\n"):
+            self.assertEqual(["pods", "pod identities"], self.failed_reads())
+        specs: list[dict[str, Any]] = [{}, {"containers": []}, {"containers": [{}]}, {"containers": [{"name": "main"}, {"name": "a/b"}]}]
+        for spec in specs:
+            with self.subTest(spec=spec):
+                pod = listed_object(labels={}) | {"spec": spec}
+                self.assertEqual(["pods before the start", "pods", "pod identities"], self.failed_reads(pod))
+
+    def test_a_process_that_runs_a_program_and_gives_nothing_is_not_read_although_another_one_of_its_container_is(self) -> None:
+        for name, label in (("environ", "environment of openbao"), ("cmdline", "command lines of openbao")):
+            for content, program, expected in ((b"", True, [label]), (b"", False, []), (b"\0\0", True, [])):
+
+                def change(_host: PodHost, name: str = name, content: bytes = content, program: bool = program) -> None:
+                    (self.tree / "202" / name).write_bytes(content)
+                    if program:
+                        (self.tree / "202" / "exe").write_text("a program")
+
+                with self.subTest(file=name, size=len(content), program=program):
+                    self.change_host = change
+                    self.assertEqual(expected, self.failed_reads())
+                    unread = [number for numbers in self.last_host.stack.unread.values() for number in numbers]
+                    self.assertEqual(["202"] if expected else [], unread)
+
+    def test_every_other_read_that_must_give_text_fails_by_its_own_label_and_an_empty_optional_log_does_not(self) -> None:
+        for fragment, expected in (
+            ("journalctl", ["journal"]),
+            ("find /opt/platform -type f", ["rendered files"]),
+            ("sudo-io", []),
+            ("auth.log", []),
+        ):
+            with self.subTest(read=fragment):
+
+                def one(args: list[str], fragment: str = fragment) -> bool:
+                    return fragment in " ".join(args)
+
+                self.assertEqual(expected, self.failed_reads(empty=one))
+
+
 class RunningJobPodLimit(SweptCase):
     def test_each_of_the_three_values_in_a_running_job_pod_alone_is_reported_under_the_limit_and_is_no_leak(self) -> None:
         for label, containers in ((label, containers) for label in LIMITED for containers in ("containers", "initContainers")):
@@ -1067,13 +1772,13 @@ class RunningJobPodLimit(SweptCase):
                 value = self.known(stack, label)
                 own = listed_object(value, field=LAUNCHER_FIELDS[label], containers=containers)
                 host.listing = cluster_listing(own, listed_object("other", phase="Succeeded", labels={}))
-                _, failed = self.module.collect_host(stack)
+                _, failed = self.collect(stack)
                 stack.rescan()
                 self.assertEqual(([], []), (failed, stack.leaks))
                 self.assertEqual(1, len(stack.accepted))
                 self.assertIn(label, stack.accepted[0])
                 self.assertIn(LAUNCHER_FIELDS[label], stack.accepted[0])
-                self.assertNotIn(value, "\n".join([*stack.log, *stack.accepted]))
+                self.assertFalse(value in "\n".join([*stack.log, *stack.accepted]), "the log or an accepted line holds the value")
 
     def test_a_value_anywhere_but_a_running_job_pod_fails(self) -> None:
         cases: dict[str, dict[str, Any]] = {
@@ -1092,7 +1797,7 @@ class RunningJobPodLimit(SweptCase):
                 host, stack = self.swept()
                 value = self.known(stack, STORAGE_SECRET)
                 host.listing = cluster_listing(listed_object(value, **options))
-                self.module.collect_host(stack)
+                self.collect(stack)
                 stack.rescan()
                 self.assertTrue(self.leaked(stack, STORAGE_SECRET))
                 self.assertEqual([], stack.accepted)
@@ -1124,7 +1829,7 @@ class RunningJobPodLimit(SweptCase):
                     pod = listed_object(value if held else "none")
                     put(pod, value)
                     host.listing = cluster_listing(pod)
-                    self.module.collect_host(stack)
+                    self.collect(stack)
                     stack.rescan()
                     self.assertTrue(self.leaked(stack, STORAGE_SECRET))
                     self.assertEqual(1 if held else 0, len(stack.accepted))
@@ -1140,7 +1845,7 @@ class RunningJobPodLimit(SweptCase):
             with self.subTest(label=label):
                 host, stack = self.swept()
                 host.listing = cluster_listing(listed_object(self.known(stack, label)))
-                self.module.collect_host(stack)
+                self.collect(stack)
                 self.assertTrue(self.leaked(stack, label))
                 self.assertEqual([], stack.accepted)
 
@@ -1157,7 +1862,7 @@ class RunningJobPodLimit(SweptCase):
                     host.listing_error = f"Warning: {value}\n"
                 if where == "outside the objects":
                     host.listing = host.listing.replace('"resourceVersion": ""', f'"resourceVersion": "{value}"')
-                self.module.collect_host(stack)
+                self.collect(stack)
                 stack.rescan()
                 self.assertTrue(self.leaked(stack, DATABASE))
 
@@ -1176,7 +1881,7 @@ class RunningJobPodLimit(SweptCase):
                     "failed read": whole,
                 }[name]
                 host.listing_code = 1 if name == "failed read" else 0
-                _, failed = self.module.collect_host(stack)
+                _, failed = self.collect(stack)
                 self.assertTrue(self.leaked(stack, STORAGE_ID))
                 self.assertEqual([], stack.accepted)
                 if name != "failed read":
@@ -1188,7 +1893,7 @@ class RunningJobPodLimit(SweptCase):
                 host, stack = self.swept()
                 value = make_marker("urlsafe").value
                 host.listing = cluster_listing(listed_object(value, phase=phase))
-                self.module.collect_host(stack)
+                self.collect(stack)
                 self.assertEqual([], stack.leaks)
                 stack.remember(STORAGE_SECRET, value)
                 stack.rescan()
@@ -1208,7 +1913,7 @@ class RunningJobPodLimit(SweptCase):
             listed_object(phase="Failed", namespace="default"),
             listed_object(phase="Pending", kind="ConfigMap"),
         )
-        self.module.collect_host(stack)
+        self.collect(stack)
         self.assertEqual(4, stack.leftover_job_pods)
 
     def test_a_sweep_whose_only_hits_are_in_a_running_job_pod_passes_and_says_so_in_fixed_words(self) -> None:
@@ -1238,6 +1943,96 @@ class RunningJobPodLimit(SweptCase):
     def test_the_runner_still_keeps_its_own_structural_rules(self) -> None:
         self.assertEqual([], self.module.guard_problems(Path(str(self.module.__file__)).read_text()))
 
+    def test_the_structural_rules_name_each_form_that_opens_a_file_and_each_part_of_a_ledger_outside_its_functions(self) -> None:
+        opened = "def other(path):\n    "
+        part = "def other(stack, kept):\n    "
+        for source in (
+            *(
+                f"{opened}{call}\n"
+                for call in ("path.open('rb').read()", "open(path)", "os.open(path, 0)", "io.open(path)", "path.read_text()", "path.read_bytes()")
+            ),
+            *(f"{opened}{call}\n" for call in ("os.fdopen(0)", "archive.extractfile(path)", "list(map(open, [path]))", "socket.io.FileIO(path)")),
+            *(f"{opened}io.{call}\n" for call in ("FileIO(path).read()", "open_code(path)", "TextIOWrapper(path)")),
+            *(
+                f"{opened}os.{call}\n"
+                for call in ("system(path)", "popen(path)", "fork()", "execv(path, [])", "posix_spawn(path, [], {})", "sendfile(1, 0, 0, 9)")
+            ),
+            *(f"{opened}shutil.{call}\n" for call in ("copyfileobj(path, path)", "copy(path, path)", "rmtree(path, onexc=path)")),
+            *(f"{opened}tempfile.{call}\n" for call in ("mkstemp()", "NamedTemporaryFile()")),
+            *(f"{opened}importlib.{call}\n" for call in ("import_module(path)", "util.find_spec(path)")),
+            *(
+                f"{opened}{use}\n"
+                for name in ("tarfile.TarFile", "tarfile.TarInfo", "tarfile.TarError")
+                for use in (
+                    f"{name}(path)",
+                    f"kind = {name}",
+                    f"list(map({name}, [path]))",
+                    f"isinstance(path, {name})",
+                    f"{name}.taropen(path)",
+                    f"return {name}",
+                )
+            ),
+            *(f"{opened}held: {annotation} = None\n" for annotation in ("tarfile.TarFile(path)", "list[tarfile.TarFile(path)]", "tarfile.TarError")),
+            *(
+                f"{opened}try:\n        pass\n    except {caught}:\n        pass\n"
+                for caught in ("tarfile.TarFile", "(OSError, tarfile.TarInfo)", "kept(tarfile.TarError)")
+            ),
+            *(
+                f"{opened}{use}\n"
+                for name in ("io", "os", "tarfile", "shutil", "tempfile", "importlib")
+                for use in (f"kept = {name}", f"kept({name})", f"kept(x={name})")
+            ),
+            f"{opened}kept = importlib.util\n",
+            f"{opened}kept = data_cache.os\n",
+            *(
+                f"import {name}\n"
+                for name in ("codecs", "gzip", "zipfile", "bz2", "lzma", "subprocess", "pty", "asyncio", "os.path", "importlib", "io as files")
+            ),
+            *(f"import {name}\n" for name in ("tests.fast.data_cache", "json, codecs")),
+            *(f"from {name}\n" for name in ("zipfile import ZipFile", "io import open as reader", "io import FileIO", "codecs import open", "os import *")),
+            *(
+                f"from {name}\n"
+                for name in ("pathlib import PosixPath", "pathlib import Path as Place", "tests.fast import data_cache as kept", "tests.fast import *")
+            ),
+            *(
+                f"from {name}\n"
+                for name in (
+                    "tests.fast.run_save import os",
+                    "tests.fast import run_command",
+                    "asyncio import create_subprocess_exec",
+                    "tests.fast.other import name",
+                    ". import data_cache",
+                    ".pathlib import Path",
+                )
+            ),
+            "class Other:\n    def saved_file(self, path):\n        path.read_bytes()\n",
+            *(
+                f"{part}{use}\n"
+                for use in ("stack.ledger.read_each([])", "stack.ledger = None", "kept.lines.clear()", "kept.read_each([])", "kept.put_down(0, [])")
+            ),
+            *(f"{part}{use}\n" for use in ("kept.write_lines()", "kept.write('x', None)", "kept.end.run()", "kept.reading = True", "kept.opened = False")),
+        ):
+            with self.subTest(source=source.splitlines()[-1].strip()):
+                self.assertNotEqual([], self.module.guard_problems(source))
+        self.assertEqual([], self.module.guard_problems(self.module.GUARD_GOOD))
+        self.assertEqual([], [name for name, snippet in self.module.GUARD_BAD.items() if not self.module.guard_problems(snippet)])
+
+    def test_the_lists_of_the_structural_rules_hold_what_the_runner_imports_and_names_and_nothing_more(self) -> None:
+        tree = ast.parse(Path(str(self.module.__file__)).read_text())
+        nodes = list(ast.walk(tree))
+        self.assertEqual(self.module.MODULES, {item.name for node in nodes if isinstance(node, ast.Import) for item in node.names})
+        imported: dict[str, set[str]] = {}
+        for node in nodes:
+            if isinstance(node, ast.ImportFrom):
+                imported.setdefault(node.module or "", set()).update(item.name for item in node.names)
+        project = {name for name in imported if name.split(".")[0] in ("scripts", "tests")}
+        self.assertEqual(self.module.PROJECT_MODULES, project)
+        self.assertEqual(self.module.STANDARD_NAMES, {name: names for name, names in imported.items() if name not in project})
+        named = {ast.unparse(node) for node in nodes if isinstance(node, ast.Attribute)}
+        for listed in (self.module.FILE_NAMES, self.module.ANNOTATION_NAMES, self.module.CAUGHT_NAMES):
+            self.assertEqual(set(), listed - named, "a listed name that the runner does not use")
+            self.assertEqual([], [name for name in sorted(listed) if name not in self.module.GUARD_GOOD], "an allowed name with no good case")
+
 
 def escaped(text: str, value: str) -> str:
     """``text`` with every ``value`` written as JSON may write it: each ``&`` as Go writes it, and the value's first character as its ``\\uXXXX`` code."""
@@ -1247,7 +2042,7 @@ def escaped(text: str, value: str) -> str:
 
 class DecodedStringsAreSearched(SweptCase):
     def judged(self, host: PodHost, stack: Any) -> None:
-        self.module.collect_host(stack)
+        self.collect(stack)
         stack.rescan()
 
     def test_a_value_that_json_writes_with_escapes_is_found_in_a_value_a_key_or_a_json_text_held_in_a_string(self) -> None:
@@ -1275,7 +2070,7 @@ class DecodedStringsAreSearched(SweptCase):
                     host, stack = self.swept()
                     self.known(stack, "value of secrets/airbyte/admin.password", value)
                     host.listing = listing(value)
-                    self.assertNotIn(value, host.listing)
+                    self.assertFalse(value in host.listing, "the listing holds the value in its plain form")
                     self.judged(host, stack)
                     self.assertTrue(self.leaked(stack, "admin.password"))
 
@@ -1327,7 +2122,7 @@ class UnreadableAndUnfinished(SweptCase):
         stack.remember("value of secrets/airbyte/admin.password", written[10:])
         listing = cluster_listing(listed_object(value, field=LAUNCHER_FIELDS[DATABASE]))
         host.listing = listing.replace(value, written)
-        self.module.collect_host(stack)
+        self.collect(stack)
         stack.rescan()
         self.assertTrue(self.leaked(stack, "admin.password"), stack.leaks)
         self.assertEqual(1, len(stack.accepted))
@@ -1355,13 +2150,14 @@ class UnreadableAndUnfinished(SweptCase):
                 self.assertIn(False, self.passed(record).values())
                 host, stack = self.swept()
                 host.listing = cluster_listing(cast("dict[str, Any]", item))
-                _, failed = self.module.collect_host(stack)
+                _, failed = self.collect(stack)
                 self.assertIn("pods", failed)
                 self.assertIsNone(stack.leftover_job_pods)
 
     def test_a_list_that_is_not_whole_is_unreadable_and_neither_passes_the_leftover_check_nor_starts_the_group(self) -> None:
         def listing(**changes: Any) -> Callable[[dict[str, str]], str]:
-            document = {"apiVersion": "v1", "items": [], "kind": "List", "metadata": {"resourceVersion": ""}} | changes
+            pods = json.loads(cluster_listing())["items"]
+            document = {"apiVersion": "v1", "items": pods, "kind": "List", "metadata": {"resourceVersion": ""}} | changes
             return fixed(json.dumps(document, indent=4) + "\n")
 
         partial = {
@@ -1374,7 +2170,7 @@ class UnreadableAndUnfinished(SweptCase):
             "no kind": fixed(json.dumps({"apiVersion": "v1", "items": [], "metadata": {}})),
         }
         record, _, _ = self.sweep(listing())
-        self.assertEqual({True}, set(self.passed(record).values()), "control: a whole empty list")
+        self.assertEqual({True}, set(self.passed(record).values()), "control: a whole list")
         for name, made in partial.items():
             with self.subTest(listing=name):
                 record, _, _ = self.sweep(made)
@@ -1383,7 +2179,7 @@ class UnreadableAndUnfinished(SweptCase):
                 self.assertEqual([], self.last_host.group_commands(), "the group is not started on a listing that is not whole")
                 host, stack = self.swept()
                 host.listing = made({})
-                _, failed = self.module.collect_host(stack)
+                _, failed = self.collect(stack)
                 self.assertIn("pods", failed)
                 self.assertIsNone(stack.leftover_job_pods)
 
@@ -1651,6 +2447,98 @@ class MemoryPreflightOfTheLocalRun(unittest.TestCase):
                 self.assertFalse(self.held(code, out))
 
 
+@contextlib.contextmanager
+def place_host(module: Any, run: Callable[..., tuple[int, str]], runs: Path) -> Any:
+    """The host of ``host place``, whose every command goes to ``run``, and the folder ``runs`` with the folder of its run on this computer."""
+    (runs / "run").mkdir(exist_ok=True)
+    names = {"name": "live host", "project": "surgical_risk", "compose_directory": "/opt/platform/compose", "secrets_directory": "/opt/platform/secrets"}
+    host = SimpleNamespace(**names, run_id="run", ports={}, run=run, configuration={"ENVIRONMENT": "synthetic"})
+    with mock.patch.object(module, "Remote", lambda: host), mock.patch.object(module, "finish"), mock.patch.object(module, "RUNS", runs):
+        yield
+
+
+class PlacedOnlyOnANode(unittest.TestCase):
+    """``host place`` waits until the host is a node of the private network, and says that the markers are placed only when each of them is."""
+
+    PLACED = "markers placed"
+    NODE = "the host is a node of the private network"
+
+    def setUp(self) -> None:
+        self.module: Any = import_runner("secret_sinks")
+        self.events: list[str] = []
+        self.runs = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="secret_sinks_runs_"))).resolve()
+        self.kept = self.runs / "run" / KEPT
+
+    def place(self, online: Any, *, refused: Callable[[int], bool] = lambda _: False, deadline: float = 30) -> tuple[dict[str, bool], str]:
+        """The verdict of each case and the error output of a run whose looks at the network answer ``online`` in turn."""
+        looks = iter(online)
+
+        def look(name: str, _timeout: float) -> bool:
+            self.assertEqual("platform-synthetic", name)
+            self.events.append("look")
+            answer = next(looks)
+            if isinstance(answer, Exception):
+                raise answer
+            return bool(answer)
+
+        def run(_args: list[str], **_options: Any) -> tuple[int, str]:
+            self.events.append("connection")
+            return int(refused(self.events.count("connection"))), ""
+
+        record, errors = sinks_record(self.module), io.StringIO()
+        with (
+            place_host(self.module, run, self.runs),
+            mock.patch.object(self.module, "peer_online", look),
+            mock.patch.object(self.module, "PEER_DEADLINE_SECONDS", deadline),
+            mock.patch.object(infra_host, "POLL_SECONDS", 0.01),
+            contextlib.redirect_stderr(errors),
+            contextlib.redirect_stdout(errors),
+        ):
+            self.module.run_host_place(record, [])
+        self.assertTrue("synthetic" not in errors.getvalue(), "the refusal is not the fixed one, or it repeats a value")
+        return {item.case: bool(item.passed) for item in record.observations}, errors.getvalue()
+
+    def test_no_connection_is_made_before_the_host_is_a_node(self) -> None:
+        verdicts, errors = self.place([False, False, True])
+        self.assertEqual(["look"] * 3, self.events[:3])
+        self.assertEqual({"connection"}, set(self.events[3:]))
+        self.assertEqual({self.NODE: True, self.PLACED: True}, verdicts)
+        self.assertNotIn(self.module.NOT_A_NODE, errors)
+
+    def test_a_host_that_never_joins_ends_at_the_deadline_with_its_own_message_and_no_connection(self) -> None:
+        verdicts, errors = self.place(itertools.repeat(False), deadline=0.1)
+        self.assertEqual({"look"}, set(self.events))
+        self.assertGreater(len(self.events), 1)
+        self.assertEqual({self.NODE: False}, verdicts)
+        self.assertEqual(self.module.NOT_A_NODE, errors)
+
+    def test_a_network_that_cannot_be_read_ends_at_once_with_the_message_and_no_connection(self) -> None:
+        verdicts, errors = self.place([infra_host.FixedHostError("tailscale status failed")])
+        self.assertEqual(["look"], self.events)
+        self.assertEqual({self.NODE: False}, verdicts)
+        self.assertEqual(self.module.NOT_A_NODE, errors)
+
+    def test_the_markers_are_placed_only_when_each_of_them_is(self) -> None:
+        self.place([True])
+        wanted = self.events.count("connection")
+        self.assertGreater(wanted, 2)
+        for label, refused in (
+            ("only the first one is placed", lambda count: count > 1),
+            ("only the last one is missing", lambda count: count == wanted),
+            ("none is placed", lambda _: True),
+        ):
+            with self.subTest(label):
+                self.events.clear()
+                before = self.kept.read_bytes()
+                verdicts, _ = self.place([True], refused=refused)
+                self.assertEqual({self.NODE: True, self.PLACED: False}, verdicts)
+                self.assertTrue(before == self.kept.read_bytes(), "the record of the markers that the host holds stays")
+
+    def test_markers_whose_record_cannot_be_kept_do_not_count_as_placed(self) -> None:
+        self.kept.mkdir(parents=True)
+        self.assertEqual({self.NODE: True, self.PLACED: False}, self.place([True])[0])
+
+
 class PlacedBeforeTheFirstDeploy(unittest.TestCase):
     """What ``run_host_place`` leaves on a new host is what the first deploy takes: the placement's own command runs in a real shell on a folder of this
     computer, and the deploy's own code reads each file."""
@@ -1660,10 +2548,10 @@ class PlacedBeforeTheFirstDeploy(unittest.TestCase):
     def setUp(self) -> None:
         self.module: Any = import_runner("secret_sinks")
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="secret_sinks_test_"))).resolve()
-        names = {"name": "live host", "project": "surgical_risk", "compose_directory": "/opt/platform/compose", "secrets_directory": "/opt/platform/secrets"}
-        host = SimpleNamespace(**names, ports={}, run=self.on_this_computer)
         record = sinks_record(self.module)
-        with mock.patch.object(self.module, "Remote", lambda: host), mock.patch.object(self.module, "finish"):
+        self.runs = self.folder / "runs"
+        self.runs.mkdir()
+        with place_host(self.module, self.on_this_computer, self.runs), mock.patch.object(self.module, "peer_online", return_value=True):
             self.module.run_host_place(record, [])
         self.assertTrue(all(item.passed for item in record.observations))
         self.root = self.folder / "opt" / "platform"
@@ -1673,6 +2561,26 @@ class PlacedBeforeTheFirstDeploy(unittest.TestCase):
         words = [word.replace("/opt/platform", str(self.folder / "opt" / "platform")) for word in args]
         done = run_command("sh", ["-c", 'exec "$@"', "sh", *words], input_text=stdin, timeout=30)
         return done.returncode, done.stdout
+
+    def test_what_the_placement_leaves_is_what_the_sweep_takes_as_each_files_marker(self) -> None:
+        record = sinks_record(self.module)
+        held = {f"/opt/platform/{name}": (self.root / name).read_text() for name in self.placed}
+        with mock.patch.object(self.module, "RUNS", self.runs):
+            placed = self.module.placed_markers("run")
+        self.module.host_values_held(SimpleNamespace(record=record, target=SimpleNamespace(secrets_directory="/opt/platform/secrets")), held, placed)
+        taken = {item.case for item in record.observations if item.passed}
+        self.assertEqual({f"marker in its file: {name.removeprefix('secrets/')}" for name in self.placed}, taken)
+
+    def test_the_record_of_the_markers_holds_the_digest_of_each_for_its_owner_alone_and_is_not_exported(self) -> None:
+        kept = self.runs / "run" / KEPT
+        values = {
+            str(path.relative_to(self.root)): path.read_text().strip().removeprefix("OPENBAO_UNLOCK_KEY=") for path in self.root.rglob("*") if path.is_file()
+        }
+        whole = {name.removeprefix("secrets/"): hashlib.sha256((self.root / name).read_bytes()).hexdigest() for name in values}
+        self.assertTrue(whole == json.loads(kept.read_text()), "the record holds the digest of the bytes of each file as it was placed")
+        self.assertEqual(0o600, stat.S_IMODE(kept.lstat().st_mode))
+        self.assertEqual([], [name for name, value in values.items() if value in kept.read_text()])
+        self.assertEqual([], evidence_files(kept.parent))
 
     def test_the_licence_is_left_to_its_own_intake(self) -> None:
         """The deploy takes a licence only as ``place_aistor_licence`` leaves it (root, mode 0400, a real licence), and a new host has none yet."""
@@ -1689,7 +2597,7 @@ class PlacedBeforeTheFirstDeploy(unittest.TestCase):
         expected = {".env", *(f"secrets/{name}" for name in {"openbao/bootstrap.secret_id", *postgres, *airbyte, *alone})}
         self.assertEqual(expected, self.placed)
         before = {name: (self.root / name).read_text() for name in self.placed}
-        self.assertRegex(before[".env"], self.UNLOCK_LINE)
+        self.assertTrue(self.UNLOCK_LINE.search(before[".env"]) is not None, "the unlock file holds no assignment line of its form")
         self.assertEqual([], [name for name, text in before.items() if name != ".env" and text != text.strip()], "a reader trims what stands around a value")
         self.assertTrue(bootstrap.prepare(secrets_folder, self.root / ".env", owner, check_only=False))
         passwords = store.PasswordStore.in_secrets(secrets_folder)
@@ -1699,13 +2607,18 @@ class PlacedBeforeTheFirstDeploy(unittest.TestCase):
         for name in sorted(alone):
             store.read_file(secrets_folder / name, name)
             store.set_access(secrets_folder / name, owner)
-        self.assertEqual(before, {name: (self.root / name).read_text() for name in self.placed}, "the deploy keeps every marker")
+        self.assertTrue(before == {name: (self.root / name).read_text() for name in self.placed}, "the deploy changed a marker file")
         self.assertEqual([], [name for name in self.placed - {".env"} if store.access_differs(self.root / name, owner)])
 
 
 class PublicAddress(HostCase):
     def access(
-        self, *, instance: tuple[int, str] = (0, f"{INSTANCE}\n"), answer: tuple[int, str] = (0, json.dumps([PUBLIC])), open_ports: tuple[int, ...] = ()
+        self,
+        *,
+        instance: tuple[int, str] = (0, f"{INSTANCE}\n"),
+        answer: tuple[int, str] = (0, json.dumps([PUBLIC])),
+        open_ports: tuple[int, ...] = (),
+        silent: int = 0,
     ) -> Any:
         sent: list[list[str]] = []
         local: list[list[str]] = []
@@ -1727,7 +2640,8 @@ class PublicAddress(HostCase):
 
         def probe(address: str, port: int) -> bool:
             probed.append((address, port))
-            return (address == PEER and port in (22, 9440)) or (address == PUBLIC and port in open_ports)
+            serves = port in (22, GATEWAY_PORT, *(route.port for route in load_routes())) and port != silent
+            return (address == PEER and serves) or (address == PUBLIC and port in open_ports)
 
         target = Target(self.tree, {})
         record = sinks_record(self.module)
@@ -1773,6 +2687,12 @@ class PublicAddress(HostCase):
         )
         self.assertFalse(any("169.254.169.254" in word for args in sent for word in args))
         self.assertTrue({(PUBLIC, 22), (PUBLIC, 5432), (PUBLIC, 9459)} <= set(probed))
+
+    def test_one_port_of_the_gateway_or_of_a_route_that_does_not_answer_the_owner_device_fails(self) -> None:
+        self.assertTrue(self.access()[0]["owner device"].passed)
+        for port in (22, GATEWAY_PORT, *(route.port for route in load_routes())):
+            with self.subTest(port=port):
+                self.assertFalse(self.access(silent=port)[0]["owner device"].passed)
 
     def test_a_port_that_answers_on_the_public_address_fails(self) -> None:
         cases = self.access(open_ports=(9440,))[0]
@@ -1899,6 +2819,267 @@ class ReachOfTheInstanceMetadata(unittest.TestCase):
                         self.assertFalse(self.module.probe_port("192.0.2.1", 22))
                     else:
                         self.assertRaises(OSError, self.module.probe_port, "192.0.2.1", 22)
+
+
+class SavedEvidenceOfEachRead(SweptCase):
+    """The saved log of a run holds the lines of its observations and no other text of the sweep (``run_minimal.log_text``): each read is one of them, by a
+    label of fixed text, with its own verdict."""
+
+    SINKS = "host sinks"
+
+    def swept_lines(self, *pods: dict[str, Any], empty: Callable[[list[str]], bool] = lambda _args: False) -> tuple[Any, list[str]]:
+        """The record of a whole sweep and the lines that its saved log holds. The reads that ``empty`` picks exit 0 and give no text but their fixed last
+        line, where they close with one."""
+        prepare = self.change_host
+
+        def change(host: PodHost) -> None:
+            prepare(host)
+            capture = host.capture
+
+            def emptied(args: list[str], **options: Any) -> tuple[int, str, str]:
+                code, out, err = capture(args, **options)
+                return (0, "\nthe search ended\n" if "the search ended" in " ".join(args) else "", "") if empty(args) else (code, out, err)
+
+            self.enterContext(mock.patch.object(host, "capture", emptied))
+
+        self.change_host = change
+        try:
+            record, _, _ = self.sweep(fixed(cluster_listing(*pods)))
+        finally:
+            self.change_host = prepare
+        return record, [line.rstrip("\n") for line in record.report_lines()]
+
+    @staticmethod
+    def verdicts(record: Any, case: str) -> list[bool]:
+        """The verdict of each observation of ``case``, in the order of the record."""
+        return [item.passed for item in record.observations if item.case == case]
+
+    def sinks_held(self, record: Any) -> bool:
+        (sinks,) = [item for item in record.observations if item.case == self.SINKS]
+        return bool(sinks.passed)
+
+    def test_the_log_of_an_ephemeral_container_of_a_pod_is_read_and_fails_the_sweep_by_its_kind_when_it_is_empty(self) -> None:
+        case = "log of an ephemeral container of a pod"
+        pod = listed_object(name="airbyte-worker-0", labels={})
+        pod["spec"]["ephemeralContainers"] = [{"name": "debugger"}]
+        record, lines = self.swept_lines(pod)
+        logs = [args[4:] for args in self.last_host.sent if args[:2] == ["sh", "-c"] and "kubectl logs" in args[2]]
+        self.assertEqual([["airbyte-worker-0", "orchestrator"], ["airbyte-worker-0", "debugger"]], logs, "a listed container of the pod has no log read")
+        self.assertEqual(([True], True), (self.verdicts(record, case), self.sinks_held(record)))
+        record, lines = self.swept_lines(pod, empty=lambda args: args[4:] == ["airbyte-worker-0", "debugger"])
+        self.assertEqual(([False], False), (self.verdicts(record, case), self.sinks_held(record)))
+        self.assertEqual(1, len([line for line in lines if line.startswith(f"FAIL {case} (control): ")]))
+        self.assertFalse(any("debugger" in line or "airbyte-worker-0" in line for line in lines), "a name of the cluster is in the saved log")
+
+    def test_a_pod_with_a_kind_of_container_that_the_sweep_does_not_know_fails_the_read_of_the_pods(self) -> None:
+        pod = listed_object(name="airbyte-worker-0", labels={})
+        pod["spec"]["sidecarContainers"] = [{"name": "another"}]
+        record, _ = self.swept_lines(pod)
+        self.assertEqual(([False], False), (self.verdicts(record, "pods"), self.sinks_held(record)))
+
+    def test_an_unknown_kind_of_container_before_the_start_fails_the_inventory_and_starts_no_group(self) -> None:
+        pod = listed_object(name="airbyte-worker-0", labels={})
+        pod["spec"]["sidecarContainers"] = [{"name": "another"}]
+        record, _, _ = self.sweep(fixed(cluster_listing(pod)), after_start=fixed(cluster_listing()))
+        self.assertEqual(([], []), (self.last_host.group_commands(), self.last_host.snapshot_reads()))
+        self.assertEqual([False], self.verdicts(record, "pods before the start"))
+        self.assertEqual(([False], False), (self.verdicts(record, "ingestion group"), self.sinks_held(record)))
+
+    def test_the_saved_log_names_each_failed_read_by_its_own_label_and_each_other_read_as_held(self) -> None:
+        whole, lines = self.swept_lines()
+        self.assertTrue(self.sinks_held(whole))
+        reads = [item.case for item in whole.observations if "the read was made" in flags_of(item)]
+        expected = {f"{kind} of {service}" for kind in ("logs", "command lines", "environment") for service in (SHELL_LESS, "openbao")}
+        expected |= {"container list", "docker inspect", "compose config", "command lines (host)", "journal", "sudo input and output logs"}
+        expected |= {"authentication log", "rendered files", "pods", "pods before the start", "pod identities", "log of a container of a pod"}
+        self.assertLessEqual(expected, set(reads), "a read of the sweep has no observation of its own")
+        for fragment, case in (
+            ("journalctl", "journal"),
+            ("find /opt/platform -type f", "rendered files"),
+            (f"docker logs {cid(SHELL_LESS)}", f"logs of {SHELL_LESS}"),
+            ("kubectl logs", "log of a container of a pod"),
+        ):
+            with self.subTest(read=case):
+
+                def one(args: list[str], fragment: str = fragment) -> bool:
+                    return fragment in " ".join(args)
+
+                record, lines = self.swept_lines(empty=one)
+                failed = [line.partition(" (control): ")[0] for line in lines if line.startswith("FAIL ") and "the read was made: " in line]
+                self.assertEqual(([f"FAIL {case}"], False), (failed, self.sinks_held(record)))
+                held = [item.case for item in record.observations if "the read was made" in flags_of(item) and item.passed]
+                self.assertEqual(sorted(reads), sorted([*held, case]), "another read lost its observation")
+
+    def saved_files(self) -> Path:
+        """A folder of saved files: one with text, two that are empty, one of another kind, and an export of two files."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="secret_sinks_saved_"))).resolve()
+        (folder / "export").mkdir()
+        (folder / "a_plan.txt").write_text("synthetic plan of some length")
+        (folder / "b_errors.log").write_text("")
+        (folder / "c_errors.log").write_text("")
+        (folder / "d_plan.tfplan").write_bytes(b"synthetic stored plan")
+        with tarfile.open(folder / "export" / "evidence.tar.gz", "w:gz") as archive:
+            archive.add(folder / "a_plan.txt", arcname="a_plan.txt")
+            archive.add(folder / "b_errors.log", arcname="b_errors.log")
+        return folder
+
+    def test_each_saved_file_and_each_member_of_the_export_has_its_own_observation_and_an_empty_one_is_named_as_empty(self) -> None:
+        self.saved_folder = self.saved_files()
+        record, lines = self.swept_lines()
+        self.assertTrue(self.sinks_held(record))
+        files = [item for item in record.observations if item.case == "saved file of the run"]
+        self.assertEqual([(True, True), (True, False), (True, False), (True, True)], [(item.passed, flags_of(item)["it gave text"]) for item in files])
+        self.assertEqual([True, True], self.verdicts(record, "member of the evidence export"))
+        self.assertEqual([True], self.verdicts(record, "evidence export"))
+        self.assertFalse(any("a_plan" in line or "errors.log" in line or "tfplan" in line for line in lines), "the name of a file is in the saved log")
+
+    def test_a_saved_file_that_is_shorter_when_it_is_read_than_its_size_said_before_fails_by_its_own_observation(self) -> None:
+        self.saved_folder = self.saved_files()
+        read = Path.read_bytes
+
+        def cut_first(path: Path) -> bytes:
+            if path.name == "a_plan.txt":
+                path.write_bytes(read(path)[:9])
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", cut_first):
+            record, _ = self.swept_lines()
+        self.assertEqual(([False, True, True, True], False), (self.verdicts(record, "saved file of the run"), self.sinks_held(record)))
+
+    def test_a_link_among_the_saved_files_is_not_followed_and_fails_by_its_own_observation(self) -> None:
+        self.saved_folder = self.saved_files()
+        (self.saved_folder / "b_link.txt").symlink_to(self.saved_folder / "a_plan.txt")
+        record, _ = self.swept_lines()
+        self.assertEqual(([True, True, False, True, True], False), (self.verdicts(record, "saved file of the run"), self.sinks_held(record)))
+
+    def test_a_member_of_the_export_that_is_no_file_fails_by_its_own_observation(self) -> None:
+        self.saved_folder = self.saved_files()
+        with tarfile.open(self.saved_folder / "export" / "evidence.tar.gz", "w:gz") as archive:
+            archive.add(self.saved_folder / "a_plan.txt", arcname="a_plan.txt")
+            member = tarfile.TarInfo("link.txt")
+            member.type, member.linkname = tarfile.SYMTYPE, "elsewhere.txt"
+            archive.addfile(member)
+        record, _ = self.swept_lines()
+        self.assertEqual(([True, False], False), (self.verdicts(record, "member of the evidence export"), self.sinks_held(record)))
+
+    def test_an_export_that_holds_bytes_after_the_end_of_its_archive_fails_by_its_own_observation(self) -> None:
+        self.saved_folder = self.saved_files()
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w") as archive:
+            archive.add(self.saved_folder / "a_plan.txt", arcname="a_plan.txt")
+        after = b"synthetic text after the end"
+        for place, stored in (
+            ("inside the compressed stream", gzip.compress(packed.getvalue() + after)),
+            ("after it", gzip.compress(packed.getvalue()) + after),
+        ):
+            with self.subTest(bytes_after_the_end=place):
+                (self.saved_folder / "export" / "evidence.tar.gz").write_bytes(stored)
+                record, _ = self.swept_lines()
+                self.assertEqual(
+                    ([True], [False], False),
+                    (self.verdicts(record, "member of the evidence export"), self.verdicts(record, "evidence export"), self.sinks_held(record)),
+                )
+
+    def test_an_export_is_whole_only_with_the_two_blocks_of_zeros_that_end_an_archive(self) -> None:
+        self.saved_folder = self.saved_files()
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w") as archive:
+            archive.add(self.saved_folder / "a_plan.txt", arcname="a_plan.txt")
+            first = archive.offset
+            archive.add(self.saved_folder / "d_plan.tfplan", arcname="d_plan.tfplan")
+            last = archive.offset
+        whole = packed.getvalue()
+        for label, stored, members, held in (
+            ("cut after its first member", whole[:first], 1, False),
+            ("cut after its last member", whole[:last], 2, False),
+            ("one block of zeros", whole[: last + 512], 2, False),
+            ("one byte less than two blocks", whole[: last + 1023], 2, False),
+            ("two blocks of zeros", whole[: last + 1024], 2, True),
+            ("as the export writes it", whole, 2, True),
+        ):
+            with self.subTest(label):
+                (self.saved_folder / "export" / "evidence.tar.gz").write_bytes(gzip.compress(stored))
+                record, _ = self.swept_lines()
+                self.assertEqual(
+                    ([True] * members, [held], held),
+                    (self.verdicts(record, "member of the evidence export"), self.verdicts(record, "evidence export"), self.sinks_held(record)),
+                )
+
+    def test_a_run_folder_with_no_export_yet_says_so_in_the_one_observation_of_the_export(self) -> None:
+        self.saved_folder = self.saved_files()
+        (self.saved_folder / "export" / "evidence.tar.gz").unlink()
+        record, _ = self.swept_lines()
+        exports = [
+            (item.passed, flags_of(item)["the read was made"], flags_of(item)["it gave text"]) for item in record.observations if item.case == "evidence export"
+        ]
+        self.assertEqual(([(True, True, False)], [], True), (exports, self.verdicts(record, "member of the evidence export"), self.sinks_held(record)))
+
+    def test_anything_but_a_file_at_the_place_of_the_export_fails_and_only_nothing_there_is_no_export_yet(self) -> None:
+        def linked(export: Path) -> None:
+            export.symlink_to(export.replace(self.runs / "elsewhere.tar.gz"))
+
+        def linked_to_nothing(export: Path) -> None:
+            export.replace(self.runs / "elsewhere.tar.gz")
+            export.symlink_to(self.runs / "missing.tar.gz")
+
+        def folder(export: Path) -> None:
+            export.replace(self.runs / "elsewhere.tar.gz")
+            export.mkdir()
+
+        def below_a_file(export: Path) -> None:
+            shutil.rmtree(export.parent)
+            export.parent.write_text("synthetic")
+
+        for label, change, held in (
+            ("nothing", Path.unlink, True),
+            ("a link to an archive", linked, False),
+            ("a link to nothing", linked_to_nothing, False),
+            ("a folder", folder, False),
+            ("a path below a file", below_a_file, False),
+        ):
+            with self.subTest(label):
+                self.saved_folder = self.saved_files()
+                change(self.saved_folder / "export" / "evidence.tar.gz")
+                record, _ = self.swept_lines()
+                exports = [(item.passed, flags_of(item)["it gave text"]) for item in record.observations if item.case == "evidence export"]
+                self.assertEqual(([(held, False)], []), (exports, self.verdicts(record, "member of the evidence export")))
+                self.assertEqual(held, self.sinks_held(record))
+
+    def test_a_stop_in_either_listing_of_the_pods_leaves_a_line_for_it_and_for_every_later_source(self) -> None:
+        self.saved_folder = self.saved_files()
+        whole = [item.case for item in self.swept_lines()[0].observations if "the read was made" in flags_of(item)]
+        named = {"log of a container of a pod", "pod of the judged listing, after the logs of its containers", "saved file of the run"}
+        named.add("member of the evidence export")
+        planned = sorted(case for case in whole if case not in named)
+        after_the_pods = {"pods", "pod identities", "listing of the saved files of the run", "evidence export", self.module.STATE_IN_S3}
+        for label, number, wanted in (("the inventory", 1, set(planned)), ("the listing", 2, after_the_pods)):
+            stopped_at, kept = nth_command(number), sinks_record(self.module)
+
+            def change(host: PodHost, stopped_at: Callable[[list[str]], bool] = stopped_at) -> None:
+                capture = host.capture
+
+                def stopped(args: list[str], **options: Any) -> tuple[int, str, str]:
+                    if args == PODS_READ and stopped_at(args):
+                        raise KeyboardInterrupt
+                    return capture(args, **options)
+
+                self.enterContext(mock.patch.object(host, "capture", stopped))
+
+            with self.subTest(label), mock.patch(f"{__name__}.sinks_record", lambda _module, kept=kept: kept):
+                self.change_host = change
+                with self.assertRaises(KeyboardInterrupt):
+                    self.sweep(fixed(cluster_listing()))
+                reads = [(item.case, flags_of(item)["the read was made"]) for item in kept.observations if "the read was made" in flags_of(item)]
+                self.assertEqual(planned, sorted(case for case, _ in reads), "a source of the sweep has no line, or one that nothing named has one")
+                self.assertEqual(wanted, {case for case, made in reads if not made})
+                self.assertNotIn(self.SINKS, [item.case for item in kept.observations])
+
+    def test_the_record_holds_the_limit_of_each_read_that_its_own_command_cuts(self) -> None:
+        record, _ = self.swept_lines()
+        self.assertIn("--tail=5000", self.module.pod_logs_script("k3s kubectl"))
+        self.assertTrue(any("-size -2M" in " ".join(args) for args in self.last_host.sent), "the read of the rendered files has another bound")
+        said = [limit for limit in record.limits if "last 5000 lines" in limit and "at most 1 MiB" in limit]
+        self.assertEqual(1, len(said), "the record does not say what the reads of the pods' logs and of the rendered files leave out")
 
 
 if __name__ == "__main__":

@@ -800,8 +800,9 @@ class ProbeTarget:
         return "token-text\n"
 
     def output(self, args: list[str], **options: Any) -> tuple[int, str]:
-        """The standard output alone of a command of the host: the token file's content, or what the command's stand-in answers."""
-        return (0, "token-text\n") if args[:1] == ["cat"] else self.run(args, **options)
+        """The standard output alone of a command of the host: the one read of the token file (its mode and owner, then its content), or what the command's
+        stand-in answers."""
+        return (0, "400 10001\ntoken-text\n") if reads_token_file(args) else self.run(args, **options)
 
     def streams(self, args: list[str], **options: Any) -> tuple[int, str, str]:
         """The exit code and the two standard streams of a command of the host, the second one empty here."""
@@ -809,8 +810,6 @@ class ProbeTarget:
         return code, out, ""
 
     def run(self, args: list[str], **options: Any) -> tuple[int, str]:
-        if args[0] == "stat":
-            return 0, "400 10001\n"
         if args[:2] != ["docker", "compose"] or "-c" not in args:
             return 0, ""
         at = args.index("-c")
@@ -1086,16 +1085,12 @@ class NoisyHost(AccessTarget):
         self.host = HostSimulator(containers=containers, extra_environment=f"DAGSTER_VARIABLE={MARKER}\n")
 
     def streams(self, args: list[str], **options: Any) -> tuple[int, str, str]:
-        if args[0] == "stat" and "%s" not in args:
-            return 0, "400 10001\n" + self.noise_after_stat, ""
-        if args[:1] == ["cat"]:
-            return (*self.output(args, **options), "")
+        if reads_token_file(args):
+            return 0, "400 10001\n" + self.noise_after_stat + "token-text\n", ""
         reply = self.host.answer(args)
         return reply if reply is not None else (0, "", "")
 
     def run(self, args: list[str], **options: Any) -> tuple[int, str]:
-        if args[0] == "stat" and "%s" not in args:
-            return 0, "400 10001\n" + self.noise_after_stat
         reply = self.host.answer(args)
         if reply is not None:
             return reply[0], reply[1] + reply[2]
@@ -1116,14 +1111,14 @@ class HostOutputOfTheGroupRunner(unittest.TestCase):
         groups = self.host(NoisyHost(dict(CORRECT_ACCESS)))
         self.runner.k3s_access(groups)
         groups.in_container("python", "-m", "scripts.stack.groups", "down", "ingestion")
-        self.assertNotIn(MARKER, saved(groups))
+        self.assertTrue(MARKER not in saved(groups), "the saved text holds what it must not")
         self.assertTrue(observed(groups, "token file and token text"))
 
     def test_a_line_that_stat_or_ssh_writes_fails_the_token_case_and_is_not_kept(self) -> None:
         groups = self.host(NoisyHost(dict(CORRECT_ACCESS), noise_after_stat=f"ssh: {MARKER}\n"))
         self.runner.k3s_access(groups)
         self.assertFalse(observed(groups, "token file and token text"))
-        self.assertNotIn(MARKER, saved(groups))
+        self.assertTrue(MARKER not in saved(groups), "the saved text holds what it must not")
 
     def test_the_record_of_a_run_that_stopped_keeps_nothing_of_its_error(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="group_stopped_"))).resolve()
@@ -1143,7 +1138,7 @@ class HostOutputOfTheGroupRunner(unittest.TestCase):
         saved_files = [path for path in (folder / "runs").rglob("*") if path.is_file()]
         self.assertIn("record.json", [path.name for path in saved_files])
         for text in [path.read_text() for path in saved_files] + [out.getvalue(), err.getvalue()]:
-            self.assertNotIn(MARKER, text)
+            self.assertTrue(MARKER not in text, "the saved text holds what it must not")
 
 
 class FailedRead(NoisyHost):
@@ -1254,14 +1249,14 @@ class AccessProbeReply(unittest.TestCase):
         self.assertEqual(True, self.judged()[0])
         passed, kept = self.judged(diagnostic=f"warning: {MARKER}\n")
         self.assertFalse(passed)
-        self.assertNotIn(MARKER, kept)
-        self.assertIn("the reply was read: False", kept)
+        self.assertTrue(MARKER not in kept, "the saved text holds what it must not")
+        self.assertTrue("the reply was read: False" in kept, "the saved text does not hold the wanted observation")
 
     def test_a_whole_reply_of_a_probe_that_failed_is_not_believed(self) -> None:
         passed, kept = self.judged(exit_code=1)
         self.assertFalse(passed)
-        self.assertIn("the reply was read: False", kept)
-        self.assertIn("probe exit code: 1", kept)
+        self.assertTrue("the reply was read: False" in kept, "the saved text does not hold the wanted observation")
+        self.assertTrue("probe exit code: 1" in kept, "the saved text does not hold the wanted observation")
 
     def test_a_reply_that_is_not_one_object_of_the_fixed_form_is_not_believed_or_saved(self) -> None:
         good = json.dumps(CORRECT_ACCESS)
@@ -1278,8 +1273,8 @@ class AccessProbeReply(unittest.TestCase):
             with self.subTest(reply=name):
                 passed, kept = self.judged(reply=reply)
                 self.assertFalse(passed)
-                self.assertNotIn(MARKER, kept)
-                self.assertIn("the reply was read: False", kept)
+                self.assertTrue(MARKER not in kept, "the saved text holds what it must not")
+                self.assertTrue("the reply was read: False" in kept, "the saved text does not hold the wanted observation")
 
 
 @unittest.skipUnless(present("stack_groups"), ABSENT)
@@ -1462,15 +1457,18 @@ class JobPodPolicyCaseOfTheGroupRunner(unittest.TestCase):
             with self.subTest(status=status):
                 failed = self.run_case(PolicyHost(running=(status, message)))
                 self.assertEqual(status != 403, bool(failed))
-                self.assertNotIn(MARKER, saved(self.groups))
-                self.assertNotIn("only ended job pods", saved(self.groups))
-                self.assertIn(f"the answer is 403: {status == 403}, the refusal names the policy: True", saved(self.groups))
+                self.assertTrue(MARKER not in saved(self.groups), "the saved text holds what it must not")
+                self.assertTrue("only ended job pods" not in saved(self.groups), "the saved text holds what it must not")
+                self.assertTrue(
+                    f"the answer is 403: {status == 403}, the refusal names the policy: True" in saved(self.groups),
+                    "the saved text does not hold the wanted observation",
+                )
 
     def test_a_line_before_the_reply_fails_the_policy_case_and_none_of_it_is_saved(self) -> None:
         failed = self.run_case(PolicyHost(), diagnostic=f"warning: {MARKER}\n")
         self.assertEqual({*(case for _, case, _ in self.runner.REFUSED_PROBES), "job pod policy allows an ended job pod"}, set(failed))
-        self.assertNotIn(MARKER, saved(self.groups))
-        self.assertIn("the reply was read: False", saved(self.groups))
+        self.assertTrue(MARKER not in saved(self.groups), "the saved text holds what it must not")
+        self.assertTrue("the reply was read: False" in saved(self.groups), "the saved text does not hold the wanted observation")
 
     def policy_reply(self) -> dict[str, Any]:
         """The reply of a correct cluster in the probe's fixed form."""
@@ -1514,7 +1512,7 @@ class JobPodPolicyCaseOfTheGroupRunner(unittest.TestCase):
         for name, reply in replies.items():
             with self.subTest(reply=name):
                 self.assertEqual(4, len(judge(reply)), "every refusal and the allowed deletion fail on an unread reply")
-                self.assertNotIn(MARKER, saved(self.groups))
+                self.assertTrue(MARKER not in saved(self.groups), "the saved text holds what it must not")
 
     def test_the_probe_deletes_each_pod_as_the_group_account_and_reports_the_status_and_a_flag_and_no_text(self) -> None:
         sent: list[str] = []
@@ -1761,6 +1759,13 @@ class WholeHostRunsOfTheGroupRunner(unittest.TestCase):
 
 
 FILE_TEXT = "synthetic.token-of-the-test.0123456789"
+
+
+def reads_token_file(args: list[str]) -> bool:
+    """Whether a command of the host is the one read of the token file: a shell script with the file as its one argument."""
+    return args[:2] == ["sh", "-c"] and args[-1].endswith("/k3s/dagster.token")
+
+
 SSH_WARNING = "Warning: Permanently added 'synthetic-host' (ED25519) to the list of known hosts.\n"
 
 
@@ -1771,8 +1776,9 @@ class TokenReadOfTheGroupRunner(unittest.TestCase):
 
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_groups")
+        self.named: list[str] = []
 
-    def judged(self, token_stdout: str, token_stderr: str, *, token_code: int = 0, **options: Any) -> bool:
+    def judged(self, token_stdout: str, token_stderr: str, *, token_code: int = 0, facts: str = "400 10001\n", **options: Any) -> bool:
         """The token case on a host whose SSH commands are answered by the stand-in launcher: the token file answers as given, and every other read by the
         ``HostSimulator`` that ``options`` describe."""
         runner = self.runner
@@ -1781,12 +1787,11 @@ class TokenReadOfTheGroupRunner(unittest.TestCase):
 
         def ssh(program: str, args: list[str], **_options: Any) -> SimpleNamespace:
             command = args[-1]
-            if "dagster.token" in command and " cat " in f" {command} ":
-                code, out, error = token_code, token_stdout, token_stderr
+            if "dagster.token" in command:
+                self.named.append(command)
+                code, out, error = token_code, facts + token_stdout, token_stderr
             elif "python -c" in command:
                 code, out, error = 0, json.dumps(CORRECT_ACCESS), ""
-            elif "%a %u" in command:
-                code, out, error = 0, "400 10001\n", ""
             else:
                 code, out, error = host.answer(shlex.split(command)[1:]) or (0, "", "")
             return SimpleNamespace(returncode=code, stdout=out, stderr=error)
@@ -1805,6 +1810,25 @@ class TokenReadOfTheGroupRunner(unittest.TestCase):
             runner.k3s_access(groups)
         self.groups = groups
         return observed(groups, "token file and token text")
+
+    def test_the_mode_and_the_token_are_of_one_read_of_one_open_file(self) -> None:
+        """Two commands could each see another file: one that is replaced between them would be judged by its mode and searched for by another's content."""
+        self.assertTrue(self.judged(FILE_TEXT, ""))
+        self.assertEqual(1, len(self.named), "the token file is named by more than one command")
+        words = shlex.split(self.named[0])
+        self.assertEqual(["sudo", "sh", "-c", self.runner.K3S_FILE_READ, "sh", "/opt/platform/secrets/k3s/dagster.token"], words)
+        script = self.runner.K3S_FILE_READ
+        self.assertEqual(1, script.count('3<"$1"'), "the file is opened once")
+        self.assertTrue(script.index('3<"$1"') < script.index("/dev/fd/3") < script.index("<&3"), "the mode and the content are read from the open file")
+        for label, facts in (
+            ("another mode", "440 10001\n"),
+            ("another owner", "400 0\n"),
+            ("no line of the mode and the owner", ""),
+            ("a line that is cut", "400 1000"),
+            ("a space after it", "400 10001 \n"),
+        ):
+            with self.subTest(label):
+                self.assertFalse(self.judged(FILE_TEXT, "", facts=facts))
 
     def test_a_warning_that_ssh_writes_beside_the_token_never_hides_the_token_from_the_scan(self) -> None:
         self.assertTrue(self.judged(FILE_TEXT, ""), "a token that is in no environment value and no log passes")

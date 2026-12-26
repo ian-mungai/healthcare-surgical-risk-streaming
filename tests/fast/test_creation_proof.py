@@ -360,7 +360,8 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
         SCRIPT,
     ): "the staged file, made without overwriting a file (``set -C``) and removed only as the regular file of the "
     "identity that its create printed; the files of the ``ls`` stand-in's own folder; scripts that read the processes of a container or the host and name each "
-    "one read on standard error; a probe that only opens a connection; and messages, advice and command lines that the runner prints",
+    "one read on standard error; a probe that only opens a connection; the planted snippets of the structural rules, which nothing runs; and "
+    "messages, advice and command lines that the runner prints",
     ("tests/e2e/secret_sinks.py", "Stack.psql", SCRIPT): OWN_TEMP,
     ("tests/e2e/secret_sinks.py", "Stack.change_password", SCRIPT): OWN_TEMP,
     ("tests/e2e/secret_sinks.py", "Stack.psql_refused", SCRIPT): OWN_TEMP,
@@ -476,6 +477,7 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
     ("tests/e2e/stack_monitoring.py", "<module>", "stop"): NOT_A_REMOVAL,
     ("tests/e2e/secret_sinks.py", "<module>", "down"): NOT_A_REMOVAL,
     ("tests/e2e/secret_sinks.py", "<module>", "kill"): NOT_A_REMOVAL,
+    ("tests/e2e/secret_sinks.py", "<module>", "put_down"): NOT_A_REMOVAL,
     ("tests/e2e/secret_sinks.py", "<module>", "remove"): NOT_A_REMOVAL,
     ("tests/e2e/secret_sinks.py", "<module>", "rm"): NOT_A_REMOVAL,
     ("tests/e2e/secret_sinks.py", "<module>", "stop"): NOT_A_REMOVAL,
@@ -710,6 +712,7 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
         "99fef5ba877f",
         "2ed9d54742a9",
         "e8c0dd7f4e98",
+        "b78621585fa1",
         "5c8ab1ef3a71",
         "e732fab8a0cc",
         "1d13f4bb2558",
@@ -745,8 +748,8 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/stack_airbyte.py", "connect_script"): ("0852518f0aef",),
     ("tests/e2e/stack_airbyte.py", "case_database"): ("a9bbb73f0ca8",),
     ("tests/e2e/stack_caddy.py", "<module>"): (
-        "0e93c3ad9678",
-        "f9edecc7745b",
+        "4b3b5916c6df",
+        "e6e9a7abae72",
         "b20fe3ed44db",
     ),
     ("tests/e2e/stack_caddy.py", "forwarding_cases"): ("fd9636dc2b51",),

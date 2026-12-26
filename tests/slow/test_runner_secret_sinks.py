@@ -75,6 +75,8 @@ OTHER_PROJECT = "p2-sinks-ffffffff"
 OTHER_LABEL = f"com.docker.compose.project={OTHER_PROJECT}"
 FOREIGN = (("container", f"{OTHER_PROJECT}-postgres-1"), ("volume", f"{OTHER_PROJECT}_postgres_data"), ("network", f"{OTHER_PROJECT}_default"))
 SERVICES = ("postgres", "openbao", "grafana", "nessie")
+# The made-up password that the stand-in server holds as its own: an assertion names this constant, so no traceback prints the text.
+ORIGINAL = "synthetic-original"
 IMAGE_ID = "sha256:" + "c3" * 32
 
 
@@ -236,7 +238,8 @@ class LocalRun(unittest.TestCase):
             *local_secrets.service_plan(self.given_folder, ("grafana", "openbao", "openbao_unlock_key")),
         ]
         expected = {item.relative: (f"{item.owner[0]}:{item.owner[1]}", "0400", self.role_texts[item.relative]) for item in plan}
-        self.assertEqual(expected, self.given)
+        self.assertEqual({name: row[:2] for name, row in expected.items()}, {name: row[:2] for name, row in self.given.items()})
+        self.assertTrue(expected == self.given, "a given file does not hold the text of its role")
         self.assertIn("secret files", [item["case"] for item in self.record()["observations"] if item["passed"]])
 
     def test_every_playbook_mounts_the_given_folder_and_the_role_keeps_its_own(self) -> None:
@@ -316,13 +319,13 @@ class LocalRun(unittest.TestCase):
         self.assertIn("preflight", cases)
         # The verdict on the commands and the markers is taken after the cleanup's own commands.
         self.assertIn("no command failed and no marker found", cases)
-        self.assertTrue(all("values" in item for item in record["observations"]), record["observations"])
+        self.assertTrue(all("values" in item for item in record["observations"]), "an observation of the record has no values")
         self.assertEqual([], record["commands"])
         written = json.dumps(record)
         for value in (RUN_HEX, "p2-sinks-", str(10**12), "secret_sinks_test_"):
-            self.assertNotIn(value, written)
+            self.assertTrue(value not in written, "a name or a value of the run is in its saved record or log")
         (log,) = self.runs.glob("*/log.txt")
-        self.assertNotIn(RUN_HEX, log.read_text())
+        self.assertTrue(RUN_HEX not in log.read_text(), "a name or a value of the run is in its saved record or log")
 
 
 def sinks_record(runner: Any) -> run_minimal.MinimalRecord:
@@ -346,7 +349,7 @@ class GivenCopies(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sinks_given_"))).resolve()
         self.record = run_minimal.MinimalRecord(feature="test", slug="secret_sinks", rerun="none", sources=())
         self.stack = self.runner.Stack(self.runner.Local(self.folder, "p2-sinks-ab12cd34", {}), self.record, [])
-        self.held = "synthetic-original"
+        self.held = ORIGINAL
         self.calls: list[str] = []
         self.accepts = True
         self.accepts_once = False
@@ -364,13 +367,16 @@ class GivenCopies(unittest.TestCase):
         lines = str(options.get("stdin") or "").splitlines()
         statement = re.fullmatch(r"alter role postgres password '([^']+)';", lines[1]) if len(lines) == 2 else None
         passwords = [*lines[:1], *([statement[1]] if statement is not None else [])]
-        self.assertEqual([], [word for word in args for password in passwords if password in word], "a password is in a command line")
+        self.assertFalse(any(password in word for word in args for password in passwords), "a password is in a command line")
         if statement is None or lines[0] != self.held or not self.accepts:
             return 1, ""
         self.calls.append("changed")
         self.held = statement[1]
         self.accepts = not self.accepts_once
         return int(self.calls.count("changed") in self.lost), ""
+
+    def assert_own_password(self) -> None:
+        self.assertTrue(self.held == ORIGINAL, "the server does not hold its own password")
 
     def planted(
         self,
@@ -380,7 +386,7 @@ class GivenCopies(unittest.TestCase):
     ) -> tuple[bool, str]:
         password = self.folder / "secrets" / "postgres" / "postgres.password"
         data_cache.make_folder(password.parent, parents=True)
-        data_cache.write_text(password, "synthetic-original\n")
+        data_cache.write_text(password, f"{ORIGINAL}\n")
         password.chmod(0o400)
         seen: list[tuple[str, str]] = []
 
@@ -390,9 +396,9 @@ class GivenCopies(unittest.TestCase):
             self.given[name] = given
             if error is not None:
                 raise error
-            if name == "rotated_again" and self.held == "synthetic-original":
+            if name == "rotated_again" and self.held == ORIGINAL:
                 return self.control
-            return 1, output if self.held != "synthetic-original" else "another failure", recap
+            return 1, output if self.held != ORIGINAL else "another failure", recap
 
         with (
             mock.patch.object(self.runner, "run_steps", steps),
@@ -401,16 +407,17 @@ class GivenCopies(unittest.TestCase):
             contextlib.nullcontext() if error is None else self.assertRaises(type(error)),
         ):
             self.runner.planted_faults(self.stack, self.folder, {}, {}, {})
-        self.assertEqual("synthetic-original\n", password.read_text(), "the role's file was changed")
+        self.assertTrue(password.read_text() == f"{ORIGINAL}\n", "the role's file was changed")
         found = [item.passed for item in self.record.observations if item.case == "rotated admin password"]
         return bool(found and found[0]), seen[0][1] if seen else ""
 
     def test_the_server_gets_another_password_for_the_failed_provisioning_and_its_own_again_after_it(self) -> None:
         passed, during = self.planted()
         self.assertTrue(passed)
-        self.assertNotIn(during, ("", "synthetic-original"))
-        self.assertIn(during, [marker.value for marker in self.stack.markers])
-        self.assertEqual((["changed", "rotated", "changed", "rotated_again"], "synthetic-original"), (self.calls, self.held))
+        self.assertFalse(during in ("", ORIGINAL), "the server kept its own password or had none during the provisioning")
+        self.assertTrue(during in [marker.value for marker in self.stack.markers], "the password during the provisioning is no marker of the run")
+        self.assertEqual(["changed", "rotated", "changed", "rotated_again"], self.calls)
+        self.assert_own_password()
         self.assertEqual(self.given["rotated"], self.given["rotated_again"])
 
     CONTROLS = (
@@ -439,7 +446,7 @@ class GivenCopies(unittest.TestCase):
                 self.setUp()
                 self.lost = {number}
                 self.assertFalse(self.planted()[0])
-                self.assertEqual("synthetic-original", self.held)
+                self.assert_own_password()
 
     def test_a_server_that_does_not_get_its_own_password_back_passes_nothing(self) -> None:
         self.accepts_once = True
@@ -477,7 +484,7 @@ class GivenCopies(unittest.TestCase):
         after it exits with ``start`` and the server is then ``healthy`` or not."""
         password = self.folder / "secrets" / "postgres" / "postgres.password"
         data_cache.make_folder(password.parent, parents=True)
-        data_cache.write_text(password, "synthetic-original\n")
+        data_cache.write_text(password, f"{ORIGINAL}\n")
         shown = iter(states)
 
         def execute(_: Any, name: str, args: list[str], **options: Any) -> tuple[int, str]:
@@ -545,22 +552,48 @@ class GivenCopies(unittest.TestCase):
 
     def test_the_server_gets_its_own_password_again_when_the_provisioning_raises(self) -> None:
         self.planted(error=KeyboardInterrupt())
-        self.assertEqual("synthetic-original", self.held)
+        self.assert_own_password()
 
     def search(self, given: frozenset[Path]) -> bool:
+        project = self.stack.target.project
+        seen = [
+            self.runner.Observed(name, f"{number}" * 64, state, "2000-01-01T00:00:00Z", 0, "none", (f"{project}_{name}_data",))
+            for number, (name, state) in enumerate(self.running.items())
+        ]
+        service, change = self.replaced
+        readings = iter((seen, [one._replace(**change) if one.service == service else one for one in seen]))
+        self.reads.clear()
+
+        def observe(_: Any) -> Any:
+            self.reads.append("containers")
+            return self.runner.Observation(True, True, tuple(next(readings)), 1)
+
+        def final_server(_: Any) -> tuple[bool, int, str, str]:
+            self.reads.append("final server")
+            return True, 0, "", ""
+
         with (
-            mock.patch.object(self.runner, "collect_local", lambda _: ({"read": 1}, [])),
-            mock.patch.object(self.runner, "read_final_server", lambda _: (True, 0, "", "")),
+            mock.patch.object(self.runner, "observe", observe),
+            mock.patch.object(self.runner, "local_sources", lambda *_: [(self.runner.CONTAINER_LIST, lambda: self.runner.Proof(True, True, True))]),
+            mock.patch.object(self.runner, "read_final_server", final_server),
             mock.patch.object(self.runner.Local, "capture", lambda _, words, **options: self.docker(words, options["stdin"])),
         ):
             registry = run_registry.Registry(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sinks_run_"))), "ab12cd34")
-            self.runner.sink_search(self.stack, registry, self.folder, dict(self.stack.allowed), given)
+            for one in seen:
+                registry.add("volume", one.volumes[0], f"{run_registry.COMPOSE_LABEL}={project}")
+            self.runner.sink_search(self.stack, registry, self.folder, dict(self.stack.allowed), self.placed, given)
         (found,) = [item.passed for item in self.record.observations if item.case == "no marker outside its file"]
         return bool(found)
 
     def markers(self) -> Path:
         copy = self.folder / "mounted_secrets" / "postgres" / "postgres.password"
         copy.parent.mkdir(parents=True)
+        own = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sinks_own_"))) / "postgres.password"
+        own.write_text("synthetic-marker-value-0000-of-this-test\n")
+        self.placed = {"postgres/postgres.password": (own, own.read_text())}
+        self.running = dict.fromkeys(self.runner.LOCAL_SERVICES, "running")
+        self.replaced: tuple[str, dict[str, Any]] = ("", {})
+        self.reads: list[str] = []
         for number in range(10):
             self.stack.remember(f"synthetic {number}", f"synthetic-marker-value-{number:04d}-of-this-test")
         copy.write_text("synthetic-marker-value-0000-of-this-test")
@@ -577,17 +610,64 @@ class GivenCopies(unittest.TestCase):
         self.searches.append((words[1:], stdin or ""))
         return self.found[0], self.found[1], ""
 
+    def test_a_placed_file_that_lost_its_marker_and_a_service_that_does_not_run_each_fail_by_name(self) -> None:
+        marker, service = "marker in its file: postgres/postgres.password", "required service: grafana"
+
+        def verdicts() -> dict[str, bool]:
+            self.record.observations.clear()
+            self.search(frozenset({copy}))
+            return {item.case: item.passed for item in self.record.observations}
+
+        copy = self.markers()
+        found = verdicts()
+        self.assertEqual((True, True, True), (found[marker], found[service], found["no marker outside its file"]))
+        own, text = self.placed["postgres/postgres.password"]
+        for label, left in (("another value", "another value\n"), ("no line break", text.strip()), ("empty", ""), ("no file", None)):
+            own.unlink(missing_ok=True)
+            if left is not None:
+                own.write_text(left)
+            with self.subTest(label):
+                found = verdicts()
+                self.assertEqual((False, True, False), (found[marker], found[service], found["no marker outside its file"]))
+        own.write_text(text)
+        for state in ("exited", None):
+            self.running = {name: "running" for name in self.runner.LOCAL_SERVICES if name != "grafana"} | ({} if state is None else {"grafana": state})
+            with self.subTest(state=state):
+                found = verdicts()
+                self.assertEqual((True, False), (found[marker], found[service]))
+
+    def test_the_containers_are_read_once_more_after_the_last_read_of_a_service_and_must_be_the_judged_ones(self) -> None:
+        """The read of the final server names a service, so the one reading that was judged is closed by a second one after it."""
+        copy = self.markers()
+
+        def failed_services() -> set[str]:
+            self.record.observations.clear()
+            self.search(frozenset({copy}))
+            return {item.case for item in self.record.observations if not item.passed and item.case.startswith("required service")}
+
+        self.assertEqual(set(), failed_services())
+        self.assertEqual(["containers", "final server", "containers"], self.reads)
+        for label, change in (
+            ("another container", {"identifier": "f" * 64}),
+            ("a later start", {"started": "2000-01-02T00:00:00Z"}),
+            ("a restart", {"restarts": 1}),
+        ):
+            with self.subTest(label):
+                self.replaced = ("grafana", change)
+                self.assertEqual({"required service: grafana"}, failed_services())
+
     def test_one_root_container_searches_every_data_volume_and_only_reads_them(self) -> None:
         self.assertTrue(self.search(frozenset({self.markers()})))
         ((words, patterns),) = self.searches
         mounts = [words[index + 1] for index, word in enumerate(words) if word == "--volume"]
-        self.assertEqual([f"p2-sinks-ab12cd34_{name}:/searched/{name}:ro" for name in self.runner.LOCAL_VOLUMES], mounts)
+        names = [f"p2-sinks-ab12cd34_{service}_data" for service in self.running]
+        self.assertEqual([f"{name}:/searched/{name}:ro" for name in names], mounts)
         self.assertEqual(["/var/lib/postgresql"], [words[index + 1] for index, word in enumerate(words) if word == "--tmpfs"])
         self.assertLessEqual({"--rm", "none", "0:0", "com.docker.compose.project=p2-sinks-ab12cd34", self.runner.ONE_OFF_IMAGE}, set(words))
         for marker in self.stack.markers:
-            self.assertTrue([line for line in patterns.splitlines() if re.fullmatch(line, marker.value)])
-            self.assertFalse([word for word in words if marker.value in word], "a marker is in the command line")
-        self.assertNotIn("", patterns.splitlines(), "an empty pattern is in every file")
+            self.assertTrue(any(re.fullmatch(line, marker.value) for line in patterns.splitlines()), "a marker is not among the patterns")
+            self.assertFalse(any(marker.value in word for word in words), "a marker is in the command line")
+        self.assertTrue(all(patterns.splitlines()), "an empty pattern is in every file")
 
     def test_the_real_search_finds_a_marker_that_json_writes_with_numeric_escapes(self) -> None:
         """JSON can write any character as ``\\u`` and four hex digits: a search of fixed text did not find such a marker in a volume (review 3, C7)."""
@@ -648,6 +728,11 @@ class GivenCopies(unittest.TestCase):
                 self.found = found
                 self.engine = Engine()
                 self.assertFalse(self.search(frozenset({copy})))
+                written: list[Any] = list(self.record.observations)
+                reads = [item for item in written if "the read was made" in item.values.get("flags", {})]
+                named = [item.case for item in reads if not item.passed]
+                self.assertEqual([] if found[1].startswith(hit) and end in found[1] else ["data volumes"], named)
+                self.assertIn("data volumes", [item.case for item in reads], "the search of the volumes has no observation of its own")
 
     def test_the_search_skips_a_given_copy_that_it_cannot_read(self) -> None:
         self.assertTrue(self.search(frozenset({self.markers()})))
@@ -739,7 +824,8 @@ class ListingsAndSecretReads(unittest.TestCase):
         stack.target.read_text = {**files, "/opt/platform/.env": "OPENBAO_UNLOCK_KEY=synthetic-unlock-value\n"}.__getitem__
         found: dict[str, str] = self.runner.HostValues(stack).secret_files()
         self.assertEqual([], stack.failures)
-        self.assertEqual("synthetic-unlock-value", found.pop("/opt/platform/.env"))
+        whole = found.pop("/opt/platform/.env") == "OPENBAO_UNLOCK_KEY=synthetic-unlock-value\n"
+        self.assertTrue(whole, "the unlock file is not kept as its whole text")
         return {path.removeprefix(f"{folder}/"): value for path, value in found.items()}
 
     def test_every_file_that_holds_no_secret_is_left_out_of_the_secrets_of_the_host(self) -> None:
@@ -783,11 +869,11 @@ class ReadsToTheirEnd(unittest.TestCase):
         self.end = f"\n{self.runner.VOLUME_SEARCH_END}\n"
         self.cut = ""
         self.model: dict[str, object] = {}
+        self.states: dict[str, str] = {}
         self.replies: dict[str, tuple[str, bool]] = {
             "ls /dev/shm": ("", True),
             "/proc/1/comm": ("server postgres postgres\nPOSTGRES_PASSWORD_FILE=/run/secrets/x\n", True),
             "PGPASSFILE": ("PGPASSFILE=/dev/shm/pgpass.x\n", True),
-            "echo": ("1 0:0\n", True),
             "environ": ("HOME=/root\n", True),
             "cmdline": ("server --option\n", True),
         }
@@ -798,9 +884,11 @@ class ReadsToTheirEnd(unittest.TestCase):
         services = ("grafana", "nessie", "openbao", "postgres")
         identifiers = {service: character * 64 for service, character in zip(services, "dcab", strict=True)}
         if "ps" in args:
-            text = "".join(f"{service} {identifier} running\n" for service, identifier in identifiers.items())
+            text = "".join(f"{service} {identifier} {self.states.get(service, 'running')}\n" for service, identifier in identifiers.items())
         elif args[:2] == ["docker", "inspect"]:
-            text = json.dumps([{"Id": identifier, "Config": {"Env": ["A=b"]}} for identifier in args[2:]]) + "\n"
+            states = {identifier: self.states.get(service, "running") for service, identifier in identifiers.items()}
+            facts = {"RestartCount": 0, "Config": {"Env": ["A=b"]}, "Mounts": []}
+            text = json.dumps([{"Id": one, **facts, "State": {"Status": states.get(one), "StartedAt": "2000-01-01T00:00:00Z"}} for one in args[2:]]) + "\n"
         elif "config" in args:
             text = json.dumps({"services": {service: self.model.get(service, {"image": "x"}) for service in services}}) + "\n"
             text = text if "json" in args else "services: {}\n"
@@ -816,6 +904,14 @@ class ReadsToTheirEnd(unittest.TestCase):
         stack = self.runner.Stack(self.runner.Local(Path("/nonexistent"), "p2-sinks-none", {}), sinks_record(self.runner), [])
         stack.target.capture = self.capture
         return stack
+
+    def collected(self, stack: Any) -> tuple[dict[str, bool], list[str]]:
+        """Whether each read of the local sinks gave text, by its label, and the labels of the reads that failed, from the observations of the record."""
+        sources = self.runner.local_sources(stack, self.runner.observe(stack))
+        with self.runner.Reads(stack) as reads:
+            reads.run(sources)
+        rows = [item for item in stack.record.observations if "the read was made" in item.values.get("flags", {})]
+        return {item.case: item.values["flags"]["it gave text"] for item in rows}, [item.case for item in rows if not item.passed]
 
     def test_a_listing_that_was_cut_is_no_proof_that_the_password_file_is_gone(self) -> None:
         for cut, passes in (("", True), ("ls /dev/shm", False), ("PGPASSFILE", False)):
@@ -838,13 +934,13 @@ class ReadsToTheirEnd(unittest.TestCase):
         self.assertFalse(self.runner.read_final_server(self.stack())[0])
 
     def test_each_sink_that_was_cut_is_a_failed_read(self) -> None:
-        sizes, failed = self.runner.collect_local(self.stack())
+        sizes, failed = self.collected(self.stack())
         self.assertEqual([], failed)
         self.assertTrue(all(sizes.values()))
         for cut, label in (
             ("docker inspect", "docker inspect"),
             (" config", "compose config"),
-            (" logs", "compose logs"),
+            ("docker logs", "logs of postgres"),
             ("cmdline", "command lines of postgres"),
             ("environ", "environment of postgres"),
             ("ls -nd", "environment of postgres"),
@@ -852,18 +948,24 @@ class ReadsToTheirEnd(unittest.TestCase):
         ):
             with self.subTest(cut=cut):
                 self.cut = cut
-                self.assertIn(label, self.runner.collect_local(self.stack())[1])
+                self.assertIn(label, self.collected(self.stack())[1])
+
+    def test_a_listing_in_which_a_service_has_only_a_stopped_container_is_a_failed_read(self) -> None:
+        for service in self.runner.LOCAL_SERVICES:
+            with self.subTest(service=service):
+                self.states = {service: "exited"}
+                self.assertEqual(["container list"], self.collected(self.stack())[1])
 
     def test_a_model_without_a_whole_definition_of_each_service_is_a_failed_read(self) -> None:
         for service in self.runner.LOCAL_SERVICES:
             for defined in cast("tuple[object, ...]", ({}, None)):
                 with self.subTest(service=service, defined=defined):
                     self.model = {service: defined}
-                    self.assertEqual(["compose config"], self.runner.collect_local(self.stack())[1])
+                    self.assertEqual(["compose config"], self.collected(self.stack())[1])
 
     def test_an_empty_log_and_an_inspection_of_other_containers_are_failed_reads(self) -> None:
         def answers(args: list[str], **options: Any) -> tuple[int, str, str]:
-            if "logs" in args and args[-1] == "nessie":
+            if args == ["docker", "logs", "c" * 64]:
                 return 0, "", ""
             if args[:2] == ["docker", "inspect"]:
                 return self.capture(args[:-1], **options)
@@ -871,8 +973,36 @@ class ReadsToTheirEnd(unittest.TestCase):
 
         stack = self.stack()
         stack.target.capture = answers
-        failed = self.runner.collect_local(stack)[1]
-        self.assertLessEqual({"compose logs", "docker inspect"}, set(failed))
+        failed = self.collected(stack)[1]
+        self.assertEqual(["docker inspect", "logs of nessie"], failed, "each fails by its own label, and no other service does")
+
+    def test_a_service_whose_processes_give_no_text_is_a_failed_read_by_its_own_label(self) -> None:
+        self.replies["environ"] = ("", True)
+        expected = [f"environment of {service}" for service in ("grafana", "nessie", "openbao", "postgres")]
+        self.assertEqual(expected, sorted(self.collected(self.stack())[1]))
+
+    def test_the_real_scripts_do_not_report_a_process_that_runs_a_program_and_gave_nothing(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sinks_empty_"))).resolve()
+        for number, content in (("1", b"A=1\0B=2\0"), ("2", b"")):
+            (folder / number).mkdir()
+            for name in ("environ", "cmdline"):
+                (folder / number / name).write_bytes(content)
+        owner = f"{(folder / '1').stat().st_uid}:{(folder / '1').stat().st_gid}"
+        scripts: dict[str, tuple[str, list[str]]] = {
+            script: (script, ["", str(folder)]) for script in (self.runner.ENVIRONMENT_READ, self.runner.COMMAND_LINE_READ)
+        }
+        scripts |= {script: (script, [owner, str(folder), "1", "2"]) for script in self.runner.RETRY_SCRIPTS.values()}
+        scripts |= {script: (script, [str(folder), "1", "2"]) for script in (self.runner.HOST_ENVIRONMENT_READ, self.runner.HOST_COMMAND_LINE_READ)}
+        self.assertEqual(6, len(scripts))
+        for program in (False, True):
+            if program:
+                (folder / "2" / "exe").write_text("a program")
+            for script, arguments in scripts.values():
+                with self.subTest(program=program, script=script):
+                    found = launch("sh", ["-c", script, "sh", *arguments], timeout=30, keep_newlines=True)
+                    self.assertEqual((int(program), not program), (found.returncode, found.stdout.endswith(self.end)))
+                    self.assertEqual("<1>\n" if program else "<1>\n<2>\n", found.stderr)
+                    self.assertTrue(found.stdout.startswith(("A=1\nB=2\n", "A=1 B=2 \n")))
 
     def test_the_real_scripts_print_the_last_line_only_after_a_whole_read(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sinks_ended_"))).resolve()
@@ -1212,7 +1342,7 @@ class WorkloadCases(unittest.TestCase):
         for name, lines in zip(names, host.registry_at_run, strict=True):
             written = [json.loads(line) for line in lines.splitlines()]
             (number,) = [line["number"] for line in written if line["event"] == "add" and line["name"] == name]
-            self.assertIn({"event": "free", "number": number}, written, "the name is marked free before its launch")
+            self.assertTrue({"event": "free", "number": number} in written, "the name is marked free before its launch")
             read = [args for args in host.sent[: host.sent.index(sent[names.index(name)])] if name in " ".join(args)]
             self.assertTrue(read, "the name is read before its launch")
 

@@ -456,15 +456,34 @@ class LimitsAreWrittenOnlyFromAWholeRender(unittest.TestCase):
                 self.assertIsNone(closed_reply.rendered_limits())
 
     def test_no_runner_starts_the_limits_render_itself(self) -> None:
+        """The module's name stands in no runner, but for one declaration: ``PROJECT_MODULES`` of the secret search, the set of modules that it may import."""
         import ast
 
+        def names(runner: str, source: str) -> bool:
+            tree = ast.parse(source)
+            declared: set[int] = set()
+            for node in tree.body if runner == "secret_sinks.py" else []:
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Set) and [ast.unparse(target) for target in node.targets] == ["PROJECT_MODULES"]:
+                    declared |= {id(item) for item in node.value.elts}
+            return any(isinstance(node, ast.Constant) and node.value == "scripts.stack.limits" and id(node) not in declared for node in ast.walk(tree))
+
+        declaration, search = "PROJECT_MODULES = {'scripts.process', 'scripts.stack.limits'}\n", "secret_sinks.py"
+        for case, runner, source, wanted in (
+            ("the declaration", search, declaration, False),
+            ("a command beside the declaration", search, declaration + "run([PYTHON, '-m', 'scripts.stack.limits'])", True),
+            ("the declaration of another runner", "stack_groups.py", declaration, True),
+            ("the declaration in a function", search, f"def main():\n    {declaration}", True),
+            ("a set of another name", search, declaration.replace("PROJECT_MODULES", "RENDERED"), True),
+            ("a set with a second name", search, f"RENDERED = {declaration}", True),
+            ("a list", search, "run([PYTHON, '-m', 'scripts.stack.limits'])", True),
+            ("a tuple", search, "(*PYTHON, 'scripts.stack.limits')", True),
+            ("a set unpacked into a command", search, "run([PYTHON, '-m', *{'scripts.stack.limits'}])", True),
+            ("a loop over a set", search, "for module in {'scripts.stack.limits'}:\n    run([PYTHON, '-m', module])", True),
+        ):
+            with self.subTest(case):
+                self.assertIs(wanted, names(runner, source))
         root = Path(__file__).resolve().parents[2] / "tests" / "e2e"
-        starting = sorted(
-            path.name
-            for path in root.glob("*.py")
-            if any(isinstance(node, ast.Constant) and node.value == "scripts.stack.limits" for node in ast.walk(ast.parse(path.read_text())))
-        )
-        self.assertEqual([], starting)
+        self.assertEqual([], sorted(path.name for path in root.glob("*.py") if names(path.name, path.read_text())))
 
 
 @unittest.skipUnless(present("secret_sinks"), SKIPPED)

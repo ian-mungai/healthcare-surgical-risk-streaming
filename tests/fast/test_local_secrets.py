@@ -278,13 +278,13 @@ class Creation(unittest.TestCase):
         for item, value in zip(secrets.plan, values, strict=True):
             self.assertGreaterEqual(len(value), 32)
             self.assertEqual(0o600, stat.S_IMODE(item.path.stat().st_mode))
-            self.assertEqual(value, item.path.read_text())
+            self.assertTrue(value == item.path.read_text(), "the text with the password is not the wanted one")
 
     def test_a_file_whose_text_the_runner_has_holds_that_text_and_the_others_a_new_password(self) -> None:
         directory = folder_of(self)
         secrets = local_secrets.LocalSecrets.create(directory, plan_for_this_user(directory), {"nessie": "synthetic text\n"})
-        self.assertEqual("synthetic text\n", (directory / "postgres" / "nessie.password").read_text())
-        self.assertEqual("synthetic text\n", secrets.value("nessie"))
+        self.assertTrue((directory / "postgres" / "nessie.password").read_text() == "synthetic text\n", "the text with the password is not the wanted one")
+        self.assertTrue(secrets.value("nessie") == "synthetic text\n", "the text with the password is not the wanted one")
         self.assertGreaterEqual(len(secrets.value("postgres")), 32)
         with self.assertRaises(local_secrets.LocalSecretsError):
             local_secrets.LocalSecrets.create(folder_of(self), [], {"nessie": "synthetic text"})
@@ -298,7 +298,8 @@ class Creation(unittest.TestCase):
         copies = local_secrets.LocalSecrets.copies(directory, plan_for_this_user(directory), source)
         for account in ("postgres", "nessie"):
             made, kept = directory / "postgres" / f"{account}.password", source / "postgres" / f"{account}.password"
-            self.assertEqual((f"synthetic {account}",) * 3, (copies.value(account), made.read_text(), kept.read_text()))
+            same = (f"synthetic {account}",) * 3 == (copies.value(account), made.read_text(), kept.read_text())
+            self.assertTrue(same, "the copy, the file that was made and the role's file do not hold the one made-up value")
             self.assertNotEqual(made.stat().st_ino, kept.stat().st_ino, "a second name of the role's file would change its owner too")
             self.assertEqual(0o400, stat.S_IMODE(kept.stat().st_mode))
 
@@ -308,7 +309,9 @@ class Creation(unittest.TestCase):
         directory = folder_of(self)
         local_secrets.place_stand_ins(directory, local_secrets.CODE_LOCATION_STAND_INS)
         self.assertEqual({name: True for name in local_secrets.CODE_LOCATION_STAND_INS}, self.readable(directory))
-        self.assertEqual({local_secrets.STAND_IN_TEXT}, {(directory / name).read_text() for name in local_secrets.CODE_LOCATION_STAND_INS})
+        self.assertTrue(
+            {local_secrets.STAND_IN_TEXT} == {(directory / name).read_text() for name in local_secrets.CODE_LOCATION_STAND_INS}, "a stand-in holds another text"
+        )
         mounted = local_secrets.mounted_files(ROOT / "compose", ("dagster_code_location",))
         self.assertEqual(sorted(map(mounted_name, local_secrets.CODE_LOCATION_STAND_INS)), [name for name in mounted if not name.startswith("postgres/")])
 
@@ -323,7 +326,7 @@ class Creation(unittest.TestCase):
         plan[1].path.write_text("earlier")
         with self.assertRaises(local_secrets.LocalSecretsError):
             local_secrets.LocalSecrets.create(directory, plan)
-        self.assertEqual("earlier", plan[1].path.read_text())
+        self.assertTrue(plan[1].path.read_text() == "earlier", "the file that was there was changed")
 
     def test_the_provisioning_input_needs_no_file_to_be_readable(self) -> None:
         directory = folder_of(self)
@@ -331,12 +334,12 @@ class Creation(unittest.TestCase):
         for item in secrets.plan:
             item.path.chmod(0)
         text = secrets.provision_input()
-        self.assertIn(secrets.value("postgres"), text)
-        self.assertIn(secrets.value("nessie"), text)
-        self.assertEqual(
+        self.assertTrue(secrets.value("postgres") in text, "the text with the password is not the wanted one")
+        self.assertTrue(secrets.value("nessie") in text, "the text with the password is not the wanted one")
+        self.assertTrue(
             f"127.0.0.1:5432:postgres:postgres:{secrets.value('postgres')}\n"
-            f"create role nessie login password '{secrets.value('nessie')}';\ncreate database nessie owner nessie;\n",
-            text,
+            f"create role nessie login password '{secrets.value('nessie')}';\ncreate database nessie owner nessie;\n" == text,
+            "the text with the password is not the wanted one",
         )
 
     def test_an_unknown_account_has_no_value(self) -> None:
@@ -544,14 +547,14 @@ class Giving(unittest.TestCase):
             + ["-c", local_secrets.GIVE_SCRIPT, "sh", "/s"],
             words,
         )
-        self.assertEqual(local_secrets.script_input(self.plan), stdin)
+        self.assertTrue(local_secrets.script_input(self.plan) == stdin, "the text with the password is not the wanted one")
 
     def test_no_secret_value_is_in_the_command_or_the_input(self) -> None:
         engine = Engine(self.registry, 0, self.plan)
         self.give(engine)
         ((words, stdin),) = engine.sent
         for account in ("postgres", "nessie"):
-            self.assertNotIn(self.secrets.value(account), " ".join(words) + stdin)
+            self.assertTrue(self.secrets.value(account) not in " ".join(words) + stdin, "a password is in the command or its input")
 
     def test_only_the_run_s_secret_folder_is_mounted(self) -> None:
         engine = Engine(self.registry, 0, self.plan)
@@ -1162,6 +1165,9 @@ class RunnerPlans(unittest.TestCase):
                 continue
             with self.subTest(runner=name):
                 source = (ROOT / "tests" / "e2e" / f"{name}.py").read_text().replace(HOST_LABEL, "")
+                # The names of the checks of the placed markers hold a path below the host's secrets folder: each whole entry is a label and opens no file.
+                for relative, case in getattr(import_runner(name), "MARKER_CASES", {}).items():
+                    source = source.replace(f'    "{relative}": "{case}",\n', "")
                 # A file name ends in ``.password``; ``stack.password(account)`` and ``passwords`` are the run's values, not files.
                 self.assertEqual([], PASSWORD_FILE_NAME.findall(source), "the runner names a password file")
                 self.assertTrue("local_secrets" in source, "the runner does not use the helper")

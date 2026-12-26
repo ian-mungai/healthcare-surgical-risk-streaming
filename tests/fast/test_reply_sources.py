@@ -134,8 +134,9 @@ BYTES_ALLOWED: dict[tuple[str, str], str] = {
     ("tests/e2e/stack_joined.py", "only_line"): f"{TOOL}: the one value that a shell tool printed, compared with the value and its line break",
     ("tests/e2e/stack_openbao.py", "no_secret_outside_its_file"): "the files of the run's Compose folder, searched for a secret: not a process's reply",
     ("tests/e2e/stack_monitoring.py", "http"): "the body of an HTTP answer of a service: not a process's reply",
-    ("tests/e2e/secret_sinks.py", "archive_member"): "a member of an evidence archive, searched for a marker: not a process's reply",
-    ("tests/e2e/secret_sinks.py", "archive_text"): "a file of an evidence archive, searched for a marker: not a process's reply",
+    ("tests/e2e/secret_sinks.py", "read_saved"): "a saved file of a run, searched for a marker: not a process's reply",
+    ("tests/e2e/secret_sinks.py", "read_export"): "the text beside the members of an evidence archive, searched for a marker: not a process's reply",
+    ("tests/e2e/secret_sinks.py", "read_member"): "a file of an evidence archive, searched for a marker: not a process's reply",
     ("tests/e2e/secret_sinks.py", "http"): "the body of an HTTP answer of a service: not a process's reply",
     ("tests/e2e/secret_sinks.py", "closed"): "the answer that a stand-in of this runner's own regressions makes: no process wrote it",
 }
@@ -179,7 +180,9 @@ THIRD_PARTY: dict[tuple[str, str], str] = {
     ("tests/e2e/stack_groups.py", "container_ids"): f"{TOOL}: Docker's container list",
     ("tests/e2e/stack_groups.py", "lines_of"): f"{TOOL}: the reads of the host (Docker, shell tools)",
     ("tests/e2e/stack_groups.py", "read_container_log"): f"{TOOL}: Docker's container log",
+    ("tests/e2e/secret_sinks.py", "pod_identities"): f"{TOOL}: the names and UIDs of the pods from kubectl",
     ("tests/e2e/stack_groups.py", "service_list"): f"{TOOL}: Docker Compose's service list",
+    ("tests/e2e/stack_groups.py", "token_file"): f"{TOOL}: stat and cat of one opened file",
     (
         "tests/e2e/stack_replay.py",
         "wait_for_log",
@@ -243,9 +246,11 @@ WHOLE_FORM: dict[tuple[str, str], str] = {
     ("tests/e2e/stack_groups.py", "bound_inspect"): "exit 0, clean standard error, one line ended by its line break that names the container's ID and labels",
     ("tests/e2e/stack_groups.py", "socket_mount"): "its reads go through bound_inspect",
     ("tests/e2e/stack_groups.py", "container_ids"): "exit 0, whole lines of full container IDs, none twice",
+    ("tests/e2e/secret_sinks.py", "pod_identities"): "exit 0, whole lines of one name and one UID, equal to the pods of the judged listing",
     ("tests/e2e/stack_groups.py", "lines_of"): "exit 0, quiet standard error, whole lines; a read that must be whole ends with its own marker",
     ("tests/e2e/stack_groups.py", "read_container_log"): "lines_of, and the read of the files ends with a marker of its own",
     ("tests/e2e/stack_groups.py", "service_list"): "exit 0, empty standard error, ended by its line break, each name once and exactly the expected names",
+    ("tests/e2e/stack_groups.py", "token_file"): "exit 0, a first line that is exactly the expected mode and owner, and the rest read whole by one_token",
 }
 # The command of each read of standard output alone that each recorded limit's function makes (``command_reads``), for each function that makes one: the reason
 # says standard output alone, and these names bind that claim to each named command, so a ``stdout_only=True`` that moves to another command, a read that
@@ -1104,13 +1109,14 @@ class Sources(unittest.TestCase):
                 'stack.docker("inspect", "--format", "{{json .NetworkSettings.Ports}}", stack.container())',
             ),
             ("tests/e2e/stack_openbao.py", 'code, output = self.target.read(["docker", *arguments])', 'code, output = self.target.run(["docker", *arguments])'),
-            ("tests/e2e/secret_sinks.py", '    stack.compose_run("stop", "postgres")\n    code', '    stack.compose_ask("stop", "postgres")\n    code'),
+            ("tests/e2e/secret_sinks.py", 'stack.compose_run("start", "postgres")', 'stack.compose_reply("start", "postgres")'),
         )
         read_text = Path.read_text
         for name, before, after in plants:
             if not (ROOT / name).is_file():
                 continue
             with self.subTest(file=name, plant=after):
+                self.assertEqual(1, (ROOT / name).read_text().count(before), "the plant has no place in the runner")
 
                 def planted(path: Path, *args: object, name: str = name, before: str = before, after: str = after, **kwargs: object) -> str:
                     source = read_text(path, *args, **kwargs)  # type: ignore[arg-type]

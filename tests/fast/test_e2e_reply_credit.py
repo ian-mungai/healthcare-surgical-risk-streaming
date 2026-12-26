@@ -476,6 +476,11 @@ class CurlVersionIsCreditedOnlyWithItsOwnDetailValues(unittest.TestCase):
     def test_control_the_real_form_of_the_three_detail_lines_is_credited(self) -> None:
         self.assertTrue(self.credited(self.DETAILS))
 
+    def test_the_release_line_of_ubuntus_own_build_is_credited(self) -> None:
+        """Ubuntu names its package's version after the day of curl's release."""
+        date, protocols, features = self.DETAILS
+        self.assertTrue(self.credited((date + ", security patched: 8.5.0-2ubuntu10.17", protocols, features)))
+
     def test_every_protocol_word_of_curls_list_is_credited_each_alone(self) -> None:
         date, _, features = self.DETAILS
         runner: Any = import_runner("fixed_sample")
@@ -490,6 +495,15 @@ class CurlVersionIsCreditedOnlyWithItsOwnDetailValues(unittest.TestCase):
             ("a date that is a word", ("Release-Date: yesterday", protocols, features)),
             ("a date that is no day of the calendar", ("Release-Date: 2024-13-45", protocols, features)),
             ("a date with a time", ("Release-Date: 2024-03-27 10:00", protocols, features)),
+            ("a package version after no day of the calendar", ("Release-Date: 2024-13-45, security patched: 8.5.0-2ubuntu10.17", protocols, features)),
+            ("an empty package version", (date + ", security patched: ", protocols, features)),
+            ("a package version of two words", (date + ", security patched: 8.5.0 8.5.1", protocols, features)),
+            ("another note after the date", (date + ", patched: 8.5.0-2ubuntu10.17", protocols, features)),
+            ("a package version that is a word", (date + ", security patched: yesterday", protocols, features)),
+            ("a package version of a name", (date + ", security patched: a_b", protocols, features)),
+            ("a package version with no dot", (date + ", security patched: 1", protocols, features)),
+            ("a package version that ends at its dot", (date + ", security patched: 8.", protocols, features)),
+            ("a package version with no revision after its hyphen", (date + ", security patched: 8.5.0-", protocols, features)),
             ("empty protocols", (date, "Protocols: ", features)),
             ("a protocol twice", (date, protocols + " http", features)),
             ("two spaces between protocols", (date, protocols.replace("dict file", "dict  file"), features)),

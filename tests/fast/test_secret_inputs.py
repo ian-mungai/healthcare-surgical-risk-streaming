@@ -57,9 +57,13 @@ class DecodingIsBoundedTest(unittest.TestCase):
         # Controls: a value after a stray quote, and one held three strings deep, are still found.
         written = marker.value.replace("&", "\\u0026")
         deep = json.dumps(json.dumps(json.dumps({"password": marker.value}).replace("&", "\\u0026")))
-        for hidden in (f'said "no {{"password": "{written}"}}', f'" {written}" and "{written}"', deep):
-            with self.subTest(hidden=hidden[:20]):
-                self.assertEqual(["canary"], [hit.label for hit in scan_text(hidden, [marker])], hidden)
+        for label, hidden in (
+            ("after a stray quote", f'said "no {{"password": "{written}"}}'),
+            ("in two strings", f'" {written}" and "{written}"'),
+            ("three strings deep", deep),
+        ):
+            with self.subTest(label):
+                self.assertEqual(["canary"], [hit.label for hit in scan_text(hidden, [marker])])
 
     def test_a_text_whose_decoding_would_pass_its_bound_fails_visibly_and_never_passes_unread(self) -> None:
         text = nested(30)
@@ -70,16 +74,16 @@ class DecodingIsBoundedTest(unittest.TestCase):
 
 class MarkerTest(unittest.TestCase):
     def test_each_form_matches_the_check_of_the_entry_point_that_takes_it(self) -> None:
-        self.assertRegex(make_marker("hex64").value, UNLOCK_KEY_FORM)
-        self.assertRegex(make_marker("aws_key_id").value, KEY_ID_FORM)
-        self.assertRegex(make_marker("aws_secret").value, KEY_VALUE_FORM)
+        for form, check in (("hex64", UNLOCK_KEY_FORM), ("aws_key_id", KEY_ID_FORM), ("aws_secret", KEY_VALUE_FORM)):
+            with self.subTest(form=form):
+                self.assertTrue(re.search(check, make_marker(form).value) is not None, "the marker is not in the form of its entry point")
         self.assertGreaterEqual(len(make_marker("urlsafe").value), 32)
         self.assertGreaterEqual(len(make_marker("plain").value), 16)
 
     def test_two_markers_of_one_form_differ_and_a_marker_is_never_a_key_the_provider_would_issue(self) -> None:
         for form in FORMS:
             with self.subTest(form=form):
-                self.assertNotEqual(make_marker(form).value, make_marker(form).value)
+                self.assertFalse(make_marker(form).value == make_marker(form).value, "two markers of one form are equal")
         self.assertFalse(make_marker("aws_key_id").value.startswith(("AKIA", "ASIA", "AIDA")))
 
     def test_an_unknown_form_is_refused(self) -> None:
@@ -121,8 +125,14 @@ class ScannerTest(unittest.TestCase):
 
     def test_text_without_the_marker_is_clean_and_a_near_miss_is_clean(self) -> None:
         near = self.marker.value[:12] + "9" + self.marker.value[13:]
-        for text in ("", "nothing here", f"x={near}", base64.b64encode(near.encode()).decode(), "sinkmark"):
-            with self.subTest(text=text[:20]):
+        for label, text in (
+            ("empty", ""),
+            ("plain words", "nothing here"),
+            ("a near miss", f"x={near}"),
+            ("a near miss in base64", base64.b64encode(near.encode()).decode()),
+            ("a marker's first word", "sinkmark"),
+        ):
+            with self.subTest(label):
                 self.assertEqual([], scan_text(text, [self.marker]))
 
     def test_bytes_are_scanned_like_text(self) -> None:

@@ -265,9 +265,8 @@ class PostgresSinks(unittest.TestCase):
             {"docker", "psql"}, programs, "control: the environment of the exec and of psql, the provisioning processes, were recorded and are searched"
         )
         records = self.run_.consumer()
-        self.assertEqual(
-            {self.markers["postgres"].value},
-            {item.get("PGPASSFILE_PASSWORD") for item in records},
+        self.assertTrue(
+            {self.markers["postgres"].value} == {item.get("PGPASSFILE_PASSWORD") for item in records},
             "control: psql read the owner's admin password from its password file",
         )
         self.assertEqual({"0o600"}, {item["mode"] for item in records}, "the password file is private")
@@ -276,7 +275,7 @@ class PostgresSinks(unittest.TestCase):
         self.assertEqual([], self.run_.sinks(list(self.markers.values()), output, extra_text=tuple(sent)))
         for name, marker in self.markers.items():
             path = self.run_.secrets / "postgres" / f"{name}.password"
-            self.assertEqual(marker.value + "\n", path.read_text(), "control: the owner's value was kept")
+            self.assertTrue(marker.value + "\n" == path.read_text(), "control: the owner's value was kept")
             self.assertEqual(0o400, path.stat().st_mode & 0o777)
 
     def test_a_server_error_that_repeats_the_statement_shows_no_password_and_no_verifier(self) -> None:
@@ -459,7 +458,7 @@ class OpenBaoSinks(unittest.TestCase):
         logins = [body for method, path, body in self.bao.requests if path == "auth/approle/login"]
         self.assertEqual({"role_id": "bootstrap", "secret_id": self.admin.value}, logins[0], "control: the server got the owner's admin secret ID")
         for name, marker in self.passwords.items():
-            self.assertEqual(marker.value, self.bao.kv.get(name), f"control: OpenBao holds the owner's password of {name}")
+            self.assertTrue(marker.value == self.bao.kv.get(name), f"control: OpenBao holds the owner's password of {name}")
         markers = self.markers()
         self.assertGreaterEqual(len(markers), 1 + 2 * len(self.tools), "control: the issued secret IDs are searched for too")
         for marker in markers[1 + len(self.tools) :]:
@@ -525,10 +524,14 @@ class AirbyteSinks(unittest.TestCase):
         self.assertEqual(
             {"airbyte-auth-secrets", "airbyte-database", "airbyte-storage"}, set(data), "control: the three secrets were applied on the standard input"
         )
-        self.assertEqual(self.markers["admin.password"].value, data["airbyte-auth-secrets"]["instance-admin-password"])
-        self.assertEqual(self.database.value, data["airbyte-database"]["database-password"])
-        self.assertEqual(self.markers["storage_access_key_id"].value, data["airbyte-storage"]["AWS_ACCESS_KEY_ID"])
-        self.assertEqual(self.markers["storage_secret_access_key"].value, data["airbyte-storage"]["AWS_SECRET_ACCESS_KEY"])
+        self.assertTrue(
+            self.markers["admin.password"].value == data["airbyte-auth-secrets"]["instance-admin-password"], "the received value is not the owner's"
+        )
+        self.assertTrue(self.database.value == data["airbyte-database"]["database-password"], "the received value is not the owner's")
+        self.assertTrue(self.markers["storage_access_key_id"].value == data["airbyte-storage"]["AWS_ACCESS_KEY_ID"], "the received value is not the owner's")
+        self.assertTrue(
+            self.markers["storage_secret_access_key"].value == data["airbyte-storage"]["AWS_SECRET_ACCESS_KEY"], "the received value is not the owner's"
+        )
         self.assertEqual([], self.run_.sinks(self.all_markers(), output))
 
     def test_a_failed_apply_that_repeats_the_manifest_shows_no_value_in_either_form(self) -> None:
@@ -579,7 +582,8 @@ class FileSinks(unittest.TestCase):
         result = self.run_.play(tasks, variables)
         output = result.stdout + result.stderr
         self.assertEqual(0, result.returncode, output[-3000:])
-        self.assertEqual(f"OPENBAO_UNLOCK_KEY={marker.value}\n", key_file.read_text(), "control: the owner's key was kept and passed the shape check")
+        kept = key_file.read_text() == f"OPENBAO_UNLOCK_KEY={marker.value}\n"
+        self.assertTrue(kept, "control: the owner's key was kept and passed the shape check")
         self.assertEqual(0o400, key_file.stat().st_mode & 0o777)
         self.assertEqual([], self.run_.sinks([marker], output))
 
@@ -589,8 +593,8 @@ class FileSinks(unittest.TestCase):
         result = self.generated_play()
         output = result.stdout + result.stderr
         self.assertEqual(0, result.returncode, output[-3000:])
-        self.assertEqual(marker.value + "\n", path.read_text(), "control: the owner's value was kept")
-        self.assertEqual(marker.value, self.bao_stored(), "control: the owner's value was taken into OpenBao and not replaced")
+        self.assertTrue(marker.value + "\n" == path.read_text(), "control: the owner's value was kept")
+        self.assertTrue(marker.value == self.bao_stored(), "control: the owner's value was taken into OpenBao and not replaced")
         self.assertEqual(0o400, path.stat().st_mode & 0o777)
         compose = cast("dict[str, Any]", load_yaml((ROOT / "compose" / "services" / "grafana.yml").read_text()))
         service = compose["services"]["grafana"]
@@ -605,7 +609,9 @@ class FileSinks(unittest.TestCase):
         self.assertIsNotNone(mounted)
         mounted = cast("re.Match[str]", mounted)
         received = (self.run_.secrets / mounted[1]).read_text().strip()
-        self.assertEqual(marker.value, received, "control: the file that Grafana's provider reads, by the configuration and the mount, holds the owner's value")
+        self.assertTrue(
+            marker.value == received, "control: the file that Grafana's provider reads, by the configuration and the mount, holds the owner's value"
+        )
         self.assertEqual([], self.run_.sinks([marker], output))
 
     def generated_play(self) -> CompletedProcess[str]:
@@ -653,7 +659,7 @@ class FileSinks(unittest.TestCase):
                 self.assertNotEqual(0, code, output[-2000:])
                 self.assertIn("grafana/admin.password", output, "control: the refusal names the file")
                 self.assertIn("whitespace", output)
-                self.assertEqual(content, path.read_text(), "the file is left as it was")
+                self.assertTrue(content == path.read_text(), "the file is left as it was")
                 self.assertEqual([], scan_text(output, [marker]))
 
     def test_a_grafana_password_with_no_edge_whitespace_or_with_one_final_line_break_passes(self) -> None:
@@ -661,7 +667,7 @@ class FileSinks(unittest.TestCase):
             with self.subTest(label):
                 code, output, path = self.grafana_play(content)
                 self.assertEqual(0, code, output[-2000:])
-                self.assertEqual(content, path.read_text(), "control: the value was kept")
+                self.assertTrue(content == path.read_text(), "control: the value was kept")
 
 
 class DiagnosticSinks(unittest.TestCase):
@@ -783,8 +789,8 @@ class NessieStartSinks(unittest.TestCase):
             with self.subTest(label):
                 code, text, detail = self.started(password)
                 self.assertEqual(0, code, detail)
-                self.assertEqual(
-                    {"quarkus.datasource.postgresql.password": password}, parse_properties(text), f"the parsed value differs from the file's bytes: {text!r}"
+                self.assertTrue(
+                    {"quarkus.datasource.postgresql.password": password} == parse_properties(text), "the parsed value differs from the file's bytes"
                 )
                 self.assertTrue(detail.startswith("0o600"), detail)
 
@@ -830,9 +836,8 @@ class OpenBaoStartSinks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             code, environment, arguments, output = self.run_start(Path(scratch), unlock, admin)
         self.assertEqual(0, code, output)
-        self.assertIn(
-            f"OPENBAO_UNLOCK_KEY={unlock.value}", environment, "control: the unlock key reaches the server's environment, as the owner's exception allows"
-        )
+        reached = f"OPENBAO_UNLOCK_KEY={unlock.value}" in environment
+        self.assertTrue(reached, "control: the unlock key reaches the server's environment, as the owner's exception allows")
         self.assertIn("server", arguments, "control: the stand-in was started as the server")
         self.assertEqual([], scan_text(environment, [admin]), "the bootstrap secret ID is in the server's environment")
         self.assertEqual([], scan_text(arguments + output, [admin, unlock]))

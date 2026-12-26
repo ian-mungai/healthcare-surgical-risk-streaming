@@ -28,6 +28,7 @@ from unittest import mock
 
 from scripts.infra import vm_deploy
 from scripts.infra.host import Connection
+from scripts.stack.caddy import load_routes
 from tests.fast import host_target
 from tests.fast.runner_import import ABSENT, E2E, import_runner, present
 from tests.fast.test_host_target import ADDRESS, FINGERPRINT, LOGIN, MACHINE_WORDS, NAME, PRIVATE
@@ -40,7 +41,7 @@ MODES: dict[str, list[str]] = {
     "stack_nessie": ["host"],
     "stack_kafka": ["host"],
     "stack_monitoring": ["host"],
-    "stack_caddy": ["host", "--public-address", "192.0.2.1"],
+    "stack_caddy": ["host", "--public-address", "192.0.2.1", "--answering", ",".join(route.name for route in load_routes())],
     "stack_dagster": ["host"],
     "stack_groups": ["host"],
     "stack_airbyte": [],
@@ -48,7 +49,7 @@ MODES: dict[str, list[str]] = {
 }
 # The options of each runner that a mode on the live host takes, each with its value, and the other live modes of a runner.
 OPTIONS: dict[str, list[list[str]]] = {
-    "stack_caddy": [["--running", "airbyte"], ["--running=airbyte"], ["--name", "n"], ["--expect", "allowed"]],
+    "stack_caddy": [["--stopped", ""], ["--stopped="], ["--name", "n"], ["--expect", "allowed"]],
     "stack_groups": [["--start-and-stop-group", "ingestion"]],
     "ingestion_host": [["--start-and-stop-group", "ingestion"]],
 }
@@ -65,7 +66,7 @@ def live_commands(name: str) -> list[list[str]]:
     options = [[*needed, *option] for option in OPTIONS.get(name, [])] or [needed]
     found = [words for option in options for words in ([*mode, *option], [*option, *mode])]
     if needed:
-        found += [[*option, *mode, *needed] for option in OPTIONS[name]] + [[f"{needed[0]}={needed[1]}", *mode]]
+        found += [[*option, *mode, *needed] for option in OPTIONS[name]] + [[f"{needed[0]}={needed[1]}", *needed[2:], *mode]]
     return [words for index, words in enumerate([*found, *OTHER_MODES.get(name, [])]) if words not in found[:index]]
 
 
@@ -161,7 +162,7 @@ class RunnerTargetTest(unittest.TestCase):
     def test_a_connection_mode_of_caddy_repeats_no_login_that_it_does_not_take(self) -> None:
         module = import_runner("stack_caddy")
         with self.no_run(module):
-            for words in (["reach", *MACHINE_WORDS], [*MACHINE_WORDS, "--running", "airbyte", "outsider"]):
+            for words in (["reach", *MACHINE_WORDS], [*MACHINE_WORDS, "--stopped", "airbyte", "outsider"]):
                 with self.subTest(first=words[0]):
                     code, text = self.main(module, "stack_caddy", words)
                     self.assertEqual(2, code)

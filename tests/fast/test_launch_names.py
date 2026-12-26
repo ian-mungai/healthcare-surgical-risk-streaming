@@ -6,9 +6,11 @@ Each case is offline: Docker is the stand-in engine of ``test_run_registry`` beh
 from __future__ import annotations
 
 import ast
+import re
 import tempfile
 import unittest
 from collections.abc import Callable, Collection
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -454,7 +456,7 @@ NOT_MIGRATED = frozenset(
 )
 # The Spark slot's one container keeps its fixed host-wide name (``spark_slot``): a host-wide lock by design (lead answer b), so it is outside M4.
 SPARK_SLOT = "the Spark slot's one container under its fixed host-wide name (spark_slot): a host-wide lock by design (lead answer b)"
-# Lines that the scan flags but that launch no resource of the run, by runner and the line's text, each with its reason.
+# Statements that the scan flags but that launch no resource of the run, by runner and the whole statement's text, each with its reason.
 NOT_A_RUN_LAUNCH = {
     ("run_record", 'case, step, expected = mint_written("run"), mint_written("output"), mint_written("the result is printed")'): "record texts, no command",
     ("deployed_faults", 'TRINO_RECREATE = ("up", "--detach", "--force-recreate", "--no-deps", "trino")'): (
@@ -466,9 +468,20 @@ NOT_A_RUN_LAUNCH = {
     ),
     (
         "ingestion_host",
-        '"LaunchRunSuccess": ("run",), "PythonError": ("message",), "RunConfigValidationInvalid": ("errors",), "TerminateRunSuccess": ("run",),',
+        (
+            'GRAPHQL_SCHEMA = { "LaunchRunSuccess": ("run",), "PythonError": ("message",), "RunConfigValidationInvalid": ("errors",), '
+            '"TerminateRunSuccess": ("run",), "TerminateRunFailure": ("message",), "RunNotFoundError": ("message",), "Run": ("runId", '
+            '"status", "jobName", "tags"), }  # fmt: skip'
+        ),
     ): "the fields of the GraphQL reply types (GRAPHQL_SCHEMA): a word list, no command",
-    ("ingestion_host", "command = [ *compose,"): SPARK_SLOT,
+    (
+        "ingestion_host",
+        (
+            'command = [ *compose, "--profile", SPARK_JOB_PROFILE, "run", "--no-TTY", "--no-deps", *slot_words(), "--user", '
+            'f"{controller.SPARK_UID}:{controller.STAGING_GID}", "--volume", f"{project}_{controller.STAGING_VOLUME}:/staging:ro", '
+            '"--entrypoint", "python", SPARK_JOB_SERVICE, "-m", "spark.launcher", SPARK_JOB, "--staging", f"/staging/{folder}", ]'
+        ),
+    ): SPARK_SLOT,
     ("stack_nessie", 'branch = references("run")'): "the stem of a Nessie branch of the run (References), no command",
     ("stack_nessie", 'return self.words("up", "--detach", *options, *services)'): (
         "the words of an up, which run only as the send of launch_up and launch_recreate (Stack.up, Stack.recreate), through the gate; the record's check names"
@@ -490,14 +503,21 @@ NOT_A_RUN_LAUNCH = {
     ("stack_monitoring", 'CHANGING_VERBS = ("up", "start")'): (
         "the Compose verbs that start a service, which the runner sends only to its own local project (compose_run): a word list, no command"
     ),
-    ("record_load", 'return [ "run",'): SPARK_SLOT,
+    (
+        "record_load",
+        (
+            'return [ "run", *slot, "--user", user, *self.options(["--env", f"SPARK_WORKLOAD={workload_of(words[0])}", *extra], words[0]), '
+            '"--entrypoint", "python", SPARK_IMAGE, "-m", "spark.launcher", *words, ]'
+        ),
+    ): SPARK_SLOT,
     ("record_load", 'code, _ = docker("create", *spark_slot.slot_options(owner), "--label", resources.label, "--pull", "never", image())'): (SPARK_SLOT),
     ("bronze_host", 'command = [*self.compose, *profile, "run", "--no-TTY", "--no-deps", *launch_options(words, SPARK_JOB), *flags, *service_words]'): (
         SPARK_SLOT
     ),
 }
 
-# Lines of a runner that the scan of rule M4.2 flags (``launch_scan.own_environments``) and that stay, by runner and the line's text, each with its reason.
+# Statements of a runner that the scan of rule M4.2 flags (``launch_scan.own_environments``) and that stay, by runner and the whole statement's text, each with
+# its reason.
 OWN_ENVIRONMENTS = {
     (
         "commit_guards",
@@ -529,11 +549,17 @@ OWN_ENVIRONMENTS = {
     ): "a runner of a paused phase: its commands and its deploy take the environment that its run builds, on the run's daemon",
     (
         "stack_joined",
-        "env=run_registry.docker_env(self.environment),",
+        (
+            'found = timed( lambda: run_command( str(ROOT / ".venv" / "bin" / "ansible-playbook"), ["-v", "-i", "localhost,", "--extra-vars", f"@{values}", '
+            "str(playbook)], cwd=self.scratch, env=run_registry.docker_env(self.environment), timeout=ANSIBLE_SECONDS, keep_newlines=True, ) )"
+        ),
     ): "a runner of a paused phase: its commands and its deploy take the environment that its run builds, on the run's daemon",
     (
         "stack_joined",
-        "result = run_command( self.docker_command[0],",
+        (
+            'result = run_command( self.docker_command[0], [*self.docker_command[1:], "--project-name", self.project, *arguments], '
+            "env=run_registry.docker_env(self.environment), timeout=timeout, input_text=input_text, keep_newlines=True, )"
+        ),
     ): "a runner of a paused phase: its commands and its deploy take the environment that its run builds, on the run's daemon",
     (
         "stack_joined",
@@ -541,36 +567,48 @@ OWN_ENVIRONMENTS = {
     ): "a runner of a paused phase: its commands and its deploy take the environment that its run builds, on the run's daemon",
     (
         "stack_joined",
-        "result = run_command( python,",
-    ): "a runner of a paused phase: its commands and its deploy take the environment that its run builds, on the run's daemon",
-    (
-        "stack_joined",
-        'env=run_registry.docker_env({**os.environ, "OPERATOR_LOCAL_FOLDER": str(local)}),',
+        (
+            'result = run_command( python, ["-m", "scripts.stack.admission", BATCH_GROUP, "--available-mib", str(available), "--running", ",".join(running)], '
+            'cwd=ROOT, env=run_registry.docker_env({**os.environ, "OPERATOR_LOCAL_FOLDER": str(local)}), timeout=COMMAND_SECONDS, keep_newlines=True, )'
+        ),
     ): "a runner of a paused phase: its admission command takes the run's own folder for the decision that it keeps, on the run's daemon",
     (
         "stack_joined",
-        "env=run_registry.docker_env({**os.environ, **run.environment}),",
+        (
+            'result = run_command( python, ["-m", "scripts.stack.groups", "up", BATCH_GROUP, "--compose-directory", str(run.compose), "--project", '
+            "run.project], cwd=ROOT, env=run_registry.docker_env({**os.environ, **run.environment}), timeout=COMMAND_SECONDS, keep_newlines=True, )"
+        ),
     ): "a runner of a paused phase: its commands and its deploy take the environment that its run builds, on the run's daemon",
 }
 
 # The Compose one-offs that a runner on the one launch path still writes as free-form words (rule M4.3: such a runner passes typed values and no Compose word),
-# by runner and the line's text, each with its reason: a known gap.
+# by runner and the whole statement's text, each with its reason: a known gap.
 FREE_FORM_ONE_OFFS = {
     ("bronze_host", 'command = [*self.compose, *profile, "run", "--no-TTY", "--no-deps", *launch_options(words, SPARK_JOB), *flags, *service_words]'): (
         "bronze_host bypasses the deployed resource check: its Spark one-off moves onto the typed launch with the Bronze runners (lead, Dec 9 2026: out of"
         " scope of the shared one-off shape, F4-0)"
     ),
-    ("ingestion_host", "command = [ *compose,"): (
+    (
+        "ingestion_host",
+        (
+            'command = [ *compose, "--profile", SPARK_JOB_PROFILE, "run", "--no-TTY", "--no-deps", *slot_words(), "--user", '
+            'f"{controller.SPARK_UID}:{controller.STAGING_GID}", "--volume", f"{project}_{controller.STAGING_VOLUME}:/staging:ro", '
+            '"--entrypoint", "python", SPARK_JOB_SERVICE, "-m", "spark.launcher", SPARK_JOB, "--staging", f"/staging/{folder}", ]'
+        ),
+    ): (
         "ingestion_host bypasses the deployed resource check: its table checks one-off moves onto the typed launch with the ingestion runner (lead, Dec 9 2026:"
         " out of scope of the shared one-off shape, F4-0)"
     ),
     (
         "stack_joined",
-        'command = [ *run.docker_command, "--project-name", run.project, "--profile", profile_of_job(PROOF_JOB), "run", "--no-TTY", "--no-deps", '
-        "*slot_words(),",
+        (
+            'command = [ *run.docker_command, "--progress", "quiet", "--project-name", run.project, "--profile", '
+            'profile_of_job(PROOF_JOB), "run", "--no-TTY", "--no-deps", *slot_words(), *progress_off(), *job_command(PROOF_JOB, '
+            '"--branch", branch, "--base", "main", "--rows", "10"), ]  # fmt: skip'
+        ),
     ): (
-        "stack_joined registers only the volumes of the always-on services, so a catalog proof one-off cannot be admitted from the run's registered names yet"
-        " (lead, Dec 9 2026: out of scope of the shared one-off shape, F4-0)"
+        "stack_joined still writes its catalog proof one-off as Compose words and starts it through launch_in_slot: its move onto the typed launch is out of"
+        " scope of the shared one-off shape (lead, Dec 9 2026, F4-0)"
     ),
     ("stack_caddy", 'words = ("--progress", "quiet", "run", "--rm", "--no-deps", "-T", "--name", entry.name, "-e", f"{variable}={value}", "caddy")'): (
         "the Caddy refusal cases' one-off is a named container of the deployed Caddy service that launches through admitted_launch.launch with its registered"
@@ -619,6 +657,18 @@ SENT_MARK_EXCEPTIONS = {
 }
 
 
+# The words that keep a listed Spark one-off alone and inside its limits, by runner: the start of its command, then each of the words.
+SAFETY_ARGUMENTS = {
+    "stack_joined": ("    command = [\n        *run.docker_command,", ('"--no-TTY"', '"--no-deps"', "*slot_words()")),
+    "ingestion_host": (
+        "    command = [\n        *compose,",
+        ('"--no-TTY"', '"--no-deps"', "*slot_words()", 'f"{controller.SPARK_UID}:{controller.STAGING_GID}"'),
+    ),
+    "bronze_host": ("command = [*self.compose, *profile,", ('"--no-TTY"', '"--no-deps"', "*launch_options(words, SPARK_JOB)")),
+    "record_load": ('            return [\n                "run",', ("*slot", "user")),
+}
+
+
 def shared_helpers(tree: ast.AST) -> set[str]:
     """The helpers of ``admitted_launch`` and ``run_registry`` that a runner uses: imported by name, or named as an attribute of either module (and the
     cleaner's ``prove_pending``). A field or variable of the runner's own that has the same name is none of them."""
@@ -633,10 +683,17 @@ def shared_helpers(tree: ast.AST) -> set[str]:
     return found
 
 
+@cache
+def statements(source: str) -> list[tuple[int, int]]:
+    """The first and the last line of each statement of ``source``, without the body of one that has a body."""
+    found = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.stmt)]
+    return [(node.lineno, max(node.lineno, node.body[0].lineno - 1) if hasattr(node, "body") else node.end_lineno or node.lineno) for node in found]
+
+
 def flagged_text(lines: list[str], line: int) -> str:
-    """The text of a flagged line, with the next line when it only opens a bracket (a list written over several lines starts on its own line)."""
-    text = lines[line - 1].strip()
-    return f"{text} {lines[line].strip()}" if text.endswith(("[", "(")) and line < len(lines) else text
+    """The whole statement that a flagged line stands in, its lines joined by one space: an entry of the lists above names every word of its command."""
+    first, last = max((span for span in statements("\n".join(lines)) if span[0] <= line <= span[1]), default=(line, line))
+    return " ".join(text.strip() for text in lines[first - 1 : last])
 
 
 @unittest.skipUnless(E2E.is_dir(), "no runners in this checkout")
@@ -649,7 +706,7 @@ class RunnerSources(unittest.TestCase):
 
     def test_every_launch_of_a_runner_goes_through_the_one_launch_function(self) -> None:
         left = {stem: [text for text in texts if (stem, text) not in NOT_A_RUN_LAUNCH] for stem, texts in self.flagged().items() if stem not in NOT_MIGRATED}
-        self.assertEqual({}, {stem: texts for stem, texts in left.items() if texts}, "a launch outside admitted_launch.launch")
+        self.assertEqual([], sorted(stem for stem, texts in left.items() if texts), "a launch outside admitted_launch.launch")
 
     def test_the_start_hook_serves_only_the_listed_changes_that_are_no_docker_names(self) -> None:
         """A runner on the one launch path uses no sent mark but where it is listed with its reason, and the start hook for a change that is no Docker name
@@ -682,13 +739,31 @@ class RunnerSources(unittest.TestCase):
             sorted((set(SAME_NAME_AGAIN) - NOT_MIGRATED) & present), sorted(users & set(SAME_NAME_AGAIN)), "a listed runner no longer launches again"
         )
 
+    def test_a_listed_command_without_one_of_its_safety_arguments_is_not_the_listed_one(self) -> None:
+        def listed(stem: str, source: str) -> set[str]:
+            texts = {flagged_text(source.splitlines(), line) for line in (*launch_scan.free_form_runs(source), *launch_scan.unlaunched(source))}
+            return {text for text in texts if (stem, text) in FREE_FORM_ONE_OFFS or (stem, text) in NOT_A_RUN_LAUNCH}
+
+        for stem, (start, words) in SAFETY_ARGUMENTS.items():
+            path = E2E / f"{stem}.py"
+            if not path.is_file():
+                continue
+            source = path.read_text()
+            self.assertEqual(1, source.count(start), stem)
+            before, command = source.split(start)
+            for word in words:
+                with self.subTest(runner=stem, dropped=word):
+                    self.assertTrue(f"{word}," in command, "the listed command does not hold the argument")
+                    without = before + start + re.sub(re.escape(word) + r",\s*", "", command, count=1)
+                    self.assertEqual(1, len(listed(stem, source) - listed(stem, without)), "the entry still matches the command without the argument")
+
     def test_each_listed_runner_and_line_is_still_flagged(self) -> None:
         """Every listed runner that is in this checkout is still flagged: a runner that is no longer flagged, or a line that is no longer there, is a stale
         entry. A listed runner that is not in this checkout (a Git-ignored runner in a checkout of the tracked files only) has nothing to check."""
         flagged = self.flagged()
         present = {path.stem for path in E2E.glob("*.py")}
         self.assertEqual([], sorted(stem for stem in NOT_MIGRATED & present if stem not in flagged), "a migrated runner is still listed as not migrated")
-        stale = [key for key in NOT_A_RUN_LAUNCH if key[0] in present and key[1] not in flagged.get(key[0], [])]
+        stale = sorted({stem for stem, text in NOT_A_RUN_LAUNCH if stem in present and text not in flagged.get(stem, [])})
         self.assertEqual([], stale, "a listed line is no longer flagged")
 
 

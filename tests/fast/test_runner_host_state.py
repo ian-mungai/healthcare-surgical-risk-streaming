@@ -8,7 +8,7 @@ Failure modes covered here:
 
 - The monitoring runner asks Compose for the project ``p2_join3_monitoring`` on the host, finds no container and reports five healthy services as absent.
 - The Caddy runner takes the interfaces that run from a flag the lead may not pass, so it expects the gateway error 502 from interfaces that answer 200.
-  The running interfaces are read from the deployed project, and an interface outside Compose (Airbyte) is named with ``--running``.
+  The running interfaces are read from the deployed project, and an interface outside Compose (Airbyte) runs when its caller names it as one that answers.
 - A route whose service is stopped is counted as running, or a running service is missed because its route name is not its Compose service name.
 - The host mode of the Caddy runner starts without the public address, spends a host run and ends in a failed case.
 """
@@ -126,10 +126,10 @@ class CaddyHostState(unittest.TestCase):
         def answer(address: str, port: int, name: str, path: str, *, verify: bool) -> object:
             label = next((route.name for route in routes if route.port == port), "gateway")
             if label == "gateway":
-                return module.Answer(200, "gateway ok", "c")
+                return module.Answer(200, "gateway ok", "c", True)
             if label in running:
-                return module.Answer(200, "", "c")
-            return module.Answer(502, f"Gateway error 502: the service behind {label} is not running", "c")
+                return module.Answer(200, "", "c", False)
+            return module.Answer(502, f"Gateway error 502: the service behind {label} is not running or does not answer.", "c", True)
 
         with mock.patch.object(module, "try_get", answer):
             right, wrong = Record(feature="x", slug="x", rerun="x"), Record(feature="x", slug="x", rerun="x")

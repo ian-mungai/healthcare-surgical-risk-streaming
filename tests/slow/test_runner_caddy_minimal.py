@@ -186,7 +186,7 @@ class LocalRunOwnership(unittest.TestCase):
         self.assertEqual([], self.unregistered)
         self.assertEqual({}, self.engine.held)
         self.assertEqual(3, len(self.engine.removed()), "the container, its volume and the network")
-        self.assertIn(run_minimal.CLEAN, record)
+        self.assertTrue(run_minimal.CLEAN in record, "the saved record does not say that the cleanup was clean")
 
     def test_a_launch_name_that_is_taken_makes_nothing_and_removes_nothing(self) -> None:
         """Design M4: the test network's name is read free before its launch; a taken one refuses it, and the cleanup never names it."""
@@ -220,7 +220,7 @@ class LocalRunOwnership(unittest.TestCase):
         containers = [name for name in self.engine.removed() if name.endswith("-caddy-1")]
         self.assertEqual(1, len(containers))
         self.assertEqual({}, self.engine.held)
-        self.assertIn(run_minimal.CLEAN, record)
+        self.assertTrue(run_minimal.CLEAN in record, "the saved record does not say that the cleanup was clean")
 
     def test_each_one_off_runs_under_a_registered_name_of_the_run(self) -> None:
         folder = self.root / "registry"
@@ -297,7 +297,7 @@ class HostModeOnlyReads(unittest.TestCase):
         runner: Any = import_runner("stack_caddy")
         record = Record(feature="x", slug="x", rerun="x")
         host = DockerHost({"caddy": "healthy", "grafana": "healthy"})
-        arguments = argparse.Namespace(running="", public_address="192.0.2.7")
+        arguments = argparse.Namespace(answering="grafana", public_address="192.0.2.7")
         with (
             host_at(runner, host),
             mock.patch.object(runner, "host_facts", return_value=("host-a.ts.net", "100.64.0.1")),
@@ -340,7 +340,7 @@ class PlantedBind(unittest.TestCase):
         stack = SimpleNamespace(record=record, container=lambda: "c" * 64, docker_out=lambda *words, **options: (netstat_exit, row))
         with mock.patch.object(self.runner, "recreate", return_value=(up_exit, "")):
             self.runner.bind_removed_case(stack, SimpleNamespace(), self.routes, "10.0.0.10", self.configuration, set())
-        self.assertEqual("unchanged\n", self.configuration.read_text())
+        self.assertTrue(self.configuration.read_text() == "unchanged\n", "the configuration was changed")
         (observation,) = [item for item in record.observations if item.case == "a site whose bind was removed"]
         return bool(observation.passed)
 
@@ -418,7 +418,7 @@ class RedactionProbe(unittest.TestCase):
             return CompletedProcess([program, *arguments], code, printed.getvalue(), "")
 
         def answer(address: str, port: int, *words: Any, **options: Any) -> Any:
-            return self.runner.Answer(200, "gateway ok", "certificate") if port in answered else "no answer"
+            return self.runner.Answer(200, "gateway ok", "certificate", True) if port in answered else "no answer"
 
         record = Record(feature="x", slug="x", rerun="x")
         with (
