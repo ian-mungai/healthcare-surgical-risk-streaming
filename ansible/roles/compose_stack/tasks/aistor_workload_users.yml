@@ -43,21 +43,35 @@
   loop_control:
     label: "{{ item.item.name }}"
 
-- name: Make each workload's AIStor user on the first bootstrap or an approved repair, and afterwards check the live state as the audit identity and each user
-  aistor_workload_users:
-    compose_command: "{{ compose_stack_docker }}"
-    service: "{{ compose_stack_aistor_service }}"
-    grants_file: "{{ compose_stack_compose_directory }}/workload_grants.json"
-    bucket: "{{ aistor_bucket }}"
-    password_directory: "{{ compose_stack_secrets_directory }}/aistor"
-    audit_user: "{{ compose_stack_aistor_audit_user }}"
-    audit_openbao_path: "{{ compose_stack_aistor_audit_openbao_path }}"
-    workload_openbao_path: "{{ compose_stack_aistor_workload_openbao_path }}"
-    marker_file: "{{ compose_stack_aistor_workloads_marker }}"
-    first_bootstrap_record_file: "{{ compose_stack_aistor_workloads_first_bootstrap_record }}"
-    legacy_pending_marker_file: "{{ compose_stack_aistor_workloads_legacy_pending_marker }}"
-    openbao_address: "http://127.0.0.1:{{ openbao_port }}"
-    openbao_secret_id_file: "{{ compose_stack_secrets_directory }}/openbao/bootstrap.secret_id"
-    repair: "{{ aistor_workload_repair_once | default(false) | bool }}"
-  timeout: 180
-  no_log: true
+# The module task hides its result, because it reads the workloads' password files. When it fails, the rescue shows the module's ``notice`` alone: fixed text
+# of the module with the name of a workload of the grants file and nothing else (the module's ``Refusal``). Every other failure shows one fixed line.
+- name: Make or check each workload's AIStor user, and show only the step's fixed notice when it stops
+  block:
+    - name: Make each workload's AIStor user on the first bootstrap or an approved repair, and afterwards check the live state as the audit identity and each user
+      aistor_workload_users:
+        compose_command: "{{ compose_stack_docker }}"
+        service: "{{ compose_stack_aistor_service }}"
+        grants_file: "{{ compose_stack_compose_directory }}/workload_grants.json"
+        bucket: "{{ aistor_bucket }}"
+        password_directory: "{{ compose_stack_secrets_directory }}/aistor"
+        audit_user: "{{ compose_stack_aistor_audit_user }}"
+        audit_openbao_path: "{{ compose_stack_aistor_audit_openbao_path }}"
+        workload_openbao_path: "{{ compose_stack_aistor_workload_openbao_path }}"
+        marker_file: "{{ compose_stack_aistor_workloads_marker }}"
+        first_bootstrap_record_file: "{{ compose_stack_aistor_workloads_first_bootstrap_record }}"
+        legacy_pending_marker_file: "{{ compose_stack_aistor_workloads_legacy_pending_marker }}"
+        openbao_address: "http://127.0.0.1:{{ openbao_port }}"
+        openbao_secret_id_file: "{{ compose_stack_secrets_directory }}/openbao/bootstrap.secret_id"
+        repair: "{{ aistor_workload_repair_once | default(false) | bool }}"
+      timeout: 180
+      register: compose_stack_aistor_workload_accounts
+      no_log: true
+  rescue:
+    - name: Stop with the step's fixed notice, which names the workload that stopped the step and what the owner does next
+      ansible.builtin.fail:
+        msg: "{{ compose_stack_aistor_workload_accounts.notice }}"
+      when: compose_stack_aistor_workload_accounts.notice is defined
+
+    - name: Stop, because the workload step failed with no notice (a name, a password file, a record, OpenBao's client or an answer of the server)
+      ansible.builtin.fail:
+        msg: The AIStor step for the workloads failed. Its message is hidden because the step reads the workloads' password files.

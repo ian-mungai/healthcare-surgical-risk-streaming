@@ -2,19 +2,29 @@
 workload's user before the first session, and the OpenBao role that lets only the helper read the keys.
 
 The cases read the tracked playbook files. The helper's own calls are in ``tests/slow/test_workload_credentials.py`` and the module that makes the users is in
-``tests/fast/test_aistor_workload_users.py``. A live deploy of the real roles is the host run's job.
+``tests/fast/test_aistor_workload_users.py``. ``StoppedStepTest`` runs the step of the workload users through the real ``ansible-playbook`` with the real
+module, a made-up ``docker`` and a made-up OpenBao. A live deploy of the real roles is the host run's job.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import sys
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import jinja2
 
 from scripts.stack.yaml_text import load_yaml
+from tests.fast import test_aistor_workload_users as workload
+from tests.fast.test_openbao_client import login_reply, secret_reply
+from tests.slow import ansible_support
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLES = ROOT / "ansible" / "roles"
@@ -136,7 +146,7 @@ class StorageStepTest(unittest.TestCase):
         self.assertEqual("{{ compose_stack_aistor_bootstrap_marker }}", statted["path"])
 
     def test_the_module_is_told_the_marker_of_its_own_the_record_of_a_first_bootstrap_and_the_repair_of_the_one_run_and_logs_nothing(self) -> None:
-        users = tasks(STACK / "aistor_workload_users.yml")
+        users = flat(tasks(STACK / "aistor_workload_users.yml"))
         call = next(task for task in users if "aistor_workload_users" in task)
         arguments = call["aistor_workload_users"]
         self.assertTrue(call["no_log"])
@@ -162,6 +172,137 @@ class StorageStepTest(unittest.TestCase):
         self.assertTrue(made["no_log"])
         verify = str(tasks(STACK / "verify_aistor_credentials.yml"))
         self.assertIn("workload_{{ item.name }}_password", verify + str(tasks(STACK / "aistor_workload_users.yml")))
+
+    def test_the_hidden_step_shows_its_fixed_notice_and_one_fixed_line_for_every_other_failure(self) -> None:
+        (block,) = [task for task in tasks(STACK / "aistor_workload_users.yml") if "block" in task]
+        (module,) = block["block"]
+        self.assertIn("aistor_workload_users", module)
+        self.assertIs(True, module["no_log"])
+        result = module["register"]
+        notice, other = block["rescue"]
+        self.assertEqual(f"{{{{ {result}.notice }}}}", notice["ansible.builtin.fail"]["msg"])
+        self.assertEqual(f"{result}.notice is defined", notice["when"])
+        self.assertNotIn("{{", other["ansible.builtin.fail"]["msg"], "any other failure shows fixed text only")
+        self.assertNotIn("when", other)
+        for shown in (notice, other):
+            self.assertNotIn("no_log", shown)
+        project = next(task for task in tasks(STACK / "aistor_project_user.yml") if "block" in task)
+        self.assertEqual([sorted(task) for task in project["rescue"]], [sorted(task) for task in block["rescue"]], "as the step of the project user does it")
+        self.assertNotEqual(project["block"][0]["register"], result)
+
+
+PLANTED_FILE_VALUE = "planted-password-file-value-0123456789"
+PLANTED_ANSWER = "planted_answer_policy_0123456789"
+PLANTED_AUDIT = "planted-audit-password-0123456789abcdef"
+AUDIT_PATH = "secret/data/services/aistor/audit"
+# The made-up ``docker`` of the run: it answers the module's two reads of the first account and holds no state. The policy does not exist; the user is
+# there, enabled, and holds a policy that is not its own, whose name is the planted text of an answer.
+DOCKER = """import json, sys
+words = sys.argv[sys.argv.index("mc") + 1 :]
+if words[:3] == ["admin", "policy", "info"]:
+    sys.stdout.write(json.dumps({"status": "error", "error": {"cause": {"error": {"Code": "XMinioAdminNoSuchPolicy"}}}}))
+    sys.exit(1)
+if words[:3] == ["admin", "user", "info"]:
+    answer = {"status": "success", "accessKey": words[4], "userStatus": "enabled", "policyName": "PLANTED", "updatedAt": "2026-11-25T00:00:00Z"}
+    sys.stdout.write(json.dumps(answer))
+    sys.exit(0)
+sys.stdout.write("PLANTED")
+sys.exit(1)
+"""
+
+
+class OpenBao:
+    """A made-up OpenBao on a loopback port for the module's client: the login of the bootstrap role and the read of the audit identity's sign-in, each
+    in OpenBao's whole form; any other path holds nothing."""
+
+    def __enter__(self) -> int:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_: object) -> None:
+                return
+
+            def reply(self, status: int, document: dict[str, Any]) -> None:
+                body = json.dumps(document).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.reply(200, login_reply())
+
+            def do_GET(self) -> None:
+                if self.path == f"/v1/{AUDIT_PATH}":
+                    self.reply(200, secret_reply({"user": workload.AUDIT_USER, "password": PLANTED_AUDIT}))
+                else:
+                    self.reply(404, {"errors": []})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+        return int(self.server.server_address[1])
+
+    def __exit__(self, *_: object) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class StoppedStepTest(unittest.TestCase):
+    """The step of the workload users, run by the real ``ansible-playbook`` from the staged snapshot with the real module, when the module fails: the
+    owner sees the module's fixed notice, or the step's one fixed line, and nothing else of the hidden task.
+
+    Failure modes: a hidden task that stops shows no reason and no advice; the rescue shows the module's own message, which can hold a part of an answer;
+    a value of a password file or of an answer reaches the output."""
+
+    def run_step(self, port: int) -> str:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="workload_step_"))).resolve()
+        secrets = folder / "secrets"
+        for name in ("aistor", "openbao"):
+            (secrets / name).mkdir(parents=True)
+        (folder / "workload_grants.json").write_text(workload.GRANTS.read_text())
+        (folder / "docker.py").write_text(DOCKER.replace("PLANTED", PLANTED_ANSWER))
+        for path in (secrets / "openbao" / "bootstrap.secret_id", *(secrets / "aistor" / f"workload_{name}_password" for name in workload.NAMES)):
+            path.write_text(PLANTED_FILE_VALUE + "\n")
+            path.chmod(0o400)
+        variables: dict[str, object] = {
+            "workload_access_workloads": [{"name": name} for name in workload.NAMES],
+            "compose_stack_docker": [sys.executable, "-I", str(folder / "docker.py")],
+            "compose_stack_aistor_service": "aistor",
+            "compose_stack_compose_directory": str(folder),
+            "compose_stack_secrets_directory": str(secrets),
+            "openbao_port": port,
+            "aistor_bucket": workload.BUCKET,
+            "compose_stack_aistor_audit_user": workload.AUDIT_USER,
+            "compose_stack_aistor_audit_openbao_path": AUDIT_PATH,
+            "compose_stack_aistor_workload_openbao_path": "secret/data/services/workload_access",
+            "compose_stack_aistor_workloads_marker": str(folder / "aistor.workloads"),
+            "compose_stack_aistor_workloads_first_bootstrap_record": str(folder / "aistor.workloads.first_bootstrap"),
+            "compose_stack_aistor_workloads_legacy_pending_marker": str(folder / "aistor.workloads.pending"),
+            "secret_files_root_owner": f"{os.getuid()}:{os.getgid()}",
+            "aistor_workload_repair_once": True,
+        }
+        result = ansible_support.run_role_tasks("compose_stack", ["aistor_workload_users.yml"], variables, verbose=True)
+        self.assertEqual(2, result.returncode, "the play stops at the step")
+        shown = result.stdout + result.stderr
+        for value in (PLANTED_FILE_VALUE, PLANTED_ANSWER, PLANTED_AUDIT):
+            self.assertNotIn(value, shown, "a value of a password file or of an answer is in the output")
+        hidden, failed = (json.loads(found) for found in ansible_support.FAILED_TASK.findall(shown))
+        self.assertEqual({"censored", "changed"}, set(hidden), "the module's task shows nothing of its result")
+        self.assertEqual({"changed", "msg"}, set(failed), "one task of the rescue stops the play with its message alone")
+        message: str = failed["msg"]
+        return message
+
+    def test_a_module_that_stops_with_a_notice_shows_it_and_no_value_of_a_password_file_or_an_answer(self) -> None:
+        with OpenBao() as port:
+            message = self.run_step(port)
+        self.assertEqual(workload.users.FOREIGN.format(name=workload.NAMES[0]), message)
+
+    def test_a_module_that_fails_in_any_other_way_shows_the_one_fixed_line(self) -> None:
+        with OpenBao() as port:
+            pass
+        (block,) = [task for task in tasks(STACK / "aistor_workload_users.yml") if "block" in task]
+        self.assertEqual(block["rescue"][1]["ansible.builtin.fail"]["msg"], self.run_step(port), "OpenBao does not answer, so the module has no notice")
 
 
 READY = "(compose_stack_aistor_bucket_check | default({})).bucket_ready | default(false) is sameas true"

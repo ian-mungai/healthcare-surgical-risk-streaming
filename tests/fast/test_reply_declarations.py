@@ -441,15 +441,19 @@ AIRBYTE_REFUSALS = ("remove it by hand", "the secret airbyte-auth-secrets", "POS
 
 def aistor_world(state: str) -> store.World:
     """``fresh``: the first bootstrap of an empty server. ``unpublished``: every account is there and the first bootstrap has not ended, so the step would
-    write OpenBao and the marker. ``repair``: an approved repair of a project user that is disabled, holds another policy and is in a group."""
+    write OpenBao and the marker. ``repair disabled``: an approved repair
+    of a project user that is disabled and holds no policy. ``repair drifted``: one of a project user that holds the project policy, whose document
+    is another one."""
     if state == "fresh":
         world = store.World(airbyte=True)
         world.server.users["synthetic-existing"] = {"status": "enabled", "policies": [], "groups": [], "password": store.OTHER_VALUE}
         return world.settle()
     world = store.deployed(airbyte=True)
     if state.startswith("repair"):
-        user = world.server.users[store.USER]
-        user["status"], user["policies"], user["groups"] = "disabled", [*user["policies"], "consoleAdmin"], ["admins"]
+        if state == "repair disabled":
+            world.server.users[store.USER].update(status="disabled", policies=[])
+        else:
+            world.server.policies[store.POLICY]["Statement"].append(store.WIDER)
         return world.settle()
     world.marker.exists = False
     world.bao.stored = world.audit_bao.stored = world.airbyte_bao.stored = None
@@ -493,10 +497,8 @@ AISTOR_CASES: dict[str, list[tuple[str, Callable[[Any], bool], str]]] = {
     "aistor.policy_created": [("fresh", call_of("policy_create"), "line")],
     "aistor.user_added": [("fresh", call_of("user_add"), "line")],
     "aistor.policy_attached": [("fresh", call_of("read", "admin", "policy", "attach"), "line")],
-    "aistor.policy_detached": [("repair", call_of("read", "admin", "policy", "detach"), "line")],
-    "aistor.user_enabled": [("repair", call_of("read", "admin", "user", "enable"), "line")],
-    "aistor.user_disabled": [("fresh", call_of("read", "admin", "user", "disable"), "line")],
-    "aistor.group_removed": [("repair", call_of("read", "admin", "group", "remove"), "line")],
+    "aistor.user_enabled": [("repair disabled", call_of("read", "admin", "user", "enable"), "line")],
+    "aistor.policy_holders": [("repair drifted", call_of("read", "admin", "policy", "entities"), "json")],
 }
 
 

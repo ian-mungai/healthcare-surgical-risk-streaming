@@ -10,6 +10,7 @@
  "tests.slow.test_airbyte_rendered_environment": 0.0,
  "tests.slow.test_airbyte_role": 3944.0,
  "tests.slow.test_airbyte_secrets": 32.5,
+ "tests.slow.test_aistor_real_server": 0.0,
  "tests.slow.test_aws_cli_error_form": 10.5,
  "tests.slow.test_capacity_sampler": 20.2,
  "tests.slow.test_ci_workflow_plants": 450.8,

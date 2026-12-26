@@ -35,20 +35,22 @@ that was bootstrapped before this account existed fails the live check with the 
 
 READ BACK AFTER THE WRITES. A write that the server answers as done is not taken for done. After the root step has written for an account, it reads the
 account back and calls it ready only when it is enabled, holds exactly its policy by name, is in no group and its policy's document is the desired one;
-otherwise the step fails with the fixed message that names what is left (a policy that a detach did not remove, a group, a missing attach or enable, a
-document that differs), writes nothing to OpenBao and does not end the first bootstrap.
+otherwise the step fails with the fixed message that names what is left (another policy, a group, a missing attach or enable, a document that
+differs), writes nothing to OpenBao and does not end the first bootstrap.
 
 EVERY ANSWER IS TAKEN WHOLE (lead rule C11). Each answer of mc, of the raw admin request and of the S3 read is declared once (``REPLIES``) and is taken only
-when the whole of it fits that declaration: exactly its fields or XML elements, each of its type, and no error beside them. A write (a create, an attach, a
-detach, an enable or a removal from a group) counts as done only when it exited 0 and its answer is the whole success of that write for the account that was
-asked for. Before the first write of the root step, every account is read, and each user and policy that the step would make is shown absent by a read and a
-whole list that agree.
+when the whole of it fits that declaration: exactly its fields or XML elements, each of its type, and no error beside them. A write (a create, an attach or
+an enable) counts as done only when it exited 0 and its answer is the whole success of that write for the account that was asked for. Before the first
+write of the root step, every account is read, and each user and policy that the step would make is shown absent by a read and a whole list that agree.
 
-THE NOTICE OF A GROUP. The task hides the step's messages and shows only its notice. Every refusal that a group causes (``GroupRefusal``: an answer or a
-read of a group that names an account, the audit identity's own sign-in included, a read of a recorded group that is not whole, or the group record of a
-deploy without the approval) gives the notice of its account: ``AIRBYTE_NOTICE`` for the Airbyte account, ``GROUP_NOTICE`` for the project user and the
-audit identity. Each is fixed text that says what the owner does next and holds no group name. A live check of an ordinary deploy that finds another
-difference gives a fixed notice too: ``AIRBYTE_NOTICE`` for the Airbyte account, ``DIFFERS_NOTICE`` (the account's name and the repair approval) for the others.
+THE NOTICES. The task hides the step's messages and shows only its notice: fixed text that names the account, says what an answer showed or what the group
+record keeps, and tells the owner what to do next. It holds no group name and never says what the run wrote, since the same check may stop a run before
+its first write and after many. The three accounts share them: ``GROUP_NOTICE`` for a group that an answer or a read of a group shows, that a read left
+open or that the group record keeps (``GroupRefusal``), ``SHARED_NOTICE`` for a policy to write whose name another user or a group holds (the owner
+detaches it from each holder by hand first), ``DIFFERS_NOTICE`` for a difference that the live check of an ordinary deploy found, and ``ACCOUNT_NOTICE``
+for every other stop. A root step that has just read an account in a state that it does not make names that state: ``EXISTING_NOTICE`` for the project
+user and the audit identity in a first bootstrap, which leads to an approved repair, and two notices that ask for the removal of the account by hand,
+``FOREIGN_NOTICE`` for those two in an approved repair (``stop_on_foreign``) and ``AIRBYTE_NOTICE`` for the Airbyte account.
 
 THE SIGN-IN BEFORE THE BUCKET EXISTS. ``make storage-up`` makes the bucket as the project user, after the deploy, so the listing of a host's first deploys finds
 no bucket. For that, ``mc ls --json`` of the pinned AIStor client (read on the host with the server ``RELEASE.2026-09-19T17-05-25Z``) exits with 1 and one JSON
@@ -92,11 +94,31 @@ The project policy holds exactly the S3 calls that the pinned Terraform provider
 nothing else; each action has its source file and line in ``tests/fast/test_aistor_project_user.py`` (``PROVIDER_CALLS``). It publishes no policy (the
 bucket's ``acl = "private"`` only removes one), writes no object and deletes no version. Each account holds its policy, no other policy and no group. The
 first bootstrap only creates the project user and the audit identity too (owner decision Dec 5 2026 13:16 PST, "A"; ``create_only``): an account that is
-there and is not exactly as the step makes it, a partial one included, stops the step with its notice before any write to it. Only in a repair that the owner
-approved is a policy or a group that someone added to the project user or the audit identity removed. Both ways change those two accounts only while they are
-disabled (a new user right after it is made, an enabled one first), and enable them last, only after a read as root gives back the policy by its exact name
-with its document and the user disabled, with exactly that policy and no group; any failure leaves the user disabled. The Airbyte account is never changed
-(above), so it is never disabled or enabled. A user or a
+there and is not exactly as the step makes it, a partial one included, stops the step with its notice before any write to it. A repair that the owner
+approved writes the account's own policy, creates or enables its user, attaches that policy and, when no password that the step has signs in, sets
+the password file's value on a user that reads exactly as the step makes it, and nothing else.
+
+THE ORDER OF THE WRITES. No run of the step takes a policy or a group away from an account, and none writes a policy's document while another user or a
+group holds that policy's name. Each kind of write has one function that makes the call (``write_policy``, ``add_user``, ``enable_user``,
+``attach_policy``), and that function makes its own reads right before the call: who holds the policy's name, whether the policy exists or not
+(``stop_on_shared``); the server's own answer that the user does not exist; a user that holds nothing foreign beside a policy that reads back
+(``own_alone``). The look at every account before the first write (``inspect_account``) makes the same checks, in a first bootstrap, in a repair and for
+the Airbyte account in both. On the pinned server a policy name that does not exist has no holder: an attach to a missing name is refused, and so is
+the removal of a policy that a user or a group holds, enabled or disabled (read on a server of the pinned image, Dec 26 2026); the check is made in
+either case. A create makes the policy first and reads its document back, then the user, which reads back enabled with no policy and no group
+and so can do nothing, and attaches the policy last. An approved repair looks at every account before its first write (``inspect_account``) and stops
+there with ``FOREIGN_NOTICE`` when a user holds a policy that is not its own or is in a group (one that an answer shows, or one of the group record that
+still names it), whatever its status, and with ``SHARED_NOTICE`` when a policy that it would write is held by a user that is not the account's own or by a
+group (``policy_holders``). Then it writes the account's policy where that is absent or differs and reads it back, creates a user that is absent or enables
+one that is disabled, and attaches the policy last (``reconcile_root``). Why a repair that stops at any point leaves each user with what it had or with
+exactly its own policy:
+1. It removes nothing, so no deny goes while an allow stays.
+2. The one document that it writes is the account's own policy, which no other user and no group holds, so nobody else's rights change.
+3. The account's user holds no policy but its own and is in no group, so after that write it has nothing or exactly the desired document.
+4. An enable follows the read back of that document and an attach is the last write, so each gives nothing or exactly the account's own policy.
+5. Not covered: a group that no answer shows and the group record does not keep. An enable or an attach then adds to what that group gives.
+The pinned server answers ``mc admin policy attach`` for a disabled user as for a user that does not exist (``XMinioAdminNoSuchUser``, read on a server of
+the pinned image), so the step never disables a user. The Airbyte account is never changed (above). A user or a
 policy is made only when the server answers in its own code that it does not exist (``XMinioAdminNoSuchUser`` or ``XMinioAdminNoSuchPolicy`` with exit
 status 1, the client's own failure status); any other answer fails. An ``mc`` call that failed any other way (a deadline, a signal, another status) gave no
 whole answer, whatever its output holds: it proves no absence of a user, a policy or a group and no refused sign-in. Nor does any call, a lookup, a sign-in or
@@ -173,7 +195,7 @@ SUCCESS = Choice(("success",))
 NAME = Text(nonempty=True)
 ACCOUNT_STATUS = Choice(("enabled", "disabled"))
 USER = Record(
-    required={"status": SUCCESS, "accessKey": NAME, "userStatus": ACCOUNT_STATUS},
+    required={"status": SUCCESS, "accessKey": NAME, "userStatus": ACCOUNT_STATUS, "updatedAt": Text()},
     optional={
         "policyName": Text(),
         "memberOf": ListOf(Record(required={"name": Text(pattern=GROUP_NAME.pattern)}, optional={"policies": ListOf(Text())})),
@@ -190,6 +212,7 @@ MISSING_BUCKET_ERROR = Record(required={"Bucket": Text()})
 RAW_ERROR_REQUIRED = ("Code", "Message", "Resource", "RequestId", "HostId")
 RAW_ERROR_OPTIONAL = ("Key", "BucketName", "Region", "ActualObjectSize", "RangeRequested")
 S3_NAMESPACE = "http://s3.amazonaws.com/doc/2006-03-01/"
+HOLDER_NAMES = Either((ListOf(NAME, empty=False), Nothing()))
 REPLIES: dict[str, Any] = {
     "aistor.user": USER,
     "aistor.policy": Record(
@@ -246,24 +269,32 @@ REPLIES: dict[str, Any] = {
         optional={name: Element() for name in RAW_ERROR_OPTIONAL},
     ),
     "aistor.policy_created": POLICY_LINE,
-    "aistor.user_added": Record(required={"status": SUCCESS, "accessKey": NAME, "secretKey": NAME, "userStatus": Choice(("enabled",))}),
-    "aistor.user_enabled": Record(required={"status": SUCCESS, "accessKey": NAME}),
-    "aistor.user_disabled": Record(required={"status": SUCCESS, "accessKey": NAME}),
+    "aistor.user_added": Record(required={"status": SUCCESS, "accessKey": NAME, "secretKey": NAME, "userStatus": Choice(("enabled",)), "updatedAt": Text()}),
+    "aistor.user_enabled": Record(required={"status": SUCCESS, "accessKey": NAME, "updatedAt": Text()}),
     "aistor.policy_attached": Record(required={"status": SUCCESS, "policiesAttached": ListOf(NAME, empty=False), "user": NAME}),
-    "aistor.policy_detached": Record(required={"status": SUCCESS, "policiesDetached": ListOf(NAME, empty=False), "user": NAME}),
-    "aistor.group_removed": Record(required={"status": SUCCESS, "groupName": NAME, "members": ListOf(NAME, empty=False)}),
+    # ``mc admin policy entities --policy <name>`` as the pinned server and client print it (read on a server of the pinned image): the result holds its time
+    # and no mapping when nobody holds the policy, and otherwise one mapping of that policy whose users and groups are each a list of names or null.
+    "aistor.policy_holders": Record(
+        required={
+            "status": SUCCESS,
+            "result": Record(
+                required={"timestamp": Text(nonempty=True)},
+                optional={"policyMappings": ListOf(Record(required={"policy": NAME, "users": HOLDER_NAMES, "groups": HOLDER_NAMES}), empty=False)},
+            ),
+        }
+    ),
 }
 # The HTTP status that each code of a raw admin request is documented with.
 ADMIN_ERROR_STATUS = {NO_SUCH_USER: "404", "AccessDenied": "403"} | dict.fromkeys(SIGN_IN_REFUSALS, "403")
 EMPTY_BODY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 APPROVAL = "--aistor-repair on the one run of python -m scripts.infra.host up"
-# The notice of a refusal that a group causes, for the project user and the audit identity: fixed text that names the account and the owner's next step, and
-# no group name. The Airbyte account's refusals give ``AIRBYTE_NOTICE``.
-# The notice of a difference that the live check of a deploy without the approval finds in the project user or the audit identity, with no group.
+# The notice of a difference, with no group, that the live check of a deploy without the approval finds in an account or in its sign-in.
 DIFFERS_NOTICE = (
-    "{label} in AIStor differs from the project's definition, so the deploy changed nothing and did not use the root pair. Check that account in AIStor,"
+    "{label} in AIStor, or its sign-in in OpenBao, differs from the project's definition. Only a run that the owner approved uses the root"
+    " pair for it. Check that account in AIStor,"
     f" then the owner approves one repair run with {APPROVAL}"
 )
+# The notice of a refusal that a group causes: it names the account and the owner's next step, and no group.
 GROUP_NOTICE = (
     "{label} is in a group of AIStor, or a group that the group record keeps may still name it, so the step stopped before it ended. Check that account's"
     f" groups in AIStor and take it out of each by hand, then the owner approves one repair run with {APPROVAL}"
@@ -328,17 +359,16 @@ AUDIT_ACTIONS = ["admin:GetUser", "admin:GetPolicy"]
 # actions to the objects below that folder. Nothing else of the bucket and no other prefix is allowed.
 AIRBYTE_BUCKET_ACTIONS = ["s3:GetBucketLocation"]
 AIRBYTE_LIST_ACTIONS = ["s3:ListBucket"]
+# The notice of a root step that has just read the Airbyte account in a state that it does not create, or its own create not read back. AIStor refuses the
+# removal of a policy that a user or a group holds, and the detach from a holder that is disabled (read on a server of the pinned image).
 AIRBYTE_NOTICE = (
-    "the AIStor account for Airbyte is there and is not exactly as the deploy creates it ({found}). The deploy never changes that account, so nothing was"
-    ' written to it: check it in AIStor and remove its user and policy by hand (README.md, "AIStor\'s account for Airbyte"), then run the deploy again'
-)
-# The notice of a refusal of the Airbyte account that is not one of a state that is there: the step stopped, possibly after a create of its own.
-AIRBYTE_STOPPED_NOTICE = (
-    "the AIStor account for Airbyte stopped the step before it ended ({found}). The deploy never changes that account once it is there: check it in AIStor"
-    ' and remove its user and policy by hand if they are there (README.md, "AIStor\'s account for Airbyte"), then run the deploy again'
+    "the AIStor account for Airbyte is not exactly as the deploy creates it ({found}). No run changes that account once it is there: check it in AIStor,"
+    " detach its policy from every other user and group that holds it (AIStor refuses the detach for one that is disabled: enable it first, or remove a"
+    ' disabled user), and remove its user and then its policy by hand, each where it is there (README.md, "AIStor\'s account for Airbyte"). Then the owner'
+    f" approves one repair run with {APPROVAL}, which creates it again; a first bootstrap that did not end needs only the next deploy"
 )
 STOPPED = "a read, a write or a sign-in of the account did not give the answer that the step needs"
-# The notice of every other refusal about the project user or the audit identity.
+# The notice of every other refusal about an account.
 ACCOUNT_NOTICE = (
     "the AIStor step stopped at {label} before it ended: " + STOPPED.replace("the account", "that account") + ". Check that account in AIStor and its"
     f" sign-in in OpenBao, then the owner approves one repair run with {APPROVAL}"
@@ -346,8 +376,24 @@ ACCOUNT_NOTICE = (
 # Owner decision Dec 5 2026 13:16 PST ("A"): the notice of a project user or audit identity that is there before the first bootstrap ended and is not exactly
 # as the step makes it. The first bootstrap only creates these accounts; the owner's approved repair changes them.
 EXISTING_NOTICE = (
-    "{label} is in AIStor before the first bootstrap ended and is not exactly as the step makes it ({found}), so the step stopped before any write to it."
-    f" Check that account in AIStor, then the owner approves one repair run with {APPROVAL}"
+    "{label} is in AIStor before the first bootstrap ended and is not exactly as the step makes it ({found}). A first bootstrap only creates it, so the"
+    f" step stopped. Check that account in AIStor, then the owner approves one repair run with {APPROVAL}"
+)
+# The notice of a repair that finds the project user or the audit identity holding a policy that is not its own or in a group, whatever its status. It
+# names the account and no policy or group.
+FOREIGN_NOTICE = (
+    "{label} holds a policy that is not its own, or a group of AIStor names it. No run of the step takes a policy or a group away from an account, so the"
+    " step stopped. The owner looks at that account in AIStor and removes that user in AIStor by hand, then approves one repair run with"
+    f" {APPROVAL}, which makes it again from its password file"
+)
+# The notice of a run that would write a policy's document, because the policy is absent or differs, while a user that is not the account's own, or a
+# group, holds that policy's name. The advice was read on a server of the pinned image (Dec 26 2026): a detach works for a user or a group that is
+# enabled and is refused for one that is disabled; it works after an enable, and the removal of a disabled user ends its hold too.
+SHARED_NOTICE = (
+    "{policy_label} is not in AIStor with the project's document, and a user other than {label} or a group holds its name. Writing it would change what"
+    " that holder may do, so the step stopped. The owner looks at who holds that policy in AIStor and detaches it from each holder by"
+    " hand (AIStor refuses the detach for a user or a group that is disabled: enable it first, or remove a disabled user), then approves one repair run"
+    f" with {APPROVAL}"
 )
 AIRBYTE_OBJECT_ACTIONS = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
 PREFIX_NAME = re.compile(r"[a-z][a-z0-9_-]{0,62}")
@@ -708,7 +754,7 @@ def parse_audit_user_info(result: Result, name: str) -> Result:
     if len(set(names)) != len(names):
         raise BootstrapError("the answer for the user holds a group name twice")
     shaped = {"status": "success", "accessKey": name, "policyName": document.get("policyName", ""), "userStatus": document["status"]}
-    return Result(0, json.dumps(shaped | {"memberOf": [{"name": group} for group in names]}))
+    return Result(0, json.dumps(shaped | {"memberOf": [{"name": group} for group in names], "updatedAt": document["updatedAt"]}))
 
 
 @parser
@@ -733,21 +779,18 @@ def audit_signed_in(runner: Runner, account: Account, password: str) -> bool:
             return False
         raise BootstrapError(
             f"the audit identity's read of its own user information failed with exit status {answer.status} and an answer that is not a refusal of the"
-            " sign-in: nothing is kept in OpenBao and the first bootstrap is not ended"
+            " sign-in: nothing is kept in OpenBao"
         )
     status, held, groups = parse_user_info(answer.output, account.user)
     if groups:
         raise GroupRefusal(
-            f"the audit identity's own answer shows it in the group {safe_name(groups[0])}: the group is kept in the group record and the first bootstrap is"
-            " not ended",
+            f"the audit identity's own answer shows it in the group {safe_name(groups[0])}: the group is kept in the group record",
             account,
         )
     if status != "enabled":
-        raise BootstrapError("the audit identity's own answer shows it not enabled: nothing is kept in OpenBao and the first bootstrap is not ended")
+        raise BootstrapError("the audit identity's own answer shows it not enabled: nothing is kept in OpenBao")
     if held != [account.policy]:
-        raise BootstrapError(
-            "the audit identity's own answer does not name exactly its own policy: nothing is kept in OpenBao and the first bootstrap is not ended"
-        )
+        raise BootstrapError("the audit identity's own answer does not name exactly its own policy: nothing is kept in OpenBao")
     return True
 
 
@@ -835,78 +878,10 @@ def parse_user_enabled(result: Result, user: str) -> None:
 
 
 @parser
-def parse_user_disabled(result: Result, user: str) -> None:
-    if accepted_json(REPLIES["aistor.user_disabled"], result.output)["accessKey"] != user:
-        raise unconfirmed_write("disable the user")
-
-
-@parser
 def parse_policy_attached(result: Result, policy: str, user: str) -> None:
     found = accepted_json(REPLIES["aistor.policy_attached"], result.output)
     if found["policiesAttached"] != [policy] or found["user"] != user:
         raise unconfirmed_write("attach the policy")
-
-
-@parser
-def parse_policy_detached(result: Result, policy: str, user: str) -> None:
-    found = accepted_json(REPLIES["aistor.policy_detached"], result.output)
-    if found["policiesDetached"] != [policy] or found["user"] != user:
-        raise unconfirmed_write("detach a policy")
-
-
-@parser
-def parse_group_removed(result: Result, group: str, user: str) -> None:
-    found = accepted_json(REPLIES["aistor.group_removed"], result.output)
-    if found["groupName"] != group or found["members"] != [user]:
-        raise unconfirmed_write("remove the user from a group")
-
-
-def create_policy(runner: Runner, account: Account) -> None:
-    call = Call("policy_create", (account.policy,), json.dumps(account.document))
-    write(runner, call, "create the policy", lambda result: parse_policy_created(result, account.policy))
-
-
-def add_user(runner: Runner, account: Account, what: str) -> None:
-    """``mc admin user add`` creates the user, or sets its password when it is there."""
-    call = Call("user_add", (account.user,), account.password + "\n")
-    write(runner, call, what, lambda result: parse_user_added(result, account.user, account.password))
-
-
-def attach_policy(runner: Runner, account: Account) -> None:
-    call = Call("read", ("admin", "policy", "attach", ALIAS, account.policy, "--user", account.user))
-    write(runner, call, "attach the policy", lambda result: parse_policy_attached(result, account.policy, account.user))
-
-
-def disable_user(runner: Runner, account: Account) -> tuple[list[str], list[str]]:
-    """Disable the user, read it again and return its policies and groups; a read that fails or does not show it disabled raises before any policy or group of
-    the account changes."""
-    call = Call("read", ("admin", "user", "disable", ALIAS, account.user))
-    write(runner, call, "disable the user", lambda result: parse_user_disabled(result, account.user))
-    again = read(runner, "admin", "user", "info", ALIAS, account.user)
-    if again.status != 0:
-        raise BootstrapError(f"the call to read the {account.user_noun} after its disable failed with exit status {again.status}: nothing else is changed")
-    status, held, groups = parse_user_info(again.output, account.user)
-    if status != "disabled":
-        raise BootstrapError(f"the disabling of the {account.user_noun} was acknowledged but a read of it does not show it disabled: nothing else is changed")
-    return held, groups
-
-
-def enable_user(runner: Runner, account: Account, removed: Sequence[str] = ()) -> None:
-    """Enable a disabled account, last, and only after a read as root gives back what it is enabled with: its policy by its exact name with the document
-    that it must hold, and the user disabled, holding exactly that policy and in no group, those in ``removed`` included. Anything else raises, and the
-    account stays disabled: a write that was answered as done is not taken for done."""
-    status, problems = grant_problems(runner, account, removed)
-    if problems:
-        raise refused(
-            f"a change of the {account.user_noun} or its policy was acknowledged but does not read back before {account.label} is enabled:"
-            f" {'; '.join(problems)}. It stays disabled and the first bootstrap is not ended",
-            account,
-            problems,
-        )
-    if status != "disabled":
-        raise BootstrapError(f"the disabling of the {account.user_noun} was acknowledged but a read of it does not show it disabled: it is not enabled")
-    call = Call("read", ("admin", "user", "enable", ALIAS, account.user))
-    write(runner, call, "enable the user", lambda result: parse_user_enabled(result, account.user))
 
 
 @parser
@@ -930,71 +905,92 @@ def reconcile_root(
     would) and whether it is new. Only an approved repair brings these accounts here: a first bootstrap without the approval and the Airbyte account use
     ``create_only``.
 
-    An account that does not match is changed only while it is disabled: a new user is disabled right after it is made, an enabled one is disabled first,
-    and no policy is created, detached or attached before a read of the user shows it disabled (``disable_user``). It is enabled last, only after its policy
-    and its user read back as they must be (``enable_user``), so a failure leaves it disabled. The password is given to a user that is explicitly absent and
-    to no other user. The groups that any attempt saw the user in are kept in the marker's group record (by the runner of ``recording``) before the step
-    decides, because the user's answer can leave them out: a retry reads each of them, and only ``release_groups`` clears the entry, after the account reads
-    back clean."""
+    The step takes nothing away. A user that holds a policy that is not its own or that a group names stops it before its first write to the account
+    (``stop_on_foreign``), as it stopped the look at every account before the first write of the run (``inspect_account``). The policy's document is
+    written only where it is absent or differs, after a read shows that no other user and no group holds the policy (``stop_on_shared``), and is read back.
+    Only then is a user that is absent created (with no policy and no group, read back), or one that is disabled enabled, and the policy attached last.
+    The password is given to a user that is explicitly absent and to no other user. The groups that any attempt saw the user in are kept in the marker's
+    group record (by the runner of ``recording``) before the step decides, because the user's answer can leave them out: a retry reads each of them, and
+    only ``release_groups`` clears the entry, after the account reads back clean."""
     actions: list[str] = []
     user, policy, noun_user, noun_policy = account.user, account.policy, account.user_noun, account.policy_noun
     matches = parse_policy_info(read(runner, "admin", "policy", "info", ALIAS, policy), account.document, policy)
-    answer = read(runner, "admin", "user", "info", ALIAS, user)
-    created = is_absent(answer, NO_SUCH_USER)
-    if created:
-        actions.append(f"create the {noun_user}")
-        if not check_only:
-            absent_now(runner, account, "user", [other.user for other in known])
-            add_user(runner, account, "create the user")
-        status, held, answered = "enabled", list[str](), list[str]()
-    elif answer.status != 0:
-        raise BootstrapError(f"the call to read the user failed with exit status {answer.status}")
-    else:
-        status, held, answered = parse_user_info(answer.output, user)
-    recorded = marker.groups(user)
-    noted = [*answered, *(group for group in recorded if group not in answered)]
-    groups = [group for group in noted if group in answered or user in recorded_members(runner, group, account)]
-    if matches is True and status == "enabled" and held == [policy] and not groups:
+    found = stop_on_foreign(runner, marker, account, read(runner, "admin", "user", "info", ALIAS, user))
+    held = found[1] if found else []
+    if matches is True and found == ("enabled", [policy]):
         if not check_only:
             release_groups(runner, marker, account)
-        return actions, created
-    if status != "disabled":
-        actions.append(f"disable the {noun_user}")
-        if not check_only:
-            held, seen = disable_user(runner, account)
-            # A later answer can leave out a group that an earlier one showed, so both count.
-            groups += [group for group in seen if group not in groups]
+        return actions, False
     if matches is not True:
         actions.append(f"create the {noun_policy}")
         if not check_only:
             if matches is None:
                 absent_now(runner, account, "policy", [other.policy for other in documented])
-            create_policy(runner, account)
-    for other in held:
-        if other != policy:
-            actions.append(f"detach the policy {other} from the {noun_user}")
-            if not check_only:
-                call = Call("read", ("admin", "policy", "detach", ALIAS, other, "--user", user))
-                write(runner, call, "detach a policy", lambda result, other=other: parse_policy_detached(result, other, user))
-    for group in groups:
-        actions.append(f"remove the {noun_user} from the group {group}")
+            write_policy(runner, account, held)
+    if found is None:
+        actions.append(f"create the {noun_user}")
         if not check_only:
-            call = Call("read", ("admin", "group", "remove", ALIAS, group, user))
-            write(runner, call, "remove the user from a group", lambda result, group=group: parse_group_removed(result, group, user))
+            add_user(runner, account, [other.user for other in known])
+    elif found[0] == "disabled":
+        actions.append(f"enable the {noun_user}")
+        if not check_only:
+            enable_user(runner, marker, account)
     if policy not in held:
         actions.append(f"attach the {noun_policy} to the {noun_user}")
         if not check_only:
-            attach_policy(runner, account)
-    actions.append(f"enable the {noun_user}")
+            attach_policy(runner, marker, account)
     if not check_only:
-        enable_user(runner, account, groups)
-        problems = read_back_problems(runner, account, groups)
+        problems = read_back_problems(runner, account)
         if problems:
-            raise refused(
-                f"after the root step wrote them: {'; '.join(problems)}. The account is not ready and the first bootstrap is not ended", account, problems
-            )
+            raise refused(f"after the root step wrote them: {'; '.join(problems)}. The account is not ready", account, problems)
         release_groups(runner, marker, account)
-    return actions, created
+    return actions, found is None
+
+
+def stop_on_foreign(runner: Runner, marker: Any, account: Account, answer: Result) -> tuple[str, list[str]] | None:
+    """The status, one of the server's two words, and the policies of the account's user from root's answer for it, or None for a user that the server
+    states is not there, once the user holds no policy that is not its own and no group names it: a group that the answer shows, or one of the marker's
+    group record that a whole read of the group still shows the user in. Anything else stops the step with the account's notice (``FOREIGN_NOTICE``;
+    ``AIRBYTE_NOTICE`` for the Airbyte account), whatever the user's status: the step takes nothing away."""
+    found = None if is_absent(answer, NO_SUCH_USER) else parse_user_info(checked_root(answer, "read the user").output, account.user)
+    held, answered = (found[1], found[2]) if found else ([], [])
+    named = [group for group in marker.groups(account.user) if group not in answered and account.user in recorded_members(runner, group, account)]
+    if answered or named or any(other != account.policy for other in held):
+        if account.name == "airbyte":
+            raise AccountNotice(AIRBYTE_NOTICE.format(found="the user holds another policy or a group names it"))
+        raise AccountNotice(FOREIGN_NOTICE.format(label=account.label))
+    return (found[0], held) if found else None
+
+
+def policy_holders(runner: Runner, policy: str) -> tuple[list[str], list[str]]:
+    """The users and the groups that hold the policy, from root's ``mc --json admin policy entities --policy``."""
+    answer = read(runner, "admin", "policy", "entities", ALIAS, "--policy", policy)
+    return parse_policy_holders(checked_root(answer, "read who holds the policy"), policy)
+
+
+@parser
+def parse_policy_holders(result: Result, policy: str) -> tuple[list[str], list[str]]:
+    """The users and the groups of the whole answer of ``mc admin policy entities --policy``. The pinned server leaves the mapping out when nobody holds the
+    policy. A mapping that is there must be the one of this policy and name somebody, and no name twice; anything else is not that answer."""
+    mappings = accepted_json(REPLIES["aistor.policy_holders"], result.output)["result"].get("policyMappings")
+    if mappings is None:
+        return [], []
+    users, groups = mappings[0]["users"] or [], mappings[0]["groups"] or []
+    names = [*users, *groups]
+    if len(mappings) != 1 or mappings[0]["policy"] != policy or not names or len(set(users)) != len(users) or len(set(groups)) != len(groups):
+        raise BootstrapError("the answer for the holders of the policy is not the whole answer for that policy")
+    return users, groups
+
+
+def stop_on_shared(runner: Runner, account: Account, held: Sequence[str]) -> None:
+    """Before the step writes the document of the account's policy, whether the policy exists or not: stop with ``SHARED_NOTICE`` when a user that is
+    not the account's own, or a group, holds that policy's name, since the write would change what that holder may do. An answer that leaves out the
+    account's own user, which root's answer for the user showed holding the policy, is not whole and stops the step too."""
+    users, groups = policy_holders(runner, account.policy)
+    if groups or any(user != account.user for user in users):
+        raise AccountNotice(SHARED_NOTICE.format(label=account.label, policy_label=account.policy_label))
+    if account.policy in held and account.user not in users:
+        raise BootstrapError("the answer for the holders of the policy leaves out the account's own user, which holds it, so it is not whole")
 
 
 def differences(account: Account, user: Result, policy: Result) -> list[str]:
@@ -1027,12 +1023,11 @@ class AccountNotice(BootstrapError):
 
 class GroupRefusal(BootstrapError):
     """A refusal that a group causes: an account in a group, or a group that the group record keeps and that may still name it. The message stays hidden as
-    every other; the notice is the account's fixed text (``AIRBYTE_NOTICE`` for the Airbyte account, ``GROUP_NOTICE`` for the others), so the task shows
-    the owner's next step and no group name."""
+    every other; the notice (``GROUP_NOTICE``) names the account and no group. A repair passes an account that has left its groups by itself."""
 
-    def __init__(self, message: str, account: Account, found: str = "a group names the user") -> None:
+    def __init__(self, message: str, account: Account) -> None:
         super().__init__(message)
-        self.notice = AIRBYTE_NOTICE.format(found=found) if account.name == "airbyte" else GROUP_NOTICE.format(label=account.label)
+        self.notice = GROUP_NOTICE.format(label=account.label)
 
 
 NOT_WHOLE = "a read of a group that the group record keeps is not whole"
@@ -1040,9 +1035,7 @@ NOT_WHOLE = "a read of a group that the group record keeps is not whole"
 
 def account_notice(account: Account, *, grouped: bool = False) -> str:
     """The fixed notice of a refusal about the account: the group notice when a group is known for it, and otherwise its notice of a stopped step."""
-    if grouped:
-        return AIRBYTE_NOTICE.format(found="a group names the user") if account.name == "airbyte" else GROUP_NOTICE.format(label=account.label)
-    return AIRBYTE_STOPPED_NOTICE.format(found=STOPPED) if account.name == "airbyte" else ACCOUNT_NOTICE.format(label=account.label)
+    return (GROUP_NOTICE if grouped else ACCOUNT_NOTICE).format(label=account.label)
 
 
 @contextlib.contextmanager
@@ -1063,15 +1056,15 @@ def recorded_members(runner: Runner, group: str, account: Account) -> list[str]:
     try:
         return group_members(runner, group)
     except BootstrapError as error:
-        raise GroupRefusal(f"{error}: {NOT_WHOLE}, so the group stays in the group record", account, found=NOT_WHOLE) from None
+        raise GroupRefusal(f"{error}: {NOT_WHOLE}, so the group stays in the group record", account) from None
 
 
 def unconfirmed(account: Account, found: str) -> BootstrapError:
     """The refusal of a create of the step that does not read back. The Airbyte account's is its fixed notice; another account's message names what did
     not read back and gets the account's notice from ``noticed``."""
     if account.name == "airbyte":
-        return AccountNotice(AIRBYTE_NOTICE.format(found=found) + ". The first bootstrap is not ended")
-    return BootstrapError(f"{account.label}: {found}. The first bootstrap is not ended")
+        return AccountNotice(AIRBYTE_NOTICE.format(found=found))
+    return BootstrapError(f"{account.label}: {found}")
 
 
 def existing(account: Account, found: Sequence[str]) -> BootstrapError:
@@ -1081,7 +1074,7 @@ def existing(account: Account, found: Sequence[str]) -> BootstrapError:
     if account.name == "airbyte":
         return AccountNotice(AIRBYTE_NOTICE.format(found=text))
     if any("group" in item for item in found):
-        return GroupRefusal(f"{account.label} is there and {text}", account, found=text)
+        return GroupRefusal(f"{account.label} is there and {text}", account)
     return AccountNotice(EXISTING_NOTICE.format(label=account.label, found=text))
 
 
@@ -1119,8 +1112,7 @@ def absent_now(runner: Runner, account: Account, what: str, known: Sequence[str]
     answer = read(runner, "admin", "user", "info", ALIAS, name) if what == "user" else read(runner, "admin", "policy", "info", ALIAS, name)
     names = listed_names(runner, what, known)
     if not is_absent(answer, NO_SUCH_USER if what == "user" else NO_SUCH_POLICY) or name in names:
-        found = f"a fresh read and a whole list of AIStor do not agree that its {what} is absent"
-        raise AccountNotice(AIRBYTE_STOPPED_NOTICE.format(found=found) if account.name == "airbyte" else ACCOUNT_NOTICE.format(label=account.label))
+        raise BootstrapError(f"a fresh read and a whole list of AIStor do not agree that the {what} of {account.label} is absent")
 
 
 def inspect_account(
@@ -1132,14 +1124,19 @@ def inspect_account(
     the owner did not approve as a repair) passes only when neither its user nor its policy is there, or in its exact created state; any other state stops
     the step with the account's notice (``existing``). The groups that an answer shows the user in are kept in the marker's group record before the notice
     (``recording``), and each recorded group is read by itself, since a later answer can leave out memberOf. Every member that the step would create, in a
-    repair too, is shown absent by a fresh read and a whole list that agree (``absent_now``); the list of users must show
-    the accounts in ``known`` and the list of policies those in ``documented``: an account that a failed step left can have its user and no policy."""
+    repair too, is shown absent by a fresh read and a whole list that agree (``absent_now``); a repair stops here on a user that holds a policy that is not
+    its own or that a group names (``stop_on_foreign``). Every account, in a first bootstrap, in a repair and the Airbyte account in both, stops here
+    when its policy would be written, because it is absent or differs, and another user or a group holds that policy's name (``stop_on_shared``).
+    The list of users must show the accounts in ``known`` and the list of policies those in ``documented``: an account that a failed step left can have
+    its user and no policy."""
     user, policy = read(runner, "admin", "user", "info", ALIAS, account.user), read(runner, "admin", "policy", "info", ALIAS, account.policy)
     present = not is_absent(user, NO_SUCH_USER)
     if repair:
-        if present:
-            parse_user_info(checked_root(user, "read the user").output, account.user)
-        policy_absent = parse_policy_info(policy, account.document, account.policy) is None
+        found = stop_on_foreign(runner, marker, account, user)
+        matches = parse_policy_info(policy, account.document, account.policy)
+        if matches is not True:
+            stop_on_shared(runner, account, found[1] if found else [])
+        policy_absent = matches is None
     else:
         recorded = marker.groups(account.user)
         answered = parse_user_info(checked_root(user, "read the user").output, account.user)[2] if present else []
@@ -1155,6 +1152,8 @@ def inspect_account(
         if not is_absent(policy, NO_SUCH_POLICY):
             checked_root(policy, "read the policy")
             raise existing(account, ["its policy is there without its user"])
+        # The policy would be written, so nobody may hold its name, as in a repair.
+        stop_on_shared(runner, account, [])
         policy_absent = True
     if not check_only:
         if not present:
@@ -1170,38 +1169,21 @@ def create_only(runner: Runner, marker: Any, account: Account, *, present: bool,
     returns the actions (or, in a check run, the ones it would take) and whether it created the account. It never sets a password, detaches or removes a
     group. Each create, which replaces an object of its name, runs only when a fresh read and a fresh whole list agree right before it that the object is
     absent (``absent_now``); the list must show the accounts in ``known``, which the step made or read back before. Each create is read back before the next
-    write, and a create that does not read back stops the step: the created user must be enabled, with no policy and no group, before its policy is attached.
-    The project user and the audit identity are disabled right after that read, get their policy while they are disabled and are enabled last, once it reads
-    back (``disable_user``, ``enable_user``), so a failure leaves them disabled. The Airbyte account is never changed after its create, so its policy is
-    created first and it is neither disabled nor enabled. The group record's entry is cleared only when the account passes, by ``release_groups``."""
+    write, and a create that does not read back stops the step. The policy is created first and must read back with its document. Then the user is created
+    and must read back enabled, with no policy and no group, so it can do nothing before its policy is attached, which is the last write. The group record's
+    entry is cleared only when the account passes, by ``release_groups``."""
     if present:
         if not check_only:
             release_groups(runner, marker, account)
         return [], False
-    guarded = account.name != "airbyte"
-    make_policy, make_user = f"create the {account.policy_noun}", f"create the {account.user_noun}"
-    attach = f"attach the {account.policy_noun} to the {account.user_noun}"
-    actions = (
-        [make_user, f"disable the {account.user_noun}", make_policy, attach, f"enable the {account.user_noun}"] if guarded else [make_policy, make_user, attach]
-    )
+    actions = [f"create the {account.policy_noun}", f"create the {account.user_noun}", f"attach the {account.policy_noun} to the {account.user_noun}"]
     if check_only:
         return actions, True
     absent_now(runner, account, "user", [other.user for other in known])
     absent_now(runner, account, "policy", [other.policy for other in known])
-    if guarded:
-        create_read_back_user(runner, account)
-        held, groups = disable_user(runner, account)
-        if held or groups:
-            raise unconfirmed(account, "the user that the step created does not read back disabled with no policy and no group")
-        absent_now(runner, account, "policy", [other.policy for other in known])
-        create_read_back_policy(runner, account)
-        attach_policy(runner, account)
-        enable_user(runner, account)
-    else:
-        create_read_back_policy(runner, account)
-        absent_now(runner, account, "user", [other.user for other in known])
-        create_read_back_user(runner, account)
-        attach_policy(runner, account)
+    write_policy(runner, account, [])
+    add_user(runner, account, [other.user for other in known])
+    attach_policy(runner, marker, account)
     found = differences(account, read(runner, "admin", "user", "info", ALIAS, account.user), read(runner, "admin", "policy", "info", ALIAS, account.policy))
     if found:
         raise unconfirmed(account, "; ".join(found))
@@ -1209,14 +1191,31 @@ def create_only(runner: Runner, marker: Any, account: Account, *, present: bool,
     return actions, True
 
 
-def create_read_back_policy(runner: Runner, account: Account) -> None:
-    create_policy(runner, account)
+def write_policy(runner: Runner, account: Account, held: Sequence[str]) -> None:
+    """The one function that writes a policy's document. It makes the call only after its own read of who holds the policy's name, whether the policy
+    exists or not (``stop_on_shared``; ``held`` is what the account's own user was read holding), and reads the document back."""
+    stop_on_shared(runner, account, held)
+    call = Call("policy_create", (account.policy,), json.dumps(account.document))
+    write(runner, call, "create the policy", lambda result: parse_policy_created(result, account.policy))
     if parse_policy_info(read(runner, "admin", "policy", "info", ALIAS, account.policy), account.document, account.policy) is not True:
         raise unconfirmed(account, "the policy that the step created does not read back")
 
 
-def create_read_back_user(runner: Runner, account: Account) -> None:
-    add_user(runner, account, "create the user")
+def add_user(runner: Runner, account: Account, known: Sequence[str], *, reset: bool = False) -> None:
+    """The one function that sends ``mc admin user add``, which creates the user, or sets its password when it is there. A create is sent only after
+    the function's own read gave the server's answer that the user does not exist, and a whole list that shows the users in ``known`` agrees
+    (``absent_now``); the user is read back enabled, with no policy and no group. The password of a user that is there is set (``reset``, for an approved
+    repair in which no password signs in) only after the function's own reads show the account exactly as the step makes it (``differences``)."""
+    if reset:
+        found = differences(account, read(runner, "admin", "user", "info", ALIAS, account.user), read(runner, "admin", "policy", "info", ALIAS, account.policy))
+        if found:
+            raise BootstrapError(f"{account.label} does not read as the step makes it ({'; '.join(found)}), so its password is not set")
+    else:
+        absent_now(runner, account, "user", known)
+    call = Call("user_add", (account.user,), account.password + "\n")
+    write(runner, call, "set the password" if reset else "create the user", lambda result: parse_user_added(result, account.user, account.password))
+    if reset:
+        return
     created = read(runner, "admin", "user", "info", ALIAS, account.user)
     if is_absent(created, NO_SUCH_USER):
         raise unconfirmed(account, "the user that the step created does not read back")
@@ -1225,32 +1224,56 @@ def create_read_back_user(runner: Runner, account: Account) -> None:
         raise unconfirmed(account, "the user that the step created does not read back enabled with no policy and no group")
 
 
-def read_back_problems(runner: Runner, account: Account, removed: Sequence[str] = ()) -> list[str]:
-    """What the root step's own writes left undone, from a read of the account after them: the account holds exactly its policy by name, is in no group and is
-    enabled, and its policy's document is the desired one. A server that answers a write as done and has not made it is found here."""
-    status, problems = grant_problems(runner, account, removed)
-    return ([f"{account.label} is not enabled"] if status != "enabled" else []) + problems
+def own_alone(runner: Runner, marker: Any, account: Account) -> str:
+    """The status of the account's user, once reads made now show that an enable or an attach can give it nothing but its own policy: the user is there,
+    holds no policy that is not its own and no group names it (``stop_on_foreign``), and the policy holds the desired document."""
+    found = stop_on_foreign(runner, marker, account, read(runner, "admin", "user", "info", ALIAS, account.user))
+    if found is None:
+        raise BootstrapError(f"{account.label} is not there, so it is not enabled or given its policy")
+    if parse_policy_info(read(runner, "admin", "policy", "info", ALIAS, account.policy), account.document, account.policy) is not True:
+        raise BootstrapError(f"{account.policy_label} does not hold the desired document, so {account.label} is not enabled or given its policy")
+    return found[0]
 
 
-def grant_problems(runner: Runner, account: Account, removed: Sequence[str] = ()) -> tuple[str, list[str]]:
-    """The account's status, and what its grants differ in from a read of the server: it holds exactly its policy by name and no group, and its policy's
-    document is the desired one. The user's answer can leave its groups out, so each group in ``removed``, which the step took the account out of, is read
-    by itself and must not name the account."""
-    answer = read(runner, "admin", "user", "info", ALIAS, account.user)
-    if answer.status != 0:
-        raise BootstrapError(f"the call to read {account.label} back failed with exit status {answer.status}")
-    status, held, groups = parse_user_info(answer.output, account.user)
-    problems = [f"{account.label} still holds the policy {safe_name(other)}" for other in held if other != account.policy]
+def enable_user(runner: Runner, marker: Any, account: Account) -> None:
+    """The one function that enables a user. It makes the call only after its own reads (``own_alone``)."""
+    own_alone(runner, marker, account)
+    call = Call("read", ("admin", "user", "enable", ALIAS, account.user))
+    write(runner, call, "enable the user", lambda result: parse_user_enabled(result, account.user))
+
+
+def attach_policy(runner: Runner, marker: Any, account: Account) -> None:
+    """The one function that attaches a policy: the account's own, to its own user. It makes the call only after its own reads (``own_alone``) show the
+    user enabled, which the pinned server needs for an attach."""
+    if own_alone(runner, marker, account) != "enabled":
+        raise BootstrapError(f"{account.label} is not enabled, so it is not given its policy")
+    call = Call("read", ("admin", "policy", "attach", ALIAS, account.policy, "--user", account.user))
+    write(runner, call, "attach the policy", lambda result: parse_policy_attached(result, account.policy, account.user))
+
+
+def read_back_problems(runner: Runner, account: Account) -> list[str]:
+    """What the root step's own writes left undone, from a read of the account after them: the account is enabled, holds exactly its policy by name and no
+    group (``user_problems``), and its policy's document is the desired one. A server that answers a write as done and has not made it is found here."""
+    status, held, problems = user_problems(runner, account)
     if account.policy not in held:
         problems.append(f"{account.label} does not hold its policy")
-    kept = [*groups, *(group for group in removed if group not in groups and account.user in recorded_members(runner, group, account))]
-    problems += [f"{account.label} {STILL_MEMBER} {safe_name(group)}" for group in kept]
     matches = parse_policy_info(read(runner, "admin", "policy", "info", ALIAS, account.policy), account.document, account.policy)
     if matches is None:
         problems.append(f"{account.policy_label} does not exist")
     elif not matches:
         problems.append(f"{account.policy_label}'s document differs from the desired one")
-    return status, problems
+    return ([f"{account.label} is not enabled"] if status != "enabled" else []) + problems
+
+
+def user_problems(runner: Runner, account: Account) -> tuple[str, list[str], list[str]]:
+    """The user's status and policies from a read of the server, and what it holds that is not its own: another policy or a group that the answer shows.
+    The groups of the group record are read by ``release_groups``, after this."""
+    answer = read(runner, "admin", "user", "info", ALIAS, account.user)
+    if answer.status != 0:
+        raise BootstrapError(f"the call to read {account.label} back failed with exit status {answer.status}")
+    status, held, groups = parse_user_info(answer.output, account.user)
+    problems = [f"{account.label} still holds the policy {safe_name(other)}" for other in held if other != account.policy]
+    return status, held, problems + [f"{account.label} {STILL_MEMBER} {safe_name(group)}" for group in groups]
 
 
 def group_members(runner: Runner, group: str) -> list[str]:
@@ -1336,7 +1359,7 @@ def settle(
             raise refusal(account)
         actions.append(account.set_value)
         if not check_only:
-            add_user(runner, account, "set the password")
+            add_user(runner, account, [], reset=True)
             if not probe(account.password):
                 raise BootstrapError(f"{account.label} cannot sign in with the password of the password file after the password was set")
         verified = ("file", account.password)
@@ -1552,10 +1575,7 @@ def verify_live(
             raise GroupRefusal(message, shown[0])
         differing = next(account for account in (audit, project, *extra) if found[account.name])
         error = BootstrapError(message)
-        airbyte = differing.name == "airbyte"
-        error.notice = (
-            AIRBYTE_NOTICE.format(found="the live check of the deploy found a difference") if airbyte else DIFFERS_NOTICE.format(label=differing.label)
-        )
+        error.notice = DIFFERS_NOTICE.format(label=differing.label)
         raise error
 
 

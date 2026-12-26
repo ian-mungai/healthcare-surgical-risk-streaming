@@ -15,7 +15,11 @@ module's calls and keeps what the calls changed, so a second run shows that noth
 from __future__ import annotations
 
 import ast
+import contextlib
+import copy
+import functools
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -24,7 +28,7 @@ import sys
 import tempfile
 import traceback
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -33,6 +37,7 @@ from typing import Any
 from scripts.exact_framing import curl_reply
 from tests.fast.ansible_paths import shared_module
 from tests.fast.framing_wire import curl_like, declared
+from tests.fast.notice_claims import CLAIMS, TRUE_TEXTS, claims_a_write
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "ansible" / "roles" / "compose_stack" / "library" / "aistor_project_user.py"
@@ -108,16 +113,12 @@ RECORD = "record the first bootstrap on the host"
 SET_VALUE = "set the project user's password to the one of the password file"
 SET_AUDIT_VALUE = "set the audit user's password to the one of the password file"
 FIRST_ACTIONS = [
-    "create the user",
-    "disable the user",
     "create the policy",
+    "create the user",
     "attach the policy to the user",
-    "enable the user",
-    "create the audit user",
-    "disable the audit user",
     "create the audit policy",
+    "create the audit user",
     "attach the audit policy to the audit user",
-    "enable the audit user",
     PUBLISH,
     PUBLISH_AUDIT,
     RECORD,
@@ -173,6 +174,281 @@ def error_answer(code: str) -> Any:
     return bootstrap.Result(1, mc_error(code))
 
 
+# The client's time of an answer that reads no user record (a write, a list line), and of one that does, as the pinned client prints them.
+NO_TIME = "0001-01-01T00:00:00Z"
+READ_TIME = "2026-11-25T00:00:00.000000000Z"
+# The pinned server's refusal of a policy attach for a user that is disabled: the client's failure status and this whole answer.
+DISABLED_REFUSAL = json.dumps(
+    {
+        "status": "error",
+        "error": {
+            "message": "Unable to make user/group policy association.",
+            "cause": json.loads(mc_error("XMinioAdminNoSuchUser", "The specified user does not exist."))["error"]["cause"],
+            "type": "fatal",
+        },
+    }
+)
+
+
+# The answers of the pinned server and client (mc RELEASE.2026-09-19T15-24-59Z, minio RELEASE.2026-09-19T17-05-25Z) as a run against the pinned image
+# printed them, each with the form of ``REPLIES`` that takes it and the exit status of its call. Every name, time, request and host identifier is made up,
+# and the password that the answer of a user's create repeats is ``<VALUE>``. A raw answer is the whole output of ``curl --include --raw``.
+REAL: dict[str, tuple[str, int, str]] = {
+    "user new": ("aistor.user", 0, ('{"status":"success","accessKey":"project_user","userStatus":"enabled","updatedAt":"2026-11-25T00:00:00.111111111Z"}\n')),
+    "user disabled with policies and a group": (
+        "aistor.user",
+        0,
+        (
+            '{"status":"success","accessKey":"project_user","policyName":"project_bucket,readonly","userStatus":"disabled",'
+            '"memberOf":[{"name":"example_group"}],"updatedAt":"2026-11-25T00:00:00.111111111Z"}\n'
+        ),
+    ),
+    "user in a group": (
+        "aistor.user",
+        0,
+        (
+            '{"status":"success","accessKey":"project_user","userStatus":"enabled","memberOf":[{"name":"example_group"}],"u'
+            'pdatedAt":"2026-11-25T00:00:00.111111111Z"}\n'
+        ),
+    ),
+    "user with its policy": (
+        "aistor.user",
+        0,
+        ('{"status":"success","accessKey":"project_user","policyName":"project_bucket","userStatus":"enabled","updatedAt":"2026-11-25T00:00:00.111111111Z"}\n'),
+    ),
+    "user list": (
+        "aistor.user",
+        0,
+        (
+            '{"status":"success","accessKey":"project_audit","userStatus":"enabled","updatedAt":"0001-01-01T00:00:00Z"}\n{"s'
+            'tatus":"success","accessKey":"project_user","userStatus":"enabled","updatedAt":"0001-01-01T00:00:00Z"}\n'
+        ),
+    ),
+    "policy": (
+        "aistor.policy",
+        0,
+        (
+            '{"status":"success","policy":"project_bucket","policyInfo":{"PolicyName":"project_bucket","Policy":{"Version":'
+            '"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutBucketVersioning","s3:DeleteBucket","s3:DeleteBuc'
+            'ketPolicy","s3:GetBucketPolicy","s3:GetBucketTagging","s3:GetBucketVersioning","s3:ListBucket","s3:CreateBucke'
+            't","s3:GetBucketLocation","s3:ListBucketVersions"],"Resource":["arn:aws:s3:::example-project"]}]},"CreateDate"'
+            ':"2026-11-25T00:00:00.111Z","UpdateDate":"2026-11-25T00:00:00.111Z"},"isGroup":false}\n'
+        ),
+    ),
+    "policy list": (
+        "aistor.policy_line",
+        0,
+        (
+            '{"status":"success","policy":"consoleAdmin","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"st'
+            'atus":"success","policy":"consolereadonly","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"sta'
+            'tus":"success","policy":"diagnostics","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":'
+            '"success","policy":"readonly","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success'
+            '","policy":"tablesReadOnly","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success",'
+            '"policy":"project_audit_read","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success'
+            '","policy":"readwrite","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","poli'
+            'cy":"tablesReadWrite","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","polic'
+            'y":"writeonly","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","policy":"iam'
+            'Admin","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","policy":"infraAdmin"'
+            ',"policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","policy":"replicationAdmin"'
+            ',"policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","policy":"project_bucket","'
+            'policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","policy":"securityAuditAdmin"'
+            ',"policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n{"status":"success","policy":"tablesAdmin","pol'
+            'icyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n'
+        ),
+    ),
+    "group": ("aistor.group", 0, '{"status":"success","groupName":"example_group","members":["project_user"],"groupStatus":"enabled"}\n'),
+    "group with no member": ("aistor.group", 0, '{"status":"success","groupName":"example_group","groupStatus":"enabled"}\n'),
+    "no such user": (
+        "aistor.error",
+        1,
+        (
+            '{"status":"error","error":{"message":"Unable to get user info.","cause":{"message":"The specified user does no'
+            't exist.","error":{"Code":"XMinioAdminNoSuchUser","Message":"The specified user does not exist.","BucketName":'
+            '"","Key":"","RequestID":"18F4A00000000001","HostID":"000000000000000000000000000000000000000000000000000000000'
+            '0000001","Region":""}},"type":"fatal"}}\n\n'
+        ),
+    ),
+    "no such policy": (
+        "aistor.error",
+        1,
+        (
+            '{"status":"error","error":{"message":"Unable to fetch policy.","cause":{"message":"The canned policy does not '
+            'exist.","error":{"Code":"XMinioAdminNoSuchPolicy","Message":"The canned policy does not exist.","BucketName":"'
+            '","Key":"","RequestID":"18F4A00000000001","HostID":"0000000000000000000000000000000000000000000000000000000000'
+            '000001","Region":""}},"type":"fatal"}}\n\n'
+        ),
+    ),
+    "no such group": (
+        "aistor.error",
+        1,
+        (
+            '{"status":"error","error":{"message":"Unable to fetch group info.","cause":{"message":"The specified group doe'
+            's not exist.","error":{"Code":"XMinioAdminNoSuchGroup","Message":"The specified group does not exist.","Bucket'
+            'Name":"","Key":"","RequestID":"18F4A00000000001","HostID":"000000000000000000000000000000000000000000000000000'
+            '0000000000001","Region":""}},"type":"fatal"}}\n\n'
+        ),
+    ),
+    "attach refused for a disabled user": (
+        "aistor.error",
+        1,
+        (
+            '{"status":"error","error":{"message":"Unable to make user/group policy association.","cause":{"message":"The s'
+            'pecified user does not exist.","error":{"Code":"XMinioAdminNoSuchUser","Message":"The specified user does not '
+            'exist.","BucketName":"","Key":"","RequestID":"18F4A00000000001","HostID":"000000000000000000000000000000000000'
+            '0000000000000000000000000001","Region":""}},"type":"fatal"}}\n\n'
+        ),
+    ),
+    "listing refused": (
+        "aistor.error",
+        1,
+        (
+            '{"status":"error","error":{"message":"Unable to list folder.","cause":{"message":"Access Denied.","error":{"Co'
+            'de":"AccessDenied","Message":"Access Denied.","BucketName":"example-project","Key":"","Resource":"","RequestID'
+            '":"18F4A00000000001","HostID":"0000000000000000000000000000000000000000000000000000000000000001","Region":"","'
+            'Server":""}},"type":"error"}}\n'
+        ),
+    ),
+    "bucket refused without a license": (
+        "aistor.error",
+        1,
+        (
+            '{"status":"error","error":{"message":"Unable to make bucket `aistor/example-project`.","cause":{"message":"Acc'
+            "ess denied. No license is installed. Please install a valid license using 'mc license update' to enable servic"
+            'e.","error":{"Code":"AccessDenied","Message":"Access denied. No license is installed. Please install a valid l'
+            'icense using \'mc license update\' to enable service.","BucketName":"","Key":"","Resource":"/example-project/","'
+            'RequestID":"18F4A00000000001","HostID":"0000000000000000000000000000000000000000000000000000000000000001","Reg'
+            'ion":"","Server":"MinIO AIStor"}},"type":"error"}}\n'
+        ),
+    ),
+    "raw user": (
+        "aistor.raw_user",
+        0,
+        (
+            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 65\r\nContent-Type: application/json\r\nServer: MinIO AISto"
+            "r\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nVary: Origin\r\nVary: Accept-Encoding\r\nX-Amz-"
+            "Id-2: 0000000000000000000000000000000000000000000000000000000000000001\r\nX-Amz-Request-Id: 18F4A00000000001\r\nX-"
+            'Content-Type-Options: nosniff\r\nX-Xss-Protection: 1; mode=block\r\nDate: Wed, 25 Nov 2026 00:00:00 GMT\r\n\r\n{"statu'
+            's":"enabled","updatedAt":"2026-11-25T00:00:00.111111111Z"}'
+        ),
+    ),
+    "raw user with its policy": (
+        "aistor.raw_user",
+        0,
+        (
+            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 95\r\nContent-Type: application/json\r\nServer: MinIO AISto"
+            "r\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nVary: Origin\r\nVary: Accept-Encoding\r\nX-Amz-"
+            "Id-2: 0000000000000000000000000000000000000000000000000000000000000001\r\nX-Amz-Request-Id: 18F4A00000000001\r\nX-"
+            'Content-Type-Options: nosniff\r\nX-Xss-Protection: 1; mode=block\r\nDate: Wed, 25 Nov 2026 00:00:00 GMT\r\n\r\n{"polic'
+            'yName":"project_bucket","status":"enabled","updatedAt":"2026-11-25T00:00:00.111111111Z"}'
+        ),
+    ),
+    "raw access denied": (
+        "aistor.raw_error",
+        0,
+        (
+            "HTTP/1.1 403 Forbidden\r\nAccept-Ranges: bytes\r\nContent-Length: 197\r\nContent-Type: application/json\r\nServer: Min"
+            "IO AIStor\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nVary: Origin\r\nVary: Accept-Encoding"
+            "\r\nX-Amz-Id-2: 0000000000000000000000000000000000000000000000000000000000000001\r\nX-Amz-Request-Id: 18F4A0000000"
+            "0001\r\nX-Content-Type-Options: nosniff\r\nX-Xss-Protection: 1; mode=block\r\nDate: Wed, 25 Nov 2026 00:00:00 GMT\r\n\r"
+            '\n{"Code":"AccessDenied","Message":"Access Denied.","Resource":"/minio/admin/v3/user-info","RequestId":"18F4A00'
+            '000000001","HostId":"0000000000000000000000000000000000000000000000000000000000000001"}\n'
+        ),
+    ),
+    "raw wrong password": (
+        "aistor.raw_error",
+        0,
+        (
+            "HTTP/1.1 403 Forbidden\r\nAccept-Ranges: bytes\r\nContent-Length: 305\r\nContent-Type: application/json\r\nServer: Min"
+            "IO AIStor\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nVary: Origin\r\nVary: Accept-Encoding"
+            "\r\nX-Amz-Id-2: 0000000000000000000000000000000000000000000000000000000000000001\r\nX-Amz-Request-Id: 18F4A0000000"
+            "0001\r\nX-Content-Type-Options: nosniff\r\nX-Xss-Protection: 1; mode=block\r\nDate: Wed, 25 Nov 2026 00:00:00 GMT\r\n\r"
+            '\n{"Code":"SignatureDoesNotMatch","Message":"The request signature we calculated does not match the signature y'
+            'ou provided. Check your key and signing method.","Resource":"/minio/admin/v3/user-info","RequestId":"18F4A0000'
+            '0000001","HostId":"0000000000000000000000000000000000000000000000000000000000000001"}\n'
+        ),
+    ),
+    "raw disabled": (
+        "aistor.raw_error",
+        0,
+        (
+            "HTTP/1.1 403 Forbidden\r\nAccept-Ranges: bytes\r\nContent-Length: 249\r\nContent-Type: application/json\r\nServer: Min"
+            "IO AIStor\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nVary: Origin\r\nVary: Accept-Encoding"
+            "\r\nX-Amz-Id-2: 0000000000000000000000000000000000000000000000000000000000000001\r\nX-Amz-Request-Id: 18F4A0000000"
+            "0001\r\nX-Content-Type-Options: nosniff\r\nX-Xss-Protection: 1; mode=block\r\nDate: Wed, 25 Nov 2026 00:00:00 GMT\r\n\r"
+            '\n{"Code":"InvalidAccessKeyId","Message":"Your account is disabled; please contact your administrator.","Resour'
+            'ce":"/minio/admin/v3/user-info","RequestId":"18F4A00000000001","HostId":"0000000000000000000000000000000000000'
+            '000000000000000000000000001"}\n'
+        ),
+    ),
+    "location refused without a license": (
+        "aistor.s3_error",
+        0,
+        (
+            "HTTP/1.1 403 Forbidden\r\nAccept-Ranges: bytes\r\nContent-Length: 378\r\nContent-Type: application/xml\r\nServer: MinI"
+            "O AIStor\r\nStrict-Transport-Security: max-age=31536000; includeSubDomains\r\nX-Amz-Id-2: 000000000000000000000000"
+            "0000000000000000000000000000000000000001\r\nX-Amz-Request-Id: 18F4A00000000001\r\nX-Content-Type-Options: nosniff\r"
+            '\nX-Xss-Protection: 1; mode=block\r\nDate: Wed, 25 Nov 2026 00:00:00 GMT\r\n\r\n<?xml version="1.0" encoding="UTF-8"?'
+            ">\n<Error><Code>AccessDenied</Code><Message>Access denied. No license is installed. Please install a valid lice"
+            "nse using &#39;mc license update&#39; to enable service.</Message><Resource>/example-project</Resource><Reques"
+            "tId>18F4A00000000001</RequestId><HostId>0000000000000000000000000000000000000000000000000000000000000001</Host"
+            "Id></Error>"
+        ),
+    ),
+    "policy created": (
+        "aistor.policy_created",
+        0,
+        '{"status":"success","policy":"project_bucket","policyInfo":{"PolicyName":"","Policy":null},"isGroup":false}\n',
+    ),
+    "user added": (
+        "aistor.user_added",
+        0,
+        ('{"status":"success","accessKey":"project_user","secretKey":"<VALUE>","userStatus":"enabled","updatedAt":"0001-01-01T00:00:00Z"}\n'),
+    ),
+    "user enabled": ("aistor.user_enabled", 0, '{"status":"success","accessKey":"project_user","updatedAt":"0001-01-01T00:00:00Z"}\n'),
+    "policy attached": ("aistor.policy_attached", 0, '{"status":"success","policiesAttached":["project_bucket"],"user":"project_user"}\n'),
+    "holders of a policy that nobody holds": ("aistor.policy_holders", 0, '{"status":"success","result":{"timestamp":"2026-11-25T00:00:00.111111111Z"}}\n'),
+    "holders one user": (
+        "aistor.policy_holders",
+        0,
+        '{"status":"success","result":{"timestamp":"2026-11-25T00:00:00.11111111Z","policyMappings":[{"policy":"p_one","users":["user_one"],"groups":null}]}}\n',
+    ),
+    "holders two users": (
+        "aistor.policy_holders",
+        0,
+        (
+            '{"status":"success","result":{"timestamp":"2026-11-25T00:00:00.111111111Z","policyMappings":'
+            '[{"policy":"p_one","users":["user_one","user_two"],"groups":null}]}}\n'
+        ),
+    ),
+    "holders two users and a group": (
+        "aistor.policy_holders",
+        0,
+        (
+            '{"status":"success","result":{"timestamp":"2026-11-25T00:00:00.111111111Z","policyMappings":'
+            '[{"policy":"p_one","users":["user_one","user_two"],"groups":["group_one"]}]}}\n'
+        ),
+    ),
+}
+# The forms for which that run holds no answer: a server without a license lists no bucket and gives no location.
+NOT_IN_EVIDENCE = {"aistor.listing_row", "aistor.location"}
+REAL_GROUP = "example_group"
+
+
+def real(name: str, value: str = PROJECT_VALUE) -> Any:
+    """The call's result for the real answer ``name``, with ``value`` as the password that a create's answer repeats."""
+    _, status, text = REAL[name]
+    text = text.replace("<VALUE>", value)
+    return bootstrap.Result(status, text, text.encode())
+
+
+def real_documents(name: str) -> list[str]:
+    """The documents of the real answer ``name`` that its form takes one by one: the body of a raw answer, each line of a list, or the whole text."""
+    answer = real(name)
+    if answer.output.startswith("HTTP/"):
+        return [curl_reply(answer.raw)[1]]
+    return answer.output.splitlines() if name.endswith(" list") else [answer.output]
+
+
 # The whole answer of ``mc ls --json`` for a bucket that does not exist, as the pinned AIStor client gave it on the host; only the bucket's name is masked.
 LIVE_NO_BUCKET = (
     '{"status": "error", "error": {"message": "Unable to list bucket.", '
@@ -199,19 +475,15 @@ def changed_answer(*path: str, to: Any) -> Any:
 
 
 def written(call: Any) -> dict[str, Any]:
-    """The success answer of a write: ``userPolicyMessage``, ``userMessage``, ``policyAssociationMessage`` or ``groupMessage`` of the client."""
+    """The success answer of a write: ``userPolicyMessage``, ``userMessage`` or ``policyAssociationMessage`` of the client."""
     words = list(call.arguments)
     if call.kind == "policy_create":
         return {"status": "success", "policy": words[0], "policyInfo": EMPTY_POLICY, "isGroup": False}
     if call.kind == "user_add":
-        return {"status": "success", "accessKey": words[0], "secretKey": call.stdin.rstrip("\n"), "userStatus": "enabled"}
+        return {"status": "success", "accessKey": words[0], "secretKey": call.stdin.rstrip("\n"), "userStatus": "enabled", "updatedAt": NO_TIME}
     if words[:3] == ["admin", "policy", "attach"]:
         return {"status": "success", "policiesAttached": [words[4]], "user": words[6]}
-    if words[:3] == ["admin", "policy", "detach"]:
-        return {"status": "success", "policiesDetached": [words[4]], "user": words[6]}
-    if words[:3] in (["admin", "user", "enable"], ["admin", "user", "disable"]):
-        return {"status": "success", "accessKey": words[4]}
-    return {"status": "success", "groupName": words[4], "members": [words[5]]}
+    return {"status": "success", "accessKey": words[4], "updatedAt": NO_TIME}
 
 
 @dataclass
@@ -235,14 +507,15 @@ class Server:
     acknowledged_only: tuple[tuple[str, ...], ...] = ()
     # A policy read that answers with another name and document than the policy holds: policy -> (the name answered, the document answered).
     answered: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
-    # Writes that the server answers as done and does not make: any of "policy_create", "detach", "group_remove", "attach", "enable".
+    # Writes that the server answers as done and does not make: any of "policy_create", "attach", "enable".
     stuck: set[str] = field(default_factory=set)
-    # The root's user answer leaves out memberOf once the module has written, and a forced answer of ``admin group info``.
-    hides_groups: bool = False
-    # Every user answer leaves out memberOf, before any write too, as an answer of a deploy without the approval can.
+    # Every user answer leaves out memberOf, as an answer of a deploy without the approval can, and a forced answer of ``admin group info``.
     omits_groups: bool = False
     group_answer: Any = None
     known_groups: set[str] = field(default_factory=set)
+    # The policies that each group holds (a group that is not named here holds readwrite), and a forced answer of ``admin policy entities``.
+    group_policies: dict[str, list[str]] = field(default_factory=dict)
+    holders_answer: Any = None
 
     def __call__(self, call: Any) -> Any:
         self.calls.append(call)
@@ -268,7 +541,11 @@ class Server:
             return self.info(words)
         if kind == "read" and words[:3] == ["admin", "group", "info"]:
             return self.group_info(words[4])
+        if kind == "read" and words[:3] == ["admin", "policy", "entities"]:
+            return self.holders(words[5])
         self.order.append(kind if kind != "read" else " ".join(words[:3]))
+        if kind == "read" and words[:3] == ["admin", "policy", "attach"] and self.users[words[6]]["status"] == "disabled":
+            return bootstrap.Result(1, DISABLED_REFUSAL + "\n")
         if (kind == "read" and tuple(words[:3]) in self.acknowledged_only) or (kind,) in self.acknowledged_only:
             return bootstrap.Result(0, json.dumps(written(call)) + "\n")
         if kind == "policy_create":
@@ -283,18 +560,9 @@ class Server:
         elif kind == "read" and words[:3] == ["admin", "policy", "attach"]:
             if "attach" not in self.stuck:
                 self.users[words[6]]["policies"].append(words[4])
-        elif kind == "read" and words[:3] == ["admin", "policy", "detach"]:
-            if "detach" not in self.stuck:
-                self.users[words[6]]["policies"].remove(words[4])
         elif kind == "read" and words[:3] == ["admin", "user", "enable"]:
             if "enable" not in self.stuck:
                 self.users[words[4]]["status"] = "enabled"
-        elif kind == "read" and words[:3] == ["admin", "user", "disable"]:
-            self.users[words[4]]["status"] = "disabled"
-        elif kind == "read" and words[:3] == ["admin", "group", "remove"]:
-            self.known_groups.add(words[4])
-            if "group_remove" not in self.stuck:
-                self.users[words[5]]["groups"].remove(words[4])
         else:
             raise AssertionError(f"the module made a call that the stand-in does not know: {kind} {words}")
         return bootstrap.Result(0, json.dumps(written(call)) + "\n")
@@ -313,7 +581,8 @@ class Server:
             return bootstrap.Result(1, NO_SUCH_USER)
         groups = [{"name": name, "policies": ["readwrite"]} for name in user["groups"]]
         body = {"status": "success", "accessKey": words[4], "policyName": ",".join(user["policies"]), "userStatus": user["status"], "memberOf": groups}
-        if (self.hides_groups and self.order) or self.omits_groups:
+        body["updatedAt"] = READ_TIME
+        if self.omits_groups:
             del body["memberOf"]
         return bootstrap.Result(0, json.dumps(body))
 
@@ -321,7 +590,7 @@ class Server:
         """The answer of ``mc --json admin user list`` or ``admin policy list``: one JSON line for each user or policy, the built-in policies included."""
         if what == "user":
             lines = [
-                {"status": "success", "accessKey": name, "policyName": ",".join(user["policies"]), "userStatus": user["status"]}
+                {"status": "success", "accessKey": name, "policyName": ",".join(user["policies"]), "userStatus": user["status"], "updatedAt": NO_TIME}
                 for name, user in self.users.items()
             ]
         else:
@@ -340,6 +609,18 @@ class Server:
         if members:
             body["members"] = members
         return bootstrap.Result(0, json.dumps(body))
+
+    def holders(self, policy: str) -> Any:
+        """The answer of ``mc --json admin policy entities --policy``: one mapping of the policy with its users and its groups, each a list or null, and
+        no mapping at all when nobody holds it, as the pinned server answers."""
+        if self.holders_answer is not None:
+            return self.holders_answer
+        users = sorted(name for name, user in self.users.items() if policy in user["policies"])
+        groups = sorted(name for name, held in self.group_policies.items() if policy in held)
+        result: dict[str, Any] = {"timestamp": READ_TIME}
+        if users or groups:
+            result["policyMappings"] = [{"policy": policy, "users": users or None, "groups": groups or None}]
+        return bootstrap.Result(0, json.dumps({"status": "success", "result": result}) + "\n")
 
     def sign_in(self, words: list[str], password: str) -> Any:
         """The answer of a call made as the project user: the S3 error code that AIStor gives for each reason that a sign-in fails."""
@@ -424,13 +705,7 @@ class Server:
 
     @staticmethod
     def is_write(call: Any) -> bool:
-        written = {
-            ("admin", "policy", "attach"),
-            ("admin", "policy", "detach"),
-            ("admin", "user", "enable"),
-            ("admin", "user", "disable"),
-            ("admin", "group", "remove"),
-        }
+        written = {("admin", "policy", "attach"), ("admin", "user", "enable")}
         return call.kind not in ("read", "sign_in", "audit", "audit_user", "location") or tuple(call.arguments[:3]) in written
 
 
@@ -789,13 +1064,14 @@ class FirstBootstrapTest(unittest.TestCase):
                 self.assertEqual([], world.server.calls)
 
     def test_the_run_after_a_failed_one_finishes_and_a_run_after_that_uses_no_root(self) -> None:
-        """Owner decision Dec 5 2026 13:16 PST ("A"): the disabled user that the failed run left without its policy is a partial account, which a first
+        """Owner decision Dec 5 2026 13:16 PST ("A"): the user that the failed run left without its policy is a partial account, which a first
         bootstrap does not complete; the owner's approved repair finishes it."""
         world = World()
-        world.server.fail_on = "policy_create"
+        world.server.fail_words = ("admin", "policy", "attach")
         with self.assertRaises(bootstrap.BootstrapError):
             world.run()
-        world.server.fail_on = ""
+        self.assertEqual({"status": "enabled", "policies": [], "groups": [], "password": PROJECT_VALUE}, world.server.users[USER])
+        world.server.fail_words = ()
         with self.assertRaises(bootstrap.BootstrapError) as caught:
             world.settle().run()
         self.assertIn("--aistor-repair", caught.exception.notice or "")
@@ -917,7 +1193,8 @@ class AbsenceTest(unittest.TestCase):
 
 
 class GrantsTest(unittest.TestCase):
-    """In the root step each account holds exactly its policy and no group: an added policy or group is removed, and a disabled user is enabled last."""
+    """In the root step each account ends with exactly its policy and no group: an added policy or group stops the repair before any write, and a
+    disabled user is enabled only when it holds nothing that is not its own."""
 
     def test_a_user_whose_status_is_neither_enabled_nor_disabled_stops_the_repair_before_any_write(self) -> None:
         world = deployed()
@@ -928,123 +1205,78 @@ class GrantsTest(unittest.TestCase):
         self.assertEqual([], world.server.writes(), "an answer outside its declaration is never the ground of a write")
         self.assertEqual((["consoleAdmin", POLICY], "pending"), (world.server.users[USER]["policies"], world.server.users[USER]["status"]))
 
-    def test_a_user_that_holds_another_policy_loses_it_so_the_user_is_never_wider_than_the_project_policy(self) -> None:
+    def test_a_disabled_user_that_holds_nothing_is_enabled_and_gets_its_policy_last(self) -> None:
         world = deployed()
-        world.server.users[USER]["policies"] = ["consoleAdmin", POLICY]
-        self.assertEqual(["disable the user", "detach the policy consoleAdmin from the user", "enable the user"], world.run(repair=True))
-        self.assertEqual([POLICY], world.server.users[USER]["policies"])
-        world.server.users[USER]["policies"] = ["consoleAdmin"]
-        self.assertEqual(
-            ["disable the user", "detach the policy consoleAdmin from the user", "attach the policy to the user", "enable the user"], world.run(repair=True)
-        )
-        self.assertEqual([POLICY], world.server.users[USER]["policies"])
-
-    def test_the_audit_user_loses_a_policy_that_is_not_its_own_in_the_same_way(self) -> None:
-        world = deployed()
-        world.server.users[AUDIT_USER]["policies"] = [AUDIT_POLICY, "consoleAdmin"]
-        world.server.users[AUDIT_USER]["groups"] = ["admins"]
-        self.assertEqual(
-            [
-                "disable the audit user",
-                "detach the policy consoleAdmin from the audit user",
-                "remove the audit user from the group admins",
-                "enable the audit user",
-            ],
-            world.run(repair=True),
-        )
-        self.assertEqual([AUDIT_POLICY], world.server.users[AUDIT_USER]["policies"])
-        self.assertEqual({}, world.marker.recorded, "a group that the step took the user out of leaves no entry in the record")
-
-    def test_a_user_in_a_group_is_removed_from_it_because_the_group_policies_reach_the_user(self) -> None:
-        world = deployed()
-        world.server.users[USER]["groups"] = ["admins", "analysts"]
-        self.assertEqual(
-            ["disable the user", "remove the user from the group admins", "remove the user from the group analysts", "enable the user"], world.run(repair=True)
-        )
-        self.assertEqual([], world.server.users[USER]["groups"])
-        self.assertEqual([], world.run(repair=True))
-
-    def test_a_disabled_user_is_enabled_last_after_each_policy_and_group_that_is_not_the_projects_is_gone(self) -> None:
-        world = deployed()
-        world.server.users[USER].update(status="disabled", policies=["consoleAdmin"], groups=["admins"])
+        world.server.users[USER].update(status="disabled", policies=[])
         world.server.order.clear()
         actions = world.run(repair=True)
-        self.assertEqual(
-            [
-                "detach the policy consoleAdmin from the user",
-                "remove the user from the group admins",
-                "attach the policy to the user",
-                "enable the user",
-            ],
-            actions,
-        )
-        self.assertEqual(["admin policy detach", "admin group remove", "admin policy attach", "admin user enable"], world.server.order)
+        self.assertEqual(["enable the user", "attach the policy to the user"], actions)
+        self.assertEqual(["admin user enable", "admin policy attach"], world.server.order)
         self.assertEqual({"status": "enabled", "policies": [POLICY], "groups": [], "password": PROJECT_VALUE}, world.server.users[USER])
 
-    def test_a_failed_detach_leaves_a_disabled_user_disabled_and_nothing_after_it_runs(self) -> None:
+    def test_a_disabled_user_that_holds_its_own_policy_alone_is_enabled_after_its_drifted_policy_reads_back(self) -> None:
         world = deployed()
-        world.server.users[USER].update(status="disabled", policies=["consoleAdmin"], groups=["admins"])
-        world.server.fail_words = ("admin", "policy", "detach")
-        with self.assertRaises(bootstrap.BootstrapError) as caught:
-            world.run(repair=True)
-        self.assertEqual("disabled", world.server.users[USER]["status"])
-        self.assertNotIn("admin user enable", world.server.order)
-        self.assertNotIn("admin policy attach", world.server.order)
-        self.assertIn("exit status 1", str(caught.exception))
-        self.assertNotIn(ROOT_SECOND, str(caught.exception))
+        world.server.users[USER]["status"] = "disabled"
+        world.server.policies[POLICY]["Statement"].append(WIDER)
+        world.server.order.clear()
+        self.assertEqual(["create the policy", "enable the user"], world.run(repair=True))
+        self.assertEqual(["policy_create", "admin user enable"], world.server.order)
+        create, enable = (
+            next(n for n, call in enumerate(world.server.calls) if call.kind == "policy_create"),
+            next(n for n, call in enumerate(world.server.calls) if call.kind == "read" and tuple(call.arguments[:3]) == ("admin", "user", "enable")),
+        )
+        reads = [call for call in world.server.calls[create + 1 : enable] if call.kind == "read" and tuple(call.arguments[:3]) == ("admin", "policy", "info")]
+        self.assertEqual(2, len(reads), "the policy's document is read back, and read again by the enable itself, before the user is enabled")
 
-    def test_a_detach_acknowledged_but_not_applied_leaves_a_disabled_account_disabled_and_names_the_account(self) -> None:
-        for user, noun in ((USER, "the user"), (AUDIT_USER, "the audit user")):
-            with self.subTest(user=user):
-                world = deployed()
-                world.server.users[user].update(status="disabled", policies=[*world.server.users[user]["policies"], "consoleAdmin"])
-                world.server.acknowledged_only = (("admin", "policy", "detach"),)
-                with self.assertRaises(bootstrap.BootstrapError) as caught:
-                    world.run(repair=True)
-                self.assertEqual("disabled", world.server.users[user]["status"])
-                self.assertNotIn("admin user enable", world.server.order)
-                self.assertIn(noun, str(caught.exception))
-                self.assertIn("acknowledged", str(caught.exception))
+    def test_a_user_that_holds_another_policy_and_is_in_a_group_stops_the_repair_before_any_write_to_any_account(self) -> None:
+        for user, policy, other, label in ((USER, POLICY, AUDIT_USER, "the project user"), (AUDIT_USER, AUDIT_POLICY, USER, "the audit user")):
+            for own, status in (([], "disabled"), ([policy], "disabled"), ([policy], "enabled")):
+                for check_only in (False, True):
+                    with self.subTest(user=user, own=own, status=status, check_only=check_only):
+                        world = deployed()
+                        world.server.users[user].update(status=status, policies=[*own, "consoleAdmin"], groups=["admins"])
+                        world.server.users[other]["policies"] = []
+                        world.server.policies[policy]["Statement"].append(WIDER)
+                        before = json.loads(json.dumps([world.server.users, world.server.policies]))
+                        with self.assertRaises(bootstrap.BootstrapError) as caught:
+                            world.run(repair=True, check_only=check_only)
+                        self.assertEqual(bootstrap.FOREIGN_NOTICE.format(label=label), caught.exception.notice)
+                        self.assertIn("removes that user in AIStor by hand", caught.exception.notice or "")
+                        self.assertIn(APPROVAL, caught.exception.notice or "")
+                        self.assertEqual([], world.server.writes())
+                        self.assertEqual(before, [world.server.users, world.server.policies])
 
     def test_a_wider_policy_under_the_accounts_name_whose_replacement_is_acknowledged_but_not_applied_leaves_a_disabled_account_disabled(self) -> None:
-        for user, policy, noun in ((USER, POLICY, "the user"), (AUDIT_USER, AUDIT_POLICY, "the audit user")):
+        for user, policy, label in ((USER, POLICY, "the project user"), (AUDIT_USER, AUDIT_POLICY, "the audit user")):
             with self.subTest(user=user):
                 world = deployed()
                 world.server.users[user]["status"] = "disabled"
-                world.server.policies[policy]["Statement"].append({"Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"]})
+                world.server.policies[policy]["Statement"].append(WIDER)
                 world.server.acknowledged_only = (("policy_create",),)
                 world.server.order.clear()
                 with self.assertRaises(bootstrap.BootstrapError) as caught:
                     world.run(repair=True)
                 self.assertEqual("disabled", world.server.users[user]["status"])
-                self.assertNotIn("admin user enable", world.server.order)
-                self.assertIn(noun, str(caught.exception))
-                self.assertIn("policy", str(caught.exception))
-                self.assertIn("acknowledged", str(caught.exception))
+                self.assertEqual(["policy_create"], world.server.order)
+                self.assertIn(f"{label}: the policy that the step created does not read back", str(caught.exception))
 
-    def test_an_attach_acknowledged_but_not_applied_leaves_a_disabled_account_disabled(self) -> None:
+    def test_an_attach_acknowledged_but_not_applied_is_no_pass_and_leaves_the_account_with_no_policy(self) -> None:
+        for status in ("enabled", "disabled"):
+            with self.subTest(status=status):
+                world = deployed()
+                world.server.users[USER].update(status=status, policies=[])
+                world.server.acknowledged_only = (("admin", "policy", "attach"),)
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=True)
+                self.assertIn("the project user does not hold its policy", str(caught.exception))
+                self.assertEqual([], world.server.users[USER]["policies"])
+                self.assertEqual([], world.bao.written)
+
+    def test_a_check_run_names_the_enabling_and_the_attach_and_writes_nothing(self) -> None:
         world = deployed()
         world.server.users[USER].update(status="disabled", policies=[])
-        world.server.acknowledged_only = (("admin", "policy", "attach"),)
-        with self.assertRaises(bootstrap.BootstrapError):
-            world.run(repair=True)
-        self.assertEqual("disabled", world.server.users[USER]["status"])
-        self.assertNotIn("admin user enable", world.server.order)
-
-    def test_a_failed_group_removal_leaves_a_disabled_user_disabled(self) -> None:
-        world = deployed()
-        world.server.users[USER].update(status="disabled", groups=["admins"])
-        world.server.fail_words = ("admin", "group", "remove")
-        with self.assertRaises(bootstrap.BootstrapError):
-            world.run(repair=True)
-        self.assertEqual("disabled", world.server.users[USER]["status"])
-        self.assertNotIn("admin user enable", world.server.order)
-
-    def test_a_check_run_names_each_removal_and_the_enabling_and_writes_nothing(self) -> None:
-        world = deployed()
-        world.server.users[USER].update(status="disabled", policies=["consoleAdmin"], groups=["admins"])
         actions = world.run(repair=True, check_only=True)
-        self.assertEqual("enable the user", actions[-1])
+        self.assertEqual(["enable the user", "attach the policy to the user"], actions)
         self.assertEqual([], world.server.writes())
 
     def test_the_group_names_that_the_server_gives_are_checked_before_they_reach_a_command(self) -> None:
@@ -1058,23 +1290,25 @@ class GrantsTest(unittest.TestCase):
         world = deployed()
         world.server.policies[POLICY]["Statement"][0]["Resource"].append("arn:aws:s3:::*")
         world.server.users[USER]["policies"] = []
-        self.assertEqual(["disable the user", "create the policy", "attach the policy to the user", "enable the user"], world.run(repair=True))
-        self.assertEqual(["admin user disable", "policy_create", "admin policy attach", "admin user enable"], world.server.writes())
+        self.assertEqual(["create the policy", "attach the policy to the user"], world.run(repair=True))
+        self.assertEqual(["policy_create", "admin policy attach"], world.server.writes())
         self.assertNotIn("arn:aws:s3:::*", json.dumps(world.server.policies[POLICY]))
 
     def test_a_user_without_the_policy_gets_it_attached_and_is_not_created_again(self) -> None:
         world = deployed()
         world.server.users[USER]["policies"] = []
-        self.assertEqual(["disable the user", "attach the policy to the user", "enable the user"], world.run(repair=True))
+        self.assertEqual(["attach the policy to the user"], world.run(repair=True))
         self.assertNotIn("user_add", world.server.writes())
 
 
 WIDER = {"Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"]}
+HALF_MADE = {"status": "enabled", "policies": [], "groups": [], "password": PROJECT_VALUE}
 
 
-class DisabledRepairTest(unittest.TestCase):
-    """A repair makes or changes an account while it is disabled, reads its policy back by its exact name and compares the document, reads the user's
-    policies and groups back, and enables it only when both match. Any failure leaves the account disabled."""
+class RepairOrderTest(unittest.TestCase):
+    """A repair writes the policy and reads it back by its exact name with its document, and only then creates or enables the user and attaches the
+    policy. No write disables a user: the pinned server answers a policy attach for a disabled user as for a user that does not exist, as the stand-in
+    does."""
 
     def refused_and_disabled(self, world: World, user: str) -> None:
         world.server.order.clear()
@@ -1093,24 +1327,17 @@ class DisabledRepairTest(unittest.TestCase):
                 world.server.acknowledged_only = (("policy_create",),)
                 self.refused_and_disabled(world, user)
 
-    def test_a_missing_user_is_made_disabled_and_stays_disabled_when_its_wider_policy_was_not_replaced(self) -> None:
+    def test_a_missing_user_is_not_created_when_its_wider_policy_was_not_replaced(self) -> None:
         world = deployed()
         del world.server.users[USER]
         world.server.policies[POLICY]["Statement"].append(WIDER)
         world.server.acknowledged_only = (("policy_create",),)
-        self.refused_and_disabled(world, USER)
-
-    def test_an_enabled_account_whose_group_removal_or_attach_is_acknowledged_and_not_applied_is_left_disabled(self) -> None:
-        for user, change, write in (
-            (USER, {"groups": ["admins"]}, ("admin", "group", "remove")),
-            (AUDIT_USER, {"groups": ["admins"]}, ("admin", "group", "remove")),
-            (USER, {"policies": []}, ("admin", "policy", "attach")),
-        ):
-            with self.subTest(user=user, write=write):
-                world = deployed()
-                world.server.users[user].update(change)
-                world.server.acknowledged_only = (write,)
-                self.refused_and_disabled(world, user)
+        world.server.order.clear()
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=True)
+        self.assertIn("the policy that the step created does not read back", str(caught.exception))
+        self.assertEqual(["policy_create"], world.server.order)
+        self.assertNotIn(USER, world.server.users)
 
     def test_an_enabled_account_with_a_drifted_policy_whose_user_read_fails_gets_no_write(self) -> None:
         for user, policy in ((USER, POLICY), (AUDIT_USER, AUDIT_POLICY)):
@@ -1120,48 +1347,672 @@ class DisabledRepairTest(unittest.TestCase):
                 world.server.fail_words = ("admin", "user", "info", bootstrap.ALIAS, user)
                 with self.assertRaises(bootstrap.BootstrapError):
                     world.run(repair=True)
-                self.assertEqual([], world.server.order, "no policy is created, detached or attached before the account reads back disabled")
+                self.assertEqual([], world.server.order, "no policy is created or attached before the account's user is read")
                 self.assertIn(WIDER, world.server.policies[policy]["Statement"])
                 self.assertEqual("enabled", world.server.users[user]["status"])
 
-    def test_an_enabled_account_whose_disable_is_acknowledged_and_not_applied_is_left_untouched(self) -> None:
-        for user, change in ((USER, {"policies": []}), (USER, {"policies": ["consoleAdmin", POLICY]}), (AUDIT_USER, {"groups": ["admins"]})):
-            with self.subTest(user=user, change=change):
-                world = deployed()
-                world.server.users[user].update(json.loads(json.dumps(change)))
-                before = dict(world.server.users[user], policies=list(world.server.users[user]["policies"]), groups=list(world.server.users[user]["groups"]))
-                world.server.acknowledged_only = (("admin", "user", "disable"),)
-                with self.assertRaises(bootstrap.BootstrapError) as caught:
-                    world.run(repair=True)
-                self.assertIn("disabled", str(caught.exception))
-                self.assertEqual(["admin user disable"], world.server.order, "nothing is written after a disable that does not read back as disabled")
-                self.assertEqual(before, world.server.users[user])
-
-    def test_a_drifted_policy_is_replaced_only_after_the_account_reads_back_disabled(self) -> None:
+    def test_a_drifted_policy_of_an_enabled_account_is_replaced_and_read_back_and_nothing_else_is_written(self) -> None:
         world = deployed()
         world.server.policies[POLICY]["Statement"].append(WIDER)
-        self.assertEqual(["disable the user", "create the policy", "enable the user"], world.run(repair=True))
-        self.assertEqual(["admin user disable", "policy_create", "admin user enable"], world.server.order)
-        disable, create = (
-            next(n for n, call in enumerate(world.server.calls) if call.kind == "read" and tuple(call.arguments[:3]) == ("admin", "user", "disable")),
-            next(n for n, call in enumerate(world.server.calls) if call.kind == "policy_create"),
-        )
-        reads = [call for call in world.server.calls[disable + 1 : create] if call.kind == "read" and tuple(call.arguments[:3]) == ("admin", "user", "info")]
-        self.assertEqual(1, len(reads), "the disable is read back before the policy is created")
+        self.assertEqual(["create the policy"], world.run(repair=True))
+        self.assertEqual(["policy_create"], world.server.order)
+        create = next(n for n, call in enumerate(world.server.calls) if call.kind == "policy_create")
+        self.assertEqual(("admin", "policy", "info"), tuple(world.server.calls[create + 1].arguments[:3]), "the policy is read back right after its create")
+        self.assertNotIn(WIDER, world.server.policies[POLICY]["Statement"])
 
-    def test_a_new_user_is_disabled_and_read_back_before_its_policy_is_created_or_attached(self) -> None:
+    def test_a_user_that_is_gone_is_created_after_its_policy_reads_back_and_gets_the_policy_last(self) -> None:
         world = deployed()
         del world.server.users[USER]
         world.server.policies[POLICY]["Statement"].append(WIDER)
         world.run(repair=True)
-        self.assertEqual(["user_add", "admin user disable", "policy_create", "admin policy attach", "admin user enable"], world.server.order)
+        self.assertEqual(["policy_create", "user_add", "admin policy attach"], world.server.order)
 
-    def test_control_an_enabled_account_with_an_added_policy_is_disabled_repaired_read_back_and_enabled(self) -> None:
+    def test_a_host_whose_first_bootstrap_stopped_after_it_made_the_project_user_is_finished_by_one_approved_repair(self) -> None:
+        world = World(airbyte=True)
+        world.server.bucket_exists = False
+        world.server.users[USER] = dict(HALF_MADE, policies=[], groups=[])
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run()
+        self.assertIn("is in AIStor before the first bootstrap ended and is not exactly as the step makes it", caught.exception.notice or "")
+        self.assertEqual([], world.server.writes(), "a plain deploy only creates, so it writes nothing to an account that is there")
+        actions = world.run(repair=True)
+        self.assertEqual(
+            [
+                "create the policy",
+                "attach the policy to the user",
+                "create the audit policy",
+                "create the audit user",
+                "attach the audit policy to the audit user",
+                "create the airbyte policy",
+                "create the airbyte user",
+                "attach the airbyte policy to the airbyte user",
+                PUBLISH,
+                PUBLISH_AUDIT,
+                AIRBYTE_PUBLISH,
+                RECORD,
+            ],
+            actions,
+        )
+        made = ["policy_create", "admin policy attach", *["policy_create", "user_add", "admin policy attach"] * 2]
+        self.assertEqual(made, world.server.writes())
+        self.assertEqual(PROJECT_VALUE, world.server.users[USER]["password"], "the user that was there keeps its password")
+        self.assertTrue(world.marker.exists)
+        self.assertEqual([{"user": USER, "password": PROJECT_VALUE}], world.bao.written)
+        self.assertEqual([], world.settle().run())
+        self.assertEqual([], world.server.root_calls(), "the deploy after the repair uses no root")
+
+
+DENY_ALL = {"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"]}]}
+SECOND = "synthetic-second"
+REPAIRED = ((USER, POLICY, "the project user"), (AUDIT_USER, AUDIT_POLICY, "the audit user"))
+
+
+class Stopped(BaseException):
+    """The run ended at a call, as a deploy that is cut off does."""
+
+
+def stopping(world: World, after: int) -> Callable[[Any], Any]:
+    """The world's server for a run that is cut off at the write that follows ``after`` writes of this run."""
+    world.settle()
+
+    def run(call: Any) -> Any:
+        if Server.is_write(call) and len(world.server.writes()) >= after:
+            raise Stopped
+        return world.server(call)
+
+    return run
+
+
+def changing(world: World, target: tuple[str, ...], change: Callable[[], None], at: int = 2) -> Callable[[Any], Any]:
+    """The world's server, where ``change`` is made right before the answer of the root read ``target`` that is number ``at``."""
+    seen: list[Any] = []
+
+    def run(call: Any) -> Any:
+        if call.kind == "read" and tuple(call.arguments[: len(target)]) == target:
+            seen.append(call)
+            if len(seen) == at:
+                change()
+        return world.server(call)
+
+    return run
+
+
+def rights(server: Server, name: str) -> frozenset[str]:
+    """What a user may do, as the set of the documents that reach it through its policies and its groups: nothing unless it is there and enabled."""
+    user = server.users.get(name)
+    if user is None or user["status"] != "enabled":
+        return frozenset()
+    names = [*user["policies"], *(policy for group in user["groups"] for policy in server.group_policies.get(group, ["readwrite"]))]
+    held = {bootstrap.normalised(server.policies[policy]) for policy in names if policy in server.policies}
+    return frozenset(held | {f"built-in {policy}" for policy in names if policy in BUILT_IN and policy not in server.policies})
+
+
+def kept_state(world: World) -> Any:
+    return json.loads(json.dumps([world.server.users, world.server.policies, world.server.group_policies]))
+
+
+class NoRemovalTest(unittest.TestCase):
+    """No run of the step takes a policy or a group away from an account, and none writes a policy's document while another user or a group holds that
+    policy: a repair that finds either stops before its first write with a fixed notice.
+
+    Failure modes: a repair takes a deny off and stops with readwrite left; it rewrites a policy that a second user or a group holds; it takes a holders
+    answer that leaves out the account's own user, or one of another policy, as nobody holding it; it removes a group that the server confirms and does
+    not make, and enables the user when the next answer leaves the groups out; a policy or a holder that appears after the look is written over."""
+
+    def assert_stopped(self, world: World, notice: str) -> None:
+        before = kept_state(world)
+        for check_only in (True, False):
+            world.settle()
+            with self.assertRaises(bootstrap.BootstrapError) as caught:
+                world.run(repair=True, check_only=check_only)
+            self.assertEqual([], world.server.writes(), "the step stopped before its first write")
+            self.assertEqual(before, kept_state(world))
+            self.assertEqual(notice, caught.exception.notice)
+
+    def test_a_deny_and_readwrite_beside_the_own_policy_stay_when_a_repair_is_cut_off_and_stop_it_before_any_write(self) -> None:
+        for user, policy, label in REPAIRED:
+            for status in ("enabled", "disabled"):
+                with self.subTest(user=user, status=status):
+                    world = deployed()
+                    world.server.policies["deny_all"] = json.loads(json.dumps(DENY_ALL))
+                    world.server.users[user].update(status=status, policies=["deny_all", "readwrite", policy])
+                    with self.assertRaises((Stopped, bootstrap.BootstrapError)):
+                        world.run(repair=True, runner=stopping(world, 1))
+                    self.assertEqual(["deny_all", "readwrite", policy], world.server.users[user]["policies"], "a run that is cut off took the deny off")
+                    self.assert_stopped(world, bootstrap.FOREIGN_NOTICE.format(label=label))
+
+    def test_a_policy_that_a_second_user_or_a_group_holds_is_not_written_again(self) -> None:
+        for user, policy, label in REPAIRED:
+            for holder in ("user", "group", "disabled user"):
+                with self.subTest(user=user, holder=holder):
+                    world = deployed()
+                    world.server.policies[policy]["Statement"].append(WIDER)
+                    if holder == "group":
+                        world.server.group_policies["analysts"] = [policy]
+                    else:
+                        status = "disabled" if holder == "disabled user" else "enabled"
+                        world.server.users[SECOND] = {"status": status, "policies": ["readonly", policy], "groups": [], "password": OTHER_VALUE}
+                    before = json.loads(json.dumps(world.server.policies[policy]))
+                    with self.assertRaises(bootstrap.BootstrapError):
+                        world.settle().run(repair=True)
+                    self.assertEqual(before, world.server.policies[policy], "the document that the other holder uses was written again")
+                    self.assert_stopped(world, bootstrap.SHARED_NOTICE.format(label=label, policy_label=f"the {'project' if user == USER else 'audit'} policy"))
+
+    def test_a_group_is_never_removed_so_a_later_answer_that_leaves_the_groups_out_enables_nothing(self) -> None:
+        for user, _, label in REPAIRED:
+            with self.subTest(user=user):
+                world = deployed()
+                world.server.users[user].update(status="disabled", groups=["admins"])
+                with self.assertRaises(bootstrap.BootstrapError):
+                    world.settle().run(repair=True)
+                self.assertEqual([], world.server.writes(), "a removal from a group was sent")
+                self.assertEqual(("disabled", ["admins"]), (world.server.users[user]["status"], world.server.users[user]["groups"]))
+                self.assertEqual(["admins"], world.marker.recorded.get(user), "the group that the answer showed is kept in the group record")
+                world.server.omits_groups = True
+                self.assert_stopped(world, bootstrap.FOREIGN_NOTICE.format(label=label))
+
+    def test_a_group_that_the_record_keeps_and_that_no_longer_names_the_account_lets_the_repair_go_on_and_leaves_the_record(self) -> None:
         world = deployed()
-        world.server.users[USER]["policies"] = ["consoleAdmin", POLICY]
-        self.assertEqual(["disable the user", "detach the policy consoleAdmin from the user", "enable the user"], world.run(repair=True))
-        self.assertEqual(["admin user disable", "admin policy detach", "admin user enable"], world.server.order)
-        self.assertEqual({"status": "enabled", "policies": [POLICY], "groups": [], "password": PROJECT_VALUE}, world.server.users[USER])
+        world.server.users[USER].update(status="disabled", policies=[])
+        world.marker.recorded = {USER: ["admins"]}
+        world.server.known_groups.add("admins")
+        self.assertEqual(["enable the user", "attach the policy to the user"], world.run(repair=True))
+        self.assertEqual({}, world.marker.recorded)
+
+    def test_a_holders_answer_that_is_not_whole_or_is_of_another_policy_stops_the_repair_before_any_write(self) -> None:
+        def holders(result: dict[str, Any]) -> Any:
+            return bootstrap.Result(0, json.dumps({"status": "success", "result": {"timestamp": READ_TIME} | result}) + "\n")
+
+        answers = {
+            "the mapping left out while the account's user holds the policy": holders({}),
+            "a mapping without the account's own user": holders({"policyMappings": [{"policy": POLICY, "users": [SECOND], "groups": None}]}),
+            "a mapping of another policy": holders({"policyMappings": [{"policy": "readonly", "users": [USER], "groups": None}]}),
+            "two mappings": holders({"policyMappings": [{"policy": POLICY, "users": [USER], "groups": None}] * 2}),
+            "a mapping that names nobody": holders({"policyMappings": [{"policy": POLICY, "users": None, "groups": None}]}),
+            "a mapping without its groups": holders({"policyMappings": [{"policy": POLICY, "users": [USER]}]}),
+            "a user named twice": holders({"policyMappings": [{"policy": POLICY, "users": [USER, USER], "groups": None}]}),
+            "a failed call": bootstrap.Result(1, NOT_AN_ANSWER),
+            "an error of the client": bootstrap.Result(1, NO_SUCH_POLICY),
+            "an empty answer": bootstrap.Result(0, ""),
+        }
+        # Each answer is given once while the account's user holds the policy and once while it holds nothing, where only the answer's own form can stop
+        # the step. The mapping left out is then the real answer for a policy that nobody holds.
+        for name, answer in answers.items():
+            for held in ([POLICY], list[str]()):
+                if not held and name.startswith("the mapping left out"):
+                    continue
+                with self.subTest(name, held=held):
+                    world = deployed()
+                    world.server.policies[POLICY]["Statement"].append(WIDER)
+                    world.server.users[USER]["policies"] = held
+                    world.server.holders_answer = answer
+                    notice = bootstrap.SHARED_NOTICE if name == "a mapping without the account's own user" else bootstrap.ACCOUNT_NOTICE
+                    self.assert_stopped(world, notice.format(label="the project user", policy_label="the project policy"))
+
+    def test_a_policy_that_only_the_accounts_own_user_holds_or_that_nobody_holds_is_written_again(self) -> None:
+        for held in ([POLICY], []):
+            with self.subTest(held=held):
+                world = deployed()
+                world.server.policies[POLICY]["Statement"].append(WIDER)
+                world.server.users[USER]["policies"] = list(held)
+                world.run(repair=True)
+                self.assertEqual(bootstrap.policy_document(BUCKET), world.server.policies[POLICY])
+                self.assertEqual([POLICY], world.server.users[USER]["policies"])
+                asked = [call.arguments for call in world.server.calls if call.kind == "read" and call.arguments[:3] == ("admin", "policy", "entities")]
+                self.assertEqual({("admin", "policy", "entities", bootstrap.ALIAS, "--policy", POLICY)}, set(asked))
+
+    def test_a_policy_or_a_holder_that_appears_after_the_look_stops_the_account_before_its_first_write(self) -> None:
+        def foreign(world: World) -> None:
+            world.server.users[USER]["policies"].append("readwrite")
+
+        def second(world: World) -> None:
+            world.server.users[SECOND] = {"status": "enabled", "policies": [POLICY], "groups": [], "password": OTHER_VALUE}
+
+        cases = (
+            (("admin", "user", "info", bootstrap.ALIAS, USER), foreign, bootstrap.FOREIGN_NOTICE),
+            (("admin", "policy", "entities"), second, bootstrap.SHARED_NOTICE),
+        )
+        for target, change, notice in cases:
+            with self.subTest(target=target):
+                world = deployed()
+                world.server.policies[POLICY]["Statement"].append(WIDER)
+                world.settle()
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(repair=True, runner=changing(world, target, functools.partial(change, world)))
+                self.assertEqual([], world.server.writes())
+                self.assertIn(WIDER, world.server.policies[POLICY]["Statement"])
+                self.assertEqual(notice.format(label="the project user", policy_label="the project policy"), caught.exception.notice)
+
+    def test_the_notices_name_the_account_the_owners_step_and_the_approval_and_no_foreign_name(self) -> None:
+        world = deployed()
+        world.server.users[USER]["policies"] = ["readwrite", POLICY]
+        world.server.users[USER]["groups"] = ["admins"]
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=True)
+        notice = caught.exception.notice or ""
+        for words in ("the project user", "removes that user in AIStor by hand", APPROVAL, "makes it again from its password file"):
+            self.assertIn(words, notice)
+        for name in ("readwrite", "admins"):
+            self.assertNotIn(name, notice)
+
+
+class NoticeClaimTest(unittest.TestCase):
+    """A notice says what an answer showed and what the owner does next. The place that raises it cannot know what the run wrote before: the same text may
+    stop a run before its first write and after many (round 3 of the review)."""
+
+    def notices(self) -> dict[str, str]:
+        return {name: text for name, text in vars(bootstrap).items() if name.endswith("_NOTICE")}
+
+    def test_no_notice_says_what_the_run_wrote(self) -> None:
+        self.assertEqual(7, len(self.notices()))
+        for name, text in self.notices().items():
+            with self.subTest(name):
+                self.assertFalse(claims_a_write(text))
+
+    def test_the_words_of_a_claim_about_writes_are_told_from_true_texts(self) -> None:
+        self.assertEqual([True] * len(CLAIMS), [claims_a_write(text) for text in CLAIMS])
+        self.assertEqual([False] * len(TRUE_TEXTS), [claims_a_write(text) for text in TRUE_TEXTS])
+
+    def test_a_group_record_of_an_account_that_left_the_group_leads_to_the_repair_that_reads_the_group_again(self) -> None:
+        """Finding 1 of round 4: the record says only that the user may still be a member. The deploy said that a group names it and to remove the account."""
+        for user, label in ((USER, "the project user"), (AUDIT_USER, "the audit user"), (AIRBYTE_USER, "the airbyte user")):
+            with self.subTest(label):
+                world = deployed(airbyte=True)
+                world.marker.recorded = {user: ["admins"]}
+                world.server.known_groups.add("admins")
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run()
+                self.assertEqual(bootstrap.GROUP_NOTICE.format(label=label), caught.exception.notice)
+                self.assertIn("may still name it", caught.exception.notice or "")
+                before = copy.deepcopy(world.server.users)
+                world.run(repair=True)
+                self.assertEqual(before, world.server.users)
+                self.assertEqual([], [group for groups in world.marker.recorded.values() for group in groups])
+                self.assertEqual([], world.run())
+
+    def test_a_repair_whose_airbyte_policy_does_not_read_back_says_nothing_of_the_first_bootstrap_that_ended(self) -> None:
+        """Finding 2 of round 4: the marker stands, so a plain deploy never makes the account."""
+        world = deployed(airbyte=True)
+        world.server.users.pop(AIRBYTE_USER)
+        world.server.policies.pop(AIRBYTE_POLICY)
+
+        def runner(call: Any) -> Any:
+            answer = world.server(call)
+            if call.kind == "policy_create" and call.arguments[0] == AIRBYTE_POLICY:
+                world.server.policies.pop(AIRBYTE_POLICY)
+            return answer
+
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            world.run(repair=True, runner=runner)
+        self.assertEqual(
+            bootstrap.AIRBYTE_NOTICE.format(found="the policy that the step created does not read back"),
+            caught.exception.notice,
+        )
+        self.assertNotIn("bootstrap is not ended", str(caught.exception))
+        self.assertTrue(world.marker.exists)
+        world.run(repair=True)
+        self.assertEqual([], world.run())
+
+    def test_only_a_state_that_the_step_just_read_tells_the_owner_to_remove_the_airbyte_account(self) -> None:
+        """A failed read, a difference of the sign-in in OpenBao or a group record is no reason to remove the account: the next repair passes it as it is."""
+
+        def unread(world: World) -> Any:
+            return lambda call: error_answer("AccessDenied") if call.kind == "audit" and call.arguments[-1] == AIRBYTE_POLICY else world.server(call)
+
+        def lost_sign_in(world: World) -> Any:
+            world.airbyte_bao.stored = None
+            return world.server
+
+        for case, change, notice in (("a failed read", unread, bootstrap.ACCOUNT_NOTICE), ("no sign-in in OpenBao", lost_sign_in, bootstrap.DIFFERS_NOTICE)):
+            with self.subTest(case):
+                world = deployed(airbyte=True)
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    world.run(runner=change(world))
+                self.assertEqual(notice.format(label="the airbyte user"), caught.exception.notice)
+                before = copy.deepcopy(world.server.users)
+                world.run(repair=True)
+                self.assertEqual(before, world.server.users)
+                self.assertEqual([], world.run())
+
+    def test_the_owner_can_follow_the_airbyte_notice_to_the_end(self) -> None:
+        """AIStor refuses the removal of a policy that another user or a group holds, and only a run that the owner approved makes the account again on a
+        host whose first bootstrap ended."""
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        text = self.notices()["AIRBYTE_NOTICE"]
+        steps = ("detach its policy from every other user and group that holds it", "remove its user and then its policy by hand", APPROVAL)
+        places = [text.find(step) for step in steps]
+        self.assertNotIn(-1, places)
+        self.assertEqual(sorted(places), places)
+        self.assertIn("enable it first, or remove a disabled user", text)
+        self.assertEqual(2, readme.count("detach the policy `airbyte_landing_prefix` from every other user and group that holds it"))
+
+
+START_STATUS = ("absent", "enabled", "disabled")
+START_POLICY = ("absent", "other", "other held", "right", "right held")
+START_FOREIGN: tuple[tuple[str, ...], ...] = ((), ("readwrite",), ("deny_all", "readwrite"))
+START_GROUP = ("none", "shown", "recorded only")
+# Who else holds the account's own policy by its name: nobody, a second user, or a group that has a member of its own.
+START_SECOND = ("nobody", "user", "group")
+THIRD = "synthetic-third"
+ACCOUNTS = (*REPAIRED, (AIRBYTE_USER, AIRBYTE_POLICY, "the airbyte user"))
+PASSWORDS = {USER: PROJECT_VALUE, AUDIT_USER: AUDIT_VALUE, AIRBYTE_USER: AIRBYTE_VALUE}
+MODES = ("first bootstrap", "repair")
+State = tuple[str, str, tuple[str, ...], str, str]
+CREATED: State = ("enabled", "right held", (), "none", "nobody")
+
+
+def start_states() -> Iterator[State]:
+    """Every start state of one account: its user's status, its own policy (absent, with another document or the right one, held by the user or not), the
+    foreign policies that the user holds, its group (none, one that the answer shows, one that the answer leaves out and the record keeps) and who else
+    holds the account's own policy by its name, also while that policy is missing. A user that is absent holds nothing."""
+    for status in START_STATUS:
+        for policy in START_POLICY:
+            if status == "absent" and policy.endswith("held"):
+                continue
+            for foreign in START_FOREIGN if status != "absent" else START_FOREIGN[:1]:
+                for group in START_GROUP if status != "absent" else START_GROUP[:1]:
+                    for second in START_SECOND:
+                        yield status, policy, foreign, group, second
+
+
+def documents() -> dict[str, dict[str, Any]]:
+    """The document of each account's own policy, by its user."""
+    return {
+        USER: bootstrap.policy_document(BUCKET),
+        AUDIT_USER: bootstrap.audit_policy_document(),
+        AIRBYTE_USER: bootstrap.airbyte_policy_document(BUCKET, AIRBYTE_PREFIX),
+    }
+
+
+def host_of(mode: str) -> World:
+    """The host that a run of ``mode`` starts on: a new one for a first bootstrap, one whose first bootstrap ended for a repair."""
+    return World(airbyte=True) if mode == "first bootstrap" else deployed(airbyte=True)
+
+
+def started(base: World, user: str, policy: str, state: State) -> World:
+    """A copy of ``base`` whose account ``user`` is in the start state."""
+    status, own, foreign, group, second = state
+    world = copy.deepcopy(base)
+    server = world.server
+    server.policies["deny_all"] = json.loads(json.dumps(DENY_ALL))
+    server.policies.pop(policy, None)
+    if own != "absent":
+        server.policies[policy] = documents()[user]
+        if own.startswith("other"):
+            server.policies[policy]["Statement"].append(WIDER)
+    server.users.pop(user, None)
+    if status != "absent":
+        held = [*foreign, *([policy] if own.endswith("held") else [])]
+        server.users[user] = {"status": status, "policies": held, "groups": [] if group == "none" else ["admins"], "password": PASSWORDS[user]}
+    if group == "recorded only":
+        server.omits_groups = True
+        world.marker.recorded = {user: ["admins"]}
+    if second == "user":
+        server.users[SECOND] = {"status": "enabled", "policies": [policy], "groups": [], "password": OTHER_VALUE}
+    elif second == "group":
+        server.group_policies["analysts"] = [policy]
+        server.users[THIRD] = {"status": "enabled", "policies": [], "groups": ["analysts"], "password": OTHER_VALUE}
+    return world
+
+
+def labels(user: str) -> dict[str, str]:
+    """The words of a notice for the account of ``user``."""
+    name = {USER: "project", AUDIT_USER: "audit", AIRBYTE_USER: "airbyte"}[user]
+    return {"label": f"the {name} user", "policy_label": f"the {name} policy"}
+
+
+class EveryStartStateTest(unittest.TestCase):
+    """The rule over every start state of the stand-in server, for each of the three accounts, in a first bootstrap and in an approved repair, for a run
+    that ends and for one that is cut off after each of its writes: no user loses a policy or a group, no policy that is not the account's own changes,
+    and what each user of the server may do afterwards is what it could do before or exactly the account's own policy.
+
+    Failure modes: a write takes a policy or a group away; a run that stops between two writes leaves an account with more than before; a write of a
+    policy's document, also of one that was missing, changes what a second user or a group's member may do; an enable makes a foreign policy or a
+    group's policy usable; the path that only creates, or the Airbyte account's, writes where the repair's path stops."""
+
+    def judge(self, mode: str) -> int:
+        base, wanted = host_of(mode), {name: frozenset({bootstrap.normalised(document)}) for name, document in documents().items()}
+        runs = 0
+        for user, policy, _ in ACCOUNTS:
+            for state in start_states():
+                whole = started(base, user, policy, state)
+                with contextlib.suppress(bootstrap.BootstrapError):
+                    whole.settle().run(repair=mode == "repair")
+                for cut in (None, *range(len(whole.server.writes()))):
+                    world = whole if cut is None else started(base, user, policy, state)
+                    before = started(base, user, policy, state)
+                    if cut is not None:
+                        with self.assertRaises(Stopped):
+                            world.run(repair=mode == "repair", runner=stopping(world, cut))
+                    runs += 1
+                    with self.subTest(mode=mode, user=user, state=state, cut=cut):
+                        for name, found in before.server.users.items():
+                            after = world.server.users.get(name)
+                            if after is None:
+                                self.fail("a user was removed")
+                            self.assertLessEqual(set(found["policies"]), set(after["policies"]), "a policy was taken away")
+                            self.assertLessEqual(set(found["groups"]), set(after["groups"]), "a group was taken away")
+                        for name in {*before.server.users, *world.server.users}:
+                            allowed = {rights(before.server, name)} | ({wanted[name]} if name in wanted else set())
+                            self.assertIn(rights(world.server, name), allowed, f"{name} may do more than before and not exactly its own policy")
+                        for name, document in before.server.policies.items():
+                            if name != policy:
+                                self.assertEqual(document, world.server.policies.get(name), "a policy that is not the account's own changed")
+        return runs
+
+    def test_no_first_bootstrap_leaves_any_user_with_more_than_before_or_than_exactly_its_own_policy(self) -> None:
+        self.assertGreater(self.judge("first bootstrap"), 800)
+
+    def test_no_repair_leaves_any_user_with_more_than_before_or_than_exactly_its_own_policy(self) -> None:
+        self.assertGreater(self.judge("repair"), 800)
+
+    def test_a_missing_policy_name_that_a_second_user_or_a_group_holds_stops_every_run_before_any_write_with_the_notice(self) -> None:
+        for mode in MODES:
+            for user, policy, _ in ACCOUNTS:
+                for second in START_SECOND[1:]:
+                    for check_only in (True, False):
+                        with self.subTest(mode=mode, user=user, second=second, check_only=check_only):
+                            world = started(host_of(mode), user, policy, ("absent", "absent", (), "none", second))
+                            before = kept_state(world.settle())
+                            with self.assertRaises(bootstrap.BootstrapError) as caught:
+                                world.run(repair=mode == "repair", check_only=check_only)
+                            self.assertEqual(([], before), (world.server.writes(), kept_state(world)), "the step wrote while another holds the name")
+                            self.assertEqual(bootstrap.SHARED_NOTICE.format(**labels(user)), caught.exception.notice)
+
+    def test_a_found_user_whose_status_is_not_one_of_the_servers_two_words_stops_every_run_before_any_write(self) -> None:
+        for mode in MODES:
+            for user, policy, _ in ACCOUNTS:
+                for word, differs in itertools.product(("absent", "pending", "", "Enabled", "DISABLED"), (False, True)):
+                    with self.subTest(mode=mode, user=user, word=word, differs=differs):
+                        world = started(host_of(mode), user, policy, CREATED)
+                        world.server.users[user]["status"] = word
+                        if differs:
+                            world.server.policies[policy]["Statement"].append(WIDER)
+                        before = kept_state(world.settle())
+                        with self.assertRaises(bootstrap.BootstrapError):
+                            world.run(repair=mode == "repair")
+                        self.assertEqual(([], before), (world.server.writes(), kept_state(world)))
+
+    def test_each_of_the_servers_two_status_words_is_read_as_itself_and_absence_is_no_status(self) -> None:
+        for word in ("enabled", "disabled"):
+            world = started(host_of("repair"), USER, POLICY, (word, "right held", (), "none", "nobody"))
+            answer = world.server(bootstrap.Call("read", ("admin", "user", "info", bootstrap.ALIAS, USER)))
+            self.assertEqual(word, bootstrap.parse_user_info(answer.output, USER)[0])
+            raw = printed(200, user_body({"status": word, "policyName": POLICY}))
+            self.assertEqual(word, bootstrap.parse_user_info(bootstrap.parse_audit_user_info(raw, USER).output, USER)[0])
+        for word in ("absent", "pending", "", "Enabled"):
+            with self.subTest(word=word):
+                shaped = {"status": "success", "accessKey": USER, "userStatus": word, "policyName": POLICY, "updatedAt": "2026-11-25T00:00:00Z"}
+                with self.assertRaises(bootstrap.BootstrapError):
+                    bootstrap.parse_user_info(json.dumps(shaped), USER)
+                with self.assertRaises(bootstrap.BootstrapError):
+                    bootstrap.parse_audit_user_info(printed(200, user_body({"status": word, "policyName": POLICY})), USER)
+        for path in (MODULE, MODULE.with_name("aistor_workload_users.py")):
+            words = [node.value for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Constant)]
+            self.assertNotIn("absent", words, f"{path.name} holds a status word that means absence")
+
+
+WRITE_WORDS = {"policy_create": "write_policy", "user_add": "add_user", "enable": "enable_user", "attach": "attach_policy"}
+
+
+def write_sites(source: str) -> dict[str, set[str]]:
+    """Each kind of write of a module (the script of a policy's document, the script that adds a user, and the words ``enable`` and ``attach`` of an
+    ``mc`` call) with the name of every function whose text holds it, and ``<module>`` for text outside a function. The keys of ``SCRIPTS`` are the
+    scripts' own names and are not counted."""
+    tree = ast.parse(source)
+    scripts = {
+        id(key)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and [getattr(target, "id", None) for target in node.targets] == ["SCRIPTS"] and isinstance(node.value, ast.Dict)
+        for key in node.value.keys
+    }
+    found: dict[str, set[str]] = {kind: set() for kind in WRITE_WORDS}
+
+    def visit(node: ast.AST, owner: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Constant) and child.value in found and id(child) not in scripts:
+                found[child.value].add(owner)
+            visit(child, child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else owner)
+
+    visit(tree, "<module>")
+    return found
+
+
+class WriteProofTest(unittest.TestCase):
+    """Each kind of write (a policy's document, a user's create, an enable, an attach) has one function that makes the call, and that function makes it
+    only after its own fresh reads: of who holds the policy's name, of the server's answer that the user does not exist, of a user that holds nothing
+    foreign beside a policy that reads back.
+
+    Failure modes: a path writes a policy while another user or a group holds its name, creates over a user that is there, enables or attaches for a
+    user that holds a foreign policy or that a group names, or makes one of these calls outside its one function."""
+
+    def setUp(self) -> None:
+        self.world = deployed()
+        self.account = bootstrap.project_account(USER, POLICY, BUCKET, PROJECT_VALUE, self.world.bao)
+
+    def refused(self, call: Callable[[], None], notice: str | None = None) -> None:
+        before = kept_state(self.world.settle())
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            call()
+        self.assertEqual(([], before), (self.world.server.writes(), kept_state(self.world)), "the function wrote without its proof")
+        if notice is not None:
+            self.assertEqual(notice.format(**labels(USER)), caught.exception.notice)
+
+    def test_each_kind_of_write_is_made_in_one_function_of_its_own_in_both_modules(self) -> None:
+        wanted = {kind: {name} for kind, name in WRITE_WORDS.items()}
+        for path in (MODULE, MODULE.with_name("aistor_workload_users.py")):
+            with self.subTest(path.name):
+                self.assertEqual(wanted, write_sites(path.read_text()))
+
+    def test_the_search_finds_a_write_of_each_kind_outside_its_function(self) -> None:
+        planted = (
+            'SCRIPTS = {"user_add": "x", "policy_create": "y"}\n'
+            'def add_user():\n    return Call("user_add", ())\n'
+            'def other():\n    return [Call("user_add", ()), Call("policy_create", ()), Call("read", ("admin", "user", "enable"))]\n'
+            'def third():\n    return ("admin", "policy", "attach")\n'
+            'LATER = Call("read", ("admin", "policy", "attach"))\n'
+        )
+        self.assertEqual(
+            {"user_add": {"add_user", "other"}, "policy_create": {"other"}, "enable": {"other"}, "attach": {"third", "<module>"}}, write_sites(planted)
+        )
+
+    def test_a_policys_document_is_not_written_while_another_user_or_a_group_holds_its_name_whether_the_policy_exists_or_not(self) -> None:
+        server = self.world.server
+        for there in (True, False):
+            for second in ("user", "group", "an answer that is not whole"):
+                with self.subTest(there=there, second=second):
+                    self.setUp()
+                    server = self.world.server
+                    if there:
+                        server.policies[POLICY]["Statement"].append(WIDER)
+                    else:
+                        del server.policies[POLICY]
+                    server.users[USER]["policies"] = []
+                    if second == "user":
+                        server.users[SECOND] = {"status": "disabled", "policies": [POLICY], "groups": [], "password": OTHER_VALUE}
+                    elif second == "group":
+                        server.group_policies["analysts"] = [POLICY]
+                    else:
+                        server.holders_answer = bootstrap.Result(1, NOT_AN_ANSWER)
+                    self.refused(
+                        lambda: bootstrap.write_policy(self.world.server, self.account, []), None if second.startswith("an answer") else bootstrap.SHARED_NOTICE
+                    )
+
+    def test_a_policys_document_that_nobody_else_holds_is_written_and_read_back(self) -> None:
+        self.world.server.policies[POLICY]["Statement"].append(WIDER)
+        bootstrap.write_policy(self.world.settle().server, self.account, [POLICY])
+        self.assertEqual((["policy_create"], bootstrap.policy_document(BUCKET)), (self.world.server.writes(), self.world.server.policies[POLICY]))
+
+    def test_a_user_is_created_only_after_the_servers_own_answer_that_it_does_not_exist(self) -> None:
+        self.refused(lambda: bootstrap.add_user(self.world.server, self.account, []))
+        self.world.server.users[USER]["status"] = "disabled"
+        self.refused(lambda: bootstrap.add_user(self.world.server, self.account, []))
+        del self.world.server.users[USER]
+        self.world.server.unreadable = ("admin", "user", "info", bootstrap.ALIAS, USER)
+        self.refused(lambda: bootstrap.add_user(self.world.server, self.account, []))
+        self.world.server.unreadable = ()
+        bootstrap.add_user(self.world.settle().server, self.account, [AUDIT_USER])
+        self.assertEqual(["user_add"], self.world.server.writes())
+        self.assertEqual(("enabled", [], []), tuple(self.world.server.users[USER][key] for key in ("status", "policies", "groups")))
+
+    def test_a_password_is_set_only_on_a_user_that_reads_as_exactly_made(self) -> None:
+        user = self.world.server.users[USER]
+        changes: tuple[dict[str, Any], ...] = ({"status": "disabled"}, {"policies": ["readwrite", POLICY]}, {"policies": []}, {"groups": ["admins"]})
+        for change in changes:
+            with self.subTest(change=change):
+                kept = dict(user)
+                user.update(change)
+                self.refused(lambda: bootstrap.add_user(self.world.server, self.account, [], reset=True))
+                user.update(kept)
+        del self.world.server.users[USER]
+        self.refused(lambda: bootstrap.add_user(self.world.server, self.account, [], reset=True))
+        self.setUp()
+        changed = bootstrap.project_account(USER, POLICY, BUCKET, LOST_VALUE, self.world.bao)
+        bootstrap.add_user(self.world.settle().server, changed, [], reset=True)
+        self.assertEqual((["user_add"], LOST_VALUE), (self.world.server.writes(), self.world.server.users[USER]["password"]))
+
+    def unclean(self) -> Iterator[tuple[str, str | None]]:
+        """Each state in which neither an enable nor an attach may be sent for the project user, with its notice."""
+        user = self.world.server.users[USER]
+        yield "a foreign policy", bootstrap.FOREIGN_NOTICE
+        user["policies"] = ["readwrite"]
+        yield "a foreign policy", bootstrap.FOREIGN_NOTICE
+        user.update(policies=[], groups=["admins"])
+        yield "a group that the answer shows", bootstrap.FOREIGN_NOTICE
+        self.world.server.omits_groups = True
+        self.world.marker.recorded = {USER: ["admins"]}
+        yield "a group that the record keeps", bootstrap.FOREIGN_NOTICE
+        user["groups"] = []
+        self.world.marker.recorded = {}
+        self.world.server.policies[POLICY]["Statement"].append(WIDER)
+        yield "a document that differs", None
+        del self.world.server.policies[POLICY]
+        yield "a policy that is missing", None
+        self.world.server.policies[POLICY] = bootstrap.policy_document(BUCKET)
+        del self.world.server.users[USER]
+        yield "a user that is not there", None
+
+    def test_a_user_is_enabled_only_when_it_holds_nothing_foreign_and_its_policy_reads_back(self) -> None:
+        self.world.server.users[USER].update(status="disabled", policies=["readwrite", POLICY])
+        for name, notice in self.unclean():
+            with self.subTest(name):
+                self.refused(lambda: bootstrap.enable_user(self.world.server, self.world.marker, self.account), notice)
+        self.setUp()
+        self.world.server.users[USER].update(status="disabled", policies=[])
+        bootstrap.enable_user(self.world.settle().server, self.world.marker, self.account)
+        self.assertEqual((["admin user enable"], "enabled"), (self.world.server.writes(), self.world.server.users[USER]["status"]))
+
+    def test_a_policy_is_attached_only_to_an_enabled_user_that_holds_nothing_foreign_and_only_when_it_reads_back(self) -> None:
+        self.world.server.users[USER]["policies"] = ["readwrite", POLICY]
+        for name, notice in self.unclean():
+            with self.subTest(name):
+                self.refused(lambda: bootstrap.attach_policy(self.world.server, self.world.marker, self.account), notice)
+        self.setUp()
+        self.world.server.users[USER].update(status="disabled", policies=[])
+        self.refused(lambda: bootstrap.attach_policy(self.world.server, self.world.marker, self.account))
+        self.world.server.users[USER]["status"] = "enabled"
+        bootstrap.attach_policy(self.world.settle().server, self.world.marker, self.account)
+        self.assertEqual((["admin policy attach"], [POLICY]), (self.world.server.writes(), self.world.server.users[USER]["policies"]))
 
 
 class LiveCheckTest(unittest.TestCase):
@@ -1424,20 +2275,9 @@ class RootOnlyOnceTest(unittest.TestCase):
 
     def test_the_approval_runs_the_root_step_once_and_the_run_after_it_matches_without_root(self) -> None:
         world = deployed()
-        world.server.users[USER]["policies"] = ["consoleAdmin"]
-        world.server.users[USER]["groups"] = ["admins"]
+        world.server.users[USER]["policies"] = []
         world.server.policies[POLICY]["Statement"][0]["Action"].remove("s3:GetBucketVersioning")
-        self.assertEqual(
-            [
-                "disable the user",
-                "create the policy",
-                "detach the policy consoleAdmin from the user",
-                "remove the user from the group admins",
-                "attach the policy to the user",
-                "enable the user",
-            ],
-            world.run(repair=True),
-        )
+        self.assertEqual(["create the policy", "attach the policy to the user"], world.run(repair=True))
         world.settle()
         self.assertEqual([], world.run())
         self.assertEqual([], world.server.root_calls())
@@ -1452,7 +2292,7 @@ class RootOnlyOnceTest(unittest.TestCase):
     def test_a_user_that_is_gone_is_made_again_only_with_the_approval(self) -> None:
         world = deployed()
         del world.server.users[USER]
-        self.assertEqual(["create the user", "disable the user", "attach the policy to the user", "enable the user"], world.run(repair=True))
+        self.assertEqual(["create the user", "attach the policy to the user"], world.run(repair=True))
         self.assertEqual(PROJECT_VALUE, world.server.users[USER]["password"])
 
     def test_a_sign_in_that_openbao_lost_is_written_again_only_with_the_approval_after_a_sign_in_with_the_files_password(self) -> None:
@@ -1836,7 +2676,7 @@ class EffectiveGrantsTest(unittest.TestCase):
     ACCOUNTS = (("the project user", USER, False), ("the audit user", AUDIT_USER, False))
 
     def host(self, user: str, **change: Any) -> World:
-        """A host after its first bootstrap whose ``user`` was changed by someone, so the next root run has something to take away or give back."""
+        """A host after its first bootstrap whose ``user`` was changed by someone, so the next root run has something to stop on or to give back."""
         world = deployed(airbyte=True)
         world.server.users[user].update(change)
         return world
@@ -1850,57 +2690,12 @@ class EffectiveGrantsTest(unittest.TestCase):
             self.assertNotIn(value, message)
         return message
 
-    def test_a_detach_that_the_server_reports_and_does_not_make_fails_the_repair_for_each_account_and_names_the_policy(self) -> None:
-        for label, user, _ in self.ACCOUNTS:
-            with self.subTest(label):
-                world = self.host(user, policies=[{USER: POLICY, AUDIT_USER: AUDIT_POLICY}[user], "consoleAdmin"])
-                world.server.stuck = {"detach"}
-                self.refuse(world, f"{label} still holds the policy consoleAdmin")
-                self.assertIn("consoleAdmin", world.server.users[user]["policies"])
-
-    def test_a_group_removal_that_is_reported_and_not_made_fails_the_repair_and_names_the_group(self) -> None:
-        for label, user, _ in self.ACCOUNTS:
-            with self.subTest(label):
-                world = self.host(user, groups=["admins"])
-                world.server.stuck = {"group_remove"}
-                self.refuse(world, f"{label} is still a member of the group admins")
-
-    def test_a_group_removal_that_is_not_made_is_found_by_a_read_of_the_group_when_the_user_answer_leaves_out_the_groups(self) -> None:
-        for label, user, _ in self.ACCOUNTS:
-            with self.subTest(label):
-                world = self.host(user, status="disabled", groups=["admins"])
-                world.server.stuck, world.server.hides_groups = {"group_remove"}, True
-                world.server.order.clear()
-                message = self.refuse(world, f"{label} is still a member of the group admins")
-                self.assertIn("stays disabled", message)
-                self.assertEqual("disabled", world.server.users[user]["status"])
-                self.assertNotIn("admin user enable", world.server.order)
-
-    def test_a_retry_whose_user_answer_leaves_out_the_groups_still_takes_the_account_out_of_the_group_an_earlier_attempt_saw(self) -> None:
-        for label, user, _ in self.ACCOUNTS:
-            with self.subTest(label):
-                world = self.host(user, status="disabled", groups=["admins"])
-                world.server.stuck = {"group_remove"}
-                world.server.order.clear()
-                self.refuse(world, f"{label} is still a member of the group admins")
-                self.assertEqual({user: ["admins"]}, world.marker.recorded, "the group is recorded before the step writes")
-                world.server.hides_groups = True
-                message = self.refuse(world, f"{label} is still a member of the group admins")
-                self.assertIn("stays disabled", message)
-                self.assertEqual("disabled", world.server.users[user]["status"])
-                self.assertNotIn("admin user enable", world.server.order)
-                world.server.stuck = set()
-                world.run(repair=True)
-                self.assertEqual(("enabled", []), (world.server.users[user]["status"], world.server.users[user]["groups"]))
-                self.assertEqual({}, world.marker.recorded, "a clean read-back clears the account's entry")
-
     def test_an_ordinary_deploy_refuses_while_the_group_record_holds_a_group_of_an_account_although_the_user_answer_leaves_out_the_groups(self) -> None:
         """Class rule A11: the record of the groups that a root step saw is durable state, so a deploy without the approval reads it too."""
         for label, user, _ in self.ACCOUNTS:
             with self.subTest(label):
                 world = self.host(user, groups=["admins"])
-                world.server.stuck = {"group_remove"}
-                self.refuse(world, f"{label} is still a member of the group admins")
+                self.refuse(world, f"{label} holds a policy that is not its own, or a group of AIStor names it")
                 self.assertEqual({user: ["admins"]}, world.marker.recorded)
                 world.server.omits_groups = True
                 world.settle()
@@ -1909,26 +2704,15 @@ class EffectiveGrantsTest(unittest.TestCase):
                 self.assertIn(bootstrap.APPROVAL, message)
                 self.assertEqual([], world.server.root_calls())
                 self.assertEqual([], world.server.writes())
-                world.server.stuck = set()
+                self.refuse(world, f"{label} holds a policy that is not its own, or a group of AIStor names it")
+                self.assertEqual([], world.server.writes(), "a repair whose answers leave the group out stops on the recorded group")
+                world.server.users[user]["groups"] = []
+                world.server.known_groups.add("admins")
                 world.run(repair=True)
                 world.settle()
-                self.assertEqual([], world.run(), "control: once a clean read-back clears the record, an ordinary deploy passes")
+                self.assertEqual([], world.run(), "control: once the group no longer names the account, the record is cleared and an ordinary deploy passes")
 
-    def test_a_group_removal_that_is_reported_and_not_made_keeps_the_user_disabled_on_a_retry_whose_answers_leave_out_the_groups(self) -> None:
-        for label, user, _ in self.ACCOUNTS:
-            with self.subTest(label):
-                world = self.host(user, status="disabled", groups=["admins"])
-                world.server.stuck = {"group_remove"}
-                world.settle()
-                self.refuse(world, f"{label} is still a member of the group admins")
-                self.assertEqual("disabled", world.server.users[user]["status"])
-                world.settle()
-                world.server.omits_groups = True
-                self.refuse(world, f"{label} is still a member of the group admins")
-                self.assertEqual(("disabled", ["admins"]), (world.server.users[user]["status"], world.server.users[user]["groups"]))
-                self.assertNotIn("admin user enable", world.server.writes())
-
-    def test_a_removed_group_counts_as_left_only_on_a_complete_group_answer_and_a_group_that_is_gone_counts_as_left(self) -> None:
+    def test_a_recorded_group_counts_as_left_only_on_a_complete_group_answer_and_a_group_that_is_gone_counts_as_left(self) -> None:
         for answer in (
             bootstrap.Result(0, json.dumps({"status": "success", "groupName": "another", "groupStatus": "enabled"})),
             bootstrap.Result(0, json.dumps({"status": "success", "groupName": "admins", "groupStatus": "enabled", "members": USER})),
@@ -1939,15 +2723,14 @@ class EffectiveGrantsTest(unittest.TestCase):
             error_answer("AccessDenied"),
         ):
             with self.subTest(answer=answer.output):
-                world = self.host(USER, status="disabled", groups=["admins"])
-                world.server.hides_groups, world.server.group_answer = True, answer
-                world.server.order.clear()
+                world = self.host(USER, status="disabled")
+                world.marker.recorded, world.server.group_answer = {USER: ["admins"]}, answer
                 with self.assertRaises(bootstrap.BootstrapError):
                     world.run(repair=True)
                 self.assertEqual("disabled", world.server.users[USER]["status"])
-        world = self.host(USER, status="disabled", groups=["admins"])
-        world.server.hides_groups, world.server.group_answer = True, bootstrap.Result(1, NO_SUCH_GROUP)
-        world.server.order.clear()
+                self.assertEqual([], world.server.writes())
+        world = self.host(USER, status="disabled")
+        world.marker.recorded, world.server.group_answer = {USER: ["admins"]}, bootstrap.Result(1, NO_SUCH_GROUP)
         world.run(repair=True)
         self.assertEqual("enabled", world.server.users[USER]["status"])
 
@@ -1962,30 +2745,25 @@ class EffectiveGrantsTest(unittest.TestCase):
                 world.server.stuck = {"enable"}
                 self.refuse(world, f"{label} is not enabled")
 
-    def test_a_disabled_account_is_not_enabled_while_a_read_shows_a_grant_that_is_not_its_own_for_each_account(self) -> None:
+    def test_a_disabled_account_is_not_enabled_while_a_read_shows_a_document_that_is_not_its_own_for_each_account(self) -> None:
         own = {USER: POLICY, AUDIT_USER: AUDIT_POLICY}
         for label, user, _ in self.ACCOUNTS:
-            for stuck, change, phrase in (
-                ("detach", {"policies": [own[user], "consoleAdmin"]}, f"{label} still holds the policy consoleAdmin"),
-                ("group_remove", {"groups": ["admins"]}, f"{label} is still a member of the group admins"),
-                ("attach", {"policies": []}, f"{label} does not hold its policy"),
-                ("policy_create", {}, "document differs from the desired one"),
-            ):
+            cases: tuple[tuple[str, dict[str, Any], str], ...] = (("policy_create", {}, f"{label}: the policy that the step created does not read back"),)
+            for stuck, change, phrase in cases:
                 with self.subTest(label, stuck=stuck):
                     world = self.host(user, status="disabled", **change)
                     if stuck == "policy_create":
                         world.server.policies[own[user]]["Statement"].append({"Effect": "Allow", "Action": ["admin:*"]})
                     world.server.stuck = {stuck}
                     world.server.order.clear()
-                    message = self.refuse(world, phrase)
-                    self.assertIn("stays disabled", message)
+                    self.refuse(world, phrase)
                     self.assertEqual("disabled", world.server.users[user]["status"], "an acknowledged write is not a grant that was taken away")
                     self.assertNotIn("admin user enable", world.server.order)
 
     def test_a_disabled_account_whose_grants_read_back_as_its_own_is_enabled_last(self) -> None:
         for label, user, _ in self.ACCOUNTS:
             with self.subTest(label):
-                world = self.host(user, status="disabled", groups=["admins"])
+                world = self.host(user, status="disabled")
                 world.server.order.clear()
                 world.run(repair=True)
                 self.assertEqual("enabled", world.server.users[user]["status"])
@@ -2001,13 +2779,13 @@ class EffectiveGrantsTest(unittest.TestCase):
         self.assertEqual([], world.airbyte_bao.written, "OpenBao is not given a sign-in of an account that is not ready")
 
     def test_a_clean_repair_reads_each_account_back_and_passes_and_a_check_run_makes_no_read_back_of_its_own_writes(self) -> None:
-        world = self.host(USER, policies=[POLICY, "consoleAdmin"])
+        world = self.host(USER, policies=[])
         actions = world.run(repair=True)
-        self.assertEqual(["disable the user", "detach the policy consoleAdmin from the user", "enable the user"], actions)
+        self.assertEqual(["attach the policy to the user"], actions)
         self.assertEqual([POLICY], world.server.users[USER]["policies"])
-        checking = self.host(USER, policies=[POLICY, "consoleAdmin"])
+        checking = self.host(USER, policies=[])
         checking.run(repair=True, check_only=True)
-        self.assertEqual(["consoleAdmin"], [name for name in checking.server.users[USER]["policies"] if name != POLICY], "a check run changes nothing")
+        self.assertEqual([], checking.server.users[USER]["policies"], "a check run changes nothing")
 
     def test_a_policy_that_was_created_and_does_not_read_back_as_the_desired_document_fails_the_step(self) -> None:
         world = World(airbyte=True)
@@ -2025,14 +2803,14 @@ class EffectiveGrantsTest(unittest.TestCase):
         self.assertFalse(world.marker.exists)
 
 
-AIRBYTE_NOTICE = "remove its user and policy by hand"
+AIRBYTE_NOTICE = "remove its user and then its policy by hand"
 
 
 class AirbyteAccountTest(unittest.TestCase):
     """Airbyte's connectors take one static key. Its account is made in the one root step, limited to the landing prefix, kept in OpenBao, and checked live."""
 
     FIRST = [
-        *FIRST_ACTIONS[:10],
+        *FIRST_ACTIONS[:6],
         "create the airbyte policy",
         "create the airbyte user",
         "attach the airbyte policy to the airbyte user",
@@ -2643,7 +3421,7 @@ class GroupRecordTest(unittest.TestCase):
         for label, user in (("the project user", USER), ("the audit identity", AUDIT_USER)):
             with self.subTest(label):
                 world = deployed()
-                world.server.users[user]["policies"].append("consoleAdmin")
+                world.server.users[user]["policies"] = []
                 world.server.users[user]["groups"] = ["admins"]
                 reads: list[int] = []
 
@@ -2651,8 +3429,8 @@ class GroupRecordTest(unittest.TestCase):
                     answer = world.server(call)
                     if call.kind == "read" and call.arguments[:3] == ("admin", "user", "info") and call.arguments[-1] == user:
                         reads.append(1)
-                        # The look at the account, the repair's own read and the read after the disable leave out the group; the read back shows it.
-                        if len(reads) <= 3:
+                        # The look at the account and the repair's own read leave out the group; the read back shows it.
+                        if len(reads) <= 2:
                             body = json.loads(answer.output)
                             body.pop("memberOf", None)
                             return bootstrap.Result(answer.status, json.dumps(body))
@@ -2710,7 +3488,7 @@ class GroupRecordTest(unittest.TestCase):
 
                 with self.assertRaises(bootstrap.BootstrapError) as caught:
                     world.run(repair=True, runner=runner)
-                self.assertIn("admins", str(caught.exception))
+                self.assertIn("a group", caught.exception.notice or "")
                 self.assertLessEqual(2, len(reads), "the step reads the group, and a later read names the user")
                 self.assertEqual({user: ["admins"]}, world.marker.recorded, "only a whole read of the group without the user clears the entry")
                 self.assertEqual([], later, "the step stops at the read that names the user")
@@ -2738,9 +3516,14 @@ class GroupRecordTest(unittest.TestCase):
         with self.assertRaises(bootstrap.GroupRefusal):
             world.settle().run()
         self.assertEqual(["admins"], world.server.users[AUDIT_USER]["groups"], "a first bootstrap without the approval removes no group")
+        with self.assertRaises(bootstrap.AccountNotice) as stopped:
+            world.settle().run(repair=True)
+        self.assertEqual(bootstrap.FOREIGN_NOTICE.format(label="the audit user"), stopped.exception.notice)
+        self.assertEqual((["admins"], []), (world.server.users[AUDIT_USER]["groups"], world.server.writes()), "the approved repair removes no group")
+        world.server.users[AUDIT_USER]["groups"] = []
+        world.server.known_groups.add("admins")
         world.settle().run(repair=True)
-        self.assertEqual([], world.server.users[AUDIT_USER]["groups"], "control: the approved repair reads the recorded group and takes the identity out")
-        self.assertEqual({}, world.marker.recorded)
+        self.assertEqual({}, world.marker.recorded, "control: once the group no longer names the identity, the repair ends and clears the record")
         self.assertTrue(world.marker.exists)
 
     def test_a_check_run_of_the_root_step_records_no_group(self) -> None:
@@ -2938,7 +3721,7 @@ class MarkerTest(unittest.TestCase):
 
 class UserInfoTest(unittest.TestCase):
     def info(self, **fields: Any) -> str:
-        return json.dumps({"status": "success", "accessKey": USER, **fields})
+        return json.dumps({"status": "success", "accessKey": USER, "updatedAt": READ_TIME, **fields})
 
     def test_the_status_the_policies_and_the_groups_are_read_from_the_json_answer(self) -> None:
         text = self.info(policyName=POLICY, userStatus="enabled", memberOf=[{"name": "g", "policies": ["readwrite"]}])
@@ -2975,11 +3758,10 @@ class AuditSignInTest(unittest.TestCase):
 
 
 class GroupNoticeTest(unittest.TestCase):
-    """Every refusal that a group causes gives the task the account's fixed notice, which the task shows while every other message stays hidden: the Airbyte
-    account's notice for it, and for the project user and the audit identity a notice that names the account and the approval of a repair. The notice holds
-    no group name. The step's own message is unchanged."""
+    """Every refusal that a group causes gives the task the account's fixed notice, which the task shows while every other message stays hidden: it names
+    the account and the approval of a repair, and holds no group name. The step's own message is unchanged."""
 
-    ACCOUNTS = (("the project user", USER), ("the audit user", AUDIT_USER), ("the Airbyte account", AIRBYTE_USER))
+    ACCOUNTS = (("the project user", USER), ("the audit user", AUDIT_USER), ("the airbyte user", AIRBYTE_USER))
 
     def notice_of(self, raised: Exception) -> str:
         wiring = MainWiringTest()
@@ -2991,11 +3773,8 @@ class GroupNoticeTest(unittest.TestCase):
 
     def assert_notice(self, label: str, notice: str) -> None:
         self.assertNotIn("admins", notice)
-        if label == "the Airbyte account":
-            self.assertTrue(notice.startswith("the AIStor account for Airbyte is there"), notice)
-        else:
-            self.assertIn(label, notice)
-            self.assertIn(bootstrap.APPROVAL, notice)
+        self.assertIn(label, notice)
+        self.assertIn(bootstrap.APPROVAL, notice)
 
     def refused(self, world: World, **run: Any) -> Exception:
         with self.assertRaises(bootstrap.BootstrapError) as caught:
@@ -3038,8 +3817,7 @@ class GroupNoticeTest(unittest.TestCase):
                     world.marker.recorded = {AIRBYTE_USER: ["admins"]}
                     world.server.group_answer = reply
                     notice = self.notice_of(self.refused(world, repair=True))
-                    self.assert_notice("the Airbyte account", notice)
-                    self.assertIn("a read of a group that the group record keeps is not whole", notice)
+                    self.assertEqual(bootstrap.GROUP_NOTICE.format(label="the airbyte user"), notice)
                     self.assertEqual({AIRBYTE_USER: ["admins"]}, world.marker.recorded)
                     self.assertEqual([], world.server.writes())
 
@@ -3073,42 +3851,46 @@ class GroupNoticeTest(unittest.TestCase):
                 self.assertEqual({user: ["admins"]}, world.marker.recorded)
                 self.assertEqual([], world.server.writes())
 
-    def test_a_read_of_a_group_after_the_repair_took_the_account_out_of_it_that_is_not_whole_gives_its_notice(self) -> None:
+    def test_a_recorded_group_whose_own_answer_is_malformed_or_still_names_the_user_stops_the_repair_with_its_notice_and_no_write(self) -> None:
+        """The user's own answer shows no group; the group record keeps one, so the repair reads that group by itself before any write."""
+        malformed = bootstrap.Result(0, '{"status": "success", "groupName": "adm')
         for label, user in self.ACCOUNTS[:2]:
-            with self.subTest(label):
-                world = deployed(airbyte=True)
-                world.server.users[user]["groups"] = ["admins"]
-                world.server.users[user]["status"] = "disabled"
-                world.server.group_answer = bootstrap.Result(0, '{"status": "success", "groupName": "adm')
-                self.assert_notice(label, self.notice_of(self.refused(world, repair=True)))
-                self.assertEqual("disabled", world.server.users[user]["status"])
-                self.assertEqual({user: ["admins"]}, world.marker.recorded)
+            for case, group_answer, wanted in (("malformed", malformed, bootstrap.GROUP_NOTICE), ("still names the user", None, bootstrap.FOREIGN_NOTICE)):
+                with self.subTest(label, case=case):
+                    world = deployed(airbyte=True)
+                    world.server.users[user].update(groups=["admins"], status="disabled")
+                    world.server.omits_groups = True
+                    world.marker.recorded = {user: ["admins"]}
+                    world.server.group_answer = group_answer
+                    before = kept_state(world.settle())
+                    notice = self.notice_of(self.refused(world, repair=True))
+                    self.assert_notice(label, notice)
+                    self.assertEqual(wanted.format(label=labels(user)["label"]), notice)
+                    self.assertIn(["admin", "group", "info", bootstrap.ALIAS, "admins"], [list(call.arguments) for call in world.server.calls])
+                    self.assertEqual(([], before), (world.server.writes(), kept_state(world)), "the repair wrote, or took the user out of its group")
+                    self.assertEqual({user: ["admins"]}, world.marker.recorded)
 
     def test_an_ordinary_deploy_that_finds_an_account_differing_without_a_group_gives_that_accounts_notice(self) -> None:
         for label, policies, name in (
-            ("the Airbyte account", "policies", AIRBYTE_POLICY),
+            ("the airbyte user", "policies", AIRBYTE_POLICY),
             ("the project user", "policies", POLICY),
         ):
             with self.subTest(label):
                 world = deployed(airbyte=True)
                 getattr(world.server, policies)[name] = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject"]}]}
                 notice = self.notice_of(self.refused(world))
-                self.assertNotIn("admins", notice)
-                if label == "the Airbyte account":
-                    self.assertTrue(notice.startswith("the AIStor account for Airbyte is there"), notice)
-                else:
-                    self.assertIn(label, notice)
-                    self.assertIn(bootstrap.APPROVAL, notice)
-                    self.assertNotIn("group", notice)
+                self.assertEqual(bootstrap.DIFFERS_NOTICE.format(label=label), notice)
+                self.assertNotIn("group", notice)
                 self.assertEqual([], world.server.writes())
 
-    def test_a_group_that_the_repair_does_not_take_the_account_out_of_gives_its_notice(self) -> None:
+    def test_a_group_of_an_account_stops_the_repair_with_the_notice_that_names_no_group(self) -> None:
         for label, user in self.ACCOUNTS[:2]:
             with self.subTest(label):
                 world = deployed(airbyte=True)
                 world.server.users[user]["groups"] = ["admins"]
-                world.server.stuck = {"group_remove"}
-                self.assert_notice(label, self.notice_of(self.refused(world, repair=True)))
+                notice = self.notice_of(self.refused(world, repair=True))
+                self.assertEqual(bootstrap.FOREIGN_NOTICE.format(label=label), notice)
+                self.assertNotIn("admins", notice)
 
     def test_a_group_that_only_the_audit_sign_in_shows_gives_its_notice(self) -> None:
         world = deployed(airbyte=True)
@@ -3162,14 +3944,14 @@ def stale_once(world: World, words: tuple[str, ...], answer: Any) -> tuple[Calla
 
 class AirbyteCreateOnlyTest(unittest.TestCase):
     """Lead rule C9 (a): the Airbyte account's ``user add`` and ``policy create``, which both replace, run only when a fresh read of the object and a fresh
-    whole list agree that it is absent; any disagreement or failed read stops the step with the Airbyte account's notice, and the write is read back.
+    whole list agree that it is absent; any disagreement or failed read stops the step with the account's notice, and the write is read back.
     Failure mode: one stale "no such user" or "no such policy" answer replaces an existing password or policy."""
 
     def stopped(self, world: World, runner: Callable[[Any], Any]) -> str:
         with self.assertRaises(bootstrap.BootstrapError) as caught:
             world.run(runner=runner)
         notice = caught.exception.notice or ""
-        self.assertTrue(notice.startswith("the AIStor account for Airbyte"), notice)
+        self.assertEqual(bootstrap.ACCOUNT_NOTICE.format(label="the airbyte user"), notice)
         self.assertFalse(world.marker.exists)
         return notice
 
@@ -3237,16 +4019,101 @@ class AirbyteCreateOnlyTest(unittest.TestCase):
         world = first_bootstrap()
         world.run()
         names = [" ".join(call.arguments[:3]) if call.kind == "read" else call.kind for call in world.server.calls]
-        for write, reads in (("policy_create", ("admin policy info", "admin policy list")), ("user_add", ("admin user info", "admin user list"))):
+        # The policy's write also reads who holds its name, last, in the one function that makes the call.
+        policy_reads = ("admin policy info", "admin policy list", "admin policy entities")
+        for write, reads in (("policy_create", policy_reads), ("user_add", ("admin user info", "admin user list"))):
             with self.subTest(write):
                 before = names[: names.index(write)]
-                self.assertEqual(set(reads), set(before[-2:]), "the two reads right before the write")
+                self.assertEqual(list(reads), before[-len(reads) :], "the reads right before the write")
 
     def test_control_a_first_bootstrap_creates_the_account_and_reads_it_back(self) -> None:
         world = first_bootstrap()
         world.run()
         self.assertTrue(world.marker.exists)
         self.assertEqual((AIRBYTE_VALUE, [AIRBYTE_POLICY]), (world.server.users[AIRBYTE_USER]["password"], world.server.users[AIRBYTE_USER]["policies"]))
+
+
+# What a licensed server of the pinned image answered on Dec 26 2026 to the listing as a user (``mc ls --json``, exit status 1) and, as the body at HTTP
+# 403, to the signed read of the bucket's location: a wrong password, a user that is not there and a disabled user with the right password.
+LICENSED_LISTING = {
+    "sign_in_wrong": (
+        '{"status":"error","error":{"message":"Unable to list folder.","cause":{"message":"The request signature we cal'
+        'culated does not match the signature you provided. Check your key and signing method.","error":{"Code":"Signat'
+        'ureDoesNotMatch","Message":"The request signature we calculated does not match the signature you provided. Che'
+        'ck your key and signing method.","BucketName":"example-project","Key":"","Resource":"/example-project/","Reque'
+        'stID":"18F4AE218B0838D0","HostID":"dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af9251148b658df7ac2e3e8","Region":'
+        '"","Server":"MinIO AIStor"}},"type":"error"}}\n'
+    ),
+    "sign_in_absent": (
+        '{"status":"error","error":{"message":"Unable to list folder.","cause":{"message":"The Access Key Id you provid'
+        'ed does not exist in our records.","error":{"Code":"InvalidAccessKeyId","Message":"The Access Key Id you provi'
+        'ded does not exist in our records.","BucketName":"example-project","Key":"","Resource":"/example-project/","Re'
+        'questID":"18F4AE219B2743D3","HostID":"dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af9251148b658df7ac2e3e8","Regio'
+        'n":"","Server":"MinIO AIStor"}},"type":"error"}}\n'
+    ),
+    "sign_in_disabled": (
+        '{"status":"error","error":{"message":"Unable to list folder.","cause":{"message":"Your account is disabled; pl'
+        'ease contact your administrator.","error":{"Code":"InvalidAccessKeyId","Message":"Your account is disabled; pl'
+        'ease contact your administrator.","BucketName":"example-project","Key":"","Resource":"/example-project/","Requ'
+        'estID":"18F4AE21B4941F74","HostID":"dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af9251148b658df7ac2e3e8","Region"'
+        ':"","Server":"MinIO AIStor"}},"type":"error"}}\n'
+    ),
+}
+LICENSED_LOCATION = {
+    "location_wrong": (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature'
+        " we calculated does not match the signature you provided. Check your key and signing method.</Message><BucketN"
+        "ame>example-project</BucketName><Resource>/example-project</Resource><RequestId>18F4AE218EADC941</RequestId><H"
+        "ostId>dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af9251148b658df7ac2e3e8</HostId></Error>"
+    ),
+    "location_absent": (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InvalidAccessKeyId</Code><Message>The Access Key Id you pr'
+        "ovided does not exist in our records.</Message><BucketName>example-project</BucketName><Resource>/example-proj"
+        "ect</Resource><RequestId>18F4AE219EF3FE2C</RequestId><HostId>dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af925114"
+        "8b658df7ac2e3e8</HostId></Error>"
+    ),
+    "location_disabled": (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InvalidAccessKeyId</Code><Message>Your account is disabled'
+        "; please contact your administrator.</Message><BucketName>example-project</BucketName><Resource>/example-proje"
+        "ct</Resource><RequestId>18F4AE21B86A6004</RequestId><HostId>dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af9251148"
+        "b658df7ac2e3e8</HostId></Error>"
+    ),
+}
+
+
+class LicensedRefusalTest(unittest.TestCase):
+    """The refusals of a licensed server fit the declared forms as they are, and each is one answer to the module: the account does not sign in. The
+    module never calls it a wrong password and decides nothing from it: the status of a user comes from root's or the audit identity's read, and the
+    one write that a refused sign-in can lead to, the password of an approved repair, is sent only to a user that reads enabled
+    (``WriteProofTest.test_a_password_is_set_only_on_a_user_that_reads_as_exactly_made``).
+
+    Failure modes: a real refusal is not in the declared form, so a deploy stops with the reason of an offline server; a disabled account is given the
+    password file's value."""
+
+    def test_each_refusal_of_the_listing_and_of_the_location_read_is_a_sign_in_that_is_refused(self) -> None:
+        for name, output in LICENSED_LISTING.items():
+            with self.subTest(name):
+                self.assertIs(False, bootstrap.signed_in(lambda call, output=output: bootstrap.Result(1, output), USER, "example-project", OTHER_VALUE))
+        for name, body in LICENSED_LOCATION.items():
+            with self.subTest(name):
+                answer = printed(403, body)
+                self.assertIs(False, bootstrap.location_signed_in(lambda call, answer=answer: answer, AIRBYTE_USER, "example-project", OTHER_VALUE))
+
+    def test_a_disabled_account_whose_sign_in_is_refused_is_never_given_a_password_by_the_approved_repair(self) -> None:
+        world = deployed()
+        refused = bootstrap.Result(1, LICENSED_LISTING["sign_in_disabled"])
+
+        def disabled_after_the_look(call: Any) -> Any:
+            """The server, whose project user is disabled once the root step has read it, as a change by hand in the middle of a run would leave it."""
+            if call.kind == "sign_in":
+                world.server.users[USER]["status"] = "disabled"
+                return refused
+            return world.server(call)
+
+        with self.assertRaises(bootstrap.BootstrapError):
+            world.run(repair=True, runner=disabled_after_the_look)
+        self.assertEqual([], world.server.writes())
+        self.assertEqual(PROJECT_VALUE, world.server.users[USER]["password"])
 
 
 class SignInAnswerTest(unittest.TestCase):
@@ -3378,13 +4245,13 @@ class AccountNoticeTest(unittest.TestCase):
                 return error_answer("AccessDenied")
             return world.server(call)
 
-        self.assertTrue(self.notice(world, runner=reply).startswith("the AIStor account for Airbyte"))
+        self.assertEqual(bootstrap.GROUP_NOTICE.format(label="the airbyte user"), self.notice(world, runner=reply))
         self.assertEqual({AIRBYTE_USER: ["synthetic-group"]}, world.marker.recorded)
 
     def test_a_first_read_of_the_airbyte_user_that_is_not_whole_gives_its_notice(self) -> None:
         world = first_bootstrap()
         runner, _ = stale_once(world, ("admin", "user", "info", "aistor", AIRBYTE_USER), bootstrap.Result(0, '{"status":"success"}'))
-        self.assertTrue(self.notice(world, runner=runner).startswith("the AIStor account for Airbyte"))
+        self.assertEqual(bootstrap.ACCOUNT_NOTICE.format(label="the airbyte user"), self.notice(world, runner=runner))
         self.assertEqual([], world.server.writes())
 
     def test_every_failed_or_changed_answer_of_each_kind_of_run_gives_a_notice(self) -> None:
@@ -3436,7 +4303,7 @@ class ParsedAnswerTest(unittest.TestCase):
         reply, intercepted = stale_once(world, ("admin", "user", "info", "aistor", AIRBYTE_USER), error_answer(bootstrap.NO_SUCH_USER))
         with self.assertRaises(bootstrap.BootstrapError) as caught:
             world.run(runner=reply)
-        self.assertIn("Airbyte", caught.exception.notice or "")
+        self.assertEqual(bootstrap.ACCOUNT_NOTICE.format(label="the airbyte user"), caught.exception.notice)
         self.assertEqual([1], intercepted)
         self.assertEqual((False, False), (world.marker.exists, AIRBYTE_POLICY in world.server.policies))
         self.assertNotIn("user_add", world.server.writes())
@@ -3517,7 +4384,7 @@ class ParsedAnswerTest(unittest.TestCase):
     def test_a_group_named_twice_or_an_error_with_another_status_is_not_the_answer(self) -> None:
         """From the round 15 plants: a user answer that names one group twice is not whole, and a failed answer whose status is not ``error`` holds no
         error code that the step may read."""
-        info = {"status": "success", "accessKey": "u", "userStatus": "enabled", "policyName": "p"}
+        info = {"status": "success", "accessKey": "u", "userStatus": "enabled", "policyName": "p", "updatedAt": READ_TIME}
         once, twice = [{"name": GROUP}], [{"name": GROUP}, {"name": GROUP}]
         self.assertEqual(("enabled", ["p"], [GROUP]), bootstrap.parse_user_info(json.dumps(info | {"memberOf": once})), "control: one group")
         with self.assertRaises(bootstrap.BootstrapError):
@@ -3541,12 +4408,12 @@ def scenario_world(scenario: str) -> World:
         return World(airbyte=True)
     world = first_bootstrap() if scenario.startswith("first") else deployed(airbyte=True)
     if scenario == "repair enabled":
-        world.server.users[USER]["policies"].append("consoleAdmin")
+        world.server.policies[POLICY]["Statement"].append(WIDER)
     elif scenario.startswith("repair"):
         world.server.users[USER]["status"] = "disabled"
     if scenario == "repair extra":
-        world.server.users[USER]["policies"].append("consoleAdmin")
-        world.server.users[USER]["groups"] = ["admins"]
+        world.server.users[USER]["policies"] = []
+        world.server.policies[POLICY]["Statement"].append(WIDER)
     if scenario.endswith("grouped"):
         world.marker.recorded = {USER: [GROUP], AIRBYTE_USER: [GROUP]}
         world.server.known_groups.add(GROUP)
@@ -3581,6 +4448,7 @@ CHANGES = (
     {"userStatus": "disabled"},
     {"userStatus": "enabled"},
     {"policyName": "consoleAdmin"},
+    {"policyName": f"{POLICY},{POLICY}"},
     {"memberOf": [{"name": GROUP}]},
     {"memberOf": [{"name": GROUP}, {"name": GROUP}]},
     {"memberOf": [{"name": "a group name of another form!"}]},
@@ -3601,8 +4469,11 @@ CHANGES = (
     # Round 17: each write's answer for another user, group or policy.
     {"user": "synthetic-other"},
     {"policiesAttached": ["synthetic-other"]},
-    {"policiesDetached": ["synthetic-other"]},
-    {"members": ["synthetic-other"]},
+    # Each answer for the holders of a policy: nobody, another user, a group, another policy.
+    {"result": {"timestamp": READ_TIME}},
+    {"result": {"timestamp": READ_TIME, "policyMappings": [{"policy": POLICY, "users": [USER, "synthetic-other"], "groups": None}]}},
+    {"result": {"timestamp": READ_TIME, "policyMappings": [{"policy": POLICY, "users": [USER], "groups": [GROUP]}]}},
+    {"result": {"timestamp": READ_TIME, "policyMappings": [{"policy": "synthetic-other", "users": [USER], "groups": None}]}},
     {"secretKey": "synthetic-other"},
     {"isGroup": True},
 )
@@ -3684,21 +4555,22 @@ ACCOUNT_STEPS = {
     "parse_policy_created",
     "parse_user_added",
     "parse_user_enabled",
-    "parse_user_disabled",
-    "disable_user",
     "enable_user",
     "create_read_back_policy",
     "create_read_back_user",
     "parse_policy_attached",
-    "parse_policy_detached",
-    "parse_group_removed",
+    "stop_on_foreign",
+    "policy_holders",
+    "parse_policy_holders",
+    "stop_on_shared",
     "parse_policy_info",
     "reconcile_root",
     "inspect_account",
     "create_only",
     "checked_root",
     "recorded_members",
-    "grant_problems",
+    "read_back_problems",
+    "user_problems",
     "group_members",
     "parse_group_info",
     "settle",
@@ -3903,6 +4775,7 @@ class ClosedReplyTest(unittest.TestCase):
 
     def test_each_answer_is_whole_only_in_its_own_field_set(self) -> None:
         user = {"status": "success", "accessKey": "u", "policyName": "p", "userStatus": "enabled", "memberOf": [{"name": GROUP, "policies": ["p"]}]}
+        user["updatedAt"] = READ_TIME
         policy: dict[str, Any] = {
             "status": "success",
             "policy": "p",
@@ -3910,7 +4783,7 @@ class ClosedReplyTest(unittest.TestCase):
             "policyInfo": {"PolicyName": "p", "Policy": {}, "CreateDate": "d", "UpdateDate": "d"},
         }
         group = {"status": "success", "groupName": "g", "groupStatus": "enabled", "groupPolicy": "readwrite", "members": ["a"]}
-        user_row = {"status": "success", "accessKey": "u", "policyName": "p", "userStatus": "enabled"}
+        user_row = {"status": "success", "accessKey": "u", "policyName": "p", "userStatus": "enabled", "updatedAt": NO_TIME}
         policy_row = {"status": "success", "policy": "p", "policyInfo": EMPTY_POLICY, "isGroup": False}
 
         def lines(*rows: dict[str, Any]) -> Any:
@@ -3988,7 +4861,7 @@ class SetupReplyRound17Test(unittest.TestCase):
                 return bootstrap.Result(0, answer.output.replace("</Error>", "<SyntheticUnexpected/></Error>"))
             return world.server(call)
 
-        self.refuses(world, reply, "Airbyte")
+        self.refuses(world, reply, "the airbyte user")
         self.assertEqual((False, []), (world.marker.exists, world.airbyte_bao.written))
 
     def test_a_later_orphan_account_stops_a_first_bootstrap_before_any_account_write(self) -> None:
@@ -4028,7 +4901,7 @@ class SetupReplyRound17Test(unittest.TestCase):
         self.assertEqual([], world.server.writes())
 
     def test_a_create_answered_with_success_beside_an_error_stops_before_the_next_write(self) -> None:
-        for kind, expected in (("policy_create", ["user_add", "admin user disable", "policy_create"]), ("user_add", ["user_add"])):
+        for kind, expected in (("policy_create", ["policy_create"]), ("user_add", ["policy_create", "user_add"])):
             with self.subTest(kind=kind):
                 world = World(airbyte=True)
 
@@ -4062,26 +4935,22 @@ class SetupReplyRound17Test(unittest.TestCase):
             world.run()
 
     def test_a_write_answered_for_another_account_policy_group_or_password_is_not_done_and_nothing_follows_it(self) -> None:
-        def repaired() -> World:
+        def repaired(status: str) -> World:
             world = deployed(airbyte=True)
-            user = world.server.users[USER]
-            user["status"], user["policies"], user["groups"] = "disabled", [*user["policies"], "consoleAdmin"], ["admins"]
+            world.server.users[USER].update(status=status, policies=[])
             return world.settle()
 
         for label, words, name, value, repair in (
-            ("the policy create", ("policy_create",), "policy", "synthetic-other", False),
-            ("the policy create of a group", ("policy_create",), "isGroup", True, False),
-            ("the user add of another user", ("user_add",), "accessKey", "synthetic-other", False),
-            ("the user add of another password", ("user_add",), "secretKey", OTHER_VALUE, False),
-            ("the attach to another user", ("read", "attach"), "user", "synthetic-other", False),
-            ("the attach of another policy", ("read", "attach"), "policiesAttached", ["synthetic-other"], False),
-            ("the detach of another policy", ("read", "detach"), "policiesDetached", ["synthetic-other"], True),
-            ("the removal from another group", ("read", "remove"), "groupName", "synthetic-other", True),
-            ("the removal of another user", ("read", "remove"), "members", ["synthetic-other"], True),
-            ("the enable of another user", ("read", "enable"), "accessKey", "synthetic-other", True),
+            ("the policy create", ("policy_create",), "policy", "synthetic-other", ""),
+            ("the policy create of a group", ("policy_create",), "isGroup", True, ""),
+            ("the user add of another user", ("user_add",), "accessKey", "synthetic-other", ""),
+            ("the user add of another password", ("user_add",), "secretKey", OTHER_VALUE, ""),
+            ("the attach to another user", ("read", "attach"), "user", "synthetic-other", ""),
+            ("the attach of another policy", ("read", "attach"), "policiesAttached", ["synthetic-other"], ""),
+            ("the enable of another user", ("read", "enable"), "accessKey", "synthetic-other", "disabled"),
         ):
             with self.subTest(label):
-                world = repaired() if repair else World(airbyte=True)
+                world = repaired(repair) if repair else World(airbyte=True)
                 sent: list[int] = []
 
                 def reply(call: Any, world: World = world, words: tuple[str, ...] = words, name: str = name, value: Any = value, sent: list[int] = sent) -> Any:
@@ -4093,7 +4962,7 @@ class SetupReplyRound17Test(unittest.TestCase):
                     return answer
 
                 with self.assertRaises(bootstrap.BootstrapError) as caught:
-                    world.run(repair=repair, runner=reply)
+                    world.run(repair=bool(repair), runner=reply)
                 self.assertIsNotNone(caught.exception.notice)
                 self.assertEqual(sent, [len(world.server.writes())], "no write follows")
 
@@ -4281,6 +5150,95 @@ class ComposeErrorTest(unittest.TestCase):
         self.assertEqual(before, [kept(world)])
         self.assertIsNotNone(caught.exception.notice)
         self.assertNotIn("synthetic exec status", f"{caught.exception} {caught.exception.notice}")
+
+
+class RealAnswerTest(unittest.TestCase):
+    """The live deploy stopped at the first answer of the real client, which held a field that no form declared. Every form of ``REPLIES`` that the run
+    against the pinned image holds takes that run's answer (``REAL``), and each parser reads from it what the server said."""
+
+    def test_every_form_that_the_run_holds_has_its_real_answer_and_takes_it_whole(self) -> None:
+        self.assertEqual(set(bootstrap.REPLIES) - NOT_IN_EVIDENCE, {form for form, _, _ in REAL.values()})
+        for name, (form, _, _) in REAL.items():
+            for document in real_documents(name):
+                with self.subTest(name):
+                    if form == "aistor.s3_error":
+                        self.assertEqual("AccessDenied", bootstrap.accepted_xml("Error", bootstrap.REPLIES[form], document)["Code"])
+                    else:
+                        self.assertIsInstance(bootstrap.accepted_json(bootstrap.REPLIES[form], document), dict)
+
+    def test_the_reads_give_the_status_the_policies_and_the_groups_that_the_server_printed(self) -> None:
+        expected = {
+            "user new": ("enabled", [], []),
+            "user disabled with policies and a group": ("disabled", [POLICY, "readonly"], [REAL_GROUP]),
+            "user in a group": ("enabled", [], [REAL_GROUP]),
+            "user with its policy": ("enabled", [POLICY], []),
+        }
+        for name, found in expected.items():
+            with self.subTest(name):
+                self.assertEqual(found, bootstrap.parse_user_info(real(name).output, USER))
+        self.assertEqual([AUDIT_USER, USER], bootstrap.parse_list(real("user list"), "user", [USER, AUDIT_USER]))
+        policies = bootstrap.parse_list(real("policy list"), "policy", [POLICY, AUDIT_POLICY])
+        self.assertLessEqual({POLICY, AUDIT_POLICY, "readonly", "consoleAdmin"}, set(policies))
+        self.assertIs(True, bootstrap.parse_policy_info(real("policy"), bootstrap.policy_document(BUCKET), POLICY))
+        self.assertEqual([USER], bootstrap.parse_group_info(real("group"), REAL_GROUP))
+        self.assertEqual([], bootstrap.parse_group_info(real("group with no member"), REAL_GROUP))
+
+    def test_the_refusals_give_their_codes_and_a_refused_attach_for_a_disabled_user_is_no_absence_of_a_policy_or_group(self) -> None:
+        codes = {
+            "no such user": bootstrap.NO_SUCH_USER,
+            "no such policy": bootstrap.NO_SUCH_POLICY,
+            "no such group": bootstrap.NO_SUCH_GROUP,
+            "attach refused for a disabled user": bootstrap.NO_SUCH_USER,
+            "listing refused": "AccessDenied",
+            "bucket refused without a license": "AccessDenied",
+        }
+        self.assertEqual(codes, {name: bootstrap.error_code(real(name)) for name in codes})
+        self.assertIsNone(bootstrap.parse_policy_info(real("no such policy"), bootstrap.policy_document(BUCKET), POLICY))
+        for name in ("listing refused", "bucket refused without a license"):
+            with self.subTest(name), self.assertRaises(bootstrap.BootstrapError) as caught:
+                bootstrap.verdict(real(name), "the project user")
+            self.assertIn("AccessDenied", str(caught.exception))
+
+    def test_the_holders_answers_give_the_users_and_the_groups_of_the_policy_that_was_asked_for_and_of_no_other(self) -> None:
+        expected = {
+            "holders of a policy that nobody holds": ([], []),
+            "holders one user": (["user_one"], []),
+            "holders two users": (["user_one", "user_two"], []),
+            "holders two users and a group": (["user_one", "user_two"], ["group_one"]),
+        }
+        for name, found in expected.items():
+            with self.subTest(name):
+                self.assertEqual(found, bootstrap.parse_policy_holders(real(name), "p_one"))
+        for name in list(expected)[1:]:
+            with self.subTest(name, asked="another policy"), self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.parse_policy_holders(real(name), "p_two")
+
+    def test_the_raw_answers_of_the_audit_identity_read_as_the_user_or_as_the_refusal_that_they_are(self) -> None:
+        self.assertEqual(("enabled", [], []), bootstrap.parse_user_info(bootstrap.parse_audit_user_info(real("raw user"), USER).output, USER))
+        shaped = bootstrap.parse_audit_user_info(real("raw user with its policy"), USER)
+        self.assertEqual(("enabled", [POLICY], []), bootstrap.parse_user_info(shaped.output, USER))
+        refused = {"raw access denied": ("AccessDenied", False), "raw wrong password": ("SignatureDoesNotMatch", True), "raw disabled": (AUTH_ERROR, True)}
+        for name, (code, sign_in_refused) in refused.items():
+            with self.subTest(name):
+                self.assertEqual(code, bootstrap.error_code(bootstrap.parse_audit_user_info(real(name), USER)))
+                self.assertIs(sign_in_refused, bootstrap.parse_audit_refusal(real(name)))
+        with self.assertRaises(bootstrap.BootstrapError) as caught:
+            bootstrap.parse_location(real("location refused without a license"), BUCKET)
+        self.assertIn("AccessDenied", str(caught.exception))
+
+    def test_the_answer_of_each_write_confirms_that_write_and_no_other(self) -> None:
+        writes: dict[str, tuple[Callable[..., None], tuple[str, ...], tuple[str, ...]]] = {
+            "policy created": (bootstrap.parse_policy_created, (POLICY,), (AUDIT_POLICY,)),
+            "user added": (bootstrap.parse_user_added, (USER, PROJECT_VALUE), (USER, AUDIT_VALUE)),
+            "user enabled": (bootstrap.parse_user_enabled, (USER,), (AUDIT_USER,)),
+            "policy attached": (bootstrap.parse_policy_attached, (POLICY, USER), (AUDIT_POLICY, USER)),
+        }
+        for name, (parse, sent, other) in writes.items():
+            with self.subTest(name):
+                self.assertIsNone(parse(real(name), *sent))
+                with self.assertRaises(bootstrap.BootstrapError) as caught:
+                    parse(real(name), *other)
+                self.assertNotIn(PROJECT_VALUE, str(caught.exception))
 
 
 if __name__ == "__main__":

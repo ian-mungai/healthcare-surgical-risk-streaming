@@ -69,13 +69,12 @@ ROOT_CALL_KINDS = {"read", "user_add", "policy_create", "sign_in", "audit", "aud
 ROOT_READS = {
     ("admin", "policy", "info"),
     ("admin", "user", "info"),
-    ("admin", "policy", "detach"),
     ("admin", "policy", "attach"),
     ("admin", "user", "enable"),
-    ("admin", "user", "disable"),
-    ("admin", "group", "remove"),
-    # Read only: the check that a group the root step took the account out of no longer names it, before the account is enabled.
+    # Read only: whether a group that the group record keeps still names the account, before the account is given anything.
     ("admin", "group", "info"),
+    # Read only: the users and the groups that hold a policy, before its document is written.
+    ("admin", "policy", "entities"),
     # Read only: the whole lists that must agree with a fresh read that the Airbyte account's user or policy is absent before its create (lead rule C9 a).
     ("admin", "user", "list"),
     ("admin", "policy", "list"),
@@ -690,7 +689,7 @@ class StoragePlaybookTest(unittest.TestCase):
         copy = tasks[record]["ansible.builtin.copy"]
         self.assertEqual(("0", "0", "0400", False), (copy["owner"], copy["group"], copy["mode"], copy["force"]))
         self.assertEqual("compose_stack_aistor_licence_present and not compose_stack_aistor_project_marker.stat.exists", tasks[record]["when"])
-        module = next(task for task in tasks_of("aistor_workload_users.yml") if "aistor_workload_users" in task)["aistor_workload_users"]
+        module = next(task for task in flat(tasks_of("aistor_workload_users.yml")) if "aistor_workload_users" in task)["aistor_workload_users"]
         self.assertNotIn("first_bootstrap", module, "the record is the only authority to resume a bootstrap with root")
 
     def test_the_host_copy_is_removed_before_either_record_changes_so_an_interrupted_step_leaves_no_claim_that_the_authority_does_not_make(self) -> None:
