@@ -259,13 +259,12 @@ PINNED_JOBS: dict[str, dict[str, Any]] = {
     },
     "guards": {
         "name": "Planted faults through the real commit path, shard ${{ matrix.shard }} of 8",
-        "timeout-minutes": 300,
+        "timeout-minutes": 15,
         "outputs": LEG_OUTPUTS["guards"],
         "steps": [
             CHECKOUT_STEP,
             PYTHON_STEP,
             {"run": "make setup"},
-            COMPOSE_STEP,
             {"run": SHARD_COMMAND, "env": {"SHARD": "${{ matrix.shard }}"}},
             TAIL_STEP,
             RECORD_CHECK_STEP,
@@ -975,6 +974,7 @@ COMPOSE_YAML = (
     + "".join(f"          {line}\n" for line in COMPOSE_SCRIPT.splitlines())
     + f'        env:\n          COMPOSE_VERSION: "{COMPOSE_VERSION}"\n          COMPOSE_SHA256: {COMPOSE_SHA256}\n'
 )
+HOOKS_RUN = "      - run: make check\n"
 TERRAFORM = "      - run: make check-terraform\n"
 ANSIBLE = "      - run: make check-ansible\n"
 SLOW_RUN = '      - run: make test-slow SHARD="${SHARD}/2"\n'
@@ -1008,7 +1008,7 @@ LEG_YAML = (
 )
 GUARD_NAME = "    name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8\n"
 INFRASTRUCTURE_HEAD = "    name: Static checks of the Terraform and Ansible code\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10"
-GUARD_RUNS = "    runs-on: ubuntu-24.04\n    timeout-minutes: 300"
+GUARD_RUNS = "    runs-on: ubuntu-24.04\n    timeout-minutes: 15"
 HEADROOM_TOP = "    needs: [hooks, infrastructure, slow, guards, deadline, required]\n    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10"
 HEADROOM_RUN = "      - run: make headroom\n"
 PART_FUNCTION_END = "              failed=1\n            fi\n          }\n          check_part 1"
@@ -1061,7 +1061,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         TERRAFORM + "        if: github.event_name == 'push'\n",
         "infrastructure: step 5 runs behind the condition",
     ),
-    "the guard suite never run": (GUARDS, GUARDS + "        if: false\n", "guards: step 5 runs behind the condition False"),
+    "the guard suite never run": (GUARDS, GUARDS + "        if: false\n", "guards: step 4 runs behind the condition False"),
     "a guard job's failure tolerated": (
         GUARD_NAME + GUARD_RUNS,
         GUARD_NAME + "    continue-on-error: true\n" + GUARD_RUNS,
@@ -1100,7 +1100,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "a guards step in another folder": (
         GUARDS,
         GUARDS + "        working-directory: docs\n",
-        "guards: step 5 sets the working directory 'docs'",
+        "guards: step 4 sets the working directory 'docs'",
     ),
     "every shell of the guards job replaced": (
         GUARD_NAME + GUARD_RUNS,
@@ -1114,13 +1114,13 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     ),
     "a key set twice": (
         GUARD_NAME + GUARD_RUNS,
-        GUARD_NAME + "    runs-on: ubuntu-24.04\n    timeout-minutes: 99\n    timeout-minutes: 300",
+        GUARD_NAME + "    runs-on: ubuntu-24.04\n    timeout-minutes: 99\n    timeout-minutes: 15",
         "a key is set twice",
     ),
     "the guards job's timeout changed": (
         GUARD_NAME + GUARD_RUNS,
-        GUARD_NAME + GUARD_RUNS.replace("minutes: 300", "minutes: 120"),
-        "guards: its timeout is 120 minutes, not 300",
+        GUARD_NAME + GUARD_RUNS.replace("minutes: 15", "minutes: 12"),
+        "guards: its timeout is 12 minutes, not 15",
     ),
     "the hooks job renamed": (
         "    name: Hooks on every file and the commit messages\n",
@@ -1325,15 +1325,15 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the commit messages not checked": ("commit-range", "commit-range-skipped", "hooks: it runs"),
     "the guard suite removed": (GUARDS + SHARD_YAML, "", "guards: the suite runs []"),
     "the guard setup removed": (
-        "      - run: make setup\n" + COMPOSE_YAML + GUARDS,
-        COMPOSE_YAML + GUARDS,
-        "guards: it runs " + str([COMPOSE_SCRIPT, SHARD_COMMAND])[:-1],
+        "      - run: make setup\n" + GUARDS,
+        GUARDS,
+        "guards: it runs " + str([SHARD_COMMAND])[:-1],
     ),
-    "the host's Compose not installed for the guards": (COMPOSE_YAML + GUARDS, GUARDS, "guards: it runs ['make setup', 'make test-guards"),
+    "the host's Compose not installed for the hooks": (COMPOSE_YAML + HOOKS_RUN, HOOKS_RUN, "hooks: it runs ['make setup', 'make check"),
     "the host's Compose installed without its checksum": (
-        COMPOSE_YAML + GUARDS,
-        COMPOSE_YAML.replace(" --check --strict", "") + GUARDS,
-        "guards: it runs ['make setup', 'curl ",
+        COMPOSE_YAML + HOOKS_RUN,
+        COMPOSE_YAML.replace(" --check --strict", "") + HOOKS_RUN,
+        "hooks: it runs ['make setup', 'curl ",
     ),
     "another Python in one job": (
         'python-version: "3.14.11"\n          cache',
@@ -1419,7 +1419,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     ),
     "the deadline record not kept": (DEADLINE_UPLOAD, "", "deadline: it has 5 steps, not 6"),
     "the deadline record check removed": (DEADLINE_CHECK, DEADLINE_RUN, ("deadline: it has 5 steps, not 6", "deadline: it has 0 steps named")),
-    "the guard record check removed": (GUARD_CHECK, TAIL_YAML, ("guards: it has 8 steps, not 9", "guards: it has 0 steps named")),
+    "the guard record check removed": (GUARD_CHECK, TAIL_YAML, ("guards: it has 7 steps, not 8", "guards: it has 0 steps named")),
     "the deadline record check after the upload": (
         DEADLINE_CHECK + DEADLINE_UPLOAD,
         DEADLINE_RUN + DEADLINE_UPLOAD + CHECK_YAML,
@@ -1428,7 +1428,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the guard record check before the log tail": (
         GUARD_CHECK,
         CHECK_YAML + TAIL_YAML,
-        ("guards: step 6, 7 differs from the pinned one",),
+        ("guards: step 5, 6 differs from the pinned one",),
     ),
     "the deadline record check only after a success": (
         DEADLINE_CHECK,
@@ -1443,12 +1443,12 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "the guard record check only after a failure": (
         GUARD_CHECK,
         TAIL_YAML + CHECK_YAML.replace("${{ !cancelled() }}", "failure()"),
-        "guards: step 7 differs from the pinned one",
+        "guards: step 6 differs from the pinned one",
     ),
     "the guard record check's failure tolerated": (
         GUARD_CHECK,
         GUARD_CHECK.replace("        run: |\n", "        continue-on-error: true\n        run: |\n", 1),
-        "guards: continue-on-error is set on step 7",
+        "guards: continue-on-error is set on step 6",
     ),
     "the deadline record check in another folder": (
         DEADLINE_CHECK,
@@ -1535,21 +1535,21 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
         DEADLINE_UPLOAD.replace("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "0000000000000000000000000000000000000000"),
         "deadline: step 6 differs from the pinned one",
     ),
-    "the guard record not kept": (GUARD_UPLOAD, "", "guards: it has 8 steps, not 9"),
+    "the guard record not kept": (GUARD_UPLOAD, "", "guards: it has 7 steps, not 8"),
     "the guard record kept only after a success": (
         GUARD_UPLOAD,
         GUARD_UPLOAD.replace("${{ !cancelled() }}", "success()"),
-        "guards: step 8 runs behind the condition 'success()'",
+        "guards: step 7 runs behind the condition 'success()'",
     ),
     "the guard record upload without a file is no error": (
         GUARD_UPLOAD,
         GUARD_UPLOAD.replace("if-no-files-found: error", "if-no-files-found: ignore"),
-        "guards: step 8 differs from the pinned one",
+        "guards: step 7 differs from the pinned one",
     ),
     "the guard record of every shard kept under one name": (
         "name: guard-record-shard-${{ matrix.shard }}",
         "name: guard-record",
-        "guards: step 8 differs from the pinned one",
+        "guards: step 7 differs from the pinned one",
     ),
     "the required job skipped after a failure": ("    if: always()\n", "", "required: its condition is None, not always()"),
     "the required job run only after success": ("    if: always()\n", "    if: success()\n", "required: its condition is 'success()', not always()"),
@@ -1695,7 +1695,7 @@ PLANTS: dict[str, tuple[str | tuple[str, ...], str | tuple[str, ...], str | tupl
     "a guard leg step that runs after a failure": (
         "        name: Set this shard's own success output\n",
         "        name: Set this shard's own success output\n        if: always()\n",
-        "guards: step 9 runs behind the condition 'always()'",
+        "guards: step 8 runs behind the condition 'always()'",
     ),
     "a guard leg step without its id": ("      - id: leg\n        name:", "      - name:", "guards: its last step is not the one with the id leg"),
     "the guard leg step removed": (LEG_YAML, "", ("guards: it runs", "guards: its last step is not the one with the id leg")),
@@ -1768,24 +1768,24 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertEqual(duration_problems(WORKFLOW_TEXT), [])
 
     def test_a_timeout_under_twice_its_duration_or_without_one_is_named(self) -> None:
-        """The plants of the duration rule: the guards limit cut below twice its 148 recorded minutes, a duration removed and a job without a limit."""
-        guards_line = "    timeout-minutes: 300 # measured 148 min"
+        """The plants of the duration rule: the guards limit cut below twice its 5 recorded minutes, a duration removed and a job without a limit."""
+        guards_line = "    timeout-minutes: 15 # measured 5 min"
         self.assertEqual(WORKFLOW_TEXT.count(guards_line), 1, "the guards job's timeout line, with its recorded duration")
         planted = {
             "the guards limit below twice its duration": (
                 guards_line,
-                guards_line.replace("minutes: 300", "minutes: 295"),
-                "guards: its timeout of 295 minutes is less than 2 times",
+                guards_line.replace("minutes: 15", "minutes: 9"),
+                "guards: its timeout of 9 minutes is less than 2 times",
             ),
             "the guards duration removed": (
                 guards_line,
-                "    timeout-minutes: 300 # (hosted)\n    # was:",
-                "guards: its timeout of 300 minutes has no 'measured N min' duration",
+                "    timeout-minutes: 15 # (hosted)\n    # was:",
+                "guards: its timeout of 15 minutes has no 'measured N min' duration",
             ),
             "the guards duration raised past half the limit": (
                 guards_line,
-                guards_line.replace("measured 148", "measured 151"),
-                "guards: its timeout of 300 minutes is less than 2 times",
+                guards_line.replace("measured 5", "measured 8"),
+                "guards: its timeout of 15 minutes is less than 2 times",
             ),
         }
         for label, (old, new, diagnostic) in planted.items():

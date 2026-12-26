@@ -1,9 +1,8 @@
 # Check-first checks: each check runs at the cheapest layer that can do its job, and hosted CI runs every check in full.
-# 1. Commit hooks: the commit and commit-msg stages below (secrets in the staged changes, credential and data files, privacy, the README review record, Ruff,
-#    MyPy, the quick tests and the commit message). The quick tests take most of the time and run in 4 processes (scripts/quality/parallel_tests.py: one
-#    process finds every test and then splits; its text gives the limits of a pass): 467 s for 12,189 tests on Dec 22 2026, in a first run without saved
-#    times, on a 16-core Mac that ran two other test runs at the same time. `make check` runs the manual stage on every file; the hosted hooks job runs it, and so it
-#    also scans every lock file (Trivy) and the secrets and format of every commit message of the history.
+# 1. Commit hooks: the commit and commit-msg stages below (secrets in the staged changes, credential and data files, privacy, Ruff, MyPy and
+#    the commit message). A commit runs no test group. `make check` runs the manual stage on every file; the hosted hooks job runs it, and so it also runs
+#    every quick test in 4 processes (scripts/quality/parallel_tests.py: one process finds every test and then splits; its text gives the limits of a pass)
+#    and scans every lock file (Trivy) and the secrets and format of every commit message of the history.
 # 2. Push gate, before every push to any branch: a plain Git pre-push hook, not a pre-commit hook, because pre-commit gives its hooks no standard input and stashes
 #    unstaged changes. `make setup` installs it (scripts/quality/push_hook.py). It reads Git's input and, for the commits that the push sends (read
 #    conservatively: whatever the remote ref in the input does not hold), refuses a push while tracked files have uncommitted changes and runs the secret scan of
@@ -14,7 +13,7 @@
 #    One hook is shared by every worktree: it records the gate version that `make setup` installed it for (GATE_VERSION in scripts/quality/push_gate.py) and refuses a
 #    push from a worktree whose gate is missing or older, naming the fix: `make setup` or a rebase. A gate file that sed cannot read stops the push as a sed failure.
 # 3. Hosted CI (.github/workflows/ci.yml): every check in full on each push of a work branch, each pull request, the squash-merge commit on main, every Monday and
-#    on demand. One exception: it has no local review record, so its manual stage checks only that the record is ignored and untracked.
+#    on demand.
 # Terraform providers are pinned by hash in infra/.terraform.lock.hcl and are not vulnerability-scanned: Trivy 0.76.2 detects no package in a Terraform lock file.
 # Every hook is local and pinned: pre-commit, Ruff and MyPy come from requirements.txt in .venv, and gitleaks from scripts/quality/install_tools.py in .tools.
 # Run `make setup` once: it installs the commit and commit-msg hooks, the privacy hook and the pre-push hook. The slow tests (tests/slow: Ansible playbook runs,
@@ -70,20 +69,6 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
-      - id: documentation-review
-        name: The README review record matches the staged files
-        entry: .venv/bin/python -m scripts.quality.documentation_review check
-        language: system
-        pass_filenames: false
-        always_run: true
-        stages: [pre-commit]
-      - id: documentation-review-untracked
-        name: The README review record stays out of Git
-        entry: .venv/bin/python -m scripts.quality.documentation_review check-untracked
-        language: system
-        pass_filenames: false
-        always_run: true
-        stages: [manual]
       - id: ruff-format
         name: Python is formatted (Ruff)
         entry: .venv/bin/ruff format --check .
@@ -108,6 +93,7 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+        stages: [manual]
       - id: commit-message
         name: The commit message follows Conventional Commits and carries no assistant credit
         entry: .venv/bin/python -m scripts.quality.repo_checks commit-msg

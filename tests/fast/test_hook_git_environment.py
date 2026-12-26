@@ -64,7 +64,7 @@ class ProbeTest(unittest.TestCase):
 
 
 def hook_test_command() -> list[str]:
-    """The arguments that the commit hook's test entry gives to the project's Python."""
+    """The arguments that the hooks' test entry gives to the project's Python. Hosted CI runs that entry; a commit hook is the harder place for it."""
     config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
     (entry,) = [hook["entry"] for repository in config["repos"] for hook in repository["hooks"] if hook["id"] == "fast-tests"]
     program, *arguments = shlex.split(entry)
@@ -172,7 +172,8 @@ class OneCheckTest(unittest.TestCase):
 
 
 class PartialCommitTest(LinkedWorktreeHook):
-    """``git commit --only`` in a linked worktree, whose hook runs the commit hook's test command on a group of one test."""
+    """``git commit --only`` in a linked worktree, whose made-up hook runs the quick group's command on a group of one test. The project's
+    own commit hook runs no test; the push gate and any test started from a hook meet the same Git variables."""
 
     def setUp(self) -> None:
         super().setUp()

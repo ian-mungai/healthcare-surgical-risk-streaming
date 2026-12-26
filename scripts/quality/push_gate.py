@@ -18,9 +18,8 @@ not reachable from the remote sha that the line names, and the whole history whe
 The tracking refs of a remote are never trusted for that range, since a changed push URL or a stale ref would hide commits. They only narrow the
 changed-file checks, which are quality checks that the hosted run repeats in full. A push that sends only deletes runs no check.
 
-A push takes about as long as the quick tests that it selects. A push that runs the whole quick group takes about 8 minutes, in four processes as in the
-commit hook: a rename or delete of a Python file runs it, as the first push of a large branch can. No earlier pass is recorded or reused: every push runs its
-checks.
+A push takes about as long as the quick tests that it selects. A push that runs the whole quick group takes about 8 minutes, in four processes: a rename or
+delete of a Python file runs it, as the first push of a large branch can. No earlier pass is recorded or reused: every push runs its checks.
 """
 
 from __future__ import annotations
@@ -66,7 +65,7 @@ CHECK_TIMEOUT_SECONDS = 120
 QUICK_TIMEOUT_SECONDS = 1200
 GIT_TIMEOUT_SECONDS = 60
 QUICK_FOLDER = "tests/fast"
-# The processes of the whole group, as many as in the commit hook.
+# The processes of the whole group, as many as in the hosted hooks job.
 QUICK_WORKERS = 4
 # One process runs a selection of at most one module in this many of the group.
 QUICK_SHARE = 10
@@ -350,7 +349,7 @@ def secret_checks(ranges: list[Range], commits: list[str], tools: Path = ROOT) -
 
 
 def run_whole_group(seconds: float) -> str | None:
-    """Run the whole quick group of the current folder as the commit hook does, in this process. Its runner ends its own workers at the deadline, at an
+    """Run the whole quick group of the current folder as the hosted hooks job does, in this process. Its runner ends its own workers at the deadline, at an
     interrupt and at a stop signal. As a program of its own it would be killed alone, and its workers would run on after the gate."""
     shown = io.StringIO()
     with contextlib.redirect_stdout(shown):

@@ -341,10 +341,6 @@ OWNED_ROOTS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "The fixed runs/local folder of the repository, made in this call; the name is the caller's fixed file name",
     ),
-    ("scripts/quality/documentation_review.py", "prepare", "root"): (
-        1,
-        "The repository root, which run() requires to be the current folder; the name is the fixed RECORD",
-    ),
     ("scripts/quality/install_tools.py", "settle", "tool.folder"): (
         1,
         "The folder of a pinned tool: the module constant TOOLS plus the folder part of the tool's pinned target",

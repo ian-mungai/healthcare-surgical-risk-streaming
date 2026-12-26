@@ -38,7 +38,6 @@ from tests.e2e import commit_guards, run_record
 from tests.fast import data_cache
 from tests.fast.git_fixture import TemporaryRepository, clean_git_env
 from tests.fast.temporary_folders import outside_repositories
-from tests.fast.test_parallel_tests import SyntheticGroup
 
 HOOK_FAILURE = "Failing hook\n.....Failed\n- hook id: {hook}\n- exit code: 1\n\n{detail}\n"
 
@@ -99,77 +98,6 @@ class FaultJudgementTest(unittest.TestCase):
         self.assertTrue(commit_guards.judge_fault(worktree, 1, "notes/x.txt:1: AWS account ID\n", False).passed)
         output = HOOK_FAILURE.format(hook="privacy-scan", detail="notes/x.txt:1: AWS account ID")
         self.assertFalse(commit_guards.judge_fault(worktree, 1, output, False).passed)
-
-
-PLANTED_TEST = "tests.fast.test_planted.PlantedTest.test_planted"
-PLANTED_FAILURE = (
-    '== {module} (position 1): it failed\nF\n{name}\nTraceback (most recent call last):\n  File "x.py", line 6, in test_planted\nAssertionError: {detail}\n'
-)
-OTHER_TEST = "tests.fast.test_other.OtherTest.test_other"
-FAST_SUMMARY = "{ran} of 312 tests ran in 9 modules, {skipped} skipped, {problems}, 60 s with 4 workers; the longest: tests.fast.test_other 12.5 s\n"
-
-
-def fast_test_output(*failures: str, problems: str = "1 problem", ran: int = 312, skipped: int = 0) -> str:
-    summary = FAST_SUMMARY.format(ran=ran, skipped=skipped, problems=problems)
-    return HOOK_FAILURE.format(hook="fast-tests", detail="\n".join([*failures, summary]))
-
-
-def fast_test_case() -> commit_guards.Case:
-    return next(case for case in commit_guards.planted_cases() if case.hooks == ("fast-tests",))
-
-
-class FastTestFaultJudgementTest(unittest.TestCase):
-    """The planted fast-test fault is proven by the planted test's full name and its assertion message, and by no other failure."""
-
-    def judge(self, output: str) -> bool:
-        return commit_guards.judge_fault(fast_test_case(), 1, output, False).passed
-
-    def planted(self, detail: str = "1 != 2 : planted fast-test fault", name: str = PLANTED_TEST) -> str:
-        module, _, method = name.rsplit(".", 2)
-        return PLANTED_FAILURE.format(module=module, name=f"{method} ({name})", detail=detail)
-
-    def test_the_planted_test_failing_with_its_assertion_message_passes(self) -> None:
-        self.assertTrue(self.judge(fast_test_output(self.planted())))
-
-    def test_a_failure_of_another_test_is_not_proof_of_the_fault(self) -> None:
-        self.assertFalse(self.judge(fast_test_output(self.planted("3 != 4", OTHER_TEST))))
-
-    def test_the_planted_test_failing_with_another_message_is_not_proof(self) -> None:
-        self.assertFalse(self.judge(fast_test_output(self.planted("KeyError: 'planted'"))))
-        for detail in ("1 != 2 : planted fast-test fault (control)", "x\nAssertionError: 1 != 2 : planted fast-test fault (control)"):
-            self.assertFalse(self.judge(fast_test_output(self.planted(detail))), "a longer message is another message")
-
-    def test_the_planted_message_from_another_test_is_not_proof(self) -> None:
-        self.assertFalse(self.judge(fast_test_output(self.planted(name=OTHER_TEST))))
-
-    def test_skipped_tests_in_the_summary_do_not_hide_the_proof(self) -> None:
-        self.assertTrue(self.judge(fast_test_output(self.planted(), skipped=2)))
-
-    def test_a_summary_quoted_inside_a_failure_message_does_not_stand_for_the_run(self) -> None:
-        """Only the run's last summary line counts: a summary of one problem quoted in a message must not hide a second problem."""
-        quoted = self.planted("quoted\n" + FAST_SUMMARY.format(ran=312, skipped=2, problems="1 problem"), OTHER_TEST)
-        for ran, problems in ((312, "2 problems"), (311, "2 problems"), (311, "1 problem")):
-            with self.subTest(ran=ran, problems=problems):
-                self.assertFalse(self.judge(fast_test_output(self.planted(), quoted, problems=problems, ran=ran, skipped=2)))
-
-    def test_a_second_problem_or_a_run_without_every_test_is_not_proof(self) -> None:
-        self.assertFalse(self.judge(fast_test_output(self.planted(), self.planted("3 != 4", OTHER_TEST), problems="2 problems")))
-        self.assertFalse(self.judge(fast_test_output(self.planted(), ran=311)))
-        self.assertFalse(self.judge(HOOK_FAILURE.format(hook="fast-tests", detail=self.planted())), "the run gave no summary")
-
-
-class RealFastTestFaultTest(SyntheticGroup):
-    """Dec 23 2026: the commit hook got another runner of the fast group, whose output the judgement did not know, so the real planted fault was no proof."""
-
-    def test_the_output_of_the_hooks_own_runner_proves_the_planted_fault_and_not_its_control(self) -> None:
-        case = fast_test_case()
-        self.add("test_other.py", "import unittest\n\n\nclass OtherTest(unittest.TestCase):\n    def test_other(self) -> None:\n        pass\n")
-        for change, wanted in ((case.fault, True), (case.control, False)):
-            [text] = change.files.values()
-            self.add("test_planted.py", text)
-            run = self.run_group()
-            output = HOOK_FAILURE.format(hook="fast-tests", detail=run.stdout + run.stderr)
-            self.assertEqual((wanted, wanted), (run.returncode != 0, commit_guards.judge_fault(case, 1, output, False).passed), output)
 
 
 class ProtectedRunTest(unittest.TestCase):
@@ -461,9 +389,9 @@ class PlantedPythonPlaceTest(unittest.TestCase):
 
 
 class SeedCommitTest(unittest.TestCase):
-    """The fast group reads the last commit, and while the hooks run on a repository's first commit there is none: the copied tree is committed before any
-    hook is installed, and the baseline commit that follows runs every hook with that tree as the last commit. Git is real here; a script stands in for
-    pre-commit, and its hook notes each run and passes only when the last commit holds the tree."""
+    """While the hooks run on a repository's first commit there is no last commit to read: the copied tree is committed before any hook is installed, and the
+    baseline commit that follows runs every hook with that tree as the last commit. Git is real here; a script stands in for pre-commit, and its hook notes
+    each run and passes only when the last commit holds the tree."""
 
     HOOK = '#!/bin/sh\necho run >> "$HOME/hook_runs"\ngit cat-file -e HEAD:seed.txt\n'
     INSTALLER = f"#!/bin/sh\ncat > .git/hooks/pre-commit <<'HOOK'\n{HOOK}HOOK\nchmod +x .git/hooks/pre-commit\n"
@@ -477,25 +405,15 @@ class SeedCommitTest(unittest.TestCase):
         installer.write_text(self.INSTALLER)
         installer.chmod(0o700)
         (fixture.repo / "seed.txt").write_text("seed\n")
-        reviews: list[tuple[str, bool]] = []
-
-        def review(made: commit_guards.Fixture, mode: str) -> None:
-            reviews.append((mode, (made.home / "hook_runs").exists()))
-
-        with (
-            mock.patch.object(worktree_scan_hook, "install"),
-            mock.patch.object(commit_guards, "planted_cases", return_value=[]),
-            mock.patch.object(commit_guards.Fixture, "set_review", review),
-        ):
+        with mock.patch.object(worktree_scan_hook, "install"), mock.patch.object(commit_guards, "planted_cases", return_value=[]):
             commit_guards.run_cases(fixture, record, [], (1, 1))
-        self.assertEqual([("resolved", False)], reviews, "the baseline commit gets a finished README review before any hook runs")
         self.assertEqual([(commit_guards.BASELINE, True)], [(item.case, item.passed) for item in record.observations])
         self.assertEqual("run\n", (fixture.home / "hook_runs").read_text(), "the baseline commit alone ran the hooks")
 
 
 class FixtureTemporaryFolderTest(unittest.TestCase):
     """A commit of a fixture makes its temporary files where the caller's own commit would. Without ``TMPDIR`` they go to ``/tmp``, where macOS gives a new
-    file the group of that folder, and the fast tests that read a file's group fail in the fixture only."""
+    file the group of that folder, and a check that reads a file's group fails in the fixture only."""
 
     def test_a_command_of_the_fixture_uses_the_callers_temporary_folder(self) -> None:
         with tempfile.TemporaryDirectory(prefix="caller_tmp_") as folder, mock.patch.dict(os.environ, {"TMPDIR": folder}):
@@ -507,10 +425,9 @@ class FixtureTemporaryFolderTest(unittest.TestCase):
 
 
 class CommitDeadlineTest(unittest.TestCase):
-    """Each commit of a fixture runs every commit hook, the whole fast group included. In the hosted runs of commit
-    745b4f3 (Dec 24 2026) the group alone took 1,074 and 1,104 seconds, and a deadline of 1,200 seconds stopped the baseline commit of the other shards."""
+    """Each commit of a fixture runs every commit hook. The bundle's rule for a commit is about two minutes, so twice that is the least deadline."""
 
-    HOSTED_COMMIT_SECONDS = 1200
+    HOSTED_COMMIT_SECONDS = 120
 
     def test_no_commit_of_a_shard_is_stopped_within_twice_a_hosted_commit_and_a_stop_waits_for_a_running_commit(self) -> None:
         given: list[tuple[str, float]] = []
@@ -527,11 +444,10 @@ class CommitDeadlineTest(unittest.TestCase):
         with (
             mock.patch.object(commit_guards, "run_command", launch),
             mock.patch.object(worktree_scan_hook, "install"),
-            mock.patch.object(commit_guards.Fixture, "set_review"),  # the stand-in runs no checker, so no review record is written
         ):
             commit_guards.run_cases(fixture, record, [], (2, 8))
         commits = [timeout for verb, timeout in given if verb == "commit"]
-        self.assertEqual(8, len(commits), "the seed and baseline commits, and a control and a fault commit for each of the shard's three cases")
+        self.assertEqual(6, len(commits), "the seed and baseline commits, and a control and a fault commit for each of the shard's two cases")
         self.assertGreater(commit_guards.SHUTDOWN_SECONDS, max(commits))
         self.assertEqual({commit_guards.COMMAND_TIMEOUT_SECONDS}, {timeout for verb, timeout in given if verb != "commit"})
 

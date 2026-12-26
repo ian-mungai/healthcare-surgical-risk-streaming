@@ -670,7 +670,6 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/catalog_proof.py", "Stack.compose_run"): ("d09edbba3629",),
     ("tests/e2e/commit_guards.py", "<module>"): ("05cd0405e22c",),
     ("tests/e2e/commit_guards.py", "planted_cases"): (
-        "678238e40641",
         "b610cdbcb435",
         "6ff9ce4699ca",
         "eb5eddc20aef",

@@ -251,7 +251,7 @@ class QuickDeadlineTest(unittest.TestCase):
         whole = self.quick_check([], deleted=("scripts/removed_module.py",))
         self.assertTrue(whole.whole_group, "a deleted Python file runs the whole group")
         command = f"scripts.quality.parallel_tests {push_gate.QUICK_FOLDER} --workers {push_gate.QUICK_WORKERS}\n"
-        self.assertIn(command, (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"), "the commit hook runs the group the same way")
+        self.assertIn(command, (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"), "the hosted hooks job runs the group the same way")
         selected = self.quick_check(["scripts/process.py"])
         for case, check in (("the whole group", whole), ("a selection without a rename or delete", selected)):
             with self.subTest(case):
@@ -318,8 +318,8 @@ class ConfigurationTest(unittest.TestCase):
 
 
 class HookEnvironmentTest(unittest.TestCase):
-    """A commit hook runs the tests with ``GIT_DIR`` and ``GIT_INDEX_FILE`` set to the real repository (Nov 23 2026: a test that ran ``git init`` and
-    ``git add`` without clearing them made the shared repository bare and replaced its index)."""
+    """Git starts a hook with ``GIT_DIR`` and ``GIT_INDEX_FILE`` set to the real repository, and tests can run inside one (Nov 23 2026: a test that ran
+    ``git init`` and ``git add`` without clearing them made the shared repository bare and replaced its index)."""
 
     def test_a_repository_made_by_a_test_ignores_the_git_variables_of_the_callers_environment(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hook_env_") as folder:

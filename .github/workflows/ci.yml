@@ -97,7 +97,7 @@ jobs:
   guards:
     name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8
     runs-on: ubuntu-24.04
-    timeout-minutes: 300 # measured 148 min: estimate, no shard has ended since the fast group grew: up to 7 commits that run every hook, each about 21 min (the fast group alone took 1,104 s in run 51575857538 on Dec 24 2026), and 40 s of setup; the first full hosted run replaces it
+    timeout-minutes: 15 # measured 5 min: estimate, no hosted run yet of commits without a test group: up to 6 commits and 40 s of setup, where all 36 commits of the suite took 83 s with 4 shards at once on a 16-core Mac on Dec 25 2026; the first full hosted run replaces it
     outputs:
       shard_1: ${{ steps.leg.outputs.shard_1 }}
       shard_2: ${{ steps.leg.outputs.shard_2 }}
@@ -121,17 +121,6 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
-      - name: Install the Docker Compose version of the project's host
-        run: |
-          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
-            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
-          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
-          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
-          found="$(docker compose version --short)"
-          test "${found}" = "${COMPOSE_VERSION}"
-        env:
-          COMPOSE_VERSION: "5.8.0"
-          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
       - run: make test-guards SHARD="${SHARD}/8"
         env:
           SHARD: ${{ matrix.shard }}

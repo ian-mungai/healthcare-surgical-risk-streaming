@@ -5,12 +5,11 @@ of the cases, for parallel jobs. ``--parallel N`` runs the shards ``1/N`` to ``N
 repository, within the free cores and memory (one worker when the memory is unknown), and writes one record that lists every observation and checks that every
 case ran once. A parallel run holds one lock for the whole computer from before its worker plan until its repositories are removed, and a second one fails
 at once. ``--compare FIRST SECOND`` compares the records of two complete passing runs of the same code and of the same copied files.
-The run copies every file Git does not ignore into a temporary repository and commits the copy before any hook is installed: the fast tests read the last
-commit, and while the hooks run on a first commit there is none. It then installs the hooks and makes an empty baseline commit through all of them.
+The run copies every file Git does not ignore into a temporary repository and commits the copy before any hook is installed: while the hooks run on a first
+commit, there is no last commit to read. It then installs the hooks and makes an empty baseline commit through all of them.
 Each case then makes a passing control commit and a planted-fault commit.
 The control must advance HEAD. The fault must be refused by its named guard alone, with every message that guard is expected
-to print, and leave HEAD unchanged. The planted fast test is proven by its full test name, its assertion message and a
-summary of one failure. Every run, passing, failing, blocked or interrupted, writes one record in a new folder under
+to print, and leave HEAD unchanged. Every run, passing, failing, blocked or interrupted, writes one record in a new folder under
 ``runs/`` and removes its temporary repositories, except one whose worker is still running after the shutdown deadline: that repository is kept, and the
 record names it. A parallel request records the coverage on every exit. An interrupt that arrives during the worker shutdown, the merge, the removal or
 the record write waits until they end. The source tree is hashed before and after the run, and a change between the two fails the run. Each fixture reads
@@ -38,7 +37,6 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CalledProcessError, TimeoutExpired
 from types import FrameType
@@ -56,9 +54,8 @@ from tests.fast.run_save import finalization
 ROOT = Path(__file__).resolve().parents[2]
 RERUN = ".venv/bin/python -m tests.e2e.commit_guards"
 COMMAND_TIMEOUT_SECONDS = 300
-# A commit in a fixture runs every commit hook, the whole fast group included, so it has a deadline of its own: more than twice a hosted
-# commit. In CI run 51575857538 (Dec 24 2026) the fast group alone took up to 1,104 seconds there. A deadline of 1,200 seconds stopped most baseline commits.
-COMMIT_TIMEOUT_SECONDS = 3000
+# A commit in a fixture runs every commit hook, so it has a deadline of its own. The first one of a fixture fills the empty caches of Ruff and MyPy.
+COMMIT_TIMEOUT_SECONDS = 600
 # An estimate, not a measurement, of the memory that one worker's commits use. It caps the workers by free memory.
 WORKER_MIB = 2048
 MEMINFO = Path("/proc/meminfo")
@@ -77,34 +74,20 @@ TRACKED_NOTE = "notes/tracked.txt"
 QUOTED_NOTE = "notes/caf\u00e9.txt"
 CARRIAGE_NOTE = "notes/line\rbreak.txt"
 WORKTREE_GUARD = "working-tree privacy hook"
-REVIEW_RECORD = ".documentation_review.json"
-PLANTED_TEST = "tests.fast.test_planted.PlantedTest.test_planted"
-PLANTED_MESSAGE = "planted fast-test fault"
-# The summary of the fast group's own runner (scripts/quality/parallel_tests.py) for a run of every test with exactly one problem. A pattern message is
-# matched only against the last summary line of the output, whatever its counts are, so a summary quoted in a failure message, which the runner prints
-# before its own, cannot stand for the run.
-SUMMARY_LINE = re.compile(r"^\d+ of \d+ tests ran\b.*$", re.MULTILINE)
-ONE_PROBLEM = re.compile(r"(\d+) of \1 tests ran in \d+ modules, \d+ skipped, 1 problem, \d+ s with \d+ workers(?:;.*)?")
 CLEAN_PYTHON = "def double(value: int) -> int:\n    return value * 2\n"
-# The planted Python files go in a folder that Ruff and strict MyPy check and that the inventory of trusted code locations does not list: that inventory fails
-# the fast group for any new Python file in a package that it lists, so a control commit there could not pass.
+# The planted Python files go in a folder that Ruff and strict MyPy check.
 PLANTED_PYTHON = "tests/planted.py"
 
 
 @dataclass(frozen=True)
 class Change:
-    """One attempted commit: files to write, the ones to stage and the commit message.
-
-    ``review`` sets the README review record before the commit: ``resolved`` writes a finished review of the staged files, ``pending`` drafts
-    one that nobody finished, ``none`` removes it and ``keep`` leaves the record of the earlier commit as it is.
-    """
+    """One attempted commit: files to write, the ones to stage and the commit message."""
 
     files: dict[str, str]
     staged: tuple[str, ...]
     message: str = GOOD_MESSAGE
     unstaged: dict[str, str] = field(default_factory=dict)
     force: bool = False
-    review: str = "resolved"
 
 
 @dataclass(frozen=True)
@@ -112,7 +95,7 @@ class Case:
     name: str
     guard: str
     hooks: tuple[str, ...]
-    messages: tuple[str | re.Pattern[str], ...]
+    messages: tuple[str, ...]
     control: Change
     fault: Change
 
@@ -125,17 +108,13 @@ def planted_account_reference() -> str:
     return "arn:aws:iam::" + "4" * 4 + "7" * 4 + "1" * 4 + ":role/planted"
 
 
-def hook_case(name: str, hook: str, message: str | tuple[str | re.Pattern[str], ...], control: Change, fault: Change) -> Case:
-    return Case(name, hook, (hook,), (message,) if isinstance(message, str) else message, control, fault)
+def hook_case(name: str, hook: str, message: str, control: Change, fault: Change) -> Case:
+    return Case(name, hook, (hook,), (message,), control, fault)
 
 
 def planted_cases() -> list[Case]:
     note = {"notes/planted.txt": "A planted note.\n"}
     staged_note = ("notes/planted.txt",)
-    failing_test = (
-        "import unittest\n\n\nclass PlantedTest(unittest.TestCase):\n    def test_planted(self) -> None:\n"
-        f'        self.assertEqual(1, {{value}}, "{PLANTED_MESSAGE}")\n'
-    )
     clean_role = "role: arn:aws:iam::<ACCOUNT_ID>:role/planted\n"
     marker_role = f"role: {planted_account_reference()}\n"
     account = "AWS account ID"
@@ -238,34 +217,6 @@ def planted_cases() -> list[Case]:
             "assistant credit in commit message",
             Change(note, staged_note, GOOD_MESSAGE + "\n\nGenerated-with: ruff"),
             Change(note, staged_note, GOOD_MESSAGE + "\n\nGenerated-with: Claude Code"),
-        ),
-        hook_case(
-            "README review record missing",
-            "documentation-review",
-            "no local review record",
-            Change(note, staged_note),
-            Change(note, staged_note, review="none"),
-        ),
-        hook_case(
-            "README review left pending",
-            "documentation-review",
-            "README.md: the review is pending",
-            Change(note, staged_note),
-            Change(note, staged_note, review="pending"),
-        ),
-        hook_case(
-            "README review older than a staged change",
-            "documentation-review",
-            "staged files changed since review",
-            Change(note, staged_note),
-            Change({"notes/planted.txt": "A different note.\n"}, staged_note, review="keep"),
-        ),
-        hook_case(
-            "failing fast test",
-            "fast-tests",
-            (f"\ntest_planted ({PLANTED_TEST})\n", f"\nAssertionError: 1 != 2 : {PLANTED_MESSAGE}\n", ONE_PROBLEM),
-            Change({"tests/fast/test_planted.py": failing_test.format(value=1)}, ("tests/fast/test_planted.py",)),
-            Change({"tests/fast/test_planted.py": failing_test.format(value=2)}, ("tests/fast/test_planted.py",)),
         ),
     ]
 
@@ -466,24 +417,6 @@ class Fixture:
     def head(self) -> str:
         return self.must("git", "rev-parse", "HEAD").strip()
 
-    def set_review(self, mode: str) -> None:
-        """Do what a reviewer does for the staged files: draft the README review, then finish it or leave it as ``mode`` says."""
-        if mode == "keep":
-            return
-        record = self.repo / REVIEW_RECORD
-        # The record lies in the fixture's home, a folder that the run made: only such a file, never one at another identity, is removed.
-        if not data_cache.remove_own(record):
-            raise OSError(errno.EIO, "the review record is not one that the fixture made")
-        if mode == "none":
-            return
-        reviewed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.must(".venv/bin/python", "-m", "scripts.quality.documentation_review", "prepare", "--reviewer", "fixture", "--reviewed-at", reviewed_at)
-        if mode == "resolved":
-            data = json.loads(record.read_text(encoding="utf-8"))
-            for document in data["documents"]:
-                document.update(outcome="current", notes="The fixture read the README against the staged files.")
-            data_cache.write_text(record, json.dumps(data), encoding="utf-8")
-
     def attempt(self, change: Change) -> tuple[int, str, bool]:
         before = self.head()
         for path, content in change.files.items():
@@ -493,7 +426,6 @@ class Fixture:
         self.must("git", "add", *(["--force"] if change.force else []), "--", *change.staged)
         for path, content in change.unstaged.items():
             data_cache.write_text(self.repo / path, content)
-        self.set_review(change.review)
         code, output = self.run("git", "commit", "-m", change.message)
         return code, output, self.head() != before
 
@@ -515,11 +447,7 @@ class Fixture:
 def judge_fault(case: Case, code: int, output: str, advanced: bool) -> Observation:
     """Judge a planted-fault commit: refused by the named hooks alone, with the guard's expected message, and HEAD unchanged."""
     failed = sorted(set(FAILED_HOOK.findall(output)))
-    summaries = SUMMARY_LINE.findall(output)
-    found = all(
-        (bool(summaries) and message.fullmatch(summaries[-1]) is not None) if isinstance(message, re.Pattern) else message in output
-        for message in case.messages
-    )
+    found = all(message in output for message in case.messages)
     named = f"only {', '.join(case.hooks)} failed" if case.hooks else "no pre-commit hook failed"
     expected = f"non-zero exit, {named}, every message of {list(case.messages)!r} found and HEAD unchanged"
     observed = f"exit {code}, failed hooks: {failed}, every message found: {found}, HEAD advanced: {advanced}"
@@ -575,7 +503,6 @@ def run_cases(fixture: Fixture, record: Record, log: list[str], shard: tuple[int
     fixture.must("git", "commit", "--quiet", "-m", "chore: add the source tree")
     fixture.must(".venv/bin/pre-commit", "install")
     fixture.install_scan_hook()
-    fixture.set_review("resolved")
     code, output = fixture.run("git", "commit", "--allow-empty", "-m", "chore: check the source tree through every hook")
     log.append(f"== baseline\n{output}")
     record.observations.append(Observation(BASELINE, "control", "exit 0", f"exit {code}", code == 0))

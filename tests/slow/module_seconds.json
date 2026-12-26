@@ -22,7 +22,6 @@
  "tests.slow.test_docker_read_back": 59.0,
  "tests.slow.test_docker_read_back_rules": 1.6,
  "tests.slow.test_docker_verification": 30.4,
- "tests.slow.test_documentation_review": 164.3,
  "tests.slow.test_e2e_runner_bindings": 28.9,
  "tests.slow.test_existing_host_intake": 2.5,
  "tests.slow.test_external_intake": 5.0,
