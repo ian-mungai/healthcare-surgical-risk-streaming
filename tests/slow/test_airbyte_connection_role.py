@@ -32,7 +32,7 @@ FULL_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 VARIABLES: dict[str, object] = {
     "airbyte_landing_bucket": BUCKET,
     "airbyte_landing_region": "us-west-2",
-    "airbyte_source_s3_version": "4.17.1",
+    "airbyte_source_s3_version": "4.16.4",
     "airbyte_destination_s3_version": "1.9.11",
     "airbyte_web_port": 8000,
     "airbyte_namespace": "airbyte",
@@ -182,7 +182,7 @@ class DocumentTest(unittest.TestCase):
         document = self.document(VARIABLES)
         self.assertEqual(BUCKET, document["destination"]["configuration"]["s3_bucket_name"])
         self.assertEqual("us-west-2", document["destination"]["configuration"]["s3_bucket_region"])
-        self.assertEqual("4.17.1", document["source"]["definition"]["dockerImageTag"])
+        self.assertEqual("4.16.4", document["source"]["definition"]["dockerImageTag"])
         self.assertEqual("1.9.11", document["destination"]["definition"]["dockerImageTag"])
         self.assertEqual(6390, len(document["source"]["configuration"]["streams"][0]["globs"]))
 

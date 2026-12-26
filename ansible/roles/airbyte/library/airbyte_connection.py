@@ -44,8 +44,9 @@ writes nothing: the Airbyte role runs it once Airbyte answers.
 The module creates no connector definition and updates none. Airbyte 2.5.0 refuses a custom definition for an image that one of its built-in definitions uses
 (it answers 409), and its workspace already holds the built-in definition of each pinned image. The module takes the definition of the image by its
 ``dockerRepository`` (exactly one among the listed definitions) and requires its ``dockerImageTag`` to equal the pinned tag, so the connection runs exactly the
-pinned connector version. A listing with none or with several definitions of the image, or one at another tag, is refused with a fixed message that names no
-value: the operator upgrades Airbyte or changes the pin.
+pinned connector version. Airbyte takes the versions from the list inside its own images (``connectorRegistry`` in the role's values.yaml), so they do not
+move while the chart stays the same. A listing with none or with several definitions of the image, or one at another tag, is refused with a fixed message
+that names no value: the operator upgrades Airbyte or changes the pin.
 
 The source reads the publisher's bucket through the keyless proxy of the host (``publisher_proxy.py``). The pinned connector signs every request and has no
 unsigned mode, so it is given the fixed key ``SOURCE_KEY``, which is a constant of the module, is not a secret and opens nothing, and its endpoint is the proxy,

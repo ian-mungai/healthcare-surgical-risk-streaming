@@ -189,6 +189,24 @@ class RenderedReleaseTest(unittest.TestCase):
                     rendered = {"CONFIG_DB_MAX_POOL_SIZE": "4"} if component == "server" else {}
                     self.assertEqual(rendered | expected, found)
 
+    def test_exactly_the_containers_that_read_the_connector_list_settings_hold_them_and_keep_the_list_of_the_release(self) -> None:
+        names = ("CONNECTOR_REGISTRY_SEED_PROVIDER", "UPDATE_DEFINITIONS_CRON_ENABLED")
+        found = {}
+        for workload in self.workloads():
+            for container in self.containers(workload):
+                environment = effective_environment(container, self.config_maps)
+                if held := {name: environment[name] for name in names if name in environment}:
+                    found[workload, container["name"]] = held
+        fixed = {"CONNECTOR_REGISTRY_SEED_PROVIDER": "local"}
+        self.assertEqual(
+            {
+                ("airbyte-bootloader", "airbyte-bootloader-container"): fixed,
+                ("airbyte-server", "airbyte-server-container"): fixed,
+                ("airbyte-cron", "airbyte-cron"): fixed | {"UPDATE_DEFINITIONS_CRON_ENABLED": "false"},
+            },
+            found,
+        )
+
     def test_no_other_workload_carries_a_cap_name(self) -> None:
         database = {name for name, _ in WORKLOADS.values()}
         for name in self.workloads():

@@ -334,14 +334,17 @@ airbyte_temporal_visibility_database: airbyte_temporal_visibility
 # copy stops with Kubernetes's message before the disk fills. It holds the largest file the connector may copy (1.5 GB) and is a small part of the 200 GiB disk. An estimate
 # until the ingestion phase measures the peak staging use and the free space during a copy and a retry.
 airbyte_staging_size: 5G
-# The connectors of the raw connection, each at the newest stable version of the OSS connector registry on Nov 22 2026 that has the delivery method "Copy raw files" (source
-# 4.10.1 and later), a file of up to 1.5 GB (source 4.11.0) and the sub-folders kept (source 4.12.0) and, for the destination, file transfer (1.4.0 and later).
-# The digests are the linux/amd64 image digests on Docker Hub (read Nov 22 2026). Airbyte pulls a connector by its tag, so a digest is a record for the reader of
-# the pin and not an input. Every connection that reads S3 takes the one definition that Airbyte holds for ``airbyte/source-s3`` and requires its tag to equal this pin
+# The connectors of the raw connection, each at the version in the connector list inside the images of airbyte_chart_version (seed/local_oss_registry.json in the
+# bootloader's airbyte-config-specs archive), which is the only list that Airbyte reads here (connectorRegistry in the role's values.yaml). Both have what the
+# connection needs: the delivery method "Copy raw files" (source 4.10.1 and later), a file of up to 1.5 GB (source 4.11.0) and the sub-folders kept (source 4.12.0)
+# and, for the destination, file transfer (1.4.0 and later). The digests are the linux/amd64 image digests on Docker Hub (source read Dec 26 2026, destination
+# Nov 22 2026). Airbyte pulls a connector by its tag, so a digest is a record for the reader of the pin and not an input. Every connection that reads S3 takes the
+# one definition that Airbyte holds for ``airbyte/source-s3`` and requires its tag to equal this pin
 # (scripts.ingestion.connection.source_definition; the module creates no definition), so all of them run this version. The destination is taken the same way.
-# Change a pin only after reading the connector's changelog.
-airbyte_source_s3_version: 4.17.1
-airbyte_source_s3_digest: sha256:0ca33028218a3c166cf8802e2f955e285f6c167b043a36e9f300768ea4e2299b
+# A new chart version brings a new list: set both pins to its versions after reading the connectors' changelogs. Airbyte moves a definition that is already in its
+# database only to a version that sorts higher as text, so on a kept host read the versions after the upgrade.
+airbyte_source_s3_version: 4.16.4
+airbyte_source_s3_digest: sha256:f26a91a63b1316ef0267689c02f74151b9c767095a601f46e38e202de42931c7
 airbyte_destination_s3_version: 1.9.11
 airbyte_destination_s3_digest: sha256:877e299d77182c7cb2c833c9e4fe7ccc6849487fb1b667bc61e53d8cadb22d6f
 # The project's bucket that the raw connection lands in. The deployment's variables give it, as for the workload access region; an empty value is refused.

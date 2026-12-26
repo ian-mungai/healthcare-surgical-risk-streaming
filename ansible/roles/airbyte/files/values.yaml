@@ -22,6 +22,10 @@ global:
   tracking:
     enabled: false
     strategy: logging
+  # Airbyte fills its connector definitions from the list inside this release's images, which does not change. The chart's default, remote, reads the publisher's
+  # live list at every start, so a new connector release moves a definition away from the pinned version and the raw connection's apply refuses it.
+  connectorRegistry:
+    seedProvider: local
   workloads:
     resources:
       useConnectorResourceDefaults: false
@@ -63,6 +67,10 @@ manifestServer:
   enabled: true
 cron:
   enabled: true
+  # The chart's default asks the live list again one minute after each start and then once a day (seedProvider above).
+  jobs:
+    updateDefinitions:
+      enabled: false
   # The pools config and jobs are fixed at 5 and local-secrets at 20 in application.yml.
   env_vars:
     JAVA_TOOL_OPTIONS: "-Ddatasources.config.maximum-pool-size=2 -Ddatasources.jobs.maximum-pool-size=2 -Ddatasources.local-secrets.maximum-pool-size=1"

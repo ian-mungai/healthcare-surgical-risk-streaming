@@ -1110,7 +1110,7 @@ class PagerTest(unittest.TestCase):
         for index in range(230):
             api.add_definition("source", f"{index:08d}-5555-5555-5555-555555555555", f"other/source-{index}", "1.0.0", f"other {index}")
             api.add_definition("destination", f"{index:08d}-4444-4444-4444-444444444444", f"other/destination-{index}", "1.0.0", f"other {index}")
-        api.add_definition("source", SOURCE_DEFINITION_ID, "airbyte/source-s3", "4.17.1")
+        api.add_definition("source", SOURCE_DEFINITION_ID, "airbyte/source-s3", "4.16.4")
         api.add_definition("destination", DESTINATION_DEFINITION_ID, "airbyte/destination-s3", "1.9.11")
         self.assertEqual(CREATED, apply(api))
         self.assertEqual((SOURCE_DEFINITION_ID, DESTINATION_DEFINITION_ID), (api.only("sources")["definitionId"], api.only("destinations")["definitionId"]))
@@ -1145,7 +1145,7 @@ class BuiltinDefinitionTest(unittest.TestCase):
     Airbyte 2.5.0 refuses a custom definition for an image that a built-in definition uses, so the module creates no definition and updates none.
     """
 
-    KINDS = (("source", "airbyte/source-s3", "4.17.1"), ("destination", "airbyte/destination-s3", "1.9.11"))
+    KINDS = (("source", "airbyte/source-s3", "4.16.4"), ("destination", "airbyte/destination-s3", "1.9.11"))
 
     def refused(self, api: FakeAirbyte) -> str:
         api.writes.clear()
@@ -1162,7 +1162,7 @@ class BuiltinDefinitionTest(unittest.TestCase):
                     api.only(f"{kind}_definitions")["dockerImageTag"] = tag
                     message = self.refused(api)
                     self.assertIn(f"{kind} definition", message)
-                    for value in (tag, "4.17.1", "1.9.11", SOURCE_DEFINITION_ID, DESTINATION_DEFINITION_ID, "airbyte/"):
+                    for value in (tag, "4.16.4", "1.9.11", SOURCE_DEFINITION_ID, DESTINATION_DEFINITION_ID, "airbyte/"):
                         if value:
                             self.assertNotIn(value, message)
 
@@ -1197,7 +1197,7 @@ class BuiltinDefinitionTest(unittest.TestCase):
         for index, repository in enumerate(
             ("airbyte/source-s3-data-lake", "airbyte/source-s3-v3", "other/airbyte/source-s3", "airbyte/source-s3 ", "AIRBYTE/SOURCE-S3")
         ):
-            api.add_definition("source", f"7777777{index}-7777-7777-7777-777777777777", repository, "4.17.1")
+            api.add_definition("source", f"7777777{index}-7777-7777-7777-777777777777", repository, "4.16.4")
         for index, repository in enumerate(("airbyte/destination-s3-data-lake", "airbyte/destination-gcs")):
             api.add_definition("destination", f"6666666{index}-6666-6666-6666-666666666666", repository, "1.9.11")
         self.assertEqual(CREATED, apply(api))
@@ -2142,7 +2142,7 @@ class ClosedSchemaTest(StopsTest):
                 for extra in extras:
                     with self.subTest(kind=kind, extra=sorted(extra)), self.assertRaises(module.Stopped):
                         module.parse_page({"data": [item | extra], "next": "more"}, kind)
-        definition = {"id": SOURCE_DEFINITION_ID, "name": "S3", "dockerRepository": "airbyte/source-s3", "dockerImageTag": "4.17.1"}
+        definition = {"id": SOURCE_DEFINITION_ID, "name": "S3", "dockerRepository": "airbyte/source-s3", "dockerImageTag": "4.16.4"}
         self.assertEqual([definition], module.parse_definitions({"data": [definition]}, "source"), "control: a definition")
         self.assertEqual(
             [definition | {"documentationUrl": "u"}], module.parse_definitions({"data": [definition | {"documentationUrl": "u"}]}, "source"), "control"

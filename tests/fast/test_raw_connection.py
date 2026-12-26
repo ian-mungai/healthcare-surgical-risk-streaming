@@ -16,9 +16,12 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from scripts.ingestion import connection
 from scripts.ingestion.connection import ConnectionDefinitionError, desired_state, fixed_sample_selection, full_release_selection
 from scripts.ingestion.selection import Selection
+from scripts.project_config import ROOT
 from scripts.sample.split import is_development
 from tests.fast.ansible_paths import group_variables
 from tests.fast.locale_support import non_utf_8_locale
@@ -29,7 +32,7 @@ BUCKET = "imungai-example-project"
 REGION = "us-west-2"
 ENDPOINT = "http://10.42.0.1:9000"
 PUBLISHER_ENDPOINT = "http://10.42.0.1:9100"
-SOURCE_TAG = "4.17.1"
+SOURCE_TAG = "4.16.4"
 DESTINATION_TAG = "1.9.11"
 SECRET_FIELDS = {"access_key_id", "secret_access_key", "aws_access_key_id", "aws_secret_access_key", "role_arn", "session_token"}
 QUANTITY = re.compile(r"([0-9]+)(Ki|Mi|Gi|Ti|K|M|G|T)?")
@@ -399,6 +402,17 @@ class PinTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRegex(str(variables[name]), r"^sha256:[0-9a-f]{64}$")
         self.assertNotEqual(variables["airbyte_source_s3_digest"], variables["airbyte_destination_s3_digest"])
+
+    def test_airbyte_keeps_the_connector_list_of_its_own_release_and_the_pins_are_the_versions_of_that_list(self) -> None:
+        """The chart's default fills Airbyte's list from the publisher's live registry and renews it while it runs, so a new connector release moved the version
+        away from the pin and the apply module refused the connection. The list inside the release's images does not change. A new chart version fails here
+        until its own list was read (``seed/local_oss_registry.json`` in the bootloader image's ``airbyte-config-specs`` archive)."""
+        variables = group_variables()
+        values = yaml.safe_load((ROOT / "ansible/roles/airbyte/files/values.yaml").read_text())
+        self.assertEqual("local", values["global"]["connectorRegistry"]["seedProvider"])
+        self.assertIs(False, values["cron"]["jobs"]["updateDefinitions"]["enabled"])
+        pins = (variables["airbyte_chart_version"], variables["airbyte_source_s3_version"], variables["airbyte_destination_s3_version"])
+        self.assertEqual(("2.5.0", "4.16.4", "1.9.11"), pins)
 
 
 class CustomSelectionTest(unittest.TestCase):

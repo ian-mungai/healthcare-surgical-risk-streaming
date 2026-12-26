@@ -63,7 +63,7 @@ def document() -> dict[str, Any]:
         region="us-west-2",
         endpoint="http://10.42.0.1:9000",
         publisher_endpoint="http://10.42.0.1:9100",
-        source_tag="4.17.1",
+        source_tag="4.16.4",
         destination_tag="1.9.11",
     )
 
@@ -119,7 +119,7 @@ class FakeAirbyte:
         # What a read of one job by its ID answers where a list of the jobs shows another status: a list that is behind.
         self.job_reads: dict[int, str] = {}
         if builtin:
-            self.add_definition("source", SOURCE_DEFINITION_ID, "airbyte/source-s3", "4.17.1")
+            self.add_definition("source", SOURCE_DEFINITION_ID, "airbyte/source-s3", "4.16.4")
             self.add_definition("destination", DESTINATION_DEFINITION_ID, "airbyte/destination-s3", "1.9.11")
 
     def add_definition(self, kind: str, identifier: str, repository: str, tag: str, name: str = "S3") -> None:
