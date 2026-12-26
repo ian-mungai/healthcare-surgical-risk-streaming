@@ -1,0 +1,1045 @@
+"""The patient split, the reconciliation and the Bronze clinical and laboratory runners take their pinned public inputs only from their own run folder,
+copied there from the content-addressed data cache or downloaded there.
+
+The runners are Git-ignored, so each case skips a runner that is not on this machine. Docker, Nessie and the publisher are stand-ins: nothing runs and nothing
+is downloaded (``tests/fast/stand_in_data_cache.py``). Each run here goes through the runner's own ``main`` up to the first step after its inputs are staged,
+and then through its own teardown and read-back.
+
+Failure modes covered here (written before the code):
+
+- A run reads its inputs from the cache folder, or writes, renames, deletes or cleans anything there: a fill, a download folder, a rename, a cleanup record or
+  a read-back of the cache. Each run copies each pinned file that it needs into its own run folder and takes its inputs only from there; the cache folder is
+  byte-identical after every run, also a failed or an interrupted one, no write call reaches it, and the run's cleanup removes only its own folder.
+- A run judges the cache's state: a name that the fill did not make, a folder that a killed fill left, a link or a case variant makes the run fail or its
+  cleanup read as not clean. A run never looks at those names; its cleanup is clean when its own folder is gone.
+- An error is read as a pass based on the cache (the last review's findings: an error while the setting is resolved, an error of an open or a read, a
+  case-variant folder) or a corrupted cache file is used. Each is a miss, and the run downloads that file into its own folder.
+- A failed download goes on to start Docker, or is printed with a value. The run saves a failing observation of fixed text and starts nothing.
+- A runner that has the owner's own input (``CLINICAL_CSV``, ``BRONZE_DATA_DIR``, ``LANDED_CACHE``, ``SIGNAL_CASE_CACHE``, ``CLINICAL_FILE``, ``LAB_FILE``)
+  stages or looks up the cache for it. The owner's inputs are chosen first and read as before; the run stages only what the owner did not name.
+- The cache is configured, staged or filled at import, or a refused setting stops the import or the run. Nothing happens at import, and a refused setting
+  means no cache: every file is downloaded into the run folder.
+- An explicit input is checked against the first or the last of two pins, or by its SHA-256 alone. Every check takes the one pin that the validators accept
+  and compares both the size and the SHA-256.
+- A table or a folder of copies is bound into a container whose Spark user cannot read it, or an error while that folder is read (a kind, a listing) reads as
+  readable. The reconciliation refuses such a table before it is bound, and the Bronze run refuses a folder that is not readable or cannot be read in full
+  before anything starts.
+- The reconciliation reads an error as "not inside the repository" or a dangling name of the owner's folder as an absent file and takes another folder's
+  copy. Both refuse.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import errno
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+from scripts.sample import publisher
+from scripts.sample.candidates import RELEASE_FILE, Candidate, case_key
+from scripts.sample.publisher import CLINICAL_KEY, LAB_KEY
+from scripts.sample.split import is_development
+from tests.e2e import run_record
+from tests.fast import data_cache, proven_gate, reconcile_sample, run_data, run_minimal, run_registry
+from tests.fast.runner_import import E2E, import_runner, present, safe_execute
+from tests.fast.stand_in_data_cache import StandInCache, body_of, isolated, pin_of
+from tests.fast.test_data_cache import entry_kind_failure, failing_lookup, no_write_reaches
+
+SKIPPED = "the untracked runner is not on this machine"
+CASE = "pinned inputs"
+SETTINGS = ("VITALDB_DATA_CACHE", "CLINICAL_CSV", "BRONZE_DATA_DIR", "LANDED_CACHE", "SIGNAL_CASE_CACHE", "CLINICAL_FILE", "LAB_FILE", "ONLY")
+REFUSED = "relative/vitaldb"
+RECORDINGS = tuple(data_cache.recording(case) for case in reconcile_sample.CASES)
+
+
+def minimal(module: Any, slug: str) -> run_minimal.MinimalRecord:
+    return run_minimal.MinimalRecord(feature="test", slug=slug, rerun="none", sources=(Path(module.__file__),))
+
+
+def texts_are_the_runners_own(module: Any, record: Any) -> bool:
+    """Whether the case, the step and the expectation of every observation are string constants of the runner's source (the form that a saved record needs)."""
+    literals = run_minimal.literals_of((Path(module.__file__),))
+    return all(text in literals for item in record.observations for text in (item.case, item.step, item.expected))
+
+
+@contextlib.contextmanager
+def settings(**given: str) -> Iterator[None]:
+    """The environment with none of the owner's input settings, and then the given ones."""
+    kept = {key: value for key, value in os.environ.items() if key not in SETTINGS}
+    with mock.patch.dict(os.environ, {**kept, **given}, clear=True):
+        yield
+
+
+@contextlib.contextmanager
+def fresh(name: str, **given: str) -> Iterator[Any]:
+    """The runner executed as a new module under the given settings only, so that its defaults show. The environment stays as given while the block runs."""
+    with settings(**given):
+        module = safe_execute(E2E / f"{name}.py", f"data_cache_probe_{name}")
+        try:
+            yield module
+        finally:
+            sys.modules.pop(f"data_cache_probe_{name}", None)
+
+
+def write(path: Path, body: bytes, mode: int = 0o644) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    path.chmod(mode)
+    return path
+
+
+@contextlib.contextmanager
+def interrupted_reads(paths: set[str]) -> Iterator[None]:
+    """Every ``os.read`` of a descriptor that ``os.open`` gave for one of ``paths`` is cut off by an interrupt, as by Ctrl-C."""
+    real_open, real_read = os.open, os.read
+    opened: set[int] = set()
+
+    def watched(path: Any, *arguments: Any, **options: Any) -> int:
+        descriptor = real_open(path, *arguments, **options)
+        if not isinstance(path, int) and os.fspath(path) in paths:
+            opened.add(descriptor)
+        return descriptor
+
+    def interrupted(descriptor: int, size: int) -> bytes:
+        if descriptor in opened:
+            opened.discard(descriptor)
+            raise KeyboardInterrupt
+        return real_read(descriptor, size)
+
+    def closed(descriptor: int) -> None:
+        opened.discard(descriptor)
+        real_close(descriptor)
+
+    real_close = os.close
+    with mock.patch.object(os, "open", watched), mock.patch.object(os, "read", interrupted), mock.patch.object(os, "close", closed):
+        yield
+
+
+REAL_RUN_CACHE = data_cache.run_cache
+REAL_SYMLINK = os.symlink
+
+
+def admitted_in(case: unittest.TestCase, held: StandInCache, folder: Path) -> Path:
+    """``folder``, admitted as a scratch folder of a run placed with the stand-in cache, so that a runner's staging into it uses that cache."""
+    data_cache.admit(folder, data_cache.Placement(held.folder, held.folder, folder.parent, None))
+    case.addCleanup(data_cache.ADMITTED.pop, folder, None)
+    return folder
+
+
+def linked_runs(target: Path) -> Callable[[run_minimal.MinimalRun], None]:
+    """``MinimalRun.start`` with the run's ``runs`` folder replaced by a link to ``target`` (made beside it, by the real ``os.symlink``, since the test's
+    write guard counts a link to the cache as a write in it), before the real start checks it."""
+    real = run_minimal.MinimalRun.start
+
+    def start(run: run_minimal.MinimalRun) -> None:
+        link = run.runs.with_name("runs_link")
+        if not os.path.lexists(link):
+            REAL_SYMLINK(target, link)
+        run.runs = link
+        real(run)
+
+    return start
+
+
+def real_run_cache(held: StandInCache) -> contextlib.ExitStack:
+    """The run's real cache lookup (``data_cache.run_cache`` and the setting) for the stand-in cache's folder, with its stand-in pins and reads; the folder of
+    the stand-in lies in the temporary folder, which the lookup otherwise refuses. The run's own temporary folder is a folder beside the cache, since a run
+    whose temporary folder holds the cache refuses."""
+    run_temporary = held.root / "run_temporary"
+    run_temporary.mkdir(exist_ok=True)
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(data_cache, "temporary_root", lambda: run_temporary))
+    stack.enter_context(mock.patch.object(data_cache, "run_cache", REAL_RUN_CACHE))
+    stack.enter_context(mock.patch.object(data_cache, "refused_roots", lambda: ()))
+    stack.enter_context(mock.patch.object(data_cache, "real_pin", pin_of))
+    stack.enter_context(mock.patch.object(data_cache, "fetch_pinned", held.read))
+    return stack
+
+
+class Halt(Exception):
+    """The stand-in of the first step after a run's inputs are staged: the run stops there, and its teardown and read-back run."""
+
+
+@dataclass
+class Ran:
+    """What one run of a runner's ``main`` left: its exit code, its record (empty when the run made no folder under ``runs/``), the files of its own folders at
+    the step after the staging (by their path in the folder), the folders it made, its standard error, and the "pinned inputs" observations."""
+
+    code: int
+    record: dict[str, Any]
+    staged: dict[str, bytes]
+    folders: list[Path]
+    error: str = ""
+
+    @property
+    def pinned(self) -> list[dict[str, Any]]:
+        return [item for item in self.record.get("observations", []) if item["case"] == CASE]
+
+
+class RunnerCases:
+    """The cases that every runner meets. ``run`` runs the runner's ``main`` with the given settings; ``wanted`` are the files that it stages, at their path
+    in its own folders."""
+
+    RUNNER = ""
+    wanted: dict[str, str] = {}
+    assertEqual: Callable[..., None]
+    assertTrue: Callable[..., None]
+    assertFalse: Callable[..., None]
+    assertNotIn: Callable[..., None]
+    assertNotEqual: Callable[..., None]
+    subTest: Callable[..., Any]
+    enterContext: Callable[..., Any]
+
+    def setUp(self) -> None:
+        # No fast test reads the publisher: a read that a stand-in does not take fails the test.
+        self.enterContext(mock.patch.object(publisher, "run_command", side_effect=AssertionError("a publisher read in a fast test")))
+
+    def run_main(self, **given: str) -> Ran:
+        raise NotImplementedError
+
+    def runner_run(self, patches: list[Any], at_stage: Callable[[], None] | None, module: Any = None, **given: str) -> Ran:
+        """Run the runner's ``main`` (of ``module``, else the imported runner) under ``patches``, recording the files of every folder of the run when
+        ``at_stage`` is reached (it raises ``Halt`` or returns)."""
+        module = import_runner(self.RUNNER) if module is None else module
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix=f"{self.RUNNER}_cache_main_"))).resolve()
+        folders: list[Path] = []
+        staged: dict[str, bytes] = {}
+        real = run_registry.scratch_folder
+
+        def scratch(registry: Any, prefix: str, **options: Any) -> Path:
+            folders.append(real(registry, prefix, **options))
+            return folders[-1]
+
+        def capture() -> None:
+            for folder in folders:
+                staged.update({path.relative_to(folder).as_posix(): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()})
+            if at_stage is not None:
+                at_stage()
+
+        error = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(settings(**given))
+            stack.enter_context(mock.patch.object(module, "ROOT", root))
+            stack.enter_context(mock.patch.object(run_record, "ROOT", root))
+            stack.enter_context(mock.patch.object(module, "recorded_state", lambda _: ("a" * 40, "b" * 64)))
+            stack.enter_context(mock.patch.object(run_minimal, "new_names", lambda *_: True))
+            stack.enter_context(mock.patch.object(run_registry, "scratch_folder", scratch))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(error))
+            for patch in patches(module, capture):  # type: ignore[operator]
+                stack.enter_context(patch)
+            code = module.main()
+        saved = sorted((root / "runs").iterdir()) if (root / "runs").is_dir() else []
+        record = json.loads((saved[0] / "record.json").read_text()) if saved else {}
+        self.assertTrue(len(saved) <= 1)
+        return Ran(code, record, staged, folders, error.getvalue())
+
+    def expected(self) -> dict[str, bytes]:
+        return {path: body_of(relative) for path, relative in self.wanted.items()}
+
+    def staged_and_clean(self, ran: Ran, held: StandInCache, came_from_cache: bool) -> None:
+        """The run staged each wanted file, with its pinned bytes, in its own folder, recorded one passing observation of fixed text, and its own folders are
+        gone after its cleanup, which reads clean."""
+        self.assertEqual(self.expected(), {path: body for path, body in ran.staged.items() if path in self.wanted}, ran.record)
+        self.assertEqual([True], [item["passed"] for item in ran.pinned], ran.record)
+        self.assertNotIn(str(held.root), json.dumps(ran.record))
+        self.assertTrue(ran.folders and not any(folder.exists() for folder in ran.folders))
+        self.assertEqual(run_minimal.CLEAN, ran.record["cleanup"])
+        self.assertEqual(sorted(set(self.wanted.values())) if not came_from_cache else [], sorted(held.asked))
+
+    def test_a_filled_cache_gives_the_run_checked_copies_in_its_own_folder_downloads_nothing_and_stays_byte_identical(self) -> None:
+        held = isolated(self)  # type: ignore[arg-type]
+        held.fill(*set(self.wanted.values()))
+        before = held.snapshot()
+        with no_write_reaches(held.folder) as calls:
+            ran = self.run_main()
+        self.staged_and_clean(ran, held, came_from_cache=True)
+        self.assertEqual(([], before), (calls, held.snapshot()))
+
+    def test_an_empty_or_missing_cache_is_a_miss_and_the_run_downloads_into_its_own_folder_and_never_makes_the_cache(self) -> None:
+        held = isolated(self)  # type: ignore[arg-type]
+        ran = self.run_main()
+        self.staged_and_clean(ran, held, came_from_cache=False)
+        self.assertFalse(held.folder.exists())
+
+    def test_a_refused_setting_is_no_cache_and_every_file_is_downloaded(self) -> None:
+        held = StandInCache(self)  # type: ignore[arg-type]
+        self.enterContext(mock.patch.object(data_cache, "fetch_pinned", held.read))
+        self.enterContext(mock.patch.object(data_cache, "real_pin", pin_of))
+        ran = self.run_main(VITALDB_DATA_CACHE=REFUSED)
+        self.staged_and_clean(ran, held, came_from_cache=False)
+
+    def test_each_cache_file_that_is_corrupted_or_cannot_be_read_and_each_finding_of_the_last_review_is_a_miss_and_a_download(self) -> None:
+        def corrupted(held: StandInCache) -> Any:
+            for relative in set(self.wanted.values()):
+                held.stored(relative).write_bytes(b"x" + body_of(relative)[1:])
+            return contextlib.nullcontext()
+
+        def open_error(held: StandInCache) -> Any:
+            real = os.open
+
+            def failing(path: Any, *arguments: Any, **options: Any) -> int:
+                if not isinstance(path, int) and held.folder in Path(os.fsdecode(path)).parents:
+                    raise OSError(errno.EIO, "Input/output error")
+                return real(path, *arguments, **options)
+
+            return mock.patch.object(os, "open", failing)
+
+        def read_error(held: StandInCache) -> Any:
+            real_open, real_read = os.open, os.read
+            opened: set[int] = set()
+
+            def watched(path: Any, *arguments: Any, **options: Any) -> int:
+                descriptor = real_open(path, *arguments, **options)
+                if not isinstance(path, int) and held.folder in Path(os.fsdecode(path)).parents:
+                    opened.add(descriptor)
+                return descriptor
+
+            def failing(descriptor: int, size: int) -> bytes:
+                if descriptor in opened:
+                    opened.discard(descriptor)
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_read(descriptor, size)
+
+            def closed(descriptor: int, real_close: Callable[[int], None] = os.close) -> None:
+                opened.discard(descriptor)
+                real_close(descriptor)
+
+            stack = contextlib.ExitStack()
+            stack.enter_context(mock.patch.object(os, "open", watched))
+            stack.enter_context(mock.patch.object(os, "read", failing))
+            stack.enter_context(mock.patch.object(os, "close", closed))
+            return stack
+
+        def case_variant(held: StandInCache) -> Any:
+            shutil.rmtree(held.folder / data_cache.SHA_FOLDER)
+            for relative in set(self.wanted.values()):
+                write(held.folder / data_cache.SHA_FOLDER.upper() / pin_of(relative).sha256, b"other bytes under the pinned digest")
+            return contextlib.nullcontext()
+
+        for make in (corrupted, open_error, read_error, case_variant):
+            with self.subTest(case=make.__name__), contextlib.ExitStack() as stack:
+                held = isolated(self)  # type: ignore[arg-type]
+                held.fill(*set(self.wanted.values()))
+                failure = make(held)
+                before = held.snapshot()
+                stack.enter_context(failure)
+                ran = self.run_main()
+                stack.close()
+                self.staged_and_clean(ran, held, came_from_cache=False)
+                self.assertEqual(before, held.snapshot())
+
+    def test_the_configured_cache_of_the_real_lookup_gives_the_copies_when_its_setting_resolves(self) -> None:
+        held = isolated(self)  # type: ignore[arg-type]
+        held.fill(*set(self.wanted.values()))
+        before = held.snapshot()
+        with real_run_cache(held):
+            ran = self.run_main(**{data_cache.ENVIRONMENT_VARIABLE: str(held.folder)})
+        self.staged_and_clean(ran, held, came_from_cache=True)
+        self.assertEqual(before, held.snapshot())
+
+    def refused_at_start(self, ran: Ran, held: StandInCache, before: Any, calls: list[str]) -> None:
+        """The run refused at its placement check: exit 1, one fixed line on standard error, no record and no folder under ``runs/``, no scratch folder, no
+        staging, no read, and the cache byte-identical with no write call reaching it."""
+        self.assertEqual((1, {}, [], {}, [], [], before), (ran.code, ran.record, ran.folders, ran.staged, held.asked, calls, held.snapshot()))
+        self.assertEqual([f"{self.RUNNER}: {data_cache.OVERLAP}"], ran.error.splitlines())
+
+    def test_a_run_whose_temporary_folder_or_runs_folder_lies_in_the_cache_refuses_at_its_start_before_any_write(self) -> None:
+        for label in ("temporary folder in the cache", "runs folder linked to the cache"):
+            with self.subTest(place=label), contextlib.ExitStack() as stack:
+                held = isolated(self)  # type: ignore[arg-type]
+                held.fill(*set(self.wanted.values()))
+                inner = held.folder / "tmp"
+                inner.mkdir()
+                before = held.snapshot()
+                stack.enter_context(real_run_cache(held))
+                if label.startswith("temporary"):
+                    stack.enter_context(mock.patch.object(data_cache, "temporary_root", lambda inner=inner: inner))
+                else:
+                    stack.enter_context(mock.patch.object(run_minimal.MinimalRun, "start", linked_runs(held.folder)))
+                calls = stack.enter_context(no_write_reaches(held.folder))
+                ran = self.run_main(**{data_cache.ENVIRONMENT_VARIABLE: str(held.folder)})
+                stack.close()
+                self.refused_at_start(ran, held, before, calls)
+
+    def test_a_run_whose_cache_setting_cannot_be_looked_up_refuses_at_its_start_before_any_write(self) -> None:
+        for times in (1, None):
+            with self.subTest(times=times), contextlib.ExitStack() as stack:
+                held = isolated(self)  # type: ignore[arg-type]
+                held.fill(*set(self.wanted.values()))
+                before = held.snapshot()
+                stack.enter_context(real_run_cache(held))
+                calls = stack.enter_context(no_write_reaches(held.folder))
+                stack.enter_context(failing_lookup(held.folder, times=times))
+                ran = self.run_main(**{data_cache.ENVIRONMENT_VARIABLE: str(held.folder)})
+                stack.close()
+                self.refused_at_start(ran, held, before, calls)
+
+    def test_names_that_the_fill_did_not_make_are_never_judged_and_the_cleanup_is_clean(self) -> None:
+        held = isolated(self)  # type: ignore[arg-type]
+        held.fill(*set(self.wanted.values()))
+        write(held.folder / "notes.txt", b"the owner's notes")
+        write(held.folder / f"{data_cache.FILL_PREFIX}killed" / "download", b"part of a download")
+        write(held.folder / "vital_files" / "0099.vital", b"a recording of an earlier layout")
+        before = held.snapshot()
+        ran = self.run_main()
+        self.staged_and_clean(ran, held, came_from_cache=True)
+        self.assertEqual(before, held.snapshot())
+
+    def test_a_failed_download_is_a_failing_observation_of_fixed_text_starts_nothing_and_leaves_the_cache_byte_identical(self) -> None:
+        held = isolated(self, fails=True)  # type: ignore[arg-type]
+        (held.folder / data_cache.SHA_FOLDER).mkdir(parents=True)
+        before = held.snapshot()
+        ran = self.run_main()
+        # A Bronze run that stops before its admission saves the withheld form of the record, which holds no observation of its own.
+        saved = ([False], []) if self.RUNNER == "bronze_clinical_lab" else ([False],)
+        self.assertEqual((1, True), (ran.code, [item["passed"] for item in ran.pinned] in saved), ran.record)
+        self.assertNotEqual("pass", ran.record["outcome"])
+        self.assertNotIn(str(held.root), json.dumps(ran.record))
+        self.assertTrue(self.started_nothing(ran))
+        self.assertEqual((run_minimal.CLEAN, False, before), (ran.record["cleanup"], any(folder.exists() for folder in ran.folders), held.snapshot()))
+
+    def test_an_interrupted_copy_or_download_leaves_the_cache_byte_identical_and_the_run_folder_removed(self) -> None:
+        def interrupted_fetch(key: str, target: Path) -> None:
+            target.write_bytes(b"part")
+            raise KeyboardInterrupt
+
+        for label in ("copy", "download"):
+            with self.subTest(interrupted=label), contextlib.ExitStack() as stack:
+                held = isolated(self)  # type: ignore[arg-type]
+                held.fill(*set(self.wanted.values()))
+                if label == "download":
+                    held.stored(next(iter(self.wanted.values()))).write_bytes(b"other bytes")
+                    held.cache.fetch = interrupted_fetch
+                else:
+                    stack.enter_context(interrupted_reads({os.fspath(held.stored(relative)) for relative in self.wanted.values()}))
+                before = held.snapshot()
+                ran = self.run_main()
+                stack.close()
+                self.assertTrue(ran.code != 0 and ran.record["outcome"] != "pass", ran.record)
+                self.assertEqual((before, False), (held.snapshot(), any(folder.exists() for folder in ran.folders)))
+
+    def started_nothing(self, ran: Ran) -> bool:
+        raise NotImplementedError
+
+
+@unittest.skipUnless(present("silver_patient_split"), SKIPPED)
+class PatientSplit(RunnerCases, unittest.TestCase):
+    RUNNER = "silver_patient_split"
+    wanted = {"pinned/clinical_data.csv": data_cache.CLINICAL}
+    reached: list[str]
+
+    def run_main(self, **given: str) -> Ran:
+        self.reached = []
+
+        def halt() -> None:
+            self.reached.append("the step after the staging")
+            raise Halt
+
+        def patches(module: Any, capture: Callable[[], None]) -> list[Any]:
+            return [mock.patch.object(module, "free_port", lambda *_: capture())]
+
+        return self.runner_run(patches, halt, **given)  # type: ignore[arg-type]
+
+    def started_nothing(self, ran: Ran) -> bool:
+        return self.reached == []
+
+    def test_the_owners_own_file_is_read_as_it_is_and_nothing_is_staged_or_looked_up(self) -> None:
+        held = isolated(self)
+        self.enterContext(mock.patch.object(data_cache, "run_cache", side_effect=AssertionError("the cache was looked up")))
+        owners = write(held.root / "owners" / "clinical_data.csv", b"the owner's table")
+        csv_paths: list[Path] = []
+        module = import_runner(self.RUNNER)
+        real = module.run_local
+
+        def run_local(run: Any, csv_path: Path | None, *arguments: Any) -> None:
+            csv_paths.append(csv_path)  # type: ignore[arg-type]
+            real(run, csv_path, *arguments)
+
+        self.enterContext(mock.patch.object(module, "run_local", run_local))
+        ran = self.run_main(CLINICAL_CSV=str(owners), VITALDB_DATA_CACHE=REFUSED)
+        self.assertEqual(([owners], [], {}, [], b"the owner's table"), (csv_paths, ran.pinned, ran.staged, held.asked, owners.read_bytes()))
+
+    def test_the_observation_texts_are_the_runners_own(self) -> None:
+        module = import_runner(self.RUNNER)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="split_texts_"))).resolve()
+        for fails in (False, True):
+            held = isolated(self, fails=fails)
+            record = minimal(module, self.RUNNER)
+            self.assertEqual(not fails, module.stage_pinned_inputs(record, admitted_in(self, held, folder / str(fails))) is not None)
+            self.assertTrue(texts_are_the_runners_own(module, record))
+
+
+@unittest.skipUnless(present("bronze_clinical_lab"), SKIPPED)
+class BronzeClinicalLab(RunnerCases, unittest.TestCase):
+    RUNNER = "bronze_clinical_lab"
+    wanted = {"clinical_data.csv": data_cache.CLINICAL, "lab_data.csv": data_cache.LAB}
+    sources: list[Path]
+
+    def run_main(self, **given: str) -> Ran:
+        self.sources = []
+        # The folder that the run mounts at /data: readable by others, as the run's own copy is (test_local_secrets proves the copy).
+        tables = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bronze_tables_"))) / "tables"
+        tables.mkdir(mode=0o755)
+        tables.chmod(0o755)
+        # The two tables that the setup check expects there, each readable by others.
+        for name in ("clinical_data.csv", "lab_data.csv"):
+            (tables / name).write_text("caseid\r\n")
+            (tables / name).chmod(0o644)
+        source = SimpleNamespace(verified=True, folder=tables)
+
+        def patches(module: Any, capture: Callable[[], None]) -> list[Any]:
+            def make_source(folder: Path, *_: Any) -> Any:
+                self.sources.append(folder)
+                capture()
+                return source
+
+            def admit(record: Any, *_: Any) -> bool:
+                run_data.state_of(record).admitted = True
+                return True
+
+            return [
+                mock.patch.object(module, "Source", make_source),
+                mock.patch.object(module, "run_local", lambda *_: None),
+                mock.patch.object(run_data, "admit", admit),
+                mock.patch.object(run_registry, "local_docker", lambda _: object()),
+            ]
+
+        return self.runner_run(patches, None, BRONZE_SCOPE="development", **given)  # type: ignore[arg-type]
+
+    def started_nothing(self, ran: Ran) -> bool:
+        return self.sources == []
+
+    def test_the_run_takes_its_tables_from_its_own_folder(self) -> None:
+        held = isolated(self)
+        held.fill(data_cache.CLINICAL, data_cache.LAB)
+        ran = self.run_main()
+        (folder,) = self.sources
+        self.assertEqual((True, False), (folder in ran.folders, held.folder in (folder, *folder.parents)))
+
+    def test_the_owners_own_folder_is_used_as_it_is_and_nothing_is_staged_or_looked_up(self) -> None:
+        held = isolated(self)
+        self.enterContext(mock.patch.object(data_cache, "run_cache", side_effect=AssertionError("the cache was looked up")))
+        owners = held.root / "owners"
+        ran = self.run_main(BRONZE_DATA_DIR=str(owners), VITALDB_DATA_CACHE=REFUSED)
+        self.assertEqual(([owners], [], []), (self.sources, ran.pinned, held.asked), ran.record)
+        self.assertFalse(owners.exists())
+
+    def test_the_saved_rerun_text_does_not_present_the_override_as_required(self) -> None:
+        isolated(self)
+        rerun = self.run_main().record["rerun"]
+        self.assertNotIn("BRONZE_DATA_DIR", rerun)
+        self.assertIn("tests.e2e.bronze_clinical_lab", rerun)
+
+    def test_the_observation_texts_are_the_runners_own(self) -> None:
+        module = import_runner(self.RUNNER)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bronze_texts_"))).resolve()
+        for fails in (False, True):
+            held = isolated(self, fails=fails)
+            record = minimal(module, self.RUNNER)
+            self.assertEqual(not fails, module.stage_pinned_inputs(record, admitted_in(self, held, folder / str(fails))) is not None)
+            self.assertTrue(texts_are_the_runners_own(module, record))
+
+
+@unittest.skipUnless(present("silver_reconcile"), SKIPPED)
+class SilverReconcile(RunnerCases, unittest.TestCase):
+    RUNNER = "silver_reconcile"
+    wanted = {"pinned/clinical_data.csv": data_cache.CLINICAL, "pinned/lab_data.csv": data_cache.LAB, **{f"pinned/{item}": item for item in RECORDINGS}}
+    checked: list[tuple[Any, ...]]
+
+    def run_main(self, module: Any = None, **given: str) -> Ran:
+        self.checked = []
+
+        def patches(module: Any, capture: Callable[[], None]) -> list[Any]:
+            def preflight(record: Any, *arguments: Any) -> None:
+                self.checked.append((arguments, {mode: [mount["source"] for mount in mounts] for mode, mounts in module.RESOLVED_MOUNTS.items()}))
+                capture()
+
+            module.RESOLVED_MOUNTS.clear()
+            return [mock.patch.object(module, "preflight", preflight)]
+
+        return self.runner_run(patches, None, module, **given)  # type: ignore[arg-type]
+
+    def started_nothing(self, ran: Ran) -> bool:
+        return self.checked == []
+
+    def test_the_mounted_tables_and_the_case_files_are_the_run_folders_own(self) -> None:
+        held = isolated(self)
+        held.fill(*set(self.wanted.values()))
+        ran = self.run_main()
+        ((arguments, mounts),) = self.checked
+        (scratch,) = ran.folders
+        self.assertEqual(
+            ((scratch / "pinned",), {"load_clinical": [str(scratch / "pinned" / data_cache.CLINICAL)], "load_lab": [str(scratch / "pinned" / data_cache.LAB)]}),
+            (arguments, mounts),
+        )
+
+    def test_the_inputs_that_the_owner_names_are_never_staged_and_the_rest_are(self) -> None:
+        cases = list(RECORDINGS)
+        for given, wanted in (
+            ({}, [data_cache.CLINICAL, data_cache.LAB, *cases]),
+            ({"LANDED_CACHE": "/srv/owner/landed"}, []),
+            ({"LANDED_CACHE": "/srv/owner/landed", "SIGNAL_CASE_CACHE": "/srv/owner/more"}, []),
+            ({"SIGNAL_CASE_CACHE": "/srv/owner/alternate"}, [data_cache.CLINICAL, data_cache.LAB]),
+            ({"CLINICAL_FILE": "/srv/owner/clinical_data.csv"}, [data_cache.LAB, *cases]),
+            ({"LANDED_CACHE": "/srv/owner/landed", "LAB_FILE": "/srv/owner/lab_data.csv"}, []),
+        ):
+            with self.subTest(given=sorted(given)), fresh(self.RUNNER, **given) as module:
+                self.assertEqual(wanted, module.wanted_inputs())
+
+    def test_a_run_with_every_input_explicit_still_checks_its_placement_with_one_home_lookup_and_stages_nothing(self) -> None:
+        held = isolated(self)
+        owners = held.root / "owners"
+        owners.mkdir()
+        for name in (data_cache.CLINICAL, data_cache.LAB):
+            (owners / name).write_bytes(body_of(name))
+        run_temporary = held.root / "run_temporary"
+        run_temporary.mkdir()
+        with (
+            mock.patch.object(data_cache, "temporary_root", lambda: run_temporary),
+            mock.patch.object(data_cache, "place", wraps=data_cache.place) as placed,
+            mock.patch.object(Path, "home", return_value=held.root / "home") as home,
+            fresh(self.RUNNER, LANDED_CACHE=str(owners), VITALDB_DATA_CACHE="") as module,
+        ):
+            ran = self.run_main(module, LANDED_CACHE=str(owners), VITALDB_DATA_CACHE="")
+        self.assertEqual((1, 1, [], []), (placed.call_count, home.call_count, ran.pinned, held.asked))
+        self.assertTrue(self.checked, (ran.code, ran.error, ran.record.get("observations")))
+
+    def test_with_every_input_explicit_no_cache_or_home_lookup_runs_at_import_or_in_the_staging(self) -> None:
+        held = isolated(self)
+        owners = held.root / "owners"
+        for given in (
+            {"LANDED_CACHE": str(owners)},
+            {"SIGNAL_CASE_CACHE": str(owners), "CLINICAL_FILE": str(owners / "c.csv"), "LAB_FILE": str(owners / "l.csv")},
+        ):
+            with (
+                self.subTest(given=sorted(given)),
+                mock.patch.object(data_cache, "configured_folder", side_effect=AssertionError("a cache lookup ran")),
+                mock.patch.object(data_cache, "run_cache", side_effect=AssertionError("a cache lookup ran")),
+                mock.patch.object(Path, "home", side_effect=AssertionError("a home lookup ran")),
+                fresh(self.RUNNER, **given) as module,
+            ):
+                record = minimal(module, self.RUNNER)
+                self.assertTrue(module.stage_pinned_inputs(record, held.root / "run"))
+                self.assertEqual([], record.observations)
+        self.assertEqual([], held.asked)
+
+    def test_the_observation_texts_are_the_runners_own(self) -> None:
+        module = import_runner(self.RUNNER)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="reconcile_texts_"))).resolve()
+        for fails in (False, True):
+            held = isolated(self, fails=fails)
+            record = minimal(module, self.RUNNER)
+            self.assertEqual(not fails, module.stage_pinned_inputs(record, admitted_in(self, held, folder / str(fails))))
+            self.assertTrue(texts_are_the_runners_own(module, record))
+
+
+SAVERS = frozenset({"run_record", "run_minimal", "run_save"})
+ENTRIES = frozenset({"started", "minimal_run"})
+WRITES = frozenset(
+    {"mkdtemp", "mkstemp", "mkdir", "makedirs", "open", "write_text", "write_bytes", "touch", "symlink_to", "scratch_folder", "new_folder", "machine_lock"}
+    | {"TemporaryDirectory", "NamedTemporaryFile", "copy", "copyfile", "copytree", "close_after", "save_run"}
+)
+TEMPORARY_AT_IMPORT = frozenset({"gettempdir", "mkdtemp", "mkstemp", "TemporaryDirectory", "NamedTemporaryFile", "temporary_root", "place"})
+DEFERRED = (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def called(node: ast.AST) -> set[str]:
+    """The names that the calls of ``node`` call when it runs (the last part of a dotted name); the body of a lambda, function or class that it only
+    defines runs later and is left out (a module function that is called is followed through its body by ``entry_problems``)."""
+    found: set[str] = set()
+    pending = [] if isinstance(node, DEFERRED) else [node]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ast.Call):
+            found.add(run_minimal.terminal(item.func))
+        pending.extend(child for child in ast.iter_child_nodes(item) if not isinstance(child, DEFERRED))
+    return found
+
+
+def saves(tree: ast.Module) -> bool:
+    """Whether a module imports the save of a run (``run_record``, ``run_minimal`` or ``run_save``)."""
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and (node.module.rsplit(".", 1)[-1] in SAVERS or {item.name for item in node.names} & SAVERS):
+            return True
+        if isinstance(node, ast.Import) and any(item.name.rsplit(".", 1)[-1] in SAVERS for item in node.names):
+            return True
+    return False
+
+
+def entry_problems(source: str, name: str) -> list[str]:
+    """Why a runner does not start through the one entry point: its ``main`` reaches no ``data_cache.started`` or ``minimal_run`` through the functions of its
+    own module, a statement of ``main`` writes before the one that reaches it, or the module builds a temporary path at import."""
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    problems = [
+        f"{name}: a temporary path at import ({sorted(called(node) & TEMPORARY_AT_IMPORT)})"
+        for node in tree.body
+        if not isinstance(node, DEFERRED) and called(node) & TEMPORARY_AT_IMPORT
+    ]
+
+    def reaches(nodes: list[ast.stmt], names: frozenset[str], seen: frozenset[str] = frozenset()) -> bool:
+        found = set().union(*(called(node) for node in nodes))
+        return bool(found & names) or any(reaches(functions[item].body, names, seen | {item}) for item in found if item in functions and item not in seen)
+
+    if "main" not in functions or not saves(tree):
+        return problems
+    body = functions["main"].body
+    for index, statement in enumerate(body):
+        if reaches([statement], ENTRIES):
+            return problems
+        if reaches([statement], WRITES):
+            later = reaches(body[index + 1 :], ENTRIES)
+            return [*problems, f"{name}: main {'writes before it starts' if later else 'does not start'} through data_cache.started"]
+    return [*problems, f"{name}: main does not start through data_cache.started"]
+
+
+class EntryPoint(unittest.TestCase):
+    """Every runner under ``tests/e2e`` that saves a run starts through the one entry point (``data_cache.started``, also through ``minimal_run``), which runs
+    the placement check before any write; and no runner builds a temporary path at import."""
+
+    def test_every_runner_that_saves_starts_through_the_entry_point_before_any_write(self) -> None:
+        found = sorted(E2E.glob("*.py"))
+        self.assertIn(E2E / "commit_guards.py", found)
+        self.assertEqual([], [problem for path in found for problem in entry_problems(path.read_text(), path.name)])
+
+    def test_the_scan_names_a_runner_that_saves_without_the_entry_point_or_writes_first_or_at_import(self) -> None:
+        saving = "from tests.e2e.run_record import Record\n"
+        for source, wanted in (
+            (saving + "def main():\n    return Record().close_after([])\n", "main does not start"),
+            (saving + "def main():\n    tempfile.mkdtemp()\n    return minimal_run(run)\n", "main writes before it starts"),
+            (saving + "def main():\n    helper()\n    return minimal_run(run)\n\ndef helper():\n    Path('x').mkdir()\n", "main writes before it starts"),
+            (
+                "import tests.fast.run_minimal\ndef main():\n    run = make()\n    return save(run)\n\ndef save(run):\n    return run.close_after([])\n",
+                "main does not start",
+            ),
+        ):
+            with self.subTest(wanted=wanted):
+                self.assertEqual([f"runner.py: {wanted} through data_cache.started"], entry_problems(source, "runner.py"))
+        at_import = "from tests.e2e import run_record\nLOCK = Path(tempfile.gettempdir())\ndef main():\n    return data_cache.started(body, runs)\n"
+        self.assertEqual(["runner.py: a temporary path at import (['gettempdir'])"], entry_problems(at_import, "runner.py"))
+        for source in (
+            saving + "def main():\n    steps = lambda: Path('x').mkdir()\n    return minimal_run(run, steps)\n",
+            saving
+            + "def main():\n    record = make()\n    return go(record)\n\ndef make():\n    return 1\n\ndef go(record):\n    return minimal_run(record)\n",
+            saving + "def main():\n    return data_cache.started(lambda placement: Record().close_after([]), runs)\n",
+            "def main():\n    Path('x').mkdir()\n",
+        ):
+            with self.subTest(passes=source):
+                self.assertEqual([], entry_problems(source, "runner.py"))
+
+
+class NothingAtImport(unittest.TestCase):
+    def test_no_runner_looks_up_stages_or_fills_the_cache_at_import_and_a_refused_setting_does_not_stop_the_import(self) -> None:
+        for name in ("silver_patient_split", "bronze_clinical_lab", "silver_reconcile"):
+            if not present(name):
+                continue
+            with (
+                self.subTest(runner=name),
+                mock.patch.object(data_cache, "configured_cache", side_effect=AssertionError("the cache was made at import")),
+                mock.patch.object(data_cache, "run_cache", side_effect=AssertionError("the cache was looked up at import")),
+                mock.patch.object(data_cache, "configured_folder", side_effect=AssertionError("the cache was looked up at import")),
+                mock.patch.object(data_cache.DataCache, "fill", side_effect=AssertionError("filled at import")),
+                mock.patch.object(data_cache.DataCache, "stage", side_effect=AssertionError("staged at import")),
+                fresh(name, VITALDB_DATA_CACHE=REFUSED) as module,
+            ):
+                self.assertTrue(callable(module.main))
+
+
+DEVELOPMENT_PATIENT = next(patient for patient in range(1, 100000) if is_development(patient))
+TEST_PATIENT = next(patient for patient in range(1, 100000) if not is_development(patient))
+RECORDING = b"stand-in recording of a development case"
+
+
+def row(case: int, body: bytes, *, size: int | None = None, patient: int = DEVELOPMENT_PATIENT, slot: str = "short_development") -> Candidate:
+    return Candidate(case, patient, case_key(case), len(body) if size is None else size, hashlib.sha256(body).hexdigest(), False, slot)
+
+
+def release_copy(folder: Path, clinical: bytes, *, second_clinical: bool = False) -> Path:
+    """The tracked release pin with the clinical table pinned to ``clinical``, and with a second, different clinical entry after it when asked."""
+    release = json.loads(RELEASE_FILE.read_text())
+    entry = next(table for table in release["tables"] if table["key"] == CLINICAL_KEY)
+    entry.update(size_bytes=len(clinical), sha256=hashlib.sha256(clinical).hexdigest())
+    if second_clinical:
+        release["tables"].append({**entry, "sha256": hashlib.sha256(b"another table").hexdigest()})
+    path = folder / "release.json"
+    path.write_text(json.dumps(release))
+    return path
+
+
+@unittest.skipUnless(present("silver_reconcile"), SKIPPED)
+class ReconcileExplicitInputs(unittest.TestCase):
+    def preflight(self, rows: list[Candidate], staged: Path, alternate: Path | None, hashed: list[Path] | None = None, landed: Path | None = None) -> Any:
+        def sha256_of(path: Path) -> str:
+            (hashed if hashed is not None else []).append(Path(path))
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+        given = {**({"SIGNAL_CASE_CACHE": str(alternate)} if alternate is not None else {}), **({"LANDED_CACHE": str(landed)} if landed is not None else {})}
+        with (
+            mock.patch.object(data_cache, "read_candidates", lambda _: rows),
+            fresh("silver_reconcile", **given) as module,
+            mock.patch.object(module, "CASES", (7002,)),
+            mock.patch.object(module, "read_candidates", lambda _: rows),
+            mock.patch.object(module, "file_sha256", sha256_of, create=True),
+            mock.patch.object(module, "run_command", lambda *_, **__: SimpleNamespace(returncode=0, stdout=str(10**13))),
+        ):
+            return module.preflight(minimal(module, "silver_reconcile"), staged)
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="reconcile_inputs_"))).resolve()
+        self.test_row = row(7003, b"a test case", patient=TEST_PATIENT, slot="short_test")
+
+    def test_the_staged_folder_gives_the_case_files_when_the_owner_names_no_folder(self) -> None:
+        staged = write(self.root / "run" / data_cache.recording(7002), RECORDING)
+        files = self.preflight([row(7002, RECORDING), self.test_row], self.root / "run", None)
+        self.assertEqual(str(staged), files[7002]["source"])
+
+    def test_a_stale_file_of_the_run_folder_never_blocks_a_valid_explicit_copy(self) -> None:
+        write(self.root / "run" / data_cache.recording(7002), b"x" * len(RECORDING))
+        explicit = write(self.root / "alternate" / data_cache.recording(7002), RECORDING)
+        hashed: list[Path] = []
+        files = self.preflight([row(7002, RECORDING), self.test_row], self.root / "run", self.root / "alternate", hashed)
+        self.assertIsNotNone(files)
+        self.assertEqual(str(explicit), files[7002]["source"])
+        self.assertEqual([explicit], hashed, "a case file of the run folder was read although the owner named a folder of case files")
+
+    def test_a_case_file_whose_state_cannot_be_read_or_that_is_a_dangling_name_refuses_and_is_never_replaced_by_another_folders_copy(self) -> None:
+        rows = [row(7002, RECORDING), self.test_row]
+        first = write(self.root / "landed" / data_cache.recording(7002), RECORDING)
+        write(self.root / "alternate" / data_cache.recording(7002), RECORDING)
+        real = os.stat
+
+        def failing(path: Any, *arguments: Any, **options: Any) -> Any:
+            if not isinstance(path, int) and Path(path) == first:
+                raise OSError(errno.EIO, "synthetic state error")
+            return real(path, *arguments, **options)
+
+        files = self.preflight(rows, self.root / "run", self.root / "alternate", landed=self.root / "landed")
+        self.assertEqual(str(first), files[7002]["source"])
+        with mock.patch.object(os, "stat", failing):
+            self.assertIsNone(self.preflight(rows, self.root / "run", self.root / "alternate", landed=self.root / "landed"))
+        first.unlink()
+        first.symlink_to(first.with_name("missing-target"))
+        self.assertIsNone(self.preflight(rows, self.root / "run", self.root / "alternate", landed=self.root / "landed"))
+
+    def test_each_case_file_needs_exactly_one_valid_pin_and_both_its_size_and_its_sha256(self) -> None:
+        write(self.root / "alternate" / data_cache.recording(7002), RECORDING)
+        refused = {
+            "size": [row(7002, RECORDING, size=len(RECORDING) + 1), self.test_row],
+            "two rows, the right one last": [row(7002, b"another pin"), row(7002, RECORDING), self.test_row],
+            "two rows, the right one first": [row(7002, RECORDING), row(7002, b"another pin"), self.test_row],
+        }
+        for label, rows in refused.items():
+            with self.subTest(label):
+                self.assertIsNone(self.preflight(rows, self.root / "run", self.root / "alternate"))
+        self.assertIsNotNone(self.preflight([row(7002, RECORDING), self.test_row], self.root / "run", self.root / "alternate"))
+
+    def test_the_table_pins_of_the_job_need_exactly_one_valid_pin_each(self) -> None:
+        release = json.loads(RELEASE_FILE.read_text())
+        by_key = {table["key"]: table for table in release["tables"]}
+        with fresh("silver_reconcile") as module:
+            pins = module.release_pins()
+            duplicated = release_copy(self.root, b"a clinical table", second_clinical=True)
+            with mock.patch.object(data_cache, "RELEASE_FILE", duplicated), mock.patch.object(module, "RELEASE_FILE", duplicated, create=True):
+                self.assertRaises(RuntimeError, module.release_pins)
+        self.assertEqual(
+            {name: {"sha256": by_key[key]["sha256"], "size": by_key[key]["size_bytes"]} for name, key in (("clinical", CLINICAL_KEY), ("lab", LAB_KEY))}, pins
+        )
+
+    def test_a_pinned_table_that_the_spark_user_cannot_read_is_never_bound(self) -> None:
+        with fresh("silver_reconcile") as module:
+            for mode in (0o600, 0o604, 0o640):
+                path = write(self.root / f"table_{mode:o}.csv", b"caseid\n1\n", mode)
+                with self.subTest(mode=oct(mode)):
+                    with self.assertRaises(RuntimeError) as caught:
+                        module.mount_for(str(path), "/pinned/clinical_data.csv")
+                    self.assertNotIn(str(self.root), str(caught.exception))
+            readable = write(self.root / "table.csv", b"caseid\n1\n", 0o644)
+            self.assertEqual(str(readable), module.mount_for(str(readable), "/pinned/clinical_data.csv")["source"])
+
+    def test_a_source_whose_repository_ancestor_cannot_be_compared_is_refused(self) -> None:
+        source = write(self.root / "sources" / "clinical_data.csv", b"caseid\n1\n")
+        real = os.path.samefile
+
+        def samefile(left: Any, right: Any) -> bool:
+            if Path(left) == self.root:
+                raise OSError(errno.EIO, "synthetic identity error")
+            return real(left, right)
+
+        with fresh("silver_reconcile") as module:
+            self.assertEqual(str(source), module.resolve_source(str(source)))
+            with mock.patch.object(os.path, "samefile", samefile), self.assertRaises(RuntimeError) as caught:
+                module.resolve_source(str(source))
+        self.assertNotIn(str(self.root), str(caught.exception))
+
+
+@unittest.skipUnless(present("silver_patient_split"), SKIPPED)
+class PatientSplitPins(unittest.TestCase):
+    def test_the_clinical_table_needs_exactly_one_valid_pin(self) -> None:
+        module = import_runner("silver_patient_split")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="split_pins_"))).resolve()
+        table = write(folder / "clinical_data.csv", b"caseid,subjectid\n1,2\n")
+        answers = []
+        for second in (False, True):
+            release = release_copy(folder, table.read_bytes(), second_clinical=second)
+            with (
+                mock.patch.object(data_cache, "RELEASE_FILE", release),
+                mock.patch.object(module, "RELEASE_FILE", release, create=True),
+                mock.patch.object(module, "run_command", lambda *_, **__: SimpleNamespace(returncode=0, stdout=f"{10**13}\n")),
+            ):
+                answers.append(module.preflight(minimal(module, "silver_patient_split"), table))
+        self.assertEqual([True, False], answers)
+
+    def test_the_clinical_table_needs_both_the_size_and_the_sha256_of_its_pin(self) -> None:
+        module = import_runner("silver_patient_split")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="split_size_"))).resolve()
+        body = b"caseid,subjectid\n1,2\n"
+        table = write(folder / "clinical_data.csv", body)
+        release = json.loads(release_copy(folder, body).read_text())
+        entry = next(item for item in release["tables"] if item["key"] == CLINICAL_KEY)
+        answers = []
+        for change in ({}, {"size_bytes": len(body) + 1}, {"sha256": hashlib.sha256(b"other").hexdigest()}):
+            entry_changed = {**entry, **change}
+            (folder / "changed.json").write_text(json.dumps({**release, "tables": [entry_changed if item is entry else item for item in release["tables"]]}))
+            with (
+                mock.patch.object(data_cache, "RELEASE_FILE", folder / "changed.json"),
+                mock.patch.object(module, "RELEASE_FILE", folder / "changed.json", create=True),
+                mock.patch.object(module, "run_command", lambda *_, **__: SimpleNamespace(returncode=0, stdout=f"{10**13}\n")),
+            ):
+                answers.append(module.preflight(minimal(module, "silver_patient_split"), table))
+        self.assertEqual([True, False, False], answers)
+
+    def test_a_clinical_table_whose_state_or_bytes_cannot_be_read_fails_the_check_and_raises_nothing(self) -> None:
+        module = import_runner("silver_patient_split")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="split_unreadable_"))).resolve()
+        table = write(folder / "clinical_data.csv", b"caseid,subjectid\n1,2\n")
+        release = release_copy(folder, table.read_bytes())
+        real = os.stat
+
+        def failing(path: Any, *arguments: Any, **options: Any) -> Any:
+            if not isinstance(path, int) and Path(path) == table:
+                raise OSError(errno.EIO, "synthetic state error")
+            return real(path, *arguments, **options)
+
+        answers = []
+        for failure in (None, mock.patch.object(os, "stat", failing), mock.patch.object(module, "file_sha256", side_effect=OSError(errno.EIO, "synthetic"))):
+            with (
+                failure or contextlib.nullcontext(),
+                mock.patch.object(data_cache, "RELEASE_FILE", release),
+                mock.patch.object(module, "RELEASE_FILE", release, create=True),
+                mock.patch.object(module, "run_command", lambda *_, **__: SimpleNamespace(returncode=0, stdout=f"{10**13}\n")),
+            ):
+                answers.append(module.preflight(minimal(module, "silver_patient_split"), table))
+        self.assertEqual([True, False, False], answers)
+
+
+@unittest.skipUnless(present("bronze_clinical_lab"), SKIPPED)
+class BronzeSource(unittest.TestCase):
+    def test_a_table_whose_state_or_bytes_cannot_be_read_is_not_verified_and_raises_nothing(self) -> None:
+        module = import_runner("bronze_clinical_lab")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bronze_unreadable_"))).resolve()
+        bodies = {data_cache.CLINICAL: f"caseid,preop_cr\n{module.CLINICAL_KEY_CASE},0.5\n".encode(), data_cache.LAB: b"caseid,dt,name,result\n1,2,x,3\n"}
+        pins = {name: data_cache.Pin(name, len(body), hashlib.sha256(body).hexdigest()) for name, body in bodies.items()}
+        clinical = write(folder / data_cache.CLINICAL, bodies[data_cache.CLINICAL])
+        write(folder / data_cache.LAB, bodies[data_cache.LAB])
+        real = os.stat
+
+        def failing(path: Any, *arguments: Any, **options: Any) -> Any:
+            if not isinstance(path, int) and Path(path) == clinical:
+                raise OSError(errno.EIO, "synthetic state error")
+            return real(path, *arguments, **options)
+
+        answers = []
+        for number, failure in enumerate(
+            (None, mock.patch.object(os, "stat", failing), mock.patch.object(publisher, "file_sha256", side_effect=OSError(errno.EIO, "synthetic")))
+        ):
+            with failure or contextlib.nullcontext(), mock.patch.object(data_cache, "real_pin", pins.__getitem__):
+                answers.append(module.Source(folder, "development", folder / f"scratch_{number}").verified)
+        self.assertEqual([True, False, False], answers)
+
+
+@unittest.skipUnless(present("bronze_clinical_lab"), SKIPPED)
+class BronzeStage(unittest.TestCase):
+    def test_the_stage_is_readable_by_the_spark_user_and_an_unreadable_folder_is_never_bound(self) -> None:
+        module = import_runner("bronze_clinical_lab")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bronze_stage_"))).resolve()
+        raw = {data_cache.CLINICAL: b"caseid,preop_cr\n908,0.25\n", data_cache.LAB: b"caseid,dt,name,result\n908,0,x,1\n"}
+        for name, body in raw.items():
+            write(folder / "raw" / name, body)
+        pins = {name: data_cache.Pin(f"vitaldb/1.0.0/{name}", len(body), hashlib.sha256(body).hexdigest()) for name, body in raw.items()}
+        release = folder / "root" / "tests" / "fixtures" / "vitaldb" / "release.json"
+        release.parent.mkdir(parents=True)
+        release.write_text(json.dumps({"tables": [{"key": pin.key, "sha256": pin.sha256, "size_bytes": pin.size_bytes} for pin in pins.values()]}))
+        stage = folder / "stage"
+        stage.mkdir(mode=0o700)
+        with mock.patch.object(module, "ROOT", folder / "root"), mock.patch.object(data_cache, "real_pin", lambda name: pins[name]):
+            source = module.Source(folder / "raw", "development", stage)
+            other = {name: data_cache.Pin(pin.key, pin.size_bytes + 1, pin.sha256) for name, pin in pins.items()}
+            with mock.patch.object(data_cache, "real_pin", lambda name: other[name]):
+                self.assertFalse(module.Source(folder / "raw", "development", folder / "stage_size").verified)
+            write(folder / "raw" / data_cache.LAB, b"caseid,dt,name,result\n908,0,x,2\n")
+            self.assertFalse(module.Source(folder / "raw", "development", folder / "stage_bytes").verified)
+            write(folder / "raw" / data_cache.LAB, raw[data_cache.LAB])
+        self.assertTrue(source.verified)
+        # The tables are in a folder of their own in the stage, which the Spark user reads; the stage itself stays the run's own.
+        tables = source.folder
+        self.assertEqual((stage, 0o700), (tables.parent, stat.S_IMODE(os.stat(stage).st_mode)))
+        self.assertTrue(all(data_cache.spark_can_read(os.stat(path)) for path in (tables, *tables.iterdir())))
+        (folder / "registry").mkdir()
+        registry = run_registry.Registry(folder / "registry", "0a1b2c3d")
+        stack = module.Stack(folder, minimal(module, "bronze_clinical_lab"), registry, "p5-clinlab-0a1b2c3d", "stand-in")
+        started: list[list[str]] = []
+
+        def run(_program: str, words: list[str], **_: Any) -> SimpleNamespace:
+            started.append(words)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        tables.chmod(0o700)
+        with mock.patch.object(proven_gate, "run_command", run), self.assertRaises(RuntimeError):
+            stack.start("", ["stand-in"], data=tables, python_helper=True)
+        self.assertEqual([], started)
+
+
+@unittest.skipUnless(present("bronze_clinical_lab"), SKIPPED)
+class BronzeStageErrors(unittest.TestCase):
+    def test_a_stage_whose_entry_kind_or_listing_cannot_be_read_is_never_bound_and_no_job_starts(self) -> None:
+        module = import_runner("bronze_clinical_lab")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bronze_stage_errors_"))).resolve()
+        stage = folder / "stage"
+        write(stage / data_cache.CLINICAL, b"caseid\n908\n")
+        stage.chmod(0o755)
+        (folder / "registry").mkdir()
+        registry = run_registry.Registry(folder / "registry", "0a1b2c3d")
+        stack = module.Stack(folder, minimal(module, "bronze_clinical_lab"), registry, "p5-clinlab-0a1b2c3d", "stand-in")
+        started: list[list[str]] = []
+
+        def run(_program: str, words: list[str], **_: Any) -> SimpleNamespace:
+            started.append(words)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.assertTrue(data_cache.spark_can_read_folder(stage))
+        with (
+            mock.patch.object(proven_gate, "run_command", run),
+            entry_kind_failure(stage, data_cache.CLINICAL),
+            self.assertRaises(RuntimeError),
+        ):
+            stack.start("", ["stand-in"], data=stage, python_helper=True)
+        self.assertEqual(([], 0, []), (started, stack.jobs, registry.entries()))
+
+
+if __name__ == "__main__":
+    unittest.main()

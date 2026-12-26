@@ -1,0 +1,157 @@
+# The AIStor step. Reads compose_stack_aistor_container_state_file, compose_stack_aistor_state_file, compose_stack_owner, compose_stack_group, compose_stack_aistor_licence_file, compose_stack_storage_services
+# and aistor_licence_placement (placed or absent: what the launcher did with the licence). The licence file is placed by the launcher before this step (scripts.infra.host).
+# When the launcher says that it placed the licence and the file is missing, the step fails (aistor_licence.yml). When this computer sent none and the file is missing
+# on the host, the server cannot serve a call, so this step does not start it, and the skip is announced only then:
+# it records "skipped" in the state file that make storage-up reads and goes on, and the deploy's other steps run. When the file is there (malformed is refused by
+# aistor_licence.yml), AIStor starts (the start pulls its image when the host does not have it, so no deploy without a licence needs the image's registry), its
+# project user is verified and, if need be, made, and the state file says "started" only after both. The state file is removed
+# on any failure of the step, so a step that fails never leaves an earlier claim behind, and it is written again only when its content changes. A second run with the
+# licence in place changes nothing. compose_stack_aistor_container_state_file, in the folder that the code location container mounts, is the authoritative record:
+# the raw copy and the connection step read it. compose_stack_aistor_state_file, which make storage-up and the host tools read, is its copy. When either would
+# change, the copy is removed before the record is written and is written after it, and a failure removes the copy first: a step that stops at any point leaves
+# no copy that claims what the record does not.
+# Each write and each removal of the two files is a task of its own (class rule A12): a loop goes on to its next item after one fails, so a failed write of
+# the record would still write the copy, and a failed removal of the copy would still remove the record and leave the copy without it.
+- name: Start AIStor when its licence is there, skip it when it is not, and keep a record of which
+  vars:
+    compose_stack_aistor_record_text: >-
+      {{ 'started' if compose_stack_aistor_licence_present else 'skipped: no AIStor licence file was on the host at the last deploy; place the licence and deploy again' }}
+  block:
+    - name: Create the folder of the record that the code location container reads
+      ansible.builtin.file:
+        path: "{{ compose_stack_aistor_container_state_file | dirname }}"
+        state: directory
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        mode: "0755"
+
+    - name: Check the AIStor licence file, and find whether it is there
+      ansible.builtin.include_tasks: aistor_licence.yml
+
+    - name: Read the record and its copy before either changes
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: ["{{ compose_stack_aistor_state_file }}", "{{ compose_stack_aistor_container_state_file }}"]
+      register: compose_stack_aistor_records
+      failed_when: false
+      timeout: 60
+
+    - name: Remove the host copy of the AIStor record before either record changes
+      ansible.builtin.file:
+        path: "{{ compose_stack_aistor_state_file }}"
+        state: absent
+      when: >-
+        compose_stack_aistor_records.results | map(attribute='content', default='') | map('b64decode') | list
+        != [compose_stack_aistor_record_text ~ '\n'] * 2
+
+    - name: Record that AIStor is skipped for want of a licence file
+      ansible.builtin.copy:
+        dest: "{{ compose_stack_aistor_container_state_file }}"
+        content: "skipped: no AIStor licence file was on the host at the last deploy; place the licence and deploy again\n"
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        mode: "0644"
+      when: not compose_stack_aistor_licence_present
+
+    - name: Copy the skipped record to the host copy, after the record
+      ansible.builtin.copy:
+        dest: "{{ compose_stack_aistor_state_file }}"
+        content: "skipped: no AIStor licence file was on the host at the last deploy; place the licence and deploy again\n"
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        mode: "0644"
+      when: not compose_stack_aistor_licence_present
+
+    - name: Say that AIStor is skipped
+      ansible.builtin.debug:
+        msg: >-
+          AIStor is skipped: this computer sent no licence and the licence file {{ compose_stack_aistor_licence_file }} is missing on the host. The deploy goes on, but
+          no workload user, session or data path is made, so no workload reaches storage and none falls back to another store;
+          store the licence in the owner's OpenBao at secret/aistor_licence (README.md, AIStor's licence, names the owner's step) and run make host-up again.
+      when: not compose_stack_aistor_licence_present
+
+    - name: Start AIStor and wait for its health
+      ansible.builtin.include_tasks: start.yml
+      vars:
+        compose_stack_start_services: "{{ compose_stack_storage_services }}"
+      when: compose_stack_aistor_licence_present
+
+    # The project user's step writes its marker, so whether this host is new is read before it. No checksum or content type of the marker is made.
+    - name: Read the project user's first-bootstrap marker before its step
+      ansible.builtin.stat:
+        path: "{{ compose_stack_aistor_bootstrap_marker }}"
+        follow: false
+        get_checksum: false
+        get_mime: false
+      register: compose_stack_aistor_project_marker
+      when: compose_stack_aistor_licence_present
+
+    # The record of a first bootstrap is the only authority that a later deploy may resume with the root pair, so it is written before the project user's step
+    # makes its first write and its marker: a stop at any step after this leaves a bootstrap that the next plain deploy finishes. An approved repair writes none.
+    # Its path and text are its own: the earlier release's aistor.workloads.pending, which a repair wrote too, is no record and stops every run but a repair.
+    - name: Record a first bootstrap of the workload users before the project user's step, when the project user's marker is absent
+      ansible.builtin.copy:
+        dest: "{{ compose_stack_aistor_workloads_first_bootstrap_record }}"
+        content: "first_bootstrap_record_1: the stack step recorded a first bootstrap of the AIStor workload users before the project user's step\n"
+        owner: "0"
+        group: "0"
+        mode: "0400"
+        force: false
+      when: compose_stack_aistor_licence_present and not compose_stack_aistor_project_marker.stat.exists
+
+    - name: Verify the AIStor project user as itself, and make its user and policy only when that is refused
+      ansible.builtin.include_tasks: aistor_project_user.yml
+      when: compose_stack_aistor_licence_present
+
+    - name: Make each workload's AIStor user on a new host or an approved repair, and check them as the audit identity otherwise
+      ansible.builtin.include_tasks: aistor_workload_users.yml
+      when: compose_stack_aistor_licence_present
+
+    - name: Renew each workload's session now, which needs its user
+      ansible.builtin.include_role:
+        name: workload_access
+        tasks_from: renew.yml
+      when: compose_stack_aistor_licence_present
+
+    - name: Check now that the project's bucket exists with versioning Enabled and keep a marker of that check, which no start reads
+      ansible.builtin.include_tasks: aistor_bucket_ready.yml
+      when: compose_stack_aistor_licence_present
+
+    - name: Remove the marker of the bucket, because AIStor is skipped and nothing may start on an earlier bucket
+      ansible.builtin.file:
+        path: "{{ compose_stack_aistor_bucket_marker }}"
+        state: absent
+      when: not compose_stack_aistor_licence_present
+
+    - name: Record that AIStor started
+      ansible.builtin.copy:
+        dest: "{{ compose_stack_aistor_container_state_file }}"
+        content: "started\n"
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        mode: "0644"
+      when: compose_stack_aistor_licence_present
+
+    - name: Copy the started record to the host copy, after the record
+      ansible.builtin.copy:
+        dest: "{{ compose_stack_aistor_state_file }}"
+        content: "started\n"
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        mode: "0644"
+      when: compose_stack_aistor_licence_present
+
+  rescue:
+    - name: Remove the host copy of the AIStor record first, because the step did not finish
+      ansible.builtin.file:
+        path: "{{ compose_stack_aistor_state_file }}"
+        state: absent
+
+    - name: Remove the AIStor record only after its host copy is gone
+      ansible.builtin.file:
+        path: "{{ compose_stack_aistor_container_state_file }}"
+        state: absent
+
+    - name: Stop with a fixed message, because the step failed
+      ansible.builtin.fail:
+        msg: "the AIStor step failed and its record is removed: the kept output of this playbook names the failed task"

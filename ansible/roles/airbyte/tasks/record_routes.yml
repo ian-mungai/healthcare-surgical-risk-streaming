@@ -1,0 +1,15 @@
+# The route and the files through which the code location reaches Airbyte's API for the raw copy, after the release and the network policies: a forwarder on the k3s bridge
+# address in the form of the PostgreSQL route, which no network policy admits a pod to, and the files that the code-location container reads. Reads airbyte_api_route_port
+# (default 8001), airbyte_web_port, airbyte_namespace, airbyte_directory, airbyte_bridge_address and what the included files read.
+- name: Forward Airbyte's API from the bridge address to the local address
+  ansible.builtin.include_tasks: record_route.yml
+  vars:
+    airbyte_route_unit: airbyte-api-route
+    airbyte_route_listen_port: "{{ airbyte_api_route_port | default(8001) }}"
+    airbyte_route_target_port: "{{ airbyte_web_port }}"
+
+- name: Read the instance's client credentials
+  ansible.builtin.include_tasks: record_client_read.yml
+
+- name: Place the files that the code-location container reads
+  ansible.builtin.include_tasks: record_client_files.yml

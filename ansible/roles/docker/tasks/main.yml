@@ -1,3 +1,9 @@
+- name: Refuse a container that is not this deploy's before the role writes any configuration
+  ansible.builtin.include_tasks: inventory.yml
+  when: deploy_target == 'vm'
+  vars:
+    deploy_docker_inventory_accepted: [docker=absent, docker=none, docker=ours]
+
 - name: Create the apt keyring folder
   ansible.builtin.file:
     path: /etc/apt/keyrings
@@ -31,7 +37,12 @@
     dest: /etc/docker/daemon.json
     content: "{{ {'log-driver': 'json-file', 'log-opts': {'max-size': docker_log_max_size, 'max-file': docker_log_max_file}} | to_nice_json }}\n"
     mode: "0644"
-  notify: Restart Docker
+
+- name: Refuse a container that is not this deploy's before the Docker packages can restart Docker
+  ansible.builtin.include_tasks: inventory.yml
+  when: deploy_target == 'vm'
+  vars:
+    deploy_docker_inventory_accepted: [docker=absent, docker=none, docker=ours]
 
 - name: Install the pinned Docker packages
   ansible.builtin.apt:
@@ -40,6 +51,7 @@
     update_cache: true
     allow_downgrade: false
     lock_timeout: 300
+  timeout: 900
 
 - name: Hold the Docker packages at their pinned versions
   ansible.builtin.dpkg_selections:
@@ -52,9 +64,24 @@
     name: docker
     state: started
     enabled: true
+    daemon_reload: true
 
+- name: Refuse a container that is not this deploy's before a changed configuration restarts Docker
+  ansible.builtin.include_tasks: inventory.yml
+  when: deploy_target == 'vm'
+  vars:
+    deploy_docker_inventory_accepted: [docker=none, docker=ours]
+
+# Docker first stops every container, each within its own time, of which the longest is 60 seconds.
 - name: Apply a changed Docker configuration before the checks
-  ansible.builtin.meta: flush_handlers
+  ansible.builtin.include_role:
+    name: unit_start
+  vars:
+    unit_start_unit: docker
+    unit_start_files: [/etc/docker/daemon.json]
+    unit_start_owner: root
+    unit_start_group: root
+    unit_start_seconds: 300
 
 - name: Read Docker's running log driver
   ansible.builtin.command:
@@ -67,23 +94,12 @@
     src: /etc/docker/daemon.json
   register: docker_daemon_configuration
 
-- name: Read when the log settings file was written
-  ansible.builtin.stat:
-    path: /etc/docker/daemon.json
-  register: docker_daemon_file
-
-- name: Read when Docker last became active
-  ansible.builtin.command:
-    argv: [systemctl, show, docker, --property=ActiveEnterTimestamp, --timestamp=unix, --value]
-  register: docker_started
-  changed_when: false
-
 - name: Check the effective log rotation
   ansible.builtin.include_tasks: verify_log_rotation.yml
 
 - name: Read Docker Compose's version
   ansible.builtin.command:
-    cmd: docker compose version --short
+    argv: [docker, compose, --project-name, "{{ compose_stack_project }}", version, --short]
   register: docker_compose_version
   changed_when: false
 

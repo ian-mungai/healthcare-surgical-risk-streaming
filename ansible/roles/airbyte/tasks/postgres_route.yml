@@ -1,0 +1,16 @@
+# Reads airbyte_postgres_unit and what postgres_route_units.yml reads, airbyte_owner and airbyte_group. The route is up before the release, whose pods connect to PostgreSQL as they start.
+- name: Install the route's units
+  ansible.builtin.include_tasks: postgres_route_units.yml
+
+# A restart of the socket also stops the service that it started, whose next start reads the new files.
+- name: Start the route's socket now and at boot
+  ansible.builtin.include_role:
+    name: unit_start
+  vars:
+    unit_start_owner: "{{ airbyte_owner }}"
+    unit_start_group: "{{ airbyte_group }}"
+    unit_start_seconds: 120
+    unit_start_unit: "{{ airbyte_postgres_unit }}.socket"
+    unit_start_files:
+      - "{{ airbyte_postgres_unit_directory }}/{{ airbyte_postgres_unit }}.socket"
+      - "{{ airbyte_postgres_unit_directory }}/{{ airbyte_postgres_unit }}.service"

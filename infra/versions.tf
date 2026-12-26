@@ -1,7 +1,7 @@
 terraform {
   required_version = "~> 1.16.4"
 
-  backend "s3" {}
+  backend "local" {}
 
   required_providers {
     aws = {

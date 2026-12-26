@@ -1,0 +1,60 @@
+# Reads airbyte_namespace, airbyte_directory, airbyte_owner, airbyte_group and, optionally, airbyte_job_pods_seconds (default 120). Airbyte 2.5.0's workload
+# launcher writes its storage key pair and its database password into the specs of its job pods as plain environment values (owner, Nov 26 2026: "A"), and its
+# own pod sweeper runs only while the launcher runs. The deployment runs this file twice (owner, Nov 27 2026: "A"): the k3s role at its start, as soon as the
+# node is ready and before the role's later checks of k3s and every later step, which clears what an earlier run left, also one that stopped or was killed before its own deletion; and
+# connection.yml after all of its work, also when that failed, which clears what this run made (the stop of the ingestion group follows it). On a new host the first run comes before the rest of this role,
+# so it makes Airbyte's folder itself. The script (files/delete_ended_job_pods.py, which the ingestion host runner sends too) waits for every job pod to end,
+# deletes each pod only as it listed it, and succeeds only on a listing within its one deadline that shows no job pod: a pod that still runs or waits then
+# fails the play, and is never deleted. Before it, job_pod_policy.yml applies the admission policy of the group commands' account and stops the play when it or
+# its binding is missing. The command's result is never shown, because a failed task prints the streams of its command. The task after it
+# reports the exit status and only the part of the script's one line that its own fixed form matches.
+- name: Create Airbyte's folder
+  ansible.builtin.file:
+    path: "{{ airbyte_directory }}"
+    state: directory
+    owner: "{{ airbyte_owner }}"
+    group: "{{ airbyte_group }}"
+    mode: "0755"
+
+- name: Apply the admission policy of the group commands' account and confirm that it is there, before anything is deleted
+  ansible.builtin.include_tasks: job_pod_policy.yml
+
+- name: Place the script that deletes the job pods that ended
+  ansible.builtin.copy:
+    src: delete_ended_job_pods.py
+    dest: "{{ airbyte_directory }}/delete_ended_job_pods.py"
+    owner: "{{ airbyte_owner }}"
+    group: "{{ airbyte_group }}"
+    mode: "0644"
+
+- name: Wait for Airbyte's job pods to end and delete them
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ airbyte_directory }}/delete_ended_job_pods.py"
+      - --namespace
+      - "{{ airbyte_namespace }}"
+      - --seconds
+      - "{{ airbyte_job_pods_seconds | default(120) }}"
+  register: airbyte_job_pods
+  changed_when: (airbyte_job_pods.stdout | default('')) is search('deleted=[1-9]')
+  failed_when: false
+  no_log: true
+  timeout: "{{ airbyte_job_pods_seconds | default(120) | int + 60 }}"
+
+- name: Stop when job pods could not all be deleted
+  when: airbyte_job_pods.rc | default(1) != 0
+  ansible.builtin.fail:
+    msg: >-
+      Airbyte's job pods could not all be deleted (exit status {{ airbyte_job_pods.rc | default('unknown') }}: 3 the listing failed, 4 a deletion was
+      refused, 5 job pods were still there, or no listing showed that none was left, within the deadline of {{ airbyte_job_pods_seconds | default(120) }}
+      seconds, 6 an unexpected error).
+      {{ airbyte_job_pods.stdout | default('')
+         | regex_search('result=[a-z_]+ deleted=[0-9]+ left=(none|unknown|[A-Za-z]+:[0-9]+(,[A-Za-z]+:[0-9]+)*) kubectl=([0-9]+|timeout|none)')
+         | default('The script printed no report.', true) }}
+      {% if airbyte_job_pods.rc | default(1) == 5 %}{% if 'result=still_there' in (airbyte_job_pods.stdout | default(''))
+      and 'left=unknown' not in (airbyte_job_pods.stdout | default('')) %}If Airbyte is stopped, start the ingestion group through its group command. Let the
+      job finish or cancel it in Airbyte, then retry. If Airbyte cannot recover the job, verify that the pod is orphaned before removing it on the host.{% else
+      %}The last listing did not show whether a job pod is left, so no pod is known to remain. Retry; if it fails the same way, check that the cluster
+      answers.{% endif %}{% endif %}

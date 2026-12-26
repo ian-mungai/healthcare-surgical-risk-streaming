@@ -1,0 +1,12 @@
+# Written by make images-push: each project image by the tag that was pushed and the digest that Docker Hub gave it. Do not edit by hand.
+# An empty list means that nothing was pushed yet. The host's Compose settings (IMAGE_<NAME>) are rendered from this file.
+images:
+  dagster:
+    tag: ianmungai/healthcare_surgical_risk_streaming:dagster-1.13.31-cccca4138849
+    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:e3d250811726955b4788fc620e8a0668a36e2381d3d0072e9977a1686e15265e
+  replay:
+    tag: ianmungai/healthcare_surgical_risk_streaming:replay-1.7.2-207a6dd5d40c
+    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:9d53983905ca4fb1b4da83c20e07b0350be6a762babcfd2307e4c05edda23589
+  spark:
+    tag: ianmungai/healthcare_surgical_risk_streaming:spark-4.1.4-6086aecd5058
+    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:4a550272f852eae09dc625463282aa1d64082c3faac1a1e2d6a59bf9e5ad7575

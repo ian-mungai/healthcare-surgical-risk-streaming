@@ -1,0 +1,13 @@
+# Reads airbyte_web_unit and what web_forward_unit.yml reads, airbyte_owner and airbyte_group.
+- name: Install the forwarder's unit
+  ansible.builtin.include_tasks: web_forward_unit.yml
+
+- name: Start the forwarder now and at boot
+  ansible.builtin.include_role:
+    name: unit_start
+  vars:
+    unit_start_owner: "{{ airbyte_owner }}"
+    unit_start_group: "{{ airbyte_group }}"
+    unit_start_seconds: 120
+    unit_start_unit: "{{ airbyte_web_unit | basename }}"
+    unit_start_files: ["{{ airbyte_web_unit }}"]

@@ -3,9 +3,17 @@ docs/project_guide.md
 docs/project_standard.md
 docs/issue_register.md
 
-# Local-only plan documents and review records
+# Local-only plan documents, review records and the architecture diagram
 docs/plans/
 docs/reviews/
+/docs/architecture/
+
+# The local README review record, and the temporary files that a stopped write of it can leave in the root: the two names of an earlier
+# version of prepare and the name of the current write
+/.documentation_review.json
+/.documentation_review.json.tmp
+/.documentation_review.json.*.tmp
+/.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].part
 
 # Local-only run folders with end-to-end evidence
 runs/

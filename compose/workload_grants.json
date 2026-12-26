@@ -1,0 +1,146 @@
+{
+  "workloads": {
+    "ingestion_check": {
+      "access": {
+        "landing": [
+          "read"
+        ],
+        "manifests": [
+          "read",
+          "write"
+        ]
+      }
+    },
+    "records": {
+      "access": {
+        "records_input": [
+          "read",
+          "write"
+        ],
+        "warehouse/raw_records": [
+          "read",
+          "write"
+        ]
+      }
+    },
+    "bronze": {
+      "access": {
+        "landing": [
+          "read"
+        ],
+        "manifests": [
+          "read"
+        ],
+        "warehouse/bronze": [
+          "delete",
+          "read",
+          "write"
+        ],
+        "warehouse/raw_records": [
+          "read"
+        ]
+      }
+    },
+    "silver": {
+      "access": {
+        "warehouse/bronze": [
+          "read"
+        ],
+        "warehouse/raw_records": [
+          "read"
+        ],
+        "warehouse/silver": [
+          "delete",
+          "read",
+          "write"
+        ]
+      }
+    },
+    "gold": {
+      "access": {
+        "warehouse/bronze": [
+          "read"
+        ],
+        "warehouse/gold": [
+          "delete",
+          "read",
+          "write"
+        ],
+        "warehouse/silver": [
+          "read"
+        ]
+      }
+    },
+    "stream": {
+      "access": {
+        "warehouse/feature": [
+          "delete",
+          "read",
+          "write"
+        ],
+        "warehouse/stream": [
+          "delete",
+          "read",
+          "write"
+        ]
+      }
+    },
+    "maintenance": {
+      "access": {
+        "warehouse": [
+          "read"
+        ],
+        "warehouse/bronze": [
+          "write"
+        ],
+        "warehouse/catalog_proof": [
+          "write"
+        ],
+        "warehouse/feature": [
+          "write"
+        ],
+        "warehouse/gold": [
+          "write"
+        ],
+        "warehouse/silver": [
+          "write"
+        ],
+        "warehouse/stream": [
+          "write"
+        ]
+      }
+    },
+    "trino": {
+      "access": {
+        "warehouse": [
+          "read"
+        ]
+      }
+    },
+    "replay": {
+      "access": {
+        "landing": [
+          "read"
+        ],
+        "manifests": [
+          "read"
+        ]
+      }
+    },
+    "orchestrator": {
+      "access": {
+        "landing": [
+          "read"
+        ],
+        "manifests": [
+          "read"
+        ],
+        "records_input": [
+          "delete",
+          "read",
+          "write"
+        ]
+      }
+    }
+  }
+}

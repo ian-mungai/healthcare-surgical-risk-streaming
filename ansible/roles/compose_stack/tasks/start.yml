@@ -1,0 +1,145 @@
+# Reads compose_stack_docker (the Compose reads, under the cleared environment of compose_stack_clean_environment), compose_stack_docker_command,
+# compose_stack_docker_host, compose_stack_compose_directory, compose_stack_resolved_file, compose_stack_owner, compose_stack_group,
+# compose_stack_start_services (the services to start; none named starts every service of no profile), compose_stack_start_except (services that an empty
+# start leaves out), compose_stack_secret_users, compose_stack_start_root_owner and the deadlines.
+# The project module compose_start is the only way the deploy starts or recreates services (tests/fast/test_start_guard.py holds this by a search of every
+# file under ansible). It runs the shared guard (scripts/stack/guard/compose_guard.py, which the group command runs too) in the same call: Compose renders
+# the model with an empty environment, the module writes it as the resolved file, Compose creates the selected services' containers from those bytes
+# without starting them, the guard reads each created container (mounts, environment, labels) and compares it with host.env, limits.env, the listed env
+# files, the service's own Compose file and the image, and only matching containers start; a refusal removes the containers that the call created. No
+# task, block or keyword around it can start a service without the check or from an older render. After the start, a service among them whose placed configuration or secret
+# file is newer than its container is recreated alone, because Compose compares no file content; read after the start, a container that the start itself
+# replaced is not recreated again. The two modules' tasks and each Compose listing hide their output (no_log), and a refusal stops with a fixed message,
+# so Compose's own error, which can hold a setting or a path, is never shown. The containers are read through compose_stack_docker_command.
+- name: Render the memory limits that limits.env must hold
+  ansible.builtin.include_tasks: render_limits.yml
+
+- name: Read the stack's containers before the start
+  ansible.builtin.command:
+    argv: "{{ compose_stack_docker + ['ps', '--all', '--quiet'] }}"
+  register: compose_stack_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Stop when Compose refuses to read the project before the start
+  ansible.builtin.assert:
+    that:
+      - compose_stack_before.rc == 0
+    fail_msg: "Compose refused to read the project (a setting that it requires is missing or empty, or a Compose file is not valid), so the deploy stops."
+    quiet: true
+
+- name: Read how long each container has run before the start
+  ansible.builtin.command:
+    argv: "{{ [compose_stack_docker_command, 'inspect', '--format', '{{ .Id }} {{ .State.StartedAt }}'] + compose_stack_before.stdout_lines }}"
+  register: compose_stack_started_before
+  changed_when: false
+  check_mode: false
+  when: compose_stack_before.stdout_lines | length > 0
+  timeout: 60
+
+- name: Start the services and wait for every health check
+  block:
+    # The module renders the project, creates the selected services' containers, checks each created container and starts them, in one call.
+    - name: Start the services
+      compose_start:
+        step: start
+        limits_text: "{{ compose_stack_limits_text }}"
+        docker_command: "{{ compose_stack_docker_command }}"
+        docker_host: "{{ compose_stack_docker_host }}"
+        compose_directory: "{{ compose_stack_compose_directory }}"
+        resolved_file: "{{ compose_stack_resolved_file }}"
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        project: "{{ compose_stack_project }}"
+        services: "{{ compose_stack_start_services | default([]) }}"
+        except: "{{ compose_stack_start_except | default([]) }}"
+        health_deadline_seconds: "{{ compose_stack_health_deadline_seconds | int }}"
+        secret_users: "{{ compose_stack_secret_users | default({}) }}"
+        root_owner: "{{ compose_stack_start_root_owner }}"
+      register: compose_stack_up
+      changed_when: false
+      no_log: true
+      timeout: "{{ compose_stack_start_deadline_seconds | int }}"
+  rescue:
+    - name: Stop with the check's own fixed message when a created container or the resolved file is not as expected
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg }}"
+      when: ansible_failed_result.checked_before_start | default(false)
+
+    - name: Stop with the PostgreSQL slots and the state of each service
+      ansible.builtin.include_tasks: start_failure.yml
+      vars:
+        compose_stack_failure_subject: The services
+
+- name: Read which of the started services run with an older copy of a placed configuration or secret file
+  stale_services:
+    compose_command: "{{ compose_stack_docker }}"
+    docker_command: "{{ compose_stack_docker_command }}"
+    resolved_file: "{{ compose_stack_resolved_file }}"
+    services: "{{ compose_stack_up.services }}"
+  register: compose_stack_stale
+  check_mode: false
+  no_log: true
+  when: compose_stack_up.services | default([]) | length > 0
+  timeout: 60
+
+- name: Recreate the stale services, and diagnose a failure the way the start does
+  when: (compose_stack_stale.stale | default([])) | length > 0
+  block:
+    # The module renders the project again, creates the stale services' new containers, checks each and starts them, in one call.
+    - name: Recreate the services that run with an older copy of a configuration or secret file, each without its dependencies
+      compose_start:
+        step: recreate
+        limits_text: "{{ compose_stack_limits_text }}"
+        docker_command: "{{ compose_stack_docker_command }}"
+        docker_host: "{{ compose_stack_docker_host }}"
+        compose_directory: "{{ compose_stack_compose_directory }}"
+        resolved_file: "{{ compose_stack_resolved_file }}"
+        owner: "{{ compose_stack_owner }}"
+        group: "{{ compose_stack_group }}"
+        project: "{{ compose_stack_project }}"
+        services: "{{ compose_stack_stale.stale }}"
+        health_deadline_seconds: "{{ compose_stack_health_deadline_seconds | int }}"
+        secret_users: "{{ compose_stack_secret_users | default({}) }}"
+        root_owner: "{{ compose_stack_start_root_owner }}"
+      changed_when: false
+      no_log: true
+      timeout: "{{ compose_stack_start_deadline_seconds | int }}"
+  rescue:
+    - name: Stop with the check's own fixed message when a created container or the resolved file is not as expected
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg }}"
+      when: ansible_failed_result.checked_before_start | default(false)
+
+    - name: Stop with the PostgreSQL slots and the state of each service
+      ansible.builtin.include_tasks: start_failure.yml
+      vars:
+        compose_stack_failure_subject: The recreated services
+
+- name: Read the stack's containers after the start
+  ansible.builtin.command:
+    argv: "{{ compose_stack_docker + ['ps', '--all', '--quiet'] }}"
+  register: compose_stack_after
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Stop when Compose refuses to read the project after the start
+  ansible.builtin.assert:
+    that:
+      - compose_stack_after.rc == 0
+    fail_msg: "Compose refused to read the project (a setting that it requires is missing or empty, or a Compose file is not valid), so the deploy stops."
+    quiet: true
+
+- name: Read how long each container has run after the start
+  ansible.builtin.command:
+    argv: "{{ [compose_stack_docker_command, 'inspect', '--format', '{{ .Id }} {{ .State.StartedAt }}'] + compose_stack_after.stdout_lines }}"
+  register: compose_stack_started_after
+  changed_when: compose_stack_started_before.stdout_lines | default([]) | sort != compose_stack_started_after.stdout_lines | sort
+  check_mode: false
+  timeout: 60

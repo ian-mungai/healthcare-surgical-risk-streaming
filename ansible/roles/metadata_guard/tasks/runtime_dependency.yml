@@ -15,4 +15,3 @@
       After=metadata-guard.service
     mode: "0644"
   loop: "{{ metadata_guard_runtime_units }}"
-  register: metadata_guard_runtime_dropins

@@ -1,0 +1,10 @@
+# Reads what record_route.yml reads, airbyte_aistor_route_unit, airbyte_aistor_port and airbyte_aistor_target_port. The pods of Airbyte's connectors reach AIStor through a
+# socket on the k3s bridge address (airbyte_aistor_port, from the saved bridge record) that forwards to the port where AIStor's container publishes on the host's local
+# address (airbyte_aistor_target_port, Compose's published port): the route of PostgreSQL's form, which the pod guard and the network policy admit for this
+# one port and no other. It is up before the release and before any connection is made. The destination connector's endpoint is this address and port.
+- name: Forward the pods' connections on the bridge address to AIStor on the local address
+  ansible.builtin.include_tasks: record_route.yml
+  vars:
+    airbyte_route_unit: "{{ airbyte_aistor_route_unit }}"
+    airbyte_route_listen_port: "{{ airbyte_aistor_port }}"
+    airbyte_route_target_port: "{{ airbyte_aistor_target_port }}"

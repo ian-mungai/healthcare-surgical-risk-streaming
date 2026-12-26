@@ -1,0 +1,61 @@
+# Reads airbyte_directory, airbyte_owner, airbyte_group, airbyte_namespace and airbyte_allowed_namespaces. A ValidatingAdmissionPolicy (Kubernetes' own CEL
+# admission, no controller) and its binding refuse to create a namespace outside the allow list and refuse to change or delete a deny policy
+# (deny-postgres-bridge) in any namespace, so every namespace stays under the network policies that network_policy.yml writes from the same list. Its rules
+# match only the creation of a namespace and the change or deletion of a network policy: no object that Airbyte makes in its namespace (its pods, jobs and
+# their objects) is in them. The policy holds for every user, the deploy's own included: kubectl apply sends nothing for a deny policy that already holds
+# what the template writes, and a deny policy whose rules must change (a new bridge address) needs the binding removed by hand first. So main.yml applies
+# this after network_policy.yml, whose change then goes through, and before verify_namespace_policies.yml, which finds a namespace made in between. The
+# allow list was checked by network_policy_files.yml, which network_policy.yml includes, before any task used it.
+- name: Write the namespace admission policy and its binding
+  ansible.builtin.template:
+    src: admission_policy.yaml.j2
+    dest: "{{ airbyte_directory }}/admission_policy.yaml"
+    owner: "{{ airbyte_owner }}"
+    group: "{{ airbyte_group }}"
+    mode: "0644"
+  diff: false
+
+# kubectl's output can hold text of the cluster, so it reaches no output: the apply is no_log and does not fail by itself, and a failed apply stops the run
+# with fixed text.
+- name: Apply the namespace admission policy and its binding
+  ansible.builtin.command:
+    argv: [k3s, kubectl, apply, --filename, "{{ airbyte_directory }}/admission_policy.yaml"]
+  register: airbyte_admission_policy
+  changed_when: "airbyte_admission_policy.rc == 0 and ('created' in airbyte_admission_policy.stdout or 'configured' in airbyte_admission_policy.stdout)"
+  failed_when: false
+  no_log: true
+  timeout: 60
+
+- name: Stop when kubectl did not apply the namespace admission policy
+  ansible.builtin.fail:
+    msg: kubectl did not apply the namespace admission policy, so a namespace outside the deploy's list could be made. Its output is not shown; run the apply on the host.
+  when: airbyte_admission_policy.rc != 0
+
+# kubectl's exit status is no proof that both objects are there, so they are read back by name.
+- name: Read the namespace admission policy and its binding back
+  ansible.builtin.command:
+    argv:
+      - k3s
+      - kubectl
+      - get
+      - validatingadmissionpolicy.admissionregistration.k8s.io/namespace-admission
+      - validatingadmissionpolicybinding.admissionregistration.k8s.io/namespace-admission
+      - --output
+      - name
+  register: airbyte_admission_policy_found
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Stop when the namespace admission policy or its binding is missing
+  vars:
+    airbyte_admission_policy_expected:
+      - validatingadmissionpolicy.admissionregistration.k8s.io/namespace-admission
+      - validatingadmissionpolicybinding.admissionregistration.k8s.io/namespace-admission
+  ansible.builtin.fail:
+    msg: >-
+      The namespace admission policy or its binding is not in the cluster after kubectl applied them, so a namespace outside the deploy's list could be made.
+      The output of the read is not shown; run it on the host.
+  when: airbyte_admission_policy_found.rc | default(1) != 0 or airbyte_admission_policy_found.stdout_lines | default([]) != airbyte_admission_policy_expected

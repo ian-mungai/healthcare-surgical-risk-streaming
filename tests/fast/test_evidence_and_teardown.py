@@ -6,6 +6,7 @@ cover each refusal as a pure decision, each with a passing control and each fail
 
 from __future__ import annotations
 
+import functools
 import json
 import tarfile
 import tempfile
@@ -24,20 +25,28 @@ from scripts.infra.teardown import (
     classify_entries,
     consumed_problems,
     delete_targets,
-    destroy_write_problem,
     device_check,
     local_state_problem,
     other_entry_problems,
     parent_check,
-    progress_problem,
     remaining_stages,
     settled_checks,
-    state_entry_problems,
     target_problems,
 )
 
-STATE_KEYS = ["state/dev/terraform.tfstate", "state/dev/terraform.tfstate.tflock"]
-RUN = RunBinding("20260101t0000-abcdef", "c0ffee", "s3", "us-west-2", "example-project", "default", STATE_KEYS, "verified", bucket_creation="created")
+RUN = RunBinding(
+    "20260101t0000-abcdef",
+    "c0ffee",
+    "environment",
+    "us-west-2",
+    "example-project",
+    "default",
+    ["/srv/state/dev/terraform.tfstate"],
+    "verified",
+    bucket_creation="created",
+    bucket_mode="short_lived",
+    bucket_location="/example-project",
+)
 LOCAL = RunBinding(
     "20260101t0000-abcdef",
     "c0ffee",
@@ -49,6 +58,8 @@ LOCAL = RunBinding(
     "verified",
     provision_host=False,
     bucket_creation="created",
+    bucket_mode="short_lived",
+    bucket_location="/example-project",
 )
 GIVEN_HOST = RunBinding(**{**RUN.__dict__, "provision_host": False})
 HASH = "a" * 64
@@ -266,7 +277,7 @@ class TargetTest(unittest.TestCase):
         self.assertEqual(expected, target_problems(delete_targets(PLAN), INVENTORY, GIVEN_HOST, []))
 
     def test_bucket_named_for_removal_must_be_the_one_this_run_created(self) -> None:
-        expected = ["the bucket in this run's inventory is not the bucket this run created"]
+        expected = ["the bucket in this run's inventory is not a short-lived bucket that this run created"]
         other = [entry | {"service_id": "other-project"} if entry["address"] == "project bucket" else entry for entry in INVENTORY]
         self.assertEqual(expected, target_problems(delete_targets(PLAN), other, RUN, []))
         adopted = RunBinding(**{**RUN.__dict__, "bucket_creation": "none"})
@@ -276,6 +287,15 @@ class TargetTest(unittest.TestCase):
         adopted = RunBinding(**{**RUN.__dict__, "bucket_creation": "none"})
         without_bucket = [entry for entry in INVENTORY if entry["address"] != "project bucket"]
         self.assertEqual([], target_problems(delete_targets(PLAN), without_bucket, adopted, []))
+
+    def test_a_permanent_bucket_is_never_named_for_removal_whoever_made_it(self) -> None:
+        permanent = RunBinding(**{**RUN.__dict__, "bucket_mode": "permanent"})
+        without_bucket = [entry for entry in INVENTORY if entry["address"] != "project bucket"]
+        self.assertEqual([], target_problems(delete_targets(PLAN), without_bucket, permanent, []))
+        self.assertEqual(
+            ["the bucket in this run's inventory is not a short-lived bucket that this run created"],
+            target_problems(delete_targets(PLAN), INVENTORY, permanent, []),
+        )
 
 
 def entry(key: str, version: str) -> dict[str, str]:
@@ -307,87 +327,29 @@ class ObjectInventoryTest(unittest.TestCase):
             bucket_entry_problems("example-landing", [entry("a.vital", "null")], [["example-landing", "a.vital", "null"]]),
         )
 
-    def test_only_the_data_prefixes_hold_data_and_only_this_runs_keys_hold_its_state(self) -> None:
+    def test_only_the_data_prefixes_hold_data(self) -> None:
         found = [
             entry("landing/a.vital", "v1"),
-            entry(STATE_KEYS[0], "v2"),
             entry("state/prod/terraform.tfstate", "v3"),
-            entry(STATE_KEYS[1], "v4"),
             entry("warehouse/table/data.parquet", "v5"),
             entry("landing", "v6"),
             entry("other/notes.txt", "v7"),
         ]
-        self.assertEqual(([found[0], found[4]], [found[1], found[3]], [found[2], found[5], found[6]]), classify_entries(found, RUN))
-        self.assertEqual(([found[0], found[4]], [], [found[1], found[2], found[3], found[5], found[6]]), classify_entries(found, LOCAL))
+        self.assertEqual(([found[0], found[2]], [found[1], found[3], found[4]]), classify_entries(found))
 
-    def test_an_entry_that_is_neither_data_nor_this_runs_state_stops_the_removal_of_a_bucket_this_run_created(self) -> None:
+    def test_an_entry_that_is_not_data_stops_the_removal_of_a_bucket_this_run_created_and_the_old_state_with_it(self) -> None:
         other = [entry("state/prod/terraform.tfstate", "v3")]
-        expected = ["bucket: entry outside the data prefixes and this run's state keys: state/prod/terraform.tfstate"]
+        expected = ["bucket: entry outside the data prefixes, kept for the owner to delete: state/prod/terraform.tfstate"]
         self.assertEqual(expected, other_entry_problems(other, RUN))
 
-    def test_such_an_entry_is_left_alone_in_a_bucket_this_run_did_not_create(self) -> None:
+    def test_the_old_state_is_left_alone_in_a_bucket_this_run_did_not_create(self) -> None:
         adopted = RunBinding(**{**RUN.__dict__, "bucket_creation": "none"})
         self.assertEqual([], other_entry_problems([entry("state/prod/terraform.tfstate", "v3")], adopted))
 
-    def test_approved_state_entries_pass(self) -> None:
-        approved = [[STATE_KEYS[0], "v1"], [STATE_KEYS[1], "v2"]]
-        self.assertEqual([], state_entry_problems([entry(STATE_KEYS[0], "v1"), entry(STATE_KEYS[1], "v2")], STATE_KEYS, approved))
-
-    def test_foreign_state_key_is_refused(self) -> None:
-        self.assertEqual(
-            ["bucket: key outside this run's state keys: other/terraform.tfstate"],
-            state_entry_problems([entry("other/terraform.tfstate", "v1")], STATE_KEYS, [["other/terraform.tfstate", "v1"]]),
-        )
-
-    def test_unapproved_noncurrent_state_version_is_refused(self) -> None:
-        approved = [[STATE_KEYS[0], "v2"]]
-        expected = [f"bucket: state version outside the approved inventory: {STATE_KEYS[0]}"]
-        self.assertEqual(expected, state_entry_problems([entry(STATE_KEYS[0], "v1"), entry(STATE_KEYS[0], "v2")], STATE_KEYS, approved))
-
-    def test_entries_written_by_the_destroy_apply_pass_once_recorded(self) -> None:
-        approved = [[STATE_KEYS[0], "v1"]]
-        found = [entry(STATE_KEYS[0], "v1"), entry(STATE_KEYS[0], "v3")]
-        self.assertEqual([], state_entry_problems(found, STATE_KEYS, approved, [[STATE_KEYS[0], "v3"]]))
-
-
-LINEAGE = "1b2c3d4e-0000-0000-0000-000000000000"
-
-
-def state_bytes(**changes: object) -> bytes:
-    return json.dumps({"version": 4, "lineage": LINEAGE, "serial": 9, "resources": []} | changes).encode()
-
-
-class DestroyWriteTest(unittest.TestCase):
-    def check(self, key: str, content: bytes | None, marker: bool = False) -> str | None:
-        return destroy_write_problem(key, content, marker, STATE_KEYS, LINEAGE, 7)
-
-    def test_empty_state_of_this_lineage_with_a_higher_serial_is_the_destroys_own(self) -> None:
-        self.assertIsNone(self.check(STATE_KEYS[0], state_bytes()))
-
-    def test_state_of_another_lineage_is_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], state_bytes(lineage="other")))
-
-    def test_state_that_still_holds_resources_is_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], state_bytes(resources=[{"type": "aws_instance"}])))
-
-    def test_state_with_an_older_serial_is_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], state_bytes(serial=7)))
-
-    def test_unreadable_state_and_a_delete_marker_at_the_state_key_are_not(self) -> None:
-        self.assertEqual("a state version that this run's destroy did not write", self.check(STATE_KEYS[0], b"not json"))
-        self.assertEqual("a delete marker at the state key", self.check(STATE_KEYS[0], None, marker=True))
-
-    def test_lock_entries_for_this_state_are_the_destroys_own(self) -> None:
-        lock = json.dumps({"ID": "x", "Operation": "OperationTypeApply", "Path": f"example-project/{STATE_KEYS[0]}"}).encode()
-        self.assertIsNone(self.check(STATE_KEYS[1], lock))
-        self.assertIsNone(self.check(STATE_KEYS[1], None, marker=True))
-
-    def test_lock_entry_for_another_state_is_not(self) -> None:
-        lock = json.dumps({"ID": "x", "Operation": "OperationTypeApply", "Path": "example-project/other/terraform.tfstate"}).encode()
-        self.assertEqual("a lock entry that is not for this run's state", self.check(STATE_KEYS[1], lock))
-
-    def test_entry_at_another_key_is_not(self) -> None:
-        self.assertEqual("an entry outside this run's state keys", self.check("other/terraform.tfstate", state_bytes()))
+    def test_the_old_state_is_no_problem_in_a_permanent_bucket_that_this_run_created(self) -> None:
+        permanent = RunBinding(**{**RUN.__dict__, "bucket_mode": "permanent"})
+        self.assertEqual([], other_entry_problems([entry("state/prod/terraform.tfstate", "v3")], permanent))
+        self.assertEqual(1, len(other_entry_problems([entry("staging/control.txt", "v3")], permanent)))
 
 
 class TeardownStageTest(unittest.TestCase):
@@ -396,7 +358,7 @@ class TeardownStageTest(unittest.TestCase):
         state.write_text("{}")
         unchanged = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
         self.assertIsNone(local_state_problem(state, unchanged))
-        self.assertEqual("the local state changed after the destroy plan was saved", local_state_problem(state, "0" * 64))
+        self.assertIn("the local state changed after the destroy plan was saved", local_state_problem(state, "0" * 64) or "")
         self.assertEqual("the bound local state file does not exist", local_state_problem(state.with_name("missing.tfstate"), unchanged))
 
     def test_a_new_teardown_runs_every_stage(self) -> None:
@@ -406,14 +368,6 @@ class TeardownStageTest(unittest.TestCase):
         self.assertEqual(["apply", "purge", "state", "checks"], remaining_stages(["release"]))
         self.assertEqual(["purge", "state", "checks"], remaining_stages(["release", "apply"]))
         self.assertEqual([], remaining_stages(["release", "apply", "purge", "state", "checks"]))
-
-    def test_a_rerun_must_carry_the_approval_the_teardown_started_with(self) -> None:
-        same = {"code": "abc", "approved_sha256": "1" * 64, "plan_sha256": "2" * 64, "inventory_sha256": "3" * 64, "receipt_sha256": "4" * 64}
-        started: dict[str, Any] = same | {"finished": ["release"]}
-        self.assertIsNone(progress_problem(started, same))
-        for name in same:
-            changed = same | {name: "other"}
-            self.assertEqual(f"this teardown started with another {name}: a rerun must use the approval it started with", progress_problem(started, changed))
 
     def test_a_part_is_verified_only_through_its_own_check_or_a_parent_that_is_gone(self) -> None:
         reported = {("aws_iam_role", "example_host"): "gone", ("aws_iam_role", "example_deploy"): "still exists"}
@@ -444,6 +398,38 @@ class DeviceCheckTest(unittest.TestCase):
         unverified = "unverified: the Tailscale network could not be read"
         self.assertEqual(unverified, device_check(DEVICE_ENTRY, lambda: {"BackendState": "NeedsLogin", "Peer": None}))
         self.assertEqual(unverified, device_check(DEVICE_ENTRY, lambda: {"Peer": None}))
+
+    def test_a_running_client_whose_status_names_no_peer_list_leaves_the_device_unverified(self) -> None:
+        unverified = "unverified: the Tailscale network could not be read"
+        lists: tuple[dict[str, Any], ...] = ({}, {"Peer": []}, {"Peer": "none"}, {"Peer": {"key": None}}, {"Peer": {"key": "nNEWCNTRL"}})
+        for peers in lists:
+            with self.subTest(peers=peers):
+                self.assertEqual(unverified, device_check(DEVICE_ENTRY, functools.partial(dict, peers, BackendState="Running")))
+
+    def test_a_peer_that_does_not_name_itself_as_text_leaves_the_device_unverified(self) -> None:
+        unverified = "unverified: the Tailscale network could not be read"
+        whole = {"ID": "nOTHER", "HostName": "laptop"}
+        changes: tuple[dict[str, Any], ...] = (
+            {"ID": None},
+            {"ID": 7},
+            {"ID": ""},
+            {"HostName": None},
+            {"HostName": ["x"]},
+            {"Tags": "tag:x"},
+            {"Tags": [7]},
+            {"Tags": {}},
+        )
+        peers = [*(whole | change for change in changes), {"HostName": "laptop"}, {"ID": "nOTHER"}, {}]
+        for peer in peers:
+            with self.subTest(peer=peer):
+                self.assertEqual(unverified, device_check(DEVICE_ENTRY, functools.partial(dict, BackendState="Running", Peer={"key": peer})))
+
+    def test_a_peer_with_no_tags_is_read_with_the_key_absent_and_with_null(self) -> None:
+        forms: tuple[dict[str, Any], ...] = ({}, {"Tags": None}, {"Tags": []})
+        for tags in forms:
+            with self.subTest(tags=tags):
+                peer = {"ID": "nOTHER", "HostName": "platform-dev"} | tags
+                self.assertEqual("gone", device_check(DEVICE_ENTRY, functools.partial(dict, BackendState="Running", Peer={"key": peer})))
 
     def test_a_network_that_cannot_be_read_leaves_the_device_unverified(self) -> None:
         def unreadable() -> dict[str, Any]:
@@ -489,6 +475,20 @@ class RemovalCheckTest(unittest.TestCase):
         )
         self.assertEqual(["still exists", "gone", "gone", "gone"], [check["reported"] for check in checks])
         self.assertLessEqual(clock.now, 12)
+
+    def test_two_removals_of_one_address_each_keep_their_own_result(self) -> None:
+        """A host and the one that replaced it, or the hosts of two rounds, have one address and two service IDs."""
+        first, second = INVENTORY[0] | {"service_id": "i-0aaa"}, INVENTORY[0] | {"service_id": "i-0bbb"}
+        clock = Clock()
+        checks = settled_checks(
+            lambda entry, remaining: "still exists" if entry["service_id"] == "i-0aaa" else "gone",
+            [first, second],
+            deadline_seconds=12,
+            pause_seconds=5,
+            clock=clock.time,
+            sleep=clock.sleep,
+        )
+        self.assertEqual(["still exists", "gone"], [check["reported"] for check in checks])
 
     def test_every_check_gets_only_the_time_that_is_left_and_slow_calls_cannot_pass_the_deadline(self) -> None:
         clock = Clock()

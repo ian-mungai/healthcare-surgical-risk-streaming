@@ -1,0 +1,99 @@
+# Reads compose_stack_compose_directory, compose_stack_secrets_directory, compose_stack_postgres_port, openbao_port, compose_stack_nessie_port, unlock_key_file, compose_stack_owner,
+# compose_stack_group, compose_stack_docker_socket (or compose_stack_docker_socket_gid, the group that containers see on the socket, which wins when it is
+# set), airbyte_namespace, airbyte_release, compose_stack_platform_commit, compose_stack_warehouse_location, compose_stack_heavy_memory_mib, workload_access_region and compose_stack_aistor_licence_file.
+# The images' digests come from the tracked pin file (or compose_stack_pin_file, when set) through its renderer (scripts/images/pins.py), which stops with a fixed message when an image has no pin.
+# The limits come from the limits file through its loader on the computer that runs Ansible (render_limits.yml, the render that the start module's render
+# compares limits.env with), so no limit is typed in a Compose file or here.
+- name: Render the memory limits from the limits file
+  ansible.builtin.include_tasks: render_limits.yml
+
+- name: Render the digests of the project's images from the pin file
+  ansible.builtin.command:
+    argv: "{{ [ansible_playbook_python, '-m', 'scripts.images.pins', 'render'] + (['--pins', compose_stack_pin_file] if compose_stack_pin_file is defined else []) }}"
+    chdir: "{{ role_path }}/../../.."
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+  register: compose_stack_image_pins
+  timeout: 60
+
+- name: Write the memory limits Compose reads
+  ansible.builtin.copy:
+    dest: "{{ compose_stack_compose_directory }}/limits.env"
+    content: "{{ compose_stack_limits_text }}"
+    owner: "{{ compose_stack_owner }}"
+    group: "{{ compose_stack_group }}"
+    mode: "0644"
+
+- name: Read the group of the Docker socket
+  ansible.builtin.stat:
+    path: "{{ compose_stack_docker_socket }}"
+  register: compose_stack_socket
+  when: compose_stack_docker_socket_gid is not defined
+
+- name: Stop when the Docker socket is missing
+  ansible.builtin.fail:
+    msg: "the Docker socket {{ compose_stack_docker_socket }} does not exist, so the code location cannot be given its group"
+  when: compose_stack_docker_socket_gid is not defined and not compose_stack_socket.stat.exists
+
+# The one place that turns the lake profile on (compose_stack_profiles_file), which every Compose command reads: made empty when it is missing, so a Compose
+# command can read it before the connection playbook's first check of the bucket, and never changed here, so a deploy never turns the profile on before that check.
+- name: Make the file of the Compose profiles when it is missing, with no profile on
+  ansible.builtin.copy:
+    dest: "{{ compose_stack_profiles_file }}"
+    content: ""
+    force: false
+    owner: "{{ compose_stack_owner }}"
+    group: "{{ compose_stack_group }}"
+    mode: "0644"
+
+# The heavy-job figure is the one that Terraform calculated, which the host command reads from the run's state. It has a file of its own, which the code
+# location loads with env_file: a value in Compose's interpolation can be overridden by a shell variable of the caller, and a file loaded this way cannot.
+# It is written first, so a deploy with no figure stops before it writes any host setting.
+- name: Write the heavy-job figure the code location loads
+  ansible.builtin.copy:
+    dest: "{{ compose_stack_compose_directory }}/heavy.env"
+    content: |
+      HEAVY_MEMORY_MIB={{ compose_stack_heavy_memory_mib }}
+    owner: "{{ compose_stack_owner }}"
+    group: "{{ compose_stack_group }}"
+    mode: "0644"
+
+# The commit and the warehouse location come from the host command (scripts/infra/host.py), which reads them from the checkout and the project configuration.
+# The lines whose values only the run gives come first: Compose takes the last line that sets a variable, so no such value can change the settings after
+# them, which the secret files of the services read. Every setting that a mount source reads is here, including the workload client's config file and
+# the nine folders that the workloads' bind volumes mount (the paths that workload_access writes), since the start's guard (compose_guard.py) refuses a
+# mount source that reads any other setting.
+- name: Write the host settings Compose reads
+  ansible.builtin.copy:
+    dest: "{{ compose_stack_compose_directory }}/host.env"
+    content: |
+      DOCKER_SOCKET_GID={{ compose_stack_docker_socket_gid | default(compose_stack_socket.stat.gid) }}
+      PLATFORM_COMMIT={{ compose_stack_platform_commit }}
+      WAREHOUSE_LOCATION={{ compose_stack_warehouse_location }}
+      {{ compose_stack_image_pins.stdout | trim }}
+      SECRETS_DIR={{ compose_stack_secrets_directory }}
+      POSTGRES_HOST_PORT={{ compose_stack_postgres_port }}
+      OPENBAO_HOST_PORT={{ openbao_port }}
+      NESSIE_HOST_PORT={{ compose_stack_nessie_port }}
+      OPENBAO_UNLOCK_KEY_FILE={{ unlock_key_file }}
+      STACK_K3S_NAMESPACE={{ airbyte_namespace }}
+      STACK_K3S_RELEASE={{ airbyte_release }}
+      AWS_REGION={{ workload_access_region }}
+      AISTOR_LICENCE_FILE={{ compose_stack_aistor_licence_file }}
+      AWS_CLIENT_CONFIG_FILE=/etc/workload_access/client_config
+      RECORDS_ACCESS_DIR=/run/workload_access/records
+      BRONZE_ACCESS_DIR=/run/workload_access/bronze
+      SILVER_ACCESS_DIR=/run/workload_access/silver
+      GOLD_ACCESS_DIR=/run/workload_access/gold
+      MAINTENANCE_ACCESS_DIR=/run/workload_access/maintenance
+      STREAM_ACCESS_DIR=/run/workload_access/stream
+      ORCHESTRATOR_ACCESS_DIR=/run/workload_access/orchestrator
+      TRINO_ACCESS_DIR=/run/workload_access/trino
+      REPLAY_ACCESS_DIR=/run/workload_access/replay
+      START_REQUESTS_ACCESS_DIR={{ host_starter_requests_directory }}
+      START_RESULTS_ACCESS_DIR={{ host_starter_results_directory }}
+    owner: "{{ compose_stack_owner }}"
+    group: "{{ compose_stack_group }}"
+    mode: "0644"

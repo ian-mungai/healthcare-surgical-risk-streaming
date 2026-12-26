@@ -2,8 +2,25 @@
   hosts: platform
   become: true
   gather_facts: true
+  environment: "{{ docker_endpoint_environment }}"
 
   pre_tasks:
+    # An existing machine is changed only after the launcher wrote the marker on a clean machine, or found it from an earlier deploy (scripts.infra.vm_deploy).
+    - name: Read the ownership marker of an existing machine
+      ansible.builtin.slurp:
+        src: "{{ deploy_owner_marker_path }}"
+      register: deploy_owner_marker
+      failed_when: false
+      when: deploy_target == 'vm'
+
+    - name: Refuse an existing machine that this deploy does not own
+      ansible.builtin.assert:
+        that:
+          - deploy_owner_marker.content is defined
+          - (deploy_owner_marker.content | b64decode | trim) == deploy_owner_marker_content
+        fail_msg: This machine holds no ownership marker of this deploy, so the deploy changes nothing on it.
+      when: deploy_target == 'vm'
+
     - name: Refuse a host that is not x86-64 Ubuntu 24.04
       ansible.builtin.assert:
         that:
@@ -12,9 +29,49 @@
           - ansible_facts['distribution_version'] == '24.04'
         fail_msg: This playbook supports x86-64 Ubuntu 24.04 only.
 
+    # The readers of the lake (Spark, Trino, the replay and the record load) read the project's bucket on AIStor. Airbyte must land the raw files in the landing
+    # prefix of that same bucket, through AIStor's S3 service, or a deploy is a half cutover, so it stops here, before any service starts. The check reads the
+    # values that decide where Airbyte writes, never a label alone: the port of AIStor that Airbyte's connectors reach (airbyte_aistor_port, which only the slice
+    # that moves Airbyte's destination defines; the destination is http://<k3s bridge address>:<port>) must be 9000, where compose/services/aistor.yml publishes
+    # the S3 service (9001 is its console); the landing bucket must be the bucket of AIStor's project user and of the warehouse; and the prefix of Airbyte's
+    # AIStor account must be landing, the prefix that the landed files are read under (scripts/ingestion/landing.py). The bridge address is read later, from
+    # k3s, and the connection's renderer checks its form.
+    - name: Refuse a deploy where Airbyte does not land in the landing prefix of the lake's bucket on AIStor
+      ansible.builtin.assert:
+        that:
+          - workload_access_store == 'aistor'
+          - airbyte_landing_store == workload_access_store
+          - airbyte_aistor_port is defined
+          - airbyte_aistor_port | string == '9000'
+          - airbyte_landing_bucket | default('') | length > 0
+          - airbyte_landing_bucket == aistor_bucket | default('')
+          - (compose_stack_warehouse_location | default('')).startswith('s3://' ~ airbyte_landing_bucket ~ '/')
+          - compose_stack_aistor_airbyte_prefix | default('') == 'landing'
+        quiet: true
+        fail_msg: >-
+          The lake's readers use the project's bucket on AIStor, but Airbyte would land the raw files elsewhere, so a deploy would start readers of data that
+          nothing writes. Airbyte lands there only when airbyte_aistor_port is 9000 (AIStor's S3 service; 9001 is its console), airbyte_landing_bucket is
+          aistor_bucket and the bucket of compose_stack_warehouse_location, compose_stack_aistor_airbyte_prefix is landing, and airbyte_landing_store and
+          workload_access_store are both aistor. The slice that moves Airbyte's destination to AIStor sets the port and the prefix.
+
+    - name: Remove the earlier release's forwarder from Airbyte's pods to Nessie
+      ansible.builtin.include_role:
+        name: airbyte
+        tasks_from: remove_record_forwarder.yml
+
+    - name: Record Nessie main's head before the cutover
+      ansible.builtin.include_role:
+        name: airbyte
+        tasks_from: record_main_head.yml
+
   roles:
     - metadata_guard
     - docker
+    - pod_guard
     - k3s
     - workload_access
     - unlock_key
+    - compose_stack
+    - runner_checkout
+    - host_starter
+

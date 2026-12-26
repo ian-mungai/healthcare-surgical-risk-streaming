@@ -1,0 +1,12 @@
+# Reads airbyte_directory and compose_stack_nessie_port. The host playbook runs this once the earlier forwarder is gone, before anything starts or is retired. Where the
+# earlier release's route policy file is still there, the host has not been cut over: Nessie main's head is recorded, and a commit on main since the host started stops the
+# deploy (files/nessie_main_guard.py). A retry keeps the first head.
+- name: Record Nessie main's head before the cutover, and stop when main moved since the host started
+  ansible.builtin.script:
+    cmd: >-
+      {{ role_path }}/files/nessie_main_guard.py record --nessie http://127.0.0.1:{{ compose_stack_nessie_port }}/api/v2
+      --state {{ airbyte_directory }}/cutover_main.json --legacy {{ airbyte_directory }}/record_route_policy.yaml
+    executable: /usr/bin/python3
+  register: airbyte_cutover_record
+  changed_when: airbyte_cutover_record.stdout.strip() == 'recorded'
+  timeout: 120

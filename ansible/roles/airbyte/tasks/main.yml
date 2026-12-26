@@ -1,0 +1,75 @@
+# Deploys Airbyte on k3s from its Helm chart: installs Helm from a pinned release, checks the pinned chart against the tracked values and the limits file,
+# creates the namespace, takes the k3s bridge address and PostgreSQL's port from the pod guard's record, forwards the pods' connections on that address to
+# PostgreSQL, limits who may use that route, makes the secrets from files on the host, gives the group commands of Dagster their narrow access, installs or
+# upgrades the release only when its inputs changed and forwards the web service to the host's local address. A second run changes nothing. Every wait ends at
+# its deadline and a failure names what did not become ready.
+# The job pods that ended are deleted at the start of the deployment (the k3s role) and after the connection step's own work (connection.yml), which can
+# start one. The connection step then stops the ingestion group, so a later run starts it again before it waits for Airbyte to be ready (group_start.yml).
+- name: Install Helm
+  ansible.builtin.include_tasks: helm.yml
+
+- name: Download the chart and check it
+  ansible.builtin.include_tasks: chart.yml
+
+- name: Create the namespace and its default container memory limit
+  ansible.builtin.include_tasks: cluster.yml
+
+- name: Take the bridge address and the database port that the pod guard saved
+  ansible.builtin.include_tasks: saved_bridge.yml
+
+- name: Forward the pods' connections on that address to PostgreSQL
+  ansible.builtin.include_tasks: postgres_route.yml
+
+- name: Forward the pods' connections to AIStor on the bridge address, for the destination connector
+  ansible.builtin.include_tasks: aistor_route.yml
+
+- name: Make the keyless proxy of the publisher's public bucket on the bridge address, for the source connector
+  ansible.builtin.include_tasks: publisher_route.yml
+
+- name: Limit which pods may use the route
+  ansible.builtin.include_tasks: network_policy.yml
+
+- name: Refuse namespaces outside the deploy's allow list and changes to a deny policy, after the deploy's own changes of the deny policies
+  ansible.builtin.include_tasks: admission_policy.yml
+
+- name: Check that every other namespace has its deny policy before any connector can start
+  ansible.builtin.include_tasks: verify_namespace_policies.yml
+
+- name: Create the generated secret files
+  ansible.builtin.include_tasks: secret_files.yml
+
+- name: Make the Kubernetes secrets match the files
+  ansible.builtin.include_tasks: secrets.yml
+
+- name: Give the group commands their access to Airbyte's workloads
+  ansible.builtin.include_tasks: group_access.yml
+
+- name: Place the values files
+  ansible.builtin.include_tasks: place_files.yml
+
+- name: Remove the earlier release's route from Airbyte to Nessie before the release restarts Airbyte
+  ansible.builtin.include_tasks: remove_record_route.yml
+
+- name: Install or upgrade the release
+  ansible.builtin.include_tasks: release.yml
+
+- name: Forward the web service to the local address
+  ansible.builtin.include_tasks: web_forward.yml
+
+- name: Make the route and the credential files through which the code location reaches Airbyte's API
+  ansible.builtin.include_tasks: record_routes.yml
+
+- name: Start the ingestion group when a deployment before this one left it stopped
+  ansible.builtin.include_tasks: group_start.yml
+
+- name: Confirm that Airbyte is ready and answers on the local address
+  ansible.builtin.include_tasks: verify.yml
+
+- name: Confirm that the proxy of the publisher's public bucket starts and answers
+  ansible.builtin.include_tasks: verify_publisher_route.yml
+
+- name: Check that Airbyte holds no object of the earlier record load and no AWS destination
+  ansible.builtin.include_tasks: check_earlier_objects.yml
+
+- name: Remove the project profile's access key and the script that placed it from the host
+  ansible.builtin.include_tasks: retire_project_key.yml

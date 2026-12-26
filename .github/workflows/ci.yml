@@ -1,27 +1,35 @@
 name: ci
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: ["**"]
+  pull_request:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
 
-# A push to main has a concurrency group of its own (its run), so no push cancels or replaces another run, even the same commit pushed again; a
-# newer commit of the same pull request cancels the older run.
-# Every pull request and every push to main runs every job: no job has a condition, no step tolerates a failure and no run takes the
-# result of an earlier run. The last job waits for all the others and is the one required check: it fails unless each of them succeeded, so a failed,
-# cancelled or skipped job fails the run. tests/fast/test_ci_workflow.py holds the workflow to this.
+# Check-first CI: every run runs every job in full, with no condition on a job or a step, no tolerated failure and no result taken from an earlier run. A run starts on
+# each push of a work branch, on each pull request, once on the main commit that a squash merge creates (the repository's recorded exception: main moves only
+# through a pull request that is up to date with main), every Monday and on demand. A newer push of a work branch or a newer commit of a pull request cancels
+# the older run of its ref; a run on main, a scheduled run and a manual run have a group of their own (their run) and are never cancelled or replaced.
+# The job "required" waits for all the gating jobs and is the one required check: it fails unless each of them succeeded, so a failed, cancelled or
+# skipped job fails the run, and unless every guard shard and each part of the slow tests set its own success output, because GitHub can report success for a leg that never ran.
+# The job "headroom" is outside the required check and waits for it: it reads the run's jobs, the required job included, and fails any job over 80% of its timeout. Each timeout is at least twice the
+# duration recorded beside it. tests/fast/test_ci_workflow.py holds the workflow to all of this.
+# The manual stage that the hooks job runs also scans every lock file for vulnerabilities (Trivy) and every commit message of the history for secrets. Terraform providers
+# are pinned by hash in infra/.terraform.lock.hcl and are not vulnerability-scanned: Trivy 0.76.2 detects no package in a Terraform lock file.
 jobs:
   hooks:
     name: Hooks on every file and the commit messages
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 50 # measured 21 min: estimate, no run has ended since the fast group grew: the 20 minutes of the earlier limit ended run 51575857538 on Dec 24 2026 inside make check; the first full hosted run replaces it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,33 +37,53 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
+      - name: Install the Docker Compose version of the project's host
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
+          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+          found="$(docker compose version --short)"
+          test "${found}" = "${COMPOSE_VERSION}"
+        env:
+          COMPOSE_VERSION: "5.8.0"
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
       - run: make check
       - name: Check the commit messages of the pushed range
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            .venv/bin/python -m scripts.quality.repo_checks commit-range "${BASE}..${HEAD}"
-          else
-            .venv/bin/python -m scripts.quality.repo_checks commit-range "${HEAD}"
-          fi
+          status=0
+          git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null || status=$?
+          case "${status}" in
+            0) range="${BASE}..${HEAD}" ;;
+            1)
+              echo "The base commit '${BASE}' is not in this checkout, so every commit reachable from the head commit is checked."
+              range="${HEAD}"
+              ;;
+            *)
+              echo "git failed with status ${status} while it looked for the base commit '${BASE}'" >&2
+              exit "${status}"
+              ;;
+          esac
+          .venv/bin/python -m scripts.quality.repo_checks commit-range "${range}"
 
   infrastructure:
     name: Static checks of the Terraform and Ansible code
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 10 # measured 0.8 min: hosted, run 46026844484
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
@@ -66,11 +94,19 @@ jobs:
       - run: make check-terraform
       - run: make check-ansible
 
-  # Measured hosted wall time of one shard: 5 to 11 minutes.
   guards:
     name: Planted faults through the real commit path, shard ${{ matrix.shard }} of 8
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 300 # measured 148 min: estimate, no shard has ended since the fast group grew: up to 7 commits that run every hook, each about 21 min (the fast group alone took 1,104 s in run 51575857538 on Dec 24 2026), and 40 s of setup; the first full hosted run replaces it
+    outputs:
+      shard_1: ${{ steps.leg.outputs.shard_1 }}
+      shard_2: ${{ steps.leg.outputs.shard_2 }}
+      shard_3: ${{ steps.leg.outputs.shard_3 }}
+      shard_4: ${{ steps.leg.outputs.shard_4 }}
+      shard_5: ${{ steps.leg.outputs.shard_5 }}
+      shard_6: ${{ steps.leg.outputs.shard_6 }}
+      shard_7: ${{ steps.leg.outputs.shard_7 }}
+      shard_8: ${{ steps.leg.outputs.shard_8 }}
     strategy:
       fail-fast: false
       matrix:
@@ -81,30 +117,175 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14.10"
+          python-version: "3.14.11"
           cache: pip
           cache-dependency-path: requirements.txt
       - run: make setup
+      - name: Install the Docker Compose version of the project's host
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
+          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+          found="$(docker compose version --short)"
+          test "${found}" = "${COMPOSE_VERSION}"
+        env:
+          COMPOSE_VERSION: "5.8.0"
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
       - run: make test-guards SHARD="${SHARD}/8"
         env:
           SHARD: ${{ matrix.shard }}
       - name: Show the end of the run's log after a failure
         if: failure()
         run: tail -n 150 runs/*/log.txt
+      - name: Check that the run record and its retention label exist
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          folders=(runs/*/)
+          if [ "${#folders[@]}" -eq 0 ]; then
+            echo "No run folder was written under runs/." >&2
+            exit 1
+          fi
+          incomplete=0
+          for folder in "${folders[@]}"; do
+            for file in record.json retention.json; do
+              if [ ! -f "${folder}${file}" ] || [ -L "${folder}${file}" ]; then
+                printf 'The run folder %s has no %s.\n' "${folder}" "${file}" >&2
+                incomplete=1
+              fi
+            done
+          done
+          exit "${incomplete}"
+      - name: Keep the run record and its retention label
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guard-record-shard-${{ matrix.shard }}
+          path: |
+            runs/*/record.json
+            runs/*/retention.json
+          if-no-files-found: error
+          retention-days: 30
+      - id: leg
+        name: Set this shard's own success output
+        run: echo "shard_${SHARD}=success" >> "${GITHUB_OUTPUT}"
+        env:
+          SHARD: ${{ matrix.shard }}
+
+  deadline:
+    name: A project wait passes its deadline and fails visibly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5 # measured 0.6 min: hosted, run 46026844484
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: make setup
+      - run: make test-deadline
+      - name: Check that the run record and its retention label exist
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          folders=(runs/*/)
+          if [ "${#folders[@]}" -eq 0 ]; then
+            echo "No run folder was written under runs/." >&2
+            exit 1
+          fi
+          incomplete=0
+          for folder in "${folders[@]}"; do
+            for file in record.json retention.json; do
+              if [ ! -f "${folder}${file}" ] || [ -L "${folder}${file}" ]; then
+                printf 'The run folder %s has no %s.\n' "${folder}" "${file}" >&2
+                incomplete=1
+              fi
+            done
+          done
+          exit "${incomplete}"
+      - name: Keep the run record and its retention label
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deadline-record
+          path: |
+            runs/*/record.json
+            runs/*/retention.json
+          if-no-files-found: error
+          retention-days: 30
+
+  slow:
+    name: "The slow tests, part ${{ matrix.shard }} of 2: Ansible roles, local servers and stand-ins, and planted workflow faults"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200 # measured 97 min: estimate for the longer part, whose longest module took 96 min on the test machine, where the whole group took 143 min; the first hosted run replaces it
+    outputs:
+      shard_1: ${{ steps.leg.outputs.shard_1 }}
+      shard_2: ${{ steps.leg.outputs.shard_2 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: make setup
+      - name: Install the Docker Compose version of the project's host
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --output /tmp/docker-compose \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  /tmp/docker-compose" | sha256sum --check --strict
+          sudo install -D -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose
+          found="$(docker compose version --short)"
+          test "${found}" = "${COMPOSE_VERSION}"
+        env:
+          COMPOSE_VERSION: "5.8.0"
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
+      # It also installs the pinned Terraform providers, which the slow tests that run Terraform read from .tools/terraform/static.
+      - run: make check-terraform
+      - run: make test-slow SHARD="${SHARD}/2"
+        env:
+          SHARD: ${{ matrix.shard }}
+      - id: leg
+        name: Set this shard's own success output
+        run: echo "shard_${SHARD}=success" >> "${GITHUB_OUTPUT}"
+        env:
+          SHARD: ${{ matrix.shard }}
 
   required:
     name: Every job of this run passed
-    needs: [hooks, infrastructure, guards]
+    needs: [hooks, infrastructure, slow, guards, deadline]
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 5 # measured 0.1 min: hosted, run 46026844484
     steps:
       - name: Check that every needed job succeeded
         shell: bash
         env:
           HOOKS: ${{ needs.hooks.result }}
           INFRASTRUCTURE: ${{ needs.infrastructure.result }}
+          SLOW: ${{ needs.slow.result }}
           GUARDS: ${{ needs.guards.result }}
+          DEADLINE: ${{ needs.deadline.result }}
+          GUARD_1: ${{ needs.guards.outputs.shard_1 }}
+          GUARD_2: ${{ needs.guards.outputs.shard_2 }}
+          GUARD_3: ${{ needs.guards.outputs.shard_3 }}
+          GUARD_4: ${{ needs.guards.outputs.shard_4 }}
+          GUARD_5: ${{ needs.guards.outputs.shard_5 }}
+          GUARD_6: ${{ needs.guards.outputs.shard_6 }}
+          GUARD_7: ${{ needs.guards.outputs.shard_7 }}
+          GUARD_8: ${{ needs.guards.outputs.shard_8 }}
+          SLOW_1: ${{ needs.slow.outputs.shard_1 }}
+          SLOW_2: ${{ needs.slow.outputs.shard_2 }}
         run: |
           failed=0
           check() {
@@ -115,5 +296,52 @@ jobs:
           }
           check hooks "${HOOKS}"
           check infrastructure "${INFRASTRUCTURE}"
+          check slow "${SLOW}"
           check guards "${GUARDS}"
+          check deadline "${DEADLINE}"
+          check_leg() {
+            if [ "$2" != success ]; then
+              printf 'The guards shard %s did not set its success output.\n' "$1" | tee -a "${GITHUB_STEP_SUMMARY}"
+              failed=1
+            fi
+          }
+          check_leg 1 "${GUARD_1}"
+          check_leg 2 "${GUARD_2}"
+          check_leg 3 "${GUARD_3}"
+          check_leg 4 "${GUARD_4}"
+          check_leg 5 "${GUARD_5}"
+          check_leg 6 "${GUARD_6}"
+          check_leg 7 "${GUARD_7}"
+          check_leg 8 "${GUARD_8}"
+          check_part() {
+            if [ "$2" != success ]; then
+              printf 'The part %s of the slow tests did not set its success output.\n' "$1" | tee -a "${GITHUB_STEP_SUMMARY}"
+              failed=1
+            fi
+          }
+          check_part 1 "${SLOW_1}"
+          check_part 2 "${SLOW_2}"
           exit "${failed}"
+
+  headroom:
+    name: No job of this run is near its time limit
+    needs: [hooks, infrastructure, slow, guards, deadline, required]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10 # measured 0.6 min: hosted, run 46026844484
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: make setup
+      - run: make headroom
+        env:
+          GH_TOKEN: ${{ github.token }}

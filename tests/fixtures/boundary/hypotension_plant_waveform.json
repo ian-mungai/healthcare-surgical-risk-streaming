@@ -1,0 +1,29 @@
+{
+  "rule": "The planted arterial seconds of the pressure series run's two synthetic cases: 4 samples a second, gain 1, offset 0. A high second has a mean of 80 and a low one a mean of 60; each starts and ends at 70, so no jump crosses a border, and each has a range of 25, so no 20-second segment of them is flat. The average of a high and a low second is 70, which is not low. Both synthetic cases get the same seconds, so a runner reads this file only when it writes the plant: no attached source holds them. No published recording can be placed on each boundary of the event rule.",
+  "samples": {
+    "high": [70.0, 95.0, 85.0, 70.0],
+    "low": [70.0, 45.0, 55.0, 70.0],
+    "constant": [55.0, 55.0, 55.0, 55.0],
+    "gap": [70.0, null, 55.0, 70.0]
+  },
+  "runs": [
+    {"first": 1000, "last": 1009, "samples": "high"},
+    {"first": 1010, "last": 1069, "samples": "low", "why": "60 low seconds: 59 low readings (1011 to 1069), because the first one averages a high second; no event"},
+    {"first": 1070, "last": 1079, "samples": "high"},
+    {"first": 2000, "last": 2009, "samples": "high"},
+    {"first": 2010, "last": 2070, "samples": "low", "why": "61 low seconds: 60 low readings (2011 to 2070); the only event"},
+    {"first": 2071, "last": 2080, "samples": "high"},
+    {"first": 3000, "last": 3009, "samples": "high"},
+    {"first": 3010, "last": 3040, "samples": "low", "why": "30 low readings (3011 to 3040); no event"},
+    {"first": 3041, "last": 3041, "samples": "gap", "why": "a missing sample: this reading and the next are invalid"},
+    {"first": 3042, "last": 3072, "samples": "low", "why": "30 low readings (3043 to 3072); no event"},
+    {"first": 3073, "last": 3080, "samples": "high"},
+    {"first": 3200, "last": 3209, "samples": "high"},
+    {"first": 3210, "last": 3239, "samples": "low", "why": "with the next run, 48 low readings (3211 to 3258) that end at the first flat second; no event"},
+    {"first": 3240, "last": 3299, "samples": "constant", "why": "low and flat: the segment of 20 seconds is flat from second 3259 on"},
+    {"first": 3300, "last": 3310, "samples": "high"},
+    {"first": 3900, "last": 3909, "samples": "high"},
+    {"first": 3910, "last": 3980, "samples": "low", "why": "the operation ends at 3950: 39 low readings (3911 to 3949) are inside; no event"},
+    {"first": 3981, "last": 3985, "samples": "high"}
+  ]
+}

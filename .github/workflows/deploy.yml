@@ -1,4 +1,6 @@
-name: deploy
+# A check, not a deploy: it proves that this workflow's GitHub identity gets the AWS role, joins the Tailscale network and reaches the right host over SSH. The file and the environment
+# are named deploy because the AWS role trusts a token of exactly this file and this environment (infra/modules/deploy/main.tf).
+name: host-access-check
 
 on:
   workflow_dispatch:
@@ -6,12 +8,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: deploy
+  group: host-access-check
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Reach the host with the deploy identity
+  check:
+    name: Check that the GitHub identity reaches the right host (deploys nothing)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: deploy
@@ -24,7 +26,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.14.11"
+      - name: Install the pinned requirements, which the check's modules import
+        run: python -m pip install --require-hashes --requirement requirements.txt
       - name: Obtain AWS credentials with the workflow's identity token
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -40,7 +44,7 @@ jobs:
           audience: ${{ vars.TS_DEPLOY_AUDIENCE }}
           tags: tag:surgical-deploy
           version: 1.104.7
-      - name: Reach the host over SSH
+      - name: Check that the host answers over SSH as the expected instance
         env:
           HOST_NAME: ${{ vars.PLATFORM_HOST_NAME }}
           INSTANCE_ID: ${{ vars.PLATFORM_INSTANCE_ID }}
