@@ -2,11 +2,11 @@
 # An empty list means that nothing was pushed yet. The host's Compose settings (IMAGE_<NAME>) are rendered from this file.
 images:
   dagster:
-    tag: ianmungai/healthcare_surgical_risk_streaming:dagster-1.13.31-cccca4138849
-    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:e3d250811726955b4788fc620e8a0668a36e2381d3d0072e9977a1686e15265e
+    tag: ianmungai/healthcare_surgical_risk_streaming:dagster-1.13.31-c1bbebcc34fb
+    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:7ded0fe2ae00ea0a0c82652de297048286a173fc891865417ac4501d7512187c
   replay:
-    tag: ianmungai/healthcare_surgical_risk_streaming:replay-1.7.2-207a6dd5d40c
-    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:9d53983905ca4fb1b4da83c20e07b0350be6a762babcfd2307e4c05edda23589
+    tag: ianmungai/healthcare_surgical_risk_streaming:replay-1.7.2-dcc8095a0e18
+    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:045db16d539d26ed6f1ad7497e83fc56f07d977d4a9e03d4e53b1be92bacbc34
   spark:
-    tag: ianmungai/healthcare_surgical_risk_streaming:spark-4.1.4-6086aecd5058
-    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:4a550272f852eae09dc625463282aa1d64082c3faac1a1e2d6a59bf9e5ad7575
+    tag: ianmungai/healthcare_surgical_risk_streaming:spark-4.1.4-1663cc4f5bf4
+    digest: ianmungai/healthcare_surgical_risk_streaming@sha256:9097d59a9a2f5dba6c8ecf435f32ca502915c900df181203865e637e4012186a
