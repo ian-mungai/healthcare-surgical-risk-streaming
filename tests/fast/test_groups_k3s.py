@@ -268,11 +268,12 @@ class Cluster:
                 found.pop("terminating", None)
             if found["desired"] == 0 and self.pods_end_after_scale:
                 self.pods = {pod: phase for pod, phase in self.pods.items() if not pod.startswith(f"{name}-")}
+            # The API leaves a zero out of the specification of a Scale (its type marks the field omitempty), and always writes the status.
             return 200, {
                 "kind": "Scale",
                 "apiVersion": "autoscaling/v1",
                 "metadata": {"name": name, "namespace": parts[5], "resourceVersion": str(found["rv"])},
-                "spec": {"replicas": found["desired"]},
+                "spec": {"replicas": found["desired"]} if found["desired"] else {},
                 "status": {"replicas": observed},
             }
         found = shown
@@ -291,6 +292,20 @@ class Cluster:
         if "report" in found:
             return 200, header | {"spec": {"replicas": found["desired"]}} | ({} if found["report"] is None else {"status": found["report"]})
         return 200, header | {"spec": {"replicas": found["desired"]}, "status": report}
+
+
+class SpecifiedScaleCluster(Cluster):
+    """A cluster whose Scale answer for one workload holds ``specification`` in the place of its own."""
+
+    def __init__(self, workload: str, specification: Mapping[str, Any]) -> None:
+        super().__init__()
+        self.workload, self.specification = workload, specification
+
+    def request(self, method: str, path: str, body: Mapping[str, Any] | None = None, *, timeout: float | None = None) -> tuple[int, Any]:
+        status, answer = super().request(method, path, body, timeout=timeout)
+        if method == "PATCH" and f"/{self.workload}/" in path:
+            return status, {key: value for key, value in answer.items() if key != "spec"} | dict(self.specification)
+        return status, answer
 
 
 class Clock:
@@ -1131,6 +1146,7 @@ class ReplyOfTheRequestTest(unittest.TestCase):
             ("the scale of another version", {**good, "apiVersion": "autoscaling/v2"}),
             ("an object of another kind", {**good, "kind": "Deployment"}),
             ("another number of replicas", {**good, "spec": {"replicas": 0}}),
+            ("no number of replicas, which is a zero", {**good, "spec": {}}),
         ):
             cluster = Cluster()
             all_down(cluster)
@@ -1154,6 +1170,26 @@ class ReplyOfTheRequestTest(unittest.TestCase):
             kubernetes.transport.request = answered  # type: ignore[method-assign]
             with self.subTest(answer=label), self.assertRaisesRegex(GroupError, "airbyte-worker: the answer is not of the requested scale"):
                 kubernetes.start(["airbyte_worker"], 60)
+
+    def test_a_scale_to_zero_counts_only_when_its_answer_leaves_the_zero_out_or_writes_it(self) -> None:
+        for label, spec, whole in (
+            ("the zero left out, as the API answers", {"spec": {}}, True),
+            ("the zero written", {"spec": {"replicas": 0}}, True),
+            ("no specification", {}, False),
+            ("a specification that is no object", {"spec": None}, False),
+            ("no value", {"spec": {"replicas": None}}, False),
+            ("a text", {"spec": {"replicas": "0"}}, False),
+            ("a truth value", {"spec": {"replicas": False}}, False),
+            ("a replica that is still wanted", {"spec": {"replicas": 1}}, False),
+        ):
+            cluster = SpecifiedScaleCluster("airbyte-worker", spec)
+            kubernetes, _ = control(cluster)
+            with self.subTest(answer=label):
+                if whole:
+                    self.assertEqual(["airbyte_worker"], kubernetes.stop(["airbyte_worker"], 60))
+                    continue
+                with self.assertRaisesRegex(GroupError, "airbyte-worker: the answer is not of the requested scale"):
+                    kubernetes.stop(["airbyte_worker"], 60)
 
     def test_a_workload_whose_scale_answered_and_that_a_read_then_shows_absent_is_never_started(self) -> None:
         cluster = Cluster()

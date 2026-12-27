@@ -359,8 +359,10 @@ def version_of(answer: Mapping[str, Any]) -> str | None:
 
 
 def scale_replicas(answer: Mapping[str, Any]) -> int | None:
+    """The replicas that a Scale answer asks for, or None when it shows no whole number. The API leaves a zero out of the specification of a Scale, so a
+    specification that is there and names no replicas is a zero; one that is missing says nothing."""
     spec = answer.get("spec")
-    replicas = spec.get("replicas") if isinstance(spec, dict) else None
+    replicas = spec.get("replicas", 0) if isinstance(spec, dict) else None
     return replicas if type(replicas) is int else None
 
 
