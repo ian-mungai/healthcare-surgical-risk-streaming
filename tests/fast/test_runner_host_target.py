@@ -44,6 +44,7 @@ MODES: dict[str, list[str]] = {
     "stack_caddy": ["host", "--public-address", "192.0.2.1", "--answering", ",".join(route.name for route in load_routes())],
     "stack_dagster": ["host"],
     "stack_groups": ["host"],
+    "stack_jobs_records": ["host"],
     "stack_airbyte": [],
     "ingestion_host": [],
 }
@@ -53,7 +54,12 @@ OPTIONS: dict[str, list[list[str]]] = {
     "stack_groups": [["--start-and-stop-group", "ingestion"]],
     "ingestion_host": [["--start-and-stop-group", "ingestion"]],
 }
-OTHER_MODES = {"stack_monitoring": [["volume"]], "stack_dagster": [["host-fresh"], ["host", "schedule"]], "stack_airbyte": [["tailscale_block"]]}
+OTHER_MODES = {
+    "stack_monitoring": [["volume"]],
+    "stack_dagster": [["host-fresh"], ["host", "schedule"]],
+    "stack_jobs_records": [["host", "lineage"]],
+    "stack_airbyte": [["tailscale_block"]],
+}
 # The names that find or reach the EC2 host, which only the helper uses.
 LOOKUPS = frozenset({"host_peer", "ssh_arguments"})
 # The runners that still find the EC2 host by themselves, which another change moves to the helper.
@@ -151,8 +157,8 @@ class RunnerTargetTest(unittest.TestCase):
                 continue
             module = import_runner(name)
             with self.subTest(runner=name), self.no_run(module):
-                # The groups runner names its local mode with no word.
-                code, text = self.main(module, name, [*([] if name == "stack_groups" else ["local"]), *MACHINE_WORDS])
+                # The groups runner and the jobs runner name their local mode with no word.
+                code, text = self.main(module, name, [*([] if name in ("stack_groups", "stack_jobs_records") else ["local"]), *MACHINE_WORDS])
                 self.assertEqual(host_target.NO_LIVE_MODE, text)
                 self.assertEqual(2, code)
                 for value in (LOGIN, FINGERPRINT):
@@ -173,14 +179,12 @@ class RunnerTargetTest(unittest.TestCase):
     def no_run(self, module: ModuleType) -> Any:
         started = mock.Mock(side_effect=AssertionError("a run was started"))
         with contextlib.ExitStack() as patches:
-            if hasattr(module, "run_minimal"):
-                patches.enter_context(mock.patch.object(module.run_minimal, "MinimalRun", started))
-            if hasattr(module, "airbyte_run"):
-                patches.enter_context(mock.patch.object(module, "airbyte_run", started))
+            patches.enter_context(mock.patch.object(module.run_minimal, "MinimalRun", started))
             yield
 
     def test_every_command_goes_to_the_named_machine_as_its_login_with_the_pinned_key(self) -> None:
         uses: dict[str, Callable[[Any], object]] = {
+            "stack_airbyte": lambda host: host.run(["true"], parse=lambda reply: reply),
             "stack_postgres": lambda remote: remote.run(["true"]),
             "stack_nessie": lambda remote: remote.run(["true"]),
             "stack_kafka": lambda remote: remote.run(["true"]),
@@ -195,7 +199,11 @@ class RunnerTargetTest(unittest.TestCase):
                 continue
             module = import_runner(name)
             with self.subTest(runner=name):
-                remote = (module.GroupRemote if name == "stack_groups" else module.Remote)(MACHINE)
+                remote = (
+                    module.Host(SimpleNamespace(), MACHINE)
+                    if name == "stack_airbyte"
+                    else (module.GroupRemote if name == "stack_groups" else module.Remote)(MACHINE)
+                )
                 modules = [module] if name != "stack_groups" else [module, import_runner("stack_dagster")]
                 found: list[tuple[str, list[str]]] = []
                 with contextlib.ExitStack() as patches:
@@ -217,17 +225,6 @@ class RunnerTargetTest(unittest.TestCase):
         for program, words in found:
             self.assertEqual("ssh", program)
             self.assertEqual(MACHINE.ssh_words(), words[: len(MACHINE.ssh_words())])
-
-    @unittest.skipUnless(present("stack_airbyte"), ABSENT)
-    def test_the_airbyte_runner_reaches_the_named_machine_and_hides_its_address(self) -> None:
-        module = import_runner("stack_airbyte")
-        record = SimpleNamespace(commands=[])
-        host = module.Host(record, [], MACHINE)
-        found: list[tuple[str, list[str]]] = []
-        with mock.patch.object(module, "run_command", self.keeper(found)):
-            host.run(["ip", "addr"], parse=lambda reply: reply, label="ip addr")
-        self.reached(found)
-        self.assertEqual(["ssh <HOST> sudo ip addr"], record.commands)
 
     @unittest.skipUnless(present("ingestion_host"), ABSENT)
     def test_the_ingestion_runner_reaches_the_named_machine_and_asks_the_binding_for_no_instance(self) -> None:
@@ -259,21 +256,14 @@ class RunnerTargetTest(unittest.TestCase):
 
         def end(run: Any, *_: Any, **__: Any) -> int:
             kept.append(run.record)
-            return 0
-
-        def ended(record: Any, *_: Any, **__: Any) -> None:
-            kept.append(record)
+            # No run took place, so no runner may take it for a pass.
+            return 1
 
         with contextlib.ExitStack() as patches:
-            if name == "stack_airbyte":
-                patches.enter_context(mock.patch.object(module, "run_cases", ended))
-                patches.enter_context(mock.patch.object(module.Record, "close", return_value=0))
-                patches.enter_context(mock.patch.object(module.data_cache, "started", lambda action, _: action(None)))
-            else:
-                patches.enter_context(mock.patch.object(module.run_minimal, "minimal_run", end))
+            patches.enter_context(mock.patch.object(module.run_minimal, "minimal_run", end))
             code, text = self.main(module, name, words)
         self.assertEqual(1, len(kept), text)
-        self.assertEqual(0, code)
+        self.assertEqual(1, code)
         record = kept[0]
         self.assertTrue(record.environment["target"].startswith(kind) or record.environment["target"] == kind, record.environment["target"])
         self.assertEqual(kind == host_target.EXISTING_MACHINE, host_target.EXISTING_MACHINE in record.environment["target"])

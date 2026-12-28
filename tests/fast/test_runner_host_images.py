@@ -35,6 +35,7 @@ HOST_ENTRIES: dict[str, str | None] = {
     "stack_caddy": "run_host",
     "stack_dagster": "run_host",
     "stack_groups": "run_host",
+    "stack_jobs_records": "run_host",
     "stack_kafka": "run_host",
     "stack_monitoring": "run_host",
     "stack_nessie": "run_host",

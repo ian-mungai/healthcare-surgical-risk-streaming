@@ -37,6 +37,12 @@ Failure modes covered here, each against a stand-in of the host, of Airbyte, of 
 - The job's output (its result holds the checks of two sealed tables, and its standard error can hold row text) leaves the host, or an unexpected word of a host
   script is taken for a judged result.
 - A sampler that is started and fails to be ready is left running.
+- The stop of a sampler kills it before it can write its end line, waits for one that ignores the signal without a limit, or calls it stopped while a process
+  that it started (its SSH client) still runs; one sampler whose stop is not confirmed keeps the cleanup from stopping the next one.
+- A sampler whose start was interrupted after its process was made counts as never started, so an unconfirmed stop of it is never tried again; a refused or
+  interrupted signal skips the shared stop of that sampler and the stop of the ones after it; the signal goes to a process whose start time was not checked.
+- An entry of the run folders that ends in the run's ID and is no folder of the run (a cut record, an empty folder, a file, bytes that are no text, another
+  run's record) is counted before it is read, so the run's one good folder is refused, or two good folders are not.
 - The held-out rule: a table check's counts or values reach the host's answer or the saved record (only check names and flags may). A receipt with a
   duplicated or a missing check passes, or a run folder with a secret-shaped text, another run's ID or another commit is copied into ``runs/``.
 
@@ -90,8 +96,8 @@ from typing import Any
 from unittest import mock
 
 from orchestration.surgical_risk.run_folder import error_code
+from scripts import cleanup_engine, operator_output, results
 from scripts import deadline as deadline_module
-from scripts import operator_output, results
 from scripts.deadline import Deadline
 from scripts.held_output import describe
 from scripts.ingestion import raw_copy
@@ -2750,6 +2756,184 @@ class HostCallsTest(unittest.TestCase):
 
 
 @unittest.skipUnless(RUNNER.is_file(), "the runner is untracked and not on this computer")
+class SamplerStop(unittest.TestCase):
+    """The stop of the staging sampler with real processes of this computer: the sampler gets time to write its end line, and then the shared stop
+    (``cleanup_engine``) confirms that no process of its session is left."""
+
+    # A sampler that ends when it is signalled, as the real one does, and one that ignores the signal. Each says that it is ready.
+    ENDS = "import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(7))\nprint(flush=True)\ntime.sleep(60)"
+    IGNORES = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint(flush=True)\ntime.sleep(60)"
+    # One that ends when it is signalled and leaves the process that it started, whose ID it says. That process ends by itself after a few seconds.
+    LEAVES = (
+        "import signal, subprocess, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "print(subprocess.Popen(['/bin/sleep', '4'], stdout=subprocess.DEVNULL).pid, flush=True)\ntime.sleep(60)"
+    )
+
+    def setUp(self) -> None:
+        self.module = import_runner("ingestion_host")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.commands: list[list[str]] = []
+
+    def started(self, name: str, script: str, *, interrupted: bool = False) -> Any:
+        """A sampler that runs ``script`` in the place of its own command, started and ready. With ``interrupted`` its start is interrupted once it is ready,
+        before the launcher gives its process, and the launcher's own stop of it is not confirmed."""
+        sampler = self.module.Sampler(["synthetic-host"], "synthetic-node", self.folder, name)
+        start, record, said = cleanup_engine.start, cleanup_engine.record, self.folder / f"{name}_said.txt"
+
+        def said_so() -> bool:
+            ends = time.monotonic() + 20
+            while not said.read_text() and time.monotonic() < ends:
+                time.sleep(0.02)
+            return bool(said.read_text())
+
+        def interrupt(child: Any) -> None:
+            record(child)
+            self.assertTrue(said_so(), "control: the stand-in runs")
+            raise KeyboardInterrupt
+
+        def in_its_place(command: list[str], **options: Any) -> Any:
+            self.commands.append(command)
+            # A stop that waits for a process that is left gives up in one second.
+            return start([sys.executable, "-c", script], **options | {"stdout": says, "stop_seconds": 1})
+
+        self.addCleanup(self.end, sampler)
+        with said.open("wb") as says, mock.patch.object(self.module.cleanup_engine, "start", in_its_place):
+            if interrupted:
+                with mock.patch.object(cleanup_engine, "record", interrupt), self.assertRaises(cleanup_engine.ProcessGroupSurvived):
+                    sampler.start()
+            else:
+                sampler.start()
+        self.assertTrue(said_so(), "control: the stand-in runs")
+        return sampler
+
+    def left_by(self, name: str) -> None:
+        """Wait until the process that the sampler left has ended by itself."""
+        left = int((self.folder / f"{name}_said.txt").read_text())
+        ends = time.monotonic() + 30
+        while time.monotonic() < ends:
+            try:
+                os.kill(left, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail("control: the process that was left ends by itself")
+
+    def refuse(self, sampler: Any, error: BaseException, *refused: int) -> list[int]:
+        """Let the signals ``refused`` to the sampler's process raise ``error``. Gives the list of the signals that were asked for."""
+        child, asked = sampler.program.child, []
+        send = child.send_signal
+
+        def send_signal(number: int) -> None:
+            asked.append(number)
+            if number in refused:
+                raise error
+            send(number)
+
+        child.send_signal = send_signal
+        return asked
+
+    @staticmethod
+    def end(sampler: Any) -> None:
+        """No test leaves its sampler running, whatever failed in it."""
+        child = sampler.program.child if sampler.program is not None else None
+        if child is not None and child.poll() is None:
+            vars(child).pop("send_signal", None)
+            child.kill()
+            child.wait(timeout=10)
+
+    def test_the_sampler_ends_itself_and_its_exit_code_is_given(self) -> None:
+        sampler = self.started("ends", self.ENDS)
+        self.assertEqual(7, sampler.stop(), "the exit code that the signalled sampler chose, and no kill")
+        self.assertEqual(["-m", "scripts.ingestion.staging_peak", "sample"], self.commands[0][1:4])
+        self.assertEqual(7, sampler.stop(), "a second stop gives the same answer")
+
+    def test_a_sampler_that_ignores_the_signal_is_killed_after_its_time(self) -> None:
+        sampler = self.started("ignores", self.IGNORES)
+        with mock.patch.object(self.module, "SAMPLER_STOP_SECONDS", 0.2):
+            self.assertEqual(-9, sampler.stop())
+        self.assertIsNotNone(sampler.program.child.poll(), "it was killed and reaped")
+
+    def test_a_process_that_the_sampler_left_makes_its_stop_unconfirmed_until_it_is_gone(self) -> None:
+        sampler = self.started("leaves", self.LEAVES)
+        for _ in range(2):
+            with self.assertRaises(cleanup_engine.ProcessGroupSurvived):
+                sampler.stop()
+        self.left_by("leaves")
+        self.assertEqual(0, sampler.stop(), "control: the same stop is confirmed once the process ended")
+
+    def test_a_sampler_whose_start_was_interrupted_is_held_until_its_stop_is_confirmed(self) -> None:
+        sampler = self.started("cut", self.LEAVES, interrupted=True)
+        context = SimpleNamespace(running_samplers=[sampler])
+        self.assertIs(False, self.module.stop_samplers(context), "a process of the interrupted start still runs")
+        self.assertEqual([sampler], context.running_samplers, "it is still kept as running, for the next attempt")
+        self.left_by("cut")
+        self.assertIs(True, self.module.stop_samplers(context), "control: the next attempt confirms it once the process ended")
+        self.assertEqual([], context.running_samplers)
+
+    def test_a_signal_that_is_refused_or_interrupted_leaves_the_shared_stop_and_the_next_sampler_to_run(self) -> None:
+        for name, error in (("refused", PermissionError(1, "synthetic")), ("interrupted", KeyboardInterrupt())):
+            with self.subTest(case=name):
+                first, second = self.started(name, self.ENDS), self.started(f"after_{name}", self.ENDS)
+                asked = self.refuse(first, error, signal.SIGTERM)
+                context = SimpleNamespace(running_samplers=[first, second])
+                if isinstance(error, KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.module.stop_samplers(context)
+                    self.assertEqual([first], context.running_samplers, "the interrupted stop gave no answer, so its sampler is kept")
+                    self.assertIs(True, self.module.stop_samplers(context), "the next attempt confirms it")
+                else:
+                    self.assertIs(True, self.module.stop_samplers(context), "the shared stop confirmed each one")
+                self.assertEqual([signal.SIGTERM, signal.SIGKILL], asked, "the shared stop ran after the signal that failed")
+                self.assertEqual((-signal.SIGKILL, 7), (first.program.child.poll(), second.program.child.poll()))
+                self.assertEqual([], context.running_samplers)
+
+    def test_a_sampler_that_no_signal_reaches_is_kept_and_the_next_one_is_stopped(self) -> None:
+        first, second = self.started("unreached", self.ENDS), self.started("next", self.ENDS)
+        self.refuse(first, PermissionError(1, "synthetic"), signal.SIGTERM, signal.SIGKILL)
+        context = SimpleNamespace(running_samplers=[first, second])
+        self.assertIs(False, self.module.stop_samplers(context))
+        self.assertEqual([first], context.running_samplers)
+        self.assertEqual(7, second.program.child.poll(), "the next one ended itself")
+
+    def test_no_signal_goes_to_a_process_whose_start_time_is_not_the_recorded_one(self) -> None:
+        sampler = self.started("other", self.ENDS)
+        child = sampler.program.child
+        recorded = cleanup_engine.recorded_of(child)
+        row = None if recorded is None else recorded.row
+        if row is None:
+            self.fail("control: the start time was recorded")
+        asked = self.refuse(sampler, AssertionError("control: no signal is refused"))
+        for case, other in (
+            ("another start time", cleanup_engine.Recorded(cleanup_engine.Row(child.pid, row.start + 1))),
+            ("a start time that was not read", cleanup_engine.Recorded(None, "synthetic")),
+        ):
+            with self.subTest(case=case):
+                vars(child)[cleanup_engine.RECORD] = other
+                with self.assertRaises(cleanup_engine.ProcessGroupSurvived):
+                    sampler.stop()
+                self.assertEqual([], asked)
+                self.assertIsNone(child.poll(), "the process still runs")
+        vars(child)[cleanup_engine.RECORD] = recorded
+        self.assertEqual(7, sampler.stop(), "control: with the recorded start time the same sampler is asked to end and ends itself")
+        self.assertEqual([signal.SIGTERM], asked)
+
+    def test_a_sampler_that_never_started_has_nothing_to_stop(self) -> None:
+        self.assertEqual(-1, self.module.Sampler(["synthetic-host"], "synthetic-node", self.folder, "never").stop())
+
+    def test_the_cleanup_stops_every_sampler_and_fails_for_the_one_that_is_not_confirmed(self) -> None:
+        leaves, ends = self.started("leaves", self.LEAVES), self.started("ends", self.ENDS)
+        context = SimpleNamespace(running_samplers=[leaves, ends])
+        self.assertIs(False, self.module.stop_samplers(context))
+        self.assertIsNotNone(ends.program.child.poll(), "the sampler after the unconfirmed one was stopped too")
+        self.assertEqual([leaves], context.running_samplers, "only the unconfirmed one is still kept as running")
+        context = SimpleNamespace(running_samplers=[self.started("again", self.ENDS)])
+        self.assertIs(True, self.module.stop_samplers(context), "control: a confirmed stop")
+        self.assertEqual([], context.running_samplers)
+
+
+@unittest.skipUnless(RUNNER.is_file(), "the runner is untracked and not on this computer")
 class HostScriptsTest(unittest.TestCase):
     """The scripts that run on the host (the code location container), executed here against files: they decide what leaves the host."""
 
@@ -2763,7 +2947,10 @@ class HostScriptsTest(unittest.TestCase):
 
         def in_code(args: list[str], *, stdin: str | None = None, timeout: float = 0) -> tuple[int, str, str]:
             # The scripts of the code location import the project's code, as there: no user site and no environment, but the checkout on the path.
-            command = [sys.executable, "-E", "-s", *args[1:]] if args[0] == "python" else args
+            # The package of the code location (``orchestration/surgical_risk``) lies beside the project's code there (orchestration/Dockerfile).
+            path = f"import sys\nsys.path.append({str(ROOT / 'orchestration')!r})\n"
+            command = [sys.executable, "-E", "-s", *(path + word if args[index] == "-c" else word for index, word in enumerate(args[1:]))]
+            command = command if args[0] == "python" else args
             result = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=300, check=False, cwd=ROOT)  # noqa: S603
             return result.returncode, result.stdout, result.stderr
 
@@ -2983,10 +3170,51 @@ class HostScriptsTest(unittest.TestCase):
     def test_no_folder_or_two_folders_of_one_run_are_a_problem(self) -> None:
         self.assertIn("no_folder", self.folder_verdict()["problems"])
         self.make_folder(self.RUN)
-        other = self.folder / f"20261126T000000Z_{self.RUN}"
-        other.mkdir()
-        (other / "record.json").write_text("{}")
-        self.assertIn("no_folder", self.folder_verdict()["problems"])
+        (first,) = self.folder.iterdir()
+        shutil.copytree(first, self.folder / f"20261126T000000Z_{self.RUN}")
+        self.assertEqual({"ok": False, "problems": ["no_folder"], "error": ""}, self.folder_verdict())
+
+    def test_each_candidate_is_read_before_the_folders_of_a_run_are_counted(self) -> None:
+        """An entry that ends in the run's ID is the run's folder only by its content, the product's own rule (``run_folder.recorded_folders``): the entry
+        beside the good folder was counted unread, so the check refused a run whose one folder is whole."""
+        self.make_folder(self.RUN)
+        (good,) = self.folder.iterdir()
+        text = (good / "record.json").read_text()
+        other_run = json.dumps(json.loads(text) | {"run_id": "99999999-2222-3333-4444-555555555555"})
+        other_job = json.dumps(json.loads(text) | {"job_name": "another_job"})
+        beside: dict[str, bytes | None] = {
+            "a cut record": text[:-9].encode(),
+            "an empty folder": None,
+            "bytes that are no text": b"\xff\xfe",
+            "an empty object": b"{}",
+            "the record of another run": other_run.encode(),
+            "the record of another job": other_job.encode(),
+        }
+        for stamp in ("20261124T235959Z", "20261126T000000Z"):
+            entry = self.folder / f"{stamp}_{self.RUN}"
+            for label, content in beside.items():
+                with self.subTest(label, stamp=stamp):
+                    shutil.rmtree(entry, ignore_errors=True)
+                    entry.mkdir()
+                    if content is not None:
+                        (entry / "record.json").write_bytes(content)
+                    self.assertEqual({"ok": True, "problems": [], "error": ""}, self.folder_verdict())
+                    self.assertEqual(["commit_differs"], self.folder_verdict(commit="2" * 40)["problems"], "the good folder is the one that is judged")
+            shutil.rmtree(entry)
+            entry.write_text(text)
+            with self.subTest("a file in the place of a folder", stamp=stamp):
+                self.assertEqual({"ok": True, "problems": [], "error": ""}, self.folder_verdict())
+            entry.unlink()
+
+    def test_entries_of_which_none_holds_the_run_are_no_folder_unless_one_alone_holds_a_record(self) -> None:
+        empty, cut = self.folder / f"20261124T000000Z_{self.RUN}", self.folder / f"20261126T000000Z_{self.RUN}"
+        empty.mkdir()
+        self.assertEqual(["no_folder"], self.folder_verdict()["problems"], "an empty folder")
+        cut.mkdir()
+        (cut / "record.json").write_text('{"run_id": ')
+        self.assertEqual(["not_json"], self.folder_verdict()["problems"], "the one record is named by its own problem")
+        self.make_folder(self.RUN, run_id="99999999-2222-3333-4444-555555555555")
+        self.assertEqual(["no_folder"], self.folder_verdict()["problems"], "two records, none of them the run's")
 
     def test_a_refused_run_folder_shows_only_fixed_problem_words_and_none_of_its_content(self) -> None:
         marker = "marker_outputs_text_9f2c"

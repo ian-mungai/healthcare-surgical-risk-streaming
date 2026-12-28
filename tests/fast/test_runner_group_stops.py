@@ -145,6 +145,7 @@ class StackGroupsHost(unittest.TestCase):
         groups.log = []
         groups.inherited = None
         groups.ledger = inherited_workloads.StartLedger()
+        groups.outstanding = {}
         groups.case_steps = SimpleNamespace(journal_failed=False)
         target = SimpleNamespace(streams=lambda words, timeout=None: daemon(words))
         groups.stack = SimpleNamespace(
@@ -439,7 +440,7 @@ class StackGroupsHost(unittest.TestCase):
         self.assertEqual([(self.runner.FINAL_STOP, True)], steps.taken)
         self.assertEqual(set(), daemon.wanted)
 
-    def test_the_cleanup_is_not_clean_while_a_workload_is_unconfirmed(self) -> None:
+    def test_the_cleanup_is_not_clean_while_a_workload_is_unconfirmed_or_a_job_is_not_read_as_ended(self) -> None:
         daemon = host_daemon()
         groups = self.view(daemon)
         groups.in_container = sent_reply(255, "", "")
@@ -447,6 +448,9 @@ class StackGroupsHost(unittest.TestCase):
         self.assertFalse(self.runner.cleanup_is_clean(groups))
         clean = self.view(host_daemon())
         self.assertTrue(self.runner.cleanup_is_clean(clean))
+        # A job whose end no read showed is not clean either, whatever the ledger says of the workloads.
+        clean.outstanding["synthetic"] = self.runner.LaunchedJob("synthetic", 0, "other", "synthetic_run")
+        self.assertFalse(self.runner.cleanup_is_clean(clean))
 
     def test_the_idempotence_case_sends_its_second_start_only_after_a_successful_first_one(self) -> None:
         """Round 5, finding 2: the second start runs without ``--runner``. After a first start that the command refused (exit 3), it started the other seven
@@ -563,7 +567,8 @@ class StackGroupsHost(unittest.TestCase):
             {"key": f"{prefix}/left_running", "value": "airbyte_server"},
             {"key": "other", "value": "kept"},
         ]
-        groups.document = lambda query: json.dumps({"data": {"runOrError": {"__typename": "Run", "status": "FAILURE", "tags": rows}}})
+        run = {"__typename": "Run", "runId": "run-1", "status": "FAILURE", "startTime": 5.75, "endTime": 6.75, "tags": rows}
+        groups.document = lambda query: json.dumps({"data": {"runOrError": run}})
         tags = groups.tags("run-1")
         self.assertEqual({f"{prefix}/not_confirmed": "none", "other": "kept"}, tags)
         groups.run_job = lambda group, **_options: ("run-1", "FAILURE", groups.tags("run-1"), "")
@@ -792,7 +797,7 @@ class StackGroupsLocal(unittest.TestCase):
         down = ["make", "-n", "-C", str(ROOT_FOLDER), "group-down", "GROUP=probe_group"]
         done = run_command("make", down[1:] + ["ONLY=probe_worker"], env=environment, timeout=60)
         self.assertEqual(0, done.returncode, done.stderr)
-        self.assertIn("--only probe_worker", done.stdout)
+        self.assertIn("down '--only=probe_worker' -- 'probe_group'", done.stdout)
         self.assertNotIn("probe_other", done.stdout)
         empty = run_command("make", [*down[1:], "ONLY="], env=environment, timeout=60)
         self.assertNotEqual(0, empty.returncode)
@@ -1442,6 +1447,9 @@ STOP_SURFACE: dict[str, dict[str, str | None]] = {
     "stack_groups": {
         # The one sender of the local group command: a ``down`` names the ledger's services, and the gate builds its words.
         "Groups.through_gate": "inherited_workloads.recorded(self.started(group))",
+        # The one sender of a request to the host starter: a stop keeps every service of the group that the ledger does not name.
+        "Groups.ask_starter": "inherited_workloads.recorded(self.started(group))",
+        "starter_command": "groups.ask_starter(",
         "make_commands": "groups.make(",
         "admission_from_make": "groups.make(",
         "job_cases": "groups.make(",
@@ -1531,16 +1539,18 @@ class StopSurface(unittest.TestCase):
             ]
             with self.subTest(runner=name):
                 self.assertGreaterEqual(len(calls), 2 if name == "stack_groups" else 1, "the run is not started before the read")
-                self.assertIn("Path(inherited_workloads.__file__)", source)
+                self.assertTrue("Path(inherited_workloads.__file__)" in source, "the runner does not name the shared module among its sources")
 
-    def test_a_down_of_stack_groups_outside_its_two_commands_is_the_action_that_they_take(self) -> None:
+    def test_a_down_of_stack_groups_outside_its_two_commands_and_the_starter_s_request_is_the_action_that_they_take(self) -> None:
         tree = ast.parse(Path(str(import_runner("stack_groups").__file__)).read_text())
         actions = {
-            id(call.args[0]) for call in ast.walk(tree) if isinstance(call, ast.Call) and getattr(call.func, "attr", "") in {"make", "cli"} and call.args
+            id(call.args[0])
+            for call in ast.walk(tree)
+            if isinstance(call, ast.Call) and getattr(call.func, "attr", "") in {"make", "cli", "ask_starter"} and call.args
         }
         lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == "down" and id(node) not in actions]
-        # The comparison inside ``through_gate``, the one sender of both, is the only other "down" of the file.
-        self.assertEqual(1, len(lines))
+        # The comparisons inside ``through_gate``, the one sender of both commands, and ``ask_starter`` are the only other "down"s of the file.
+        self.assertEqual(2, len(lines))
 
 
 if __name__ == "__main__":

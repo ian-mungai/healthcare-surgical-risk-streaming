@@ -1707,6 +1707,20 @@ class EachReadIsJudgedByItself(SweptCase):
                 self.assertEqual([f"logs of {service}"], self.failed_reads(empty=one, errors="\n"))
                 self.assertEqual([], self.failed_reads(empty=one, errors="a line on standard error alone\n"))
 
+    def test_the_log_of_a_streaming_job_that_still_runs_can_be_empty_and_must_still_be_read(self) -> None:
+        """The live run of Dec 28 2026: the job's launcher shows what it wrote only at its end, so the log of a container that was made new held nothing."""
+
+        def change(host: PodHost) -> None:
+            host.add("spark_stream", cid("spark_stream"), ["301"])
+            host.modelled = (*host.modelled, "spark_stream")
+            host.process("301")
+
+        self.change_host = change
+        logs = ["docker", "logs", cid("spark_stream")]
+        self.assertEqual([], self.failed_reads())
+        self.assertEqual([], self.failed_reads(empty=lambda args: args == logs))
+        self.assertEqual(["logs of openbao"], self.failed_reads(empty=lambda args: args in (logs, ["docker", "logs", cid("openbao")])))
+
     def test_the_empty_log_of_one_of_two_containers_of_a_service_fails_by_that_container(self) -> None:
         second = cid("the second one")
         self.change_host = lambda host: host.add("openbao", second, ["201"])

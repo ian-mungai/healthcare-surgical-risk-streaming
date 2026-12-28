@@ -1,5 +1,5 @@
 """The one module through which a phase 2 runner reads what a third-party tool or one of the project's commands replied (owner decision "B", Dec 10 2026, card
-"Shared tool-reply module: no runner parses a tool's reply itself"). No runner writes its own reader of these five, and ``tests/fast/test_tool_reply_scan.py``
+"Shared tool-reply module: no runner parses a tool's reply itself"). No runner writes its own reader of these four, and ``tests/fast/test_tool_reply_scan.py``
 scans the phase 2 runners for a recap, a number, a timer, a saved label, a memory figure, a deadline or an expected failure that is read outside this module.
 
 Failure mode, written before the code: each runner parsed its tools' replies itself, so a fix of one misread (a count that a recap shows twice, a number with no
@@ -15,10 +15,7 @@ in another runner. Closed here, once:
    ``whole_line``: the same for one fixed line; ``published_port``: the same for an IPv4 address and a port, with the two streams apart; ``status_line``: the
    status of an HTTP reply from its status line as it arrived). A container that a probe starts is launched with ``--pull never``, once, before its image.
 3. ``timed``: the seconds of the one call that is named, read around that call and nothing else.
-4. ``Evidence``: the lines that a runner keeps of its commands, built only from a fixed label that the run declared, a status (an exit code, or a word of
-   ``STATUS_WORDS``), a count and a flag. A label that was not declared, and so any text that a command or a cluster gave, is refused,
-   and the refusal holds none of it.
-5. ``own_reply``: the whole reply of a command, with the row that the caller expects and exactly the product lines that its own command prints (none, or one
+4. ``own_reply``: the whole reply of a command, with the row that the caller expects and exactly the product lines that its own command prints (none, or one
    whole line for each pattern). The reply of another command that ends with the same row is no pass of this one. ``own_lines``: the same for a script
    that prints fixed lines and no row of the result table (the user and group numbers of the Nessie server).
 
@@ -37,7 +34,7 @@ place in the predicted text, or ``keyed`` refuses its key when it is there twice
 
 Reused and not added again: ``tests/fast/closed_reply.job_product`` (the whole reply with the expected row, ``process_reply`` underneath),
 ``tests/fast/whole_reply.lines_match`` and ``tool_lines`` (whole lines of their exact form). ``tests/fast/container_reply.describes`` reads a ``docker inspect``
-document and none of the five.
+document and none of the four.
 """
 
 from __future__ import annotations
@@ -53,12 +50,8 @@ from tests.fast.closed_reply import job_product
 from tests.fast.whole_reply import lines_match, lines_text, tool_lines
 
 RECAP_FIELDS = ("ok", "changed", "unreachable", "failed", "skipped", "rescued", "ignored")
-# The words of a command's ending that the run keeps beside, or in the place of, an exit code.
-STATUS_WORDS = ("timed_out", "host_error", "not_run")
 LONGEST_NUMBER = 19
 NUMBER_LINE = re.compile(rf"(?:0|[1-9][0-9]{{0,{LONGEST_NUMBER - 1}}})")
-FIXED_LABEL = re.compile(r"[A-Za-z][A-Za-z0-9 ._:/<>=,'-]{0,79}")
-LOWEST_STATUS, HIGHEST_STATUS = -128, 255
 LARGEST_COUNT = 2**63 - 1
 # A count of the recap: a whole number of at most 19 digits and no leading zero, so ``int`` never meets a text of thousands of digits.
 COUNT = rf"(?:0|[1-9][0-9]{{0,{LONGEST_NUMBER - 1}}})"
@@ -243,55 +236,6 @@ def timed[T](call: Callable[[], T], clock: Callable[[], float] | None = None) ->
     if seconds < 0:
         raise ValueError("the clock went back")
     return Timed(value, seconds)
-
-
-class EvidenceRefused(ValueError):
-    """A line of evidence that was refused. It names the kind of refusal only, never the label, the status or the text that was refused."""
-
-
-class Evidence:
-    """The lines of evidence of one run: a fixed label that the run declared, and a status, a count or a flag.
-    Anything else is refused, so no text of a command,
-    a pod or an environment reaches a kept line."""
-
-    def __init__(self, labels: Collection[str]) -> None:
-        if not labels or not all(isinstance(label, str) and FIXED_LABEL.fullmatch(label) is not None and label == label.rstrip() for label in labels):
-            raise ValueError("a label is a fixed text of words")
-        if any("  " in label for label in labels):
-            raise ValueError("a label has one space between words")
-        self.labels = frozenset(labels)
-
-    def label(self, label: object) -> str:
-        """``label`` when the run declared it, else a refusal that holds none of it."""
-        if not isinstance(label, str) or label not in self.labels:
-            raise EvidenceRefused("a label that the run did not declare")
-        return label
-
-    def command(self, label: object, status: object) -> str:
-        """``== <label>: exit <code>`` for an exit code (an integer, not a flag), or ``== <label>: <word>`` for a word of ``STATUS_WORDS``. The status of a
-        deadline (``passed_deadline``) is its word, never the number that the runner gave it."""
-        shown = self.label(label)
-        if passed_deadline(status):
-            status = "timed_out"
-        if isinstance(status, str) and status in STATUS_WORDS:
-            return f"== {shown}: {status}"
-        if type(status) is int and LOWEST_STATUS <= status <= HIGHEST_STATUS:
-            return f"== {shown}: exit {status}"
-        raise EvidenceRefused("a status that is no exit code and no fixed word")
-
-    def count(self, label: object, number: object) -> str:
-        """``<label>: <count>`` for a count, a whole number from 0 up."""
-        shown = self.label(label)
-        if type(number) is not int or not 0 <= number <= LARGEST_COUNT:
-            raise EvidenceRefused("a count that is no whole number")
-        return f"{shown}: {number}"
-
-    def flag(self, label: object, value: object) -> str:
-        """``<label>: yes`` or ``<label>: no`` for a flag."""
-        shown = self.label(label)
-        if type(value) is not bool:
-            raise EvidenceRefused("a flag that is no flag")
-        return f"{shown}: {'yes' if value else 'no'}"
 
 
 def own_reply(code: int, out: str, err: str, *, row: str, lines: Sequence[re.Pattern[str]] = (), warnings: Collection[str] = ()) -> list[re.Match[str]] | None:

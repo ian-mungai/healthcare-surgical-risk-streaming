@@ -264,11 +264,13 @@ class DagsterReads(unittest.TestCase):
             "message": "synthetic step failed",
             "error": {"message": "synthetic refusal", "stack": [], "causes": []},
         }
-        whole = {"data": {"logsForRun": {"__typename": "EventConnection", "events": [event]}}}
+        whole = {"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": [event]}}}
         self.assertEqual({"synthetic refusal"}, self.stack(whole).step_errors("synthetic_run"))
         union = {"data": {"logsForRun": {"__typename": "PythonError", "events": [event]}}}
         self.assertEqual(set(), self.stack(union).step_errors("synthetic_run"))
-        incomplete = {"data": {"logsForRun": {"__typename": "EventConnection", "events": [{"__typename": "ExecutionStepFailureEvent", "message": "x"}]}}}
+        incomplete = {
+            "data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": [{"__typename": "ExecutionStepFailureEvent", "message": "x"}]}}
+        }
         self.assertEqual(set(), self.stack(incomplete).step_errors("synthetic_run"))
         self.assertEqual(set(), self.stack({**whole, "errors": []}).step_errors("synthetic_run"))
 
@@ -287,12 +289,9 @@ class DagsterReads(unittest.TestCase):
 class JobsRecordsReads(unittest.TestCase):
     def launch(self, text: str) -> str:
         runner: Any = import_runner("stack_jobs_records")
-        connection = mock.Mock()
-        connection.getresponse.return_value = SimpleNamespace(status=200, read=lambda: text.encode())
-        stack = runner.Stack.__new__(runner.Stack)
-        stack.port = 3000
-        with mock.patch.object(runner.http.client, "HTTPConnection", return_value=connection):
-            return str(stack.launch("lineage_proof_job"))
+        stack = runner.LocalStack.__new__(runner.LocalStack)
+        stack.port, stack.jobs, stack.target = 3000, {}, SimpleNamespace(http=lambda *_, **__: (200, text))
+        return str(stack.launch("lineage_proof_job"))
 
     def test_a_launch_is_read_only_from_a_whole_answer_of_its_success_type(self) -> None:
         success = {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": "synthetic_run"}}}

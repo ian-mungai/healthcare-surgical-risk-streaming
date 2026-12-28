@@ -13,9 +13,9 @@ the exchange and returns the raw reply, and it holds no parser call, ``json`` ca
 Raw reply values are followed too, wherever no attribute names them: what a call's tuple of exit status and text is unpacked into, what the HTTP framing
 returns, and a module parameter that holds a command's output. Such a value may only be handed whole to a parser or to the shared validator, wrapped in the
 reply's own record (``Result``, ``Reply``), assigned on, or returned by the transport; every other use of it, ``startswith``, ``in``, ``split`` and a
-subscript included, is a breach, inside the record's call too (only the runner's SSH transport changes text
-as it wraps it). In the setup modules a parser that reads reply text (a reply attribute or its name, or a
-parameter named for text) calls the shared validator or another parser, so the decorator alone never makes a search of raw text a parse.
+subscript included, is a breach, inside the record's call too, that of the runner's SSH transport included. In the setup modules a parser that reads reply
+text (a reply attribute or its name, or a parameter named for text) calls the shared validator or another parser, so the decorator alone never makes a search
+of raw text a parse.
 
 Failure modes covered here: a check reads reply text with ``in``, ``startswith``, a regular expression or ``split`` outside a parser; a runner command
 returns its text to a case; a parser lets a ``TypeError`` out as itself, so no fixed notice is given; a request's reply is read field by field outside a
@@ -45,7 +45,7 @@ VALIDATORS = {"accepted", "accepted_json", "accepted_xml", "load_json", "parsed_
 # The shared HTTP framing (module_utils/http_reply.py) that the connection step calls on the wire's own lines and bytes to show that a reply came whole.
 FRAMING = {CONNECTION: {"whole_body"}}
 # Calls whose tuple holds the exit status first and then reply text, and calls whose whole value is reply bytes or a reply object.
-STATUS_AND_TEXT = {CONNECTION: {"run", "run_command", "exchange"}, AISTOR: {"run_command"}, NAMESPACES: {"run", "run_command"}, RUNNER: {"run_command"}}
+STATUS_AND_TEXT = {CONNECTION: {"run", "run_command", "exchange"}, AISTOR: {"run_command"}, NAMESPACES: {"run", "run_command"}, RUNNER: {"other"}}
 RAW_VALUES = {CONNECTION: {"whole_body", "getresponse", "read", "readline"}}
 # A module's parameters that hold a command's output, and the functions that take such a value and hand it on to a parser (their parameters are raw).
 RAW_PARAMETERS = {NAMESPACES: {"namespaces", "policies", "applied"}, K3S: {"printed"}}
@@ -280,8 +280,8 @@ class RawValues:
                 name = call_name(node)
                 arguments = [*node.args, *(keyword.value for keyword in node.keywords)]
                 if name in WRAPPERS and self.path == RUNNER and where in TRANSPORT[RUNNER]:
-                    # The runner's SSH transport blanks the host's address in each stream as it wraps them.
-                    found |= {id(inner) for argument in arguments for inner in ast.walk(argument)}
+                    # The runner's SSH transport wraps each stream of the reply whole.
+                    found |= {id(argument.value) for argument in arguments if isinstance(argument, ast.Attribute)}
                 elif name in WRAPPERS or is_parser_name(name) or name in takes:
                     found |= {id(item.value if isinstance(item, ast.Starred) else item) for item in arguments}
             elif isinstance(node, ast.Attribute) and node.attr in STATUS_ATTRIBUTES:
@@ -466,8 +466,10 @@ class Reads:
         source = "def reply(module, arguments):\n    code, output, error = module.run_command(arguments)\n    return Result(code, output.splitlines()[0])\n"
         self.assertEqual(["reply: the raw reply value output read outside a parser"], breaches_of(AISTOR, source))
         self.assertEqual([], breaches_of(AISTOR, source.replace("output.splitlines()[0]", "output")), "control: the whole text")
-        transport = 'class Host:\n    def run(self):\n        result = run_command("ssh")\n        Reply(result.stdout.replace("a", "b"))\n'
+        transport = 'class Host:\n    def run(self):\n        result = docker_gate.other("ssh")\n        Reply(result.returncode, result.stdout)\n'
         self.assertEqual([], [item for item in breaches_of(RUNNER, transport) if "raw reply" in item], "control: the runner's transport")
+        changed = transport.replace("result.stdout", 'result.stdout.replace("a", "b")')
+        self.assertTrue([item for item in breaches_of(RUNNER, changed) if "raw reply" in item], "the transport changes no text")
         other = transport.replace("def run(self)", "def read(self)")
         self.assertTrue([item for item in breaches_of(RUNNER, other) if "raw reply" in item], "no other function of the runner")
 

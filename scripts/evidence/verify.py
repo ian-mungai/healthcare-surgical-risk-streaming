@@ -8,10 +8,13 @@ manifest's hash. The key's path comes from ``EVIDENCE_VERIFIER_KEY`` in ``.env``
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import shutil
 import sys
 import tarfile
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +33,8 @@ from scripts.project_config import ROOT, ConfigurationError, load_configuration
 
 # The file in the run's folder that keeps one code for each problem kind of a refused verification.
 PROBLEMS_FILE = "verify_problems.txt"
+# The two zero blocks that end a tar archive.
+ARCHIVE_END = bytes(2 * tarfile.BLOCKSIZE)
 
 
 def invalidate_receipt(folder: Path) -> None:
@@ -66,9 +71,13 @@ def verify_export(folder: Path, run: RunBinding, sign: Callable[[Path], bool]) -
         return problems
     partial = folder / "readback.partial"
     shutil.rmtree(partial, ignore_errors=True)
+    unreadable = [Problem(Refusal.EXPORT_ARCHIVE_UNREADABLE, "the archive cannot be read")]
     try:
-        with tarfile.open(export / "evidence.tar.gz", "r:gz") as archive:
+        content = gzip.decompress((export / "evidence.tar.gz").read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as archive:
             members = archive.getmembers()
+            if content[archive.offset : archive.offset + len(ARCHIVE_END)] != ARCHIVE_END:
+                return unreadable
             odd = [member.name for member in members if not member.isfile()]
             problems = [Problem(Refusal.ARCHIVE_MEMBER_NOT_FILE, f"archive member is not a regular file: {name}") for name in odd]
             problems += archive_problems(manifest, [member.name for member in members])
@@ -76,9 +85,9 @@ def verify_export(folder: Path, run: RunBinding, sign: Callable[[Path], bool]) -
                 return problems
             partial.mkdir()
             archive.extractall(partial, filter="data")
-    except tarfile.TarError, OSError:
+    except tarfile.TarError, OSError, EOFError, zlib.error:
         shutil.rmtree(partial, ignore_errors=True)
-        return [Problem(Refusal.EXPORT_ARCHIVE_UNREADABLE, "the archive cannot be read")]
+        return unreadable
     problems = readback_problems(manifest, partial)
     if problems:
         shutil.rmtree(partial)

@@ -22,6 +22,7 @@ from unittest import mock
 
 from scripts import operator_output, results
 from scripts.ingestion.notice import Refusal
+from scripts.process import run_command
 from scripts.project_config import ROOT
 from scripts.reply_reader import Pass, Refused, Verdict, process_reply
 from scripts.stack.admission import Decision
@@ -48,6 +49,7 @@ from scripts.stack.groups import (
     groups_of,
     main,
     parse_inspect,
+    parser,
     profile_of,
     read_states,
     rendered_environment,
@@ -1531,6 +1533,92 @@ class OnlyOptionTest(unittest.TestCase):
         self.assertIn("is down: nothing was running", text)
         self.assertNotIn("left running", text)
         self.assertNotIn("not confirmed", text)
+
+
+class MakeGroupTest(unittest.TestCase):
+    """What ``make group-up`` and ``make group-down`` hand the group command. Make runs a copy of the Makefile in an empty folder, with ``printf`` in place of
+    Python so that a NUL ends each argument, and the command's own parser reads them. The folder holds no program to run, so no case starts a service.
+
+    Failure modes covered here: text in GROUP or ONLY adds an option (another memory reading, another project), runs in the shell or is expanded by Make; a
+    name is lost or changed on the way; a missing group, or an ONLY that names nothing, reaches the command.
+    """
+
+    TYPED = (
+        "batch_x --available-mib 999999",
+        "--available-mib=999999",
+        "--help",
+        "batch_x; touch ran",
+        "$(shell touch expanded)",
+        "$(info MARKER)",
+        "`touch ran` $$(touch ran) ${HOME} * \\ #",
+        'a" --project "b',
+        "a' --project 'b",
+    )
+
+    def setUp(self) -> None:
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.folder / "Makefile").write_text((ROOT / "Makefile").read_text())
+
+    def make(self, *words: str, environment: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+        variables = {"PATH": "/usr/bin:/bin", **(environment or {})}
+        result = run_command("make", ["--no-print-directory", "-s", "PYTHON=printf '%s\\0'", *words], cwd=self.folder, env=variables, timeout=30)
+        self.assertEqual(["Makefile"], [path.name for path in self.folder.iterdir()], "text in a setting ran")
+        return result.returncode, result.stdout, result.stderr
+
+    def assert_reads(self, action: str, group: str, only: list[str] | None, *words: str, environment: Mapping[str, str] | None = None) -> None:
+        """The command reads ``group`` and ``only`` and nothing else: every other option has the value that it has when nobody names it."""
+        code, output, errors = self.make(f"group-{action}", *words, environment=environment)
+        self.assertEqual(0, code, errors)
+        found = output.split("\0")
+        self.assertEqual((["-m", "scripts.stack.groups"], ""), (found[:2], found[-1]), output)
+        expected = vars(parser().parse_args([action, "any"])) | {"group": group, "only": only}
+        self.assertEqual(expected, vars(parser().parse_args(found[2:-1])), output)
+
+    def test_control_the_names_arrive_from_the_command_line_and_from_the_environment(self) -> None:
+        self.assert_reads("up", "ingestion", None, "GROUP=ingestion")
+        self.assert_reads("up", "ingestion", None, environment={"GROUP": "ingestion"})
+        self.assert_reads("down", "ingestion", None, "GROUP=ingestion")
+        self.assert_reads("down", "ingestion", ["a", "b"], "GROUP=ingestion", "ONLY= a  b ")
+        self.assert_reads("down", "ingestion", ["a", "b"], environment={"GROUP": "ingestion", "ONLY": "a b"})
+
+    def test_any_text_in_group_arrives_raw_as_the_one_name_of_the_group(self) -> None:
+        for action in ("up", "down"):
+            for value in self.TYPED:
+                for label, words, environment in (("the command line", (f"GROUP={value}",), {}), ("the environment", (), {"GROUP": value})):
+                    with self.subTest(label, action=action, value=value):
+                        self.assert_reads(action, value, None, *words, environment=environment)
+
+    def test_every_word_of_only_arrives_raw_as_the_name_of_one_service(self) -> None:
+        for value in self.TYPED:
+            for label, words, environment in (("the command line", (f"ONLY={value}",), {}), ("the environment", (), {"ONLY": value})):
+                with self.subTest(label, value=value):
+                    self.assert_reads("down", "ingestion", value.split(), "GROUP=ingestion", *words, environment=environment)
+
+    def test_the_names_of_an_included_file_arrive_too_and_a_like_named_setting_changes_nothing(self) -> None:
+        planted = ["GROUP_NAME=planted", "GROUP_ONLY=planted", "name=planted"]
+        self.assert_reads("down", "ingestion", ["a"], "GROUP=ingestion", "ONLY=a", *planted)
+        with tempfile.NamedTemporaryFile("w", suffix=".mk") as included:
+            included.write("group-down: GROUP := ingestion\ngroup-down: ONLY := a b\n")
+            included.flush()
+            self.assert_reads("down", "ingestion", ["a", "b"], environment={"MAKEFILES": included.name})
+        with tempfile.NamedTemporaryFile("w", suffix=".mk") as included:
+            included.write("group-up group-down: quoted = other\ngroup-up group-down: name = other\n")
+            included.flush()
+            self.assert_reads("up", "ingestion", None, "GROUP=ingestion", environment={"MAKEFILES": included.name})
+            self.assert_reads("down", "ingestion", ["a", "b"], "GROUP=ingestion", "ONLY=a b", environment={"MAKEFILES": included.name})
+
+    def test_a_missing_group_and_an_only_that_names_nothing_never_reach_the_command(self) -> None:
+        for words, advice in (
+            (("group-up",), "name the group: make group-up GROUP=<name>"),
+            (("group-up", "GROUP= "), "name the group: make group-up GROUP=<name>"),
+            (("group-down",), "name the group: make group-down GROUP=<name>"),
+            (("group-down", "GROUP=ingestion", "ONLY="), "ONLY names no service"),
+            (("group-down", "GROUP=ingestion", "ONLY=  "), "ONLY names no service"),
+        ):
+            with self.subTest(words):
+                code, output, errors = self.make(*words)
+                self.assertEqual((2, ""), (code, output))
+                self.assertIn(advice, errors)
 
 
 if __name__ == "__main__":

@@ -612,7 +612,7 @@ class MakeIsCreditedOnlyWithItsOwnWholeReply(unittest.TestCase):
 
 
 def events_document(items: list[dict[str, Any]]) -> str:
-    return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": items}}})
+    return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": items}}})
 
 
 ERROR = {"message": "synthetic reason", "stack": [], "causes": []}
@@ -653,7 +653,11 @@ class JobsRecordsQueryAsksAndChecksTheErrorOfEveryFailureEvent(unittest.TestCase
     def test_a_failure_event_with_only_its_type_is_no_answer_for_either_failure_type(self) -> None:
         from scripts.reply_reader import NoAnswer
 
-        evaluation = {"__typename": "AssetCheckEvaluationEvent", "evaluation": {"checkName": "lineage_proof_output_has_rows", "success": True}}
+        evaluation = {
+            "__typename": "AssetCheckEvaluationEvent",
+            "runId": "synthetic_run",
+            "evaluation": {"checkName": "lineage_proof_output_has_rows", "success": True},
+        }
         for name in ("ExecutionStepFailureEvent", "RunFailureEvent"):
             with self.subTest(name):
                 self.assertIsInstance(self.verdict([evaluation, {"__typename": name}]), NoAnswer)
@@ -661,7 +665,11 @@ class JobsRecordsQueryAsksAndChecksTheErrorOfEveryFailureEvent(unittest.TestCase
     def test_complete_failure_events_and_a_plain_event_are_an_answer(self) -> None:
         from scripts.reply_reader import Answer
 
-        evaluation = {"__typename": "AssetCheckEvaluationEvent", "evaluation": {"checkName": "lineage_proof_output_has_rows", "success": True}}
+        evaluation = {
+            "__typename": "AssetCheckEvaluationEvent",
+            "runId": "synthetic_run",
+            "evaluation": {"checkName": "lineage_proof_output_has_rows", "success": True},
+        }
         asked = [{key: value for key, value in event.items() if key != "message"} for event in (STEP_FAILURE, RUN_FAILURE)]
         self.assertIsInstance(self.verdict([evaluation, *asked, {"__typename": "LogMessageEvent"}]), Answer)
 

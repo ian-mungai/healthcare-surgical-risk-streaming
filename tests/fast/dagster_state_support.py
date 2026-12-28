@@ -364,7 +364,7 @@ class Dagster:
             self.history[-1]["status"] = "FAILURE" if "fail: true" in query else "SUCCESS"
             return {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": run_id}}}
         if root == "logsForRun":
-            return {"logsForRun": {"__typename": "EventConnection", "events": self.failure_events()}}
+            return {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": self.failure_events()}}
         if root == "runsOrError":
             return self.run_listing(query)
         raise AssertionError(f"unexpected query {query}")

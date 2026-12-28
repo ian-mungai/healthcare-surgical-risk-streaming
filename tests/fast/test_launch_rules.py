@@ -54,6 +54,7 @@ NO_RUN = {"silver_reconcile_sql_smoke": "it keeps no run registry and writes no 
 # The phase 2 runners whose own Compose project is registered from its Compose files (``run_registry.register_project``).
 PROJECT_RUNNERS = (
     "stack_dagster",
+    "stack_jobs_records",
     "stack_kafka",
     "stack_monitoring",
     "stack_nessie",

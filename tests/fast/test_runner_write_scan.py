@@ -63,6 +63,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "case files into /out, the bind mount of the run's own folder p5h_<token>/out on its host target. That folder is made by the run itself (HostStack), "
         "registered as a host folder and removed by the shared host cleaner, so its target is a run-created folder (a local save cannot reach it)",
     ),
+    ("tests/e2e/stack_jobs_records.py", "place_pass", "os.replace"): (
+        1,
+        "The rename that puts the judged file in the evidence of the machine's run, after this run was saved as a pass: both names are in the acceptance "
+        "folder there, which outlives this run on purpose, and the file holds fixed codes of the runner's source alone",
+    ),
     ("tests/e2e/bronze_host.py", "HostStack.write", "self.target.write_text"): (1, TARGET_METHOD),
     ("tests/e2e/catalog_proof.py", "Proof.too_small_limit", "self.stack.target.write_text"): (2, TARGET_METHOD),
     ("tests/e2e/catalog_proof.py", "Stack.pin_trino", "self.target.write_text"): (1, TARGET_METHOD),
@@ -110,6 +115,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("tests/fast/process_stand_in.py", "helper", "(folder / 'helper').write_text"): (1, UNIT_FIXTURE),
     ("tests/fast/process_stand_in.py", "peer", "(folder / 'peer').touch"): (1, UNIT_FIXTURE),
     ("tests/fast/process_stand_in.py", "root", "(folder / 'ready').write_text"): (1, UNIT_FIXTURE),
+    ("tests/fast/run_folders_stand_in.py", "RunFolders.place", "record.write_bytes"): (1, UNIT_FIXTURE),
+    ("tests/fast/run_folders_stand_in.py", "RunFolders.python", "self.source.write_text"): (1, UNIT_FIXTURE),
     ("tests/fast/tool_answers.py", "compose_resolved", "tempfile.NamedTemporaryFile"): (1, UNIT_FIXTURE),
     ("tests/fast/tool_answers.py", "rendered_copy", "(copy / relative).write_text"): (1, UNIT_FIXTURE),
     ("tests/fast/tool_answers.py", "rendered_copy", "shutil.copytree"): (1, UNIT_FIXTURE),
@@ -134,6 +141,10 @@ JOURNALED_AT_ONCE = "The folder is journaled in the same function that made it (
 OWNER_PENDING = "The owner's folder of pending previews under runs/ (deployed_faults), kept across runs by design: no run folder, never removed by a save"
 SMOKE_WAREHOUSE = "The temporary warehouse of a local Spark smoke session over synthetic tables: a module with no record, no run folder and no save"
 SECRETS_FOLDER = "The folder of the project's local secret files, placed by data_cache.write_path: no run folder, and its files are the owner's by design"
+SCRATCH_AND_EVIDENCE = (
+    "One folder inside the run's own scratch folder, and the acceptance folder in the evidence of the machine's run, which outlives this run on purpose: its "
+    "one file holds fixed codes of the runner's source alone, so a withheld save has nothing to remove there"
+)
 TOOLS_FOLDER = (
     "The project's tools folder (.tools/terraform), which exists for other uses; a registered scratch folder of the run is then made in it (the folder must "
     "be there to be admitted). The folder itself is not the run's and is never removed"
@@ -171,7 +182,7 @@ FOLDER_SITES: dict[str, tuple[int, str]] = {
     "tests/e2e/snapshot_retention.py": (1, RUN_SCRATCH),
     "tests/e2e/stack_caddy.py": (1, RUN_SCRATCH),
     "tests/e2e/stack_groups.py": (1, RUN_SCRATCH),
-    "tests/e2e/stack_jobs_records.py": (1, RUN_SCRATCH),
+    "tests/e2e/stack_jobs_records.py": (2, SCRATCH_AND_EVIDENCE),
     "tests/e2e/stack_joined.py": (4, RUN_SCRATCH),
     "tests/e2e/stack_nessie.py": (1, RUN_SCRATCH),
     "tests/e2e/stack_openbao.py": (2, RUN_SCRATCH),
@@ -184,6 +195,7 @@ FOLDER_SITES: dict[str, tuple[int, str]] = {
     "tests/fast/git_fixture.py": (3, UNIT_FIXTURE),
     "tests/fast/local_secrets.py": (1, SECRETS_FOLDER),
     "tests/fast/read_audit.py": (1, UNIT_FIXTURE),
+    "tests/fast/run_folders_stand_in.py": (3, UNIT_FIXTURE),
     "tests/fast/run_registry.py": (2, JOURNALED_AT_ONCE),
     "tests/fast/run_save.py": (3, JOURNALED_AT_ONCE),
     "tests/fast/stream_host_support.py": (1, UNIT_FIXTURE),
@@ -473,7 +485,10 @@ class RunnerWritesTests(unittest.TestCase):
         if not (ROOT / name).is_file():
             self.skipTest("the replay runner is not in this checkout")
         play = next(node for node in ast.walk(ast.parse((ROOT / name).read_text())) if isinstance(node, ast.FunctionDef) and node.name == "play")
-        self.assertIn("landed_cache or run_registry.scratch_folder(run.registry, 'p8_replay_landed')", ast.unparse(play))
+        self.assertTrue(
+            "landed_cache or run_registry.scratch_folder(run.registry, 'p8_replay_landed')" in ast.unparse(play),
+            "the replay does not choose its landed cache as the reason says",
+        )
         reason = FOLDER_SITES[name][1]
         for named in ("--landed-cache", "p8_replay_landed", "writable_folder", "service_run_folder", "fill_landed_cache"):
             self.assertIn(named, reason)

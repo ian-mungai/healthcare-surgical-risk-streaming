@@ -6,14 +6,22 @@ cover each refusal as a pure decision, each with a passing control and each fail
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import gzip
+import hashlib
+import io
 import json
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from scripts.evidence import export as evidence_export
+from scripts.evidence import verify
 from scripts.evidence.manifest import REQUIRED_EVIDENCE, archive_problems, build_manifest, manifest_problems, manifest_sha256, readback_problems
 from scripts.evidence.receipt import receipt_problems
 from scripts.evidence.verify import export_problem, verify_export
@@ -33,6 +41,7 @@ from scripts.infra.teardown import (
     settled_checks,
     target_problems,
 )
+from scripts.ingestion.notice import Problem, Refusal
 
 RUN = RunBinding(
     "20260101t0000-abcdef",
@@ -186,6 +195,68 @@ class VerifyExportTest(unittest.TestCase):
         (self.export / "evidence.tar.gz").write_bytes(b"not an archive")
         self.assertEqual(["the archive cannot be read"], verify_export(self.folder, RUN, self.sign))
         self.assertFalse((self.export / "receipt.json").exists())
+
+    def test_an_archive_without_its_whole_end_is_refused_before_anything_is_unpacked(self) -> None:
+        (self.folder / "acceptance").mkdir()
+        (self.folder / "acceptance" / "after-up.json").write_text("{}")
+        self.pack(build_manifest(self.folder, RUN.run_id, RUN.commit))
+        packed = (self.export / "evidence.tar.gz").read_bytes()
+        content = gzip.decompress(packed)
+        whole = gzip.compress(content)
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as archive:
+            first, second = (member.offset_data + tarfile.BLOCKSIZE for member in archive.getmembers())
+        self.assertTrue(content[second:] == bytes(len(content) - second), "the archive holds other bytes than zeros after its last member")
+        cut = {
+            "after its first member": gzip.compress(content[:first]),
+            "after its last member": gzip.compress(content[:second]),
+            "after one zero block": gzip.compress(content[: second + tarfile.BLOCKSIZE]),
+            "inside its second zero block": gzip.compress(content[: second + 2 * tarfile.BLOCKSIZE - 1]),
+            "with other bytes in the place of its end": gzip.compress(content[:second] + b"x" * 2 * tarfile.BLOCKSIZE),
+            "with other bytes in the place of its second zero block": gzip.compress(content[: second + tarfile.BLOCKSIZE] + b"x" * tarfile.BLOCKSIZE),
+            "inside its compressed bytes": packed[: len(packed) // 2],
+            "before the checksum of its compressed bytes": packed[:-8],
+            "with a compressed block of no known type": whole[:10] + b"\x07" + whole[11:],
+            "with another checksum": whole[:-8] + bytes([whole[-8] ^ 0xFF]) + whole[-7:],
+        }
+        for case, data in cut.items():
+            with self.subTest(cut=case), mock.patch.object(tarfile.TarFile, "extractall", autospec=True) as unpack:
+                (self.export / "evidence.tar.gz").write_bytes(data)
+                self.assertEqual([Refusal.EXPORT_ARCHIVE_UNREADABLE], [problem.code for problem in verify_export(self.folder, RUN, self.sign)])
+                unpack.assert_not_called()
+                self.assertEqual([], [name for name in ("readback", "readback.partial", "export/receipt.json") if (self.folder / name).exists()])
+        (self.export / "evidence.tar.gz").write_bytes(gzip.compress(content[: second + 2 * tarfile.BLOCKSIZE]))
+        self.assertEqual([], verify_export(self.folder, RUN, self.sign), "the two zero blocks are the whole end")
+
+    def test_the_archive_that_the_export_command_writes_is_verified(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="export_")))
+        folder = root / "runs" / RUN.run_id
+        (folder / "acceptance").mkdir(parents=True)
+        (folder / "inventory.json").write_text("{}")
+        (folder / "acceptance" / "after-up.json").write_text("synthetic " * 5000)
+        with (
+            mock.patch.object(evidence_export, "ROOT", root),
+            mock.patch.object(evidence_export, "load_run", return_value=RUN),
+            mock.patch.object(sys, "argv", ["export"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(0, evidence_export.main())
+        self.assertEqual([], verify_export(folder, RUN, self.sign))
+        unpacked = (folder / "readback" / "acceptance" / "after-up.json").read_text()
+        self.assertTrue(unpacked == "synthetic " * 5000, "acceptance/after-up.json of the readback differs from the exported file")
+
+    def test_the_bytes_that_are_judged_are_the_bytes_that_are_unpacked(self) -> None:
+        judged = b"".join(hashlib.sha256(str(number).encode()).digest() for number in range(1 << 15))
+        (self.folder / "inventory.json").write_bytes(judged)
+        self.pack(build_manifest(self.folder, RUN.run_id, RUN.commit))
+
+        def replaced(manifest: dict[str, Any], members: list[str]) -> list[Problem]:
+            (self.export / "evidence.tar.gz").write_bytes(b"other bytes")
+            return archive_problems(manifest, members)
+
+        with mock.patch.object(verify, "archive_problems", replaced):
+            self.assertEqual([], verify_export(self.folder, RUN, self.sign))
+        unpacked = (self.folder / "readback" / "inventory.json").read_bytes()
+        self.assertTrue(unpacked == judged, "inventory.json of the readback differs from the file that was judged")
 
     def test_failed_signing_leaves_no_receipt(self) -> None:
         self.assertEqual(["the receipt could not be signed"], verify_export(self.folder, RUN, lambda receipt: False))

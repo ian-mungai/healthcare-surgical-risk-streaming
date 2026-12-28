@@ -171,6 +171,13 @@ class SecretTest(unittest.TestCase):
                 self.assertEqual(code, record["outputs"]["error"])
                 self.assertNotIn(MARKER, json.dumps(record))
 
+    def test_the_record_names_its_run_and_job_also_when_a_secret_is_a_part_of_them(self) -> None:
+        """The rule of a run's record reads both names: a masked one would leave the run without a record for good."""
+        given = facts(run_config={"ops": {"load": {"config": {"key": "ping", "token": "6b1d2c3e"}}}})
+        record = build_record(given, commit="0123abc", environment=ENVIRONMENT, recorded=NOW)
+        self.assertEqual((given.run_id, given.job_name), (record["run_id"], record["job_name"]))
+        self.assertEqual({"key": REDACTED, "token": REDACTED}, record["configuration"]["ops"]["load"]["config"])
+
 
 class WriteTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -194,6 +201,14 @@ class WriteTest(unittest.TestCase):
         later = build_record(never, commit="0123abc", environment=ENVIRONMENT, recorded=datetime(2026, 11, 21, 13, 0, 0, tzinfo=UTC))
         self.assertEqual(first, write_record(self.runs, later))
         self.assertEqual(1, len(list(self.runs.iterdir())))
+
+    def test_an_entry_of_the_runs_id_that_holds_no_record_of_it_is_no_folder_of_the_run(self) -> None:
+        record = build_record(facts(), commit="0123abc", environment=ENVIRONMENT, recorded=NOW)
+        entry = self.runs / f"20261101T000000Z_ping_job_{record['run_id']}"
+        entry.mkdir()
+        first = write_record(self.runs, record)
+        self.assertEqual((f"20261121T120000Z_ping_job_{record['run_id']}", []), (first.name, list(entry.iterdir())))
+        self.assertEqual(first, write_record(self.runs, record))
 
     def test_no_staging_folder_is_left_when_the_folder_cannot_be_put_in_place(self) -> None:
         record = build_record(facts(), commit="0123abc", environment=ENVIRONMENT, recorded=NOW)

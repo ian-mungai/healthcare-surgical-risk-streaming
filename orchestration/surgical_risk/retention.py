@@ -29,7 +29,7 @@ class EndedRun:
 
 
 class RunStore(Protocol):
-    def ensure_folder(self, run_id: str) -> None: ...
+    def ensure_folder(self, run_id: str) -> bool: ...
 
     def delete_compute_logs(self, run_id: str) -> None: ...
 
@@ -42,12 +42,15 @@ def expired(runs: Sequence[EndedRun], now: float, days: int = RUN_RETENTION_DAYS
 
 
 def prune(runs: Sequence[EndedRun], now: float, store: RunStore, days: int = RUN_RETENTION_DAYS) -> list[EndedRun]:
-    """Remove each expired run: its folder is written first, then its compute logs and the run with its events go. Return the runs removed."""
-    removed = expired(runs, now, days)
-    for run in removed:
-        store.ensure_folder(run.run_id)
+    """Remove each expired run: its folder is written first, then its compute logs and the run with its events go. A run without its one folder
+    (``ensure_folder`` is false) keeps them all, and the next one follows. Return the runs removed."""
+    removed: list[EndedRun] = []
+    for run in expired(runs, now, days):
+        if not store.ensure_folder(run.run_id):
+            continue
         store.delete_compute_logs(run.run_id)
         store.delete_run(run.run_id)
+        removed.append(run)
     return removed
 
 

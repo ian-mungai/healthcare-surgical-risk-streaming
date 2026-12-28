@@ -10,7 +10,6 @@ import re
 import tempfile
 import unittest
 from collections.abc import Callable, Collection
-from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -430,7 +429,6 @@ class SourceScan(unittest.TestCase):
 
 E2E = Path(__file__).resolve().parents[1] / "e2e"
 # The runners that still launch through their own calls (design M4 Part B, for the lead): each one's launches move to ``admitted_launch.launch``.
-# ``stack_airbyte`` stays as it is in this change by the brief; the others were not reached by the deadline.
 NOT_MIGRATED = frozenset(
     {
         "bronze_clinical_lab",
@@ -448,8 +446,6 @@ NOT_MIGRATED = frozenset(
         "silver_reconcile_selftest",
         "silver_signals",
         "snapshot_retention",
-        "stack_airbyte",
-        "stack_jobs_records",
         "state_bootstrap",
         "test_silver_labels_interrupts",
     }
@@ -497,6 +493,9 @@ NOT_A_RUN_LAUNCH = {
     ("stack_dagster", 'run = self.answer(mutation, LAUNCH_SHAPE, listed).get("launchRun", {}).get("run", {})'): (
         "the run field of Dagster's reply to a launch of its job: a GraphQL field, no command"
     ),
+    ("stack_jobs_records", 'run_id = str(launched.get("run", {}).get("runId", ""))'): (
+        "the run field of Dagster's reply to a launch of a job: a GraphQL field, no command"
+    ),
     ("stack_caddy", 'found = timed(lambda: stack.compose_run("up", "--detach", *words, timeout=timeout))'): (
         "the timed Compose call inside timed_up, whose whole command is the send of local.launched: it goes through the one launch path"
     ),
@@ -531,10 +530,6 @@ OWN_ENVIRONMENTS = {
         "run_record",
         "return run_command(program, args, keep_newlines=True, **options)",
     ): "the timed form of run_command: the program, its words and its environment are its caller's, and the scan reads that caller",
-    (
-        "ingestion_host",
-        "self.process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)  # noqa: S603",
-    ): "the sampler of the deployed host, which reads over ssh with kubectl there: no Docker command of this computer",
     (
         "secret_sinks",
         "result = run_command(args[0], args[1:], input_text=stdin, timeout=timeout, cwd=cwd, env=run_registry.docker_env(env), keep_newlines=True)",
@@ -683,17 +678,7 @@ def shared_helpers(tree: ast.AST) -> set[str]:
     return found
 
 
-@cache
-def statements(source: str) -> list[tuple[int, int]]:
-    """The first and the last line of each statement of ``source``, without the body of one that has a body."""
-    found = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.stmt)]
-    return [(node.lineno, max(node.lineno, node.body[0].lineno - 1) if hasattr(node, "body") else node.end_lineno or node.lineno) for node in found]
-
-
-def flagged_text(lines: list[str], line: int) -> str:
-    """The whole statement that a flagged line stands in, its lines joined by one space: an entry of the lists above names every word of its command."""
-    first, last = max((span for span in statements("\n".join(lines)) if span[0] <= line <= span[1]), default=(line, line))
-    return " ".join(text.strip() for text in lines[first - 1 : last])
+flagged_text = launch_scan.flagged_text
 
 
 @unittest.skipUnless(E2E.is_dir(), "no runners in this checkout")

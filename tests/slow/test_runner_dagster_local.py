@@ -11,8 +11,6 @@ Failure modes covered here:
 - The tampered build's client is lost after pip printed its refusal, and the fault check counts the refusal and the run saves a pass.
 - A name of the run is there before its setup, and the run changes or removes something.
 - The output of a build, a one-off container or a Compose command of the local setup is saved or printed.
-- A command that the stop rule refused, or whose process never started, leaves its resources marked as made by it, also when the stop came while its
-  program was being found; or a started command that lost its reply loses its mark.
 - A record or a console line can hold a value, or a removal does not go through the shared cleaner.
 """
 
@@ -40,7 +38,7 @@ import yaml
 from scripts.process import CompletedProcess
 from tests.e2e import run_record
 from tests.e2e.run_record import ROOT
-from tests.fast import admitted_launch, data_cache, host_target, local_secrets, run_minimal, run_registry, run_save
+from tests.fast import admitted_launch, data_cache, host_target, local_secrets, run_minimal, run_registry
 from tests.fast.dagster_state_support import launches_bytes
 from tests.fast.gate_stand_in import bare, with_images
 from tests.fast.gate_stand_in import record as gate_record
@@ -282,37 +280,6 @@ class DagsterLocalRun(unittest.TestCase):
                 self.assert_left(result, {*there, ("image", IMAGE)})
                 self.assertEqual([], [words for words in result.docker.commands if "up" in words or (words[0] == "build" and name in words)])
                 self.assertIn('"refused, not launched": true', json.dumps(result.record))
-
-    def test_a_command_that_never_starts_or_that_a_stop_refused_leaves_nothing_marked(self) -> None:
-        # ``dispatched`` moved with its one user, stack_jobs_records, which is not on the one launch path yet; the stop rule's NotSent is this runner's.
-        if not present("stack_jobs_records"):
-            self.skipTest("stack_jobs_records is not on this machine")
-        runner: Any = import_runner("stack_jobs_records")
-        runner.NotSent = import_runner(NAME).NotSent
-        with tempfile.TemporaryDirectory() as folder:
-            registry = run_registry.Registry(Path(folder), RUN)
-            entry = registry.add("volume", f"p_{RUN}_data")
-
-            def never_starts() -> None:
-                raise FileNotFoundError("no docker on the path")
-
-            with self.assertRaises(FileNotFoundError):
-                runner.dispatched(lambda: registry.sending(entry), never_starts)
-            self.assertFalse(registry.sent(entry))
-
-            def refused() -> None:
-                raise runner.NotSent
-
-            with self.assertRaises(runner.NotSent):
-                runner.dispatched(lambda: registry.sending(entry), refused)
-            self.assertFalse(registry.sent(entry))
-            submitted: list[str] = []
-            with run_save.stop_rule():
-                with contextlib.suppress(run_save.Stopped):
-                    signal.raise_signal(signal.SIGTERM)
-                with contextlib.suppress(run_save.Stopped):
-                    runner.dispatched(lambda: registry.sending(entry), lambda: submitted.append("after the stop"))
-            self.assertEqual(([], False), (submitted, registry.sent(entry)))
 
 
 @unittest.skipUnless(present(NAME), ABSENT)

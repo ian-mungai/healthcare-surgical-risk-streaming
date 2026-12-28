@@ -10,23 +10,29 @@ Failure modes covered here, each with a passing control:
 - The host connects without its one Tailscale address, or to another address or port than the stated ones.
 - The case starts a pod, or leaves a pod check out of the record or records it as run.
 - The record or the log keeps the address, or anything else that a command printed in this case, in place of fixed flags.
-- The deployment lookup before the case, or an error of the steps before it, puts what a command or a lookup printed into the saved record or log.
+- The deployment lookup before the case, or an error of the steps before it, puts what a command or a lookup printed into the saved record, the log or the
+  console.
+- What a command of the case printed is left out of the search for the secret values, which reads the run's outputs in memory.
 - The case does not run first in a full run, or cannot run alone before the batch's raw copy.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import shlex
+import tempfile
 import unittest
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from scripts.infra.host import HostError
 from scripts.process import CompletedProcess
-from tests.e2e.run_record import Record
-from tests.fast import host_target
+from tests.e2e import run_record
+from tests.fast import host_target, run_minimal
 from tests.fast.runner_import import ABSENT, import_runner, present
 
 ADDRESS = "100.101.0.7"
@@ -34,6 +40,7 @@ NOISE = "printed-by-a-command"
 GATEWAY = "tailscale: the gateway's Nessie port"
 OUTSIDE = "tailscale: a pod outside Airbyte"
 AIRBYTE = "tailscale: a pod of Airbyte"
+RERUN = ".venv/bin/python -m tests.e2e.stack_airbyte"
 NOT_RUN = [f"{check} was not run: probes move to M4 Part B" for check in (OUTSIDE, AIRBYTE)]
 
 
@@ -70,12 +77,12 @@ class TailscaleBlockCase(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_airbyte")
 
+    def record(self) -> run_minimal.MinimalRecord:
+        return run_minimal.MinimalRecord("Airbyte on k3s (host)", "stack_airbyte", RERUN, sources=(Path(self.runner.__file__),))
+
     def run_case(self, ssh: Ssh) -> Any:
-        host = object.__new__(self.runner.Host)
-        host.machine = host_target.Machine("platform-dev.example.ts.net", "20260101t0000-abcdef")
-        host.record = Record(feature="fast test", slug="fast_test", rerun="none")
-        host.evidence = self.runner.Evidence(self.runner.LABELS)
-        host.log, host.outputs, host.unverified, host.quiet = ["an earlier case's log"], ["an earlier case's output"], [], 0
+        host = self.runner.Host(self.record(), host_target.Machine("platform-dev.example.ts.net", "20260101t0000-abcdef"))
+        host.outputs.append("an earlier case's output")
         with mock.patch.object(self.runner, "run_command", ssh), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             self.runner.case_tailscale_block(host)
         return host
@@ -111,20 +118,21 @@ class TailscaleBlockCase(unittest.TestCase):
                 self.assertEqual({GATEWAY: False}, self.verdicts(ssh))
                 self.assertEqual(([], []), (ssh.host_scripts, ssh.kubectl))
 
-    def test_the_record_and_the_log_hold_fixed_flags_and_nothing_that_a_command_of_the_case_printed(self) -> None:
+    def test_the_record_holds_fixed_flags_and_nothing_that_a_command_of_the_case_printed(self) -> None:
         for ssh in (Ssh(), Ssh(gateway=f"{NOISE} {ADDRESS}\n")):
             host = self.run_case(ssh)
-            kept = json.dumps(asdict(host.record)) + "".join(host.log) + "".join(host.outputs)
+            kept = json.dumps(asdict(host.record)) + "".join(host.record.report_lines())
             self.assertNotIn(ADDRESS, kept)
             self.assertNotIn(NOISE, kept)
-            self.assertEqual((["an earlier case's log"], ["an earlier case's output"]), (host.log, host.outputs), "the earlier cases keep theirs")
+            self.assertFalse(run_minimal.form_problem(host.record), "every text of the record is a constant of the runner's source")
+            self.assertEqual(["an earlier case's output", f"{ADDRESS}\n", ssh.answers["gateway"]], host.outputs, "each output is searched for the secrets")
             for observation in host.record.observations:
-                self.assertRegex(observation.observed, r"^[a-z0-9_]+=(True|False)( [a-z0-9_]+=(True|False))*$")
+                self.assertRegex(observation.observed, r"^[a-z' ]+: (True|False)(, [a-z' ]+: (True|False))*$")
 
     def selected(self, only: bool) -> list[str]:
         ran: list[str] = []
-        record = Record(feature="fast test", slug="fast_test", rerun="none")
-        host = mock.Mock(record=record, log=[], outputs=[], quiet=0)
+        record = self.record()
+        host = mock.Mock(record=record, outputs=[])
         host.kubectl.return_value = (0, True)
         host.run.return_value = (0, "")
         names = [name for name in dir(self.runner) if name.startswith("case_")]
@@ -133,7 +141,7 @@ class TailscaleBlockCase(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         with mock.patch.object(self.runner, "Host", return_value=host):
-            self.runner.run_cases(record, [], mock.Mock(), only_tailscale_block=only)
+            self.runner.run_cases(record, mock.Mock(), only_tailscale_block=only)
         for patch in patches:
             patch.stop()
         return ran
@@ -149,36 +157,46 @@ class TailscaleBlockCase(unittest.TestCase):
             with (
                 self.subTest(arguments=arguments),
                 mock.patch.object(self.runner, "run_cases") as ran,
-                mock.patch.object(Record, "close", autospec=True) as close,
+                mock.patch.object(self.runner, "recorded_state", return_value=("a" * 40, "b" * 64)),
+                mock.patch.object(self.runner.run_minimal, "minimal_run", side_effect=lambda run, steps, *_: steps() or 0) as started,
             ):
-                close.return_value = 0
                 self.assertEqual(0, self.runner.main(arguments))
                 self.assertEqual(only, ran.call_args.kwargs["only_tailscale_block"])
-                record = close.call_args.args[0]
+                record = started.call_args.args[0].record
+                self.assertIs(record, ran.call_args.args[0])
                 self.assertEqual(mode, record.mode)
-                self.assertEqual(".venv/bin/python -m tests.e2e.stack_airbyte" + (" tailscale_block" if only else ""), record.rerun)
+                self.assertEqual(RERUN + (" tailscale_block" if only else ""), record.rerun)
         for arguments in (["route"], ["tailscale_block", "route"], ["--help"]):
-            with self.subTest(arguments=arguments), mock.patch.object(self.runner, "run_cases") as ran:
+            errors = io.StringIO()
+            with (
+                self.subTest(arguments=arguments),
+                mock.patch.object(self.runner.run_minimal, "minimal_run") as started,
+                contextlib.redirect_stderr(errors),
+            ):
                 self.assertEqual(2, self.runner.main(arguments))
-                ran.assert_not_called()
+                started.assert_not_called()
+                self.assertTrue(errors.getvalue().startswith(f"usage: {RERUN} [tailscale_block]\n"))
 
     def standalone(self, ssh: Ssh, peer: Any = None) -> tuple[Any, str]:
-        """The standalone command from ``main``, with the runner's own host lookup and helpers: the record that it closes and everything that it would save."""
-
-        def run(program: str, args: list[str], **options: Any) -> CompletedProcess[str]:
-            return CompletedProcess([program], 0, "", "") if program == "git" else ssh(program, args, **options)
-
+        """The standalone command from ``main``, with the runner's own host lookup and helpers: its record, and all that it saves and prints but the copy of
+        its source."""
+        console = io.StringIO()
         with (
-            mock.patch.object(self.runner, "run_command", run),
+            tempfile.TemporaryDirectory(prefix="airbyte_tailscale_") as folder,
+            mock.patch.object(self.runner, "ROOT", Path(folder).resolve()),
+            mock.patch.object(run_record, "ROOT", Path(folder).resolve()),
+            mock.patch.object(self.runner, "recorded_state", return_value=("a" * 40, "b" * 64)),
+            mock.patch.object(self.runner, "run_command", ssh),
             mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(host_target, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
             mock.patch.object(host_target, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
             mock.patch.object(host_target, "host_peer", peer or mock.Mock(return_value=mock.Mock(address="platform-dev.example.ts.net"))),
-            mock.patch.object(Record, "close", autospec=True, return_value=0) as close,
+            contextlib.redirect_stdout(console),
+            contextlib.redirect_stderr(console),
         ):
             self.runner.main(["tailscale_block"])
-        record, log = close.call_args.args
-        return record, json.dumps(asdict(record)) + "".join(log)
+            saved = {path.name: path.read_text() for path in Path(folder).glob("runs/*/*") if not path.name.endswith(".py.txt")}
+        return json.loads(saved["record.json"]), "".join(saved.values()) + console.getvalue()
 
     def test_the_deployment_lookup_before_the_standalone_case_saves_only_its_fixed_status(self) -> None:
         for label, answers, passed, code in (
@@ -190,15 +208,17 @@ class TailscaleBlockCase(unittest.TestCase):
                 record, saved = self.standalone(Ssh(**answers))
                 self.assertNotIn(ADDRESS, saved)
                 self.assertNotIn(NOISE, saved)
-                (lookup,) = [item for item in record.observations if item.case == "deployed release"]
-                self.assertEqual((passed, f"exit {code}"), (lookup.passed, lookup.observed))
-                self.assertEqual(passed, any(item.case == GATEWAY for item in record.observations), "the case runs only after a lookup that passed")
+                (lookup,) = [item for item in record["observations"] if item["case"] == "deployed release"]
+                self.assertEqual((passed, f"exit code: {code}"), (lookup["passed"], lookup["observed"]))
+                self.assertEqual(passed, any(item["case"] == GATEWAY for item in record["observations"]), "the case runs only after a lookup that passed")
 
-    def test_an_error_of_the_steps_before_the_case_saves_only_its_class(self) -> None:
+    def test_an_error_of_the_steps_before_the_case_saves_only_the_one_fixed_check(self) -> None:
         record, saved = self.standalone(Ssh(), peer=mock.Mock(side_effect=HostError(f"{NOISE} {ADDRESS}")))
         self.assertNotIn(ADDRESS, saved)
         self.assertNotIn(NOISE, saved)
-        self.assertEqual([("run", "stopped by HostError", False)], [(item.case, item.observed, item.passed) for item in record.observations])
+        failed = [(item["case"], item["expected"]) for item in record["observations"] if not item["passed"]]
+        self.assertEqual([(run_minimal.STEPS_CASE, run_minimal.STEPS_EXPECTED)], failed)
+        self.assertNotIn(GATEWAY, [item["case"] for item in record["observations"]])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ Failure modes covered here:
 - The preflight asks twice the limits: it refuses a daemon that holds the limits plus the reserve, or passes one that does not.
 - ``docker info`` fails, or prints no number, and the preflight passes.
 - The listing of the memory that other containers use fails, and the preflight counts nothing as used and passes.
+- The heavy figure that the local code location gets is one of an earlier memory layout, not the one of the tracked limits.
 - A row of that listing is not a whole usage and limit, such as ``0B`` alone, and the preflight counts it and passes.
 """
 
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from scripts.stack.heavy_inputs import heavy_inputs_document
 from scripts.stack.limits import load_limits
 from tests.fast import run_minimal, run_registry
 from tests.fast.dagster_state_support import launches_bytes
@@ -49,6 +51,9 @@ def docker(info: tuple[int, str], stats: tuple[int, str] = (0, "")) -> Callable[
 
 @unittest.skipUnless(present("stack_dagster"), ABSENT)
 class DagsterPreflight(unittest.TestCase):
+    def test_the_heavy_figure_of_a_local_run_is_the_one_of_the_tracked_limits_on_the_32_gib_host(self) -> None:
+        self.assertEqual(32768 - sum(heavy_inputs_document(load_limits()).values()), import_runner("stack_dagster").HEAVY_MEMORY_MIB)
+
     def preflight(self, info: tuple[int, str]) -> bool:
         runner: Any = import_runner("stack_dagster")
         minimal = run_minimal.MinimalRecord(feature="fast test", slug="stack_dagster", rerun="none", sources=())
@@ -92,8 +97,8 @@ class JobsRecordsPreflight(unittest.TestCase):
     def preflight(self, info: tuple[int, str], stats: tuple[int, str] = (0, "")) -> bool:
         runner: Any = import_runner("stack_jobs_records")
         minimal = run_minimal.MinimalRecord(feature="fast test", slug="stack_jobs_records", rerun="none", sources=())
-        with mock.patch.object(runner, "run_command", docker(info, stats)):
-            return bool(runner.preflight(minimal))
+        with mock.patch.object(import_runner("stack_dagster"), "run_bytes", launches_bytes(bare(docker(info, stats)))):
+            return bool(runner.preflight(minimal, runner.Local(Path(), Path(), "synthetic", gate_record())))
 
     def test_the_memory_that_other_containers_leave_holds_the_limits_plus_the_host_reserve_and_no_less(self) -> None:
         total = (required_mib() + 100) * MIB

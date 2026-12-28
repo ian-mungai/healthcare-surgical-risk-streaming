@@ -1,4 +1,4 @@
-"""The shared tool-reply module (``tests/fast/tool_reply.py``, owner decision "B", Dec 10 2026): the five readers that no phase 2 runner writes itself,
+"""The shared tool-reply module (``tests/fast/tool_reply.py``, owner decision "B", Dec 10 2026): the four readers that no phase 2 runner writes itself,
 each with its planted misreads and its control. Synthetic values only."""
 
 from __future__ import annotations
@@ -15,8 +15,6 @@ from tests.fast import admitted_launch, run_minimal, run_registry, tool_reply
 from tests.fast.tool_reply import (
     NO_RECAP,
     TIMED_OUT,
-    Evidence,
-    EvidenceRefused,
     Recap,
     clock_reading,
     kept_text,
@@ -407,65 +405,6 @@ class Timer(unittest.TestCase):
             timed(lambda: None, lambda: next(readings))
 
 
-class EvidenceWriter(unittest.TestCase):
-    def evidence(self) -> Evidence:
-        return Evidence({"read the subnet file", "kubectl get pods", "make host-up"})
-
-    def test_control_a_declared_label_with_a_status_a_count_or_a_flag_is_written(self) -> None:
-        evidence = self.evidence()
-        self.assertEqual("== kubectl get pods: exit 0", evidence.command("kubectl get pods", 0))
-        self.assertEqual("== make host-up: exit 255", evidence.command("make host-up", 255))
-        self.assertEqual("== make host-up: timed_out", evidence.command("make host-up", "timed_out"))
-        self.assertEqual("read the subnet file: 3", evidence.count("read the subnet file", 3))
-        self.assertEqual("read the subnet file: yes", evidence.flag("read the subnet file", True))
-        self.assertEqual("read the subnet file: no", evidence.flag("read the subnet file", False))
-
-    def test_a_label_that_was_not_declared_is_refused_and_its_text_is_not_in_the_error(self) -> None:
-        marker = "airbyte-server-7d9f8b6c5-x2x4k"
-        writes: list[Callable[[Evidence], object]] = [
-            lambda evidence: evidence.command(f"kubectl delete pod {marker}", 1),
-            lambda evidence: evidence.count(marker, 1),
-            lambda evidence: evidence.flag(marker, True),
-        ]
-        for write in writes:
-            with self.assertRaises(EvidenceRefused) as caught:
-                write(self.evidence())
-            self.assertNotIn(marker, str(caught.exception))
-            self.assertNotIn(marker, repr(caught.exception.args))
-
-    def test_a_status_a_count_or_a_flag_that_is_not_fixed_is_refused(self) -> None:
-        evidence = self.evidence()
-        label = "kubectl get pods"
-        refusals: list[Callable[[], object]] = [
-            lambda: evidence.command(label, "Error from server"),
-            lambda: evidence.command(label, True),
-            lambda: evidence.command(label, 1.0),
-            lambda: evidence.command(label, 256),
-            lambda: evidence.command(label, -129),
-            lambda: evidence.command(label, "1"),
-            lambda: evidence.count(label, True),
-            lambda: evidence.count(label, -1),
-            lambda: evidence.count(label, "3"),
-            lambda: evidence.count(label, 2**63),
-            lambda: evidence.flag(label, 1),
-            lambda: evidence.flag(label, "yes"),
-            lambda: evidence.flag(label, None),
-        ]
-        for refused in refusals:
-            with self.assertRaises(EvidenceRefused):
-                refused()
-
-    def test_a_label_that_is_no_fixed_text_cannot_be_declared(self) -> None:
-        for label in ("", " leading", "trailing ", "two  spaces", "a\nline", "a\tab", "x" * 81, "café", "a;b", "a$b", "a`b`"):
-            with self.subTest(label), self.assertRaises(ValueError):
-                Evidence({label})
-        with self.assertRaises(ValueError):
-            Evidence(set())
-
-    def test_the_status_words_are_the_fixed_set(self) -> None:
-        self.assertEqual(("timed_out", "host_error", "not_run"), tool_reply.STATUS_WORDS)
-
-
 class OwnReply(unittest.TestCase):
     LINE = re.compile(r"run [a-z0-9_]+: the bucket has every required setting")
     OTHER = re.compile(r"run [a-z0-9_]+: [^;]+; [^;]+; S3 reports all four public access blocks and versioning enabled")
@@ -651,10 +590,6 @@ class OwnFailure(unittest.TestCase):
         for wanted in (0, -1):
             with self.subTest(wanted=wanted), self.assertRaises(ValueError):
                 own_failure(1, wanted)
-
-    def test_a_kept_line_of_a_deadline_is_the_word_and_never_the_number(self) -> None:
-        code, _, _ = timed_out_reply(subprocess.TimeoutExpired(["x"], 1.0), 255)
-        self.assertEqual("== a label: timed_out", Evidence(("a label",)).command("a label", code))
 
 
 class LostToADeadline(unittest.TestCase):
@@ -1264,7 +1199,6 @@ class ModuleShape(unittest.TestCase):
             partition_line,
         ]
         self.assertTrue(all(callable(item) for item in names))
-        self.assertTrue(callable(Evidence))
 
 
 if __name__ == "__main__":

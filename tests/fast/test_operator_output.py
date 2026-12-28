@@ -535,7 +535,7 @@ class OpFailures(Marked):
         """An unchained ``Failure`` was raised again as it was, so its description and its metadata left the op with it (review half A, M5)."""
         own = OpFailure(description=f"{MARKER} {FIGURE}", metadata={"sample": f"{MARKER} {FIGURE}"})
         group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(side_effect=own))
-        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False), group)
+        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False, seconds=0), group)
         self.assertOpFailedHidden(group.services_ready, raised, context)
         self.assertIsNot(own, raised)
         self.assertEqual((results.TABLE["op_failed"].advice,), getattr(raised, "args", None))
@@ -543,8 +543,8 @@ class OpFailures(Marked):
     def test_every_op_that_succeeds_ends_with_the_one_row_of_a_finished_step(self) -> None:
         healthy = SimpleNamespace(group=MARKER, services_ready=mock.Mock(return_value=True))
         for stem, name, arguments, own in (
-            ("definitions", "ping", (SimpleNamespace(fail=False),), ["ping"]),
-            ("definitions", "group_probe", (SimpleNamespace(fail=False), healthy), [op_module("definitions").GROUP_HEALTHY]),
+            ("definitions", "ping", (SimpleNamespace(fail=False, seconds=0),), ["ping"]),
+            ("definitions", "group_probe", (SimpleNamespace(fail=False, seconds=0), healthy), [op_module("definitions").GROUP_HEALTHY]),
         ):
             with self.subTest(op=name):
                 raised, context = self.run_op(stem, name, *arguments)
@@ -554,40 +554,70 @@ class OpFailures(Marked):
                 self.assertEqual("op_finished", results.code_of(lines[-1]))
 
     def test_ping(self) -> None:
-        raised, context = self.run_op("definitions", "ping", SimpleNamespace(fail=True))
+        raised, context = self.run_op("definitions", "ping", SimpleNamespace(fail=True, seconds=0))
         self.assertPlanted(raised, "ping was asked to fail", context)
         self.assertHidden(*context.shown())
 
     def test_group_probe(self) -> None:
         group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(side_effect=group_error()))
-        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False), group)
+        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False, seconds=0), group)
         self.assertOpFailedHidden(group.services_ready, raised, context)
 
     def test_group_probe_of_a_group_that_is_not_healthy_fails_with_fixed_text(self) -> None:
         group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(return_value=False))
-        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False), group)
+        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False, seconds=0), group)
         self.assertOpFailedHidden(group.services_ready, raised, context)
         self.assertNotIn(op_module("definitions").GROUP_HEALTHY, context.shown())
 
     def test_group_probe_of_a_healthy_group_logs_its_fixed_line(self) -> None:
         group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(return_value=True))
-        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False), group)
+        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False, seconds=0), group)
         self.assertIsNone(raised)
         self.assertEqual(str(mock.call.info(op_module("definitions").GROUP_HEALTHY)), context.shown()[0])
 
     def test_group_probe_that_was_asked_to_fail(self) -> None:
         group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(return_value=True))
-        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=True), group)
+        raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=True, seconds=0), group)
         self.assertTrue(group.services_ready.called, "the probe never checked the group's services")
         self.assertPlanted(raised, "group_probe was asked to fail", context)
         self.assertHidden(*context.shown())
+
+    def test_a_probe_holds_for_the_seconds_that_its_launch_gives_and_for_none_by_default(self) -> None:
+        for name in ("ping", "group_probe"):
+            for seconds in (0, 1, 14, 300):
+                with self.subTest(op=name, seconds=seconds):
+                    raised, slept, context = self.held(name, seconds)
+                    self.assertIsNone(raised)
+                    self.assertEqual([seconds] if seconds else [], slept)
+                    self.assertEqual(results.line("op_finished").rstrip("\n"), context.log.info.call_args_list[-1].args[0])
+        for config in ("PingConfig", "GroupProbeConfig"):
+            self.assertEqual(0, getattr(op_module("definitions"), config).seconds)
+
+    def test_a_probe_refuses_a_hold_outside_its_bounds_before_it_waits(self) -> None:
+        for name in ("ping", "group_probe"):
+            for seconds in (-1, 301, FIGURE):
+                with self.subTest(op=name, seconds=seconds):
+                    raised, slept, context = self.held(name, seconds)
+                    self.assertEqual([], slept)
+                    self.assertIsInstance(raised, OpFailure)
+                    self.assertEqual((results.TABLE["probe_hold_out_of_bounds"].advice,), getattr(raised, "args", None))
+                    self.assertHidden(str(raised), *context.shown())
+
+    def held(self, name: str, seconds: int) -> tuple[BaseException | None, list[int], OpContext]:
+        """What leaves the probe op ``name`` that is asked to hold for ``seconds``, the sleeps that it asked for and its context."""
+        slept: list[int] = []
+        group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(return_value=True))
+        arguments = [SimpleNamespace(fail=False, seconds=seconds), *([group] if name == "group_probe" else [])]
+        with mock.patch.object(time, "sleep", slept.append):
+            raised, context = self.run_op("definitions", name, *arguments)
+        return raised, slept, context
 
     def test_any_exception_leaves_an_op_as_a_fixed_failure_with_no_chained_cause(self) -> None:
         """A structured argument (a list in a RuntimeError) once broke the check for the planted failures, so the raw error left the op."""
         for error in (RuntimeError([MARKER]), RuntimeError(MARKER, FIGURE), RuntimeError({MARKER: FIGURE}), KeyError(MARKER), RuntimeError()):
             with self.subTest(error=type(error).__name__):
                 group = SimpleNamespace(group=MARKER, services_ready=mock.Mock(side_effect=error))
-                raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False), group)
+                raised, context = self.run_op("definitions", "group_probe", SimpleNamespace(fail=False, seconds=0), group)
                 self.assertOpFailedHidden(group.services_ready, raised, context)
                 shown = "".join(traceback.TracebackException.from_exception(raised).format()) if raised is not None else self.fail("no failure left the op")
                 self.assertNotIn(MARKER, shown)

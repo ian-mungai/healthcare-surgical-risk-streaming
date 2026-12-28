@@ -10,40 +10,48 @@ Failure modes covered here, each with a passing control:
 - A web check takes a status from anywhere in curl's output (the body of an HTTP 503 holds ``status=200``) or from its error output.
 - A refusal case fails on a real curl refusal (``status=000`` on standard output and a diagnostic on standard error), or passes on curl's exit 28 with
   ``status=000``, although curl can have connected and then waited for headers.
-- A full run saves the host's Tailscale address in a command label, an observation or the log.
+- A full run saves the host's Tailscale address in an observation, a limit or the log.
 - A lookup's value is read with the error output joined to it or in another form: a secret that holds SSH's warning is never found in the output, a
   listing of replicas that holds no value reads as all at zero, and the first of two bridge addresses is used.
 - A reply of a command that exited 0 reaches the log, or an observation keeps a name, an address, a number or a line that a command printed.
+- The record is not of the minimal form (``tests.fast.run_minimal``): a saved text that is no constant of the runner's source, a label of a command or a count
+  in it, or a run that an interrupt or an error ends leaves no record, or one that says more than fixed text.
+- A command's output that the run read is left out of the search for the secret values, a reply that a deadline cut included.
 - A run starts, scales, restarts or stops a workload of Airbyte, sends the group command, or deploys (``make host-up``), while slice 4b's split moves that
   to the runner redesign; the record leaves out a part that the split did not run, or its fixed reason; the secrets case fetches or scans the pod listing.
 - Owner decision "A" (Dec 5 2026 16:05 PST), probes move to M4 Part B: a full run or the runner's source sends a kubectl create, run, apply or delete,
   or a database create; a check that needed a probe object is left out of the record or passes or fails as if it ran; the run writes a journal; the
-  clean-up text names a probe object.
+  clean-up or a limit of the record says that a probe object was made.
 - A check credits a reply that is not of its exact form: a listing of cluster role bindings with no items field.
 - Lead rule C9 (c): a binding list with no binding, a binding with no subjects or a subject with no kind, name or namespace passes; a user or group that
   names Airbyte's accounts is no grant; owner rows that contradict each other pass; a replicas read that lists some workloads passes as all stopped; the
-  route case keeps an address of the host in a label.
+  route case keeps an address of the host in the record.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
-import re
 import shlex
 import tempfile
 import unittest
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from scripts import results
-from scripts.process import CompletedProcess, run_command
-from tests.e2e.run_record import Record
-from tests.fast import host_target
+from scripts.infra.host import HostError
+from scripts.process import CompletedProcess, TimeoutExpired, run_command
+from scripts.stack.yaml_text import load_yaml
+from tests.e2e import run_record
+from tests.fast import host_target, run_minimal
 from tests.fast.runner_import import ABSENT, import_runner, present
 
+ROOT = Path(__file__).resolve().parents[2]
 ADDRESS = "100.101.0.7"
 BRIDGE = "10.42.0.1"
 PRIMARY = "10.0.0.5"
@@ -182,14 +190,18 @@ class Commands(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_airbyte")
 
+    def record(self) -> Any:
+        """A record of the runner's own feature and command, so that ``run_minimal.form_problem`` judges the texts that a case adds."""
+        rerun = ".venv/bin/python -m tests.e2e.stack_airbyte"
+        return run_minimal.MinimalRecord("Airbyte on k3s (host)", "stack_airbyte", rerun, sources=(Path(self.runner.__file__), Path(host_target.__file__)))
+
     def host(self) -> Any:
-        record = Record(feature="fast test", slug="fast_test", rerun="none")
         with (
             mock.patch.object(host_target, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
             mock.patch.object(host_target, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
             mock.patch.object(host_target, "host_peer", return_value=mock.Mock(address="platform-dev.example.ts.net")),
         ):
-            return self.runner.Host(record, [], host_target.HostTarget(live=True).machine())
+            return self.runner.Host(Commands.record(self), host_target.HostTarget(live=True).machine())
 
     def run_case(self, case: str, cluster: Cluster) -> tuple[Any, set[str], set[str]]:
         """The host after the case, the names of the observations that it made and the names of those that failed."""
@@ -336,9 +348,9 @@ class Commands(unittest.TestCase):
         _, _, failed = self.run_case("case_web", cluster)
         self.assertEqual(set(), failed)
 
-    def test_no_output_of_a_failed_command_reaches_the_log_or_an_observation(self) -> None:
-        """A failed command is kept as its label and exit status only: what it printed on either stream never reaches the log that a run saves or an
-        observation, the replica and job pod reads after the deploy included."""
+    def test_no_output_of_a_failed_command_reaches_the_record(self) -> None:
+        """What a failed command printed on either stream never reaches the record, the replica and job pod reads after the deploy included. It is searched
+        for the secret values, in memory only."""
         marker = "synthetic-raw-output-of-a-failed-command"
         table: tuple[tuple[str, str], ...] = (
             ("case_web", "http://127.0.0.1:8000"),
@@ -355,20 +367,22 @@ class Commands(unittest.TestCase):
                 host, _, failed = self.run_case(case, cluster)
                 self.assertTrue(failed, "the failed command fails its observation")
                 self.assertTrue(any(part in text for text in cluster.commands), "the command ran")
-                recorded = "\n".join([*host.log, *(f"{item.expected} {item.observed}" for item in host.record.observations)])
-                self.assertNotIn(marker, recorded)
+                self.assertNotIn(marker, json.dumps(asdict(host.record)))
+                self.assertFalse(run_minimal.form_problem(host.record), "every text of the record is a constant of the runner's source")
+                self.assertTrue(any(f"{marker} on standard output" in text and f"{marker} on standard error" in text for text in host.outputs))
 
-    def test_no_reply_of_a_command_that_exited_0_reaches_the_log(self) -> None:
+    def test_no_reply_of_a_command_that_exited_0_reaches_the_record_and_it_is_searched(self) -> None:
         marker = "synthetic-reply-of-a-command-that-exited-0"
         host = self.host()
         cluster = Cluster(self.runner, replies={"ss -ltnH": (0, f"{marker}\n")})
         with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
-            self.assertEqual(0, host.run(["ss", "-ltnH"], label="ss listeners", parse=self.runner.parse_listeners)[0])
-        self.assertNotIn(marker, "\n".join(host.log))
-        self.assertEqual(["== ss listeners: exit 0"], host.log)
+            self.assertEqual(0, host.run(["ss", "-ltnH"], parse=self.runner.parse_listeners)[0])
+        self.assertNotIn(marker, json.dumps(asdict(host.record)))
+        self.assertEqual([], list(host.record.commands), "a minimal record keeps no command")
+        self.assertEqual([f"{marker}\n"], host.outputs)
 
     def test_no_observation_holds_text_of_a_reply_that_exited_0(self) -> None:
-        """An observation keeps fixed text, exit statuses, counts and flags: never a name, an address, a number or a line that a command printed."""
+        """An observation keeps fixed text, exit statuses and flags: never a count, a name, an address, a number or a line that a command printed."""
         marker = "synthetic-reply-marker"
         number = "86753090"
         unlimited = {
@@ -394,6 +408,7 @@ class Commands(unittest.TestCase):
                 observed = "\n".join(item.observed for item in host.record.observations)
                 for text in (marker, number, "10.9.8.7", BRIDGE):
                     self.assertNotIn(text, observed)
+                self.assertFalse(run_minimal.form_problem(host.record))
 
     def with_cluster(self, cluster: Cluster, action: Any) -> Any:
         with mock.patch.object(self.runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
@@ -418,37 +433,16 @@ class Commands(unittest.TestCase):
             with self.subTest(label), self.assertRaises(RuntimeError):
                 self.with_cluster(Cluster(self.runner, replies={command: (code, reply)}), lambda host=host: host.secret_file("x"))
 
-    def test_a_pod_name_reaches_no_label_log_or_observation_of_a_run_that_passes_or_fails(self) -> None:
+    def test_a_pod_name_reaches_no_record_of_a_run_that_passes_or_fails(self) -> None:
         """A label held the name of the object of its command (``kubectl delete pod <name>``), and it went to the record's commands and to ``log.txt``
-        (tool-reply module, part A): the run keeps a fixed label of the command and its exit status only, a failed read included."""
+        (tool-reply module, part A): the minimal record keeps no command, and no name in any text, a failed read included."""
         for case, faults in (("case_limits", {}), ("case_limits", {"get configmap": 1}), ("case_stopped_after_deploy", {}), ("case_isolation", {"auth": 1})):
             with self.subTest(case=case, faults=faults):
-                host, _, _ = self.run_case(case, Cluster(self.runner, faults=faults))
-                kept = [*host.record.commands, *host.log, *(f"{item.case}\n{item.expected}\n{item.observed}" for item in host.record.observations)]
-                self.assertTrue(host.log)
-                self.assertEqual([], [text for text in kept if "airbyte-server-abc" in text or "airbyte-airbyte-env" in text])
-        for words in (("delete", "pod", "airbyte-server-abc"), ("rollout", "status", "deployment/airbyte-server"), ("get", "airbyte-server-abc")):
-            with self.subTest(words=words):
-                self.assertNotIn("airbyte-server", self.runner.kubectl_label(words))
-
-    def test_every_label_that_the_source_writes_is_one_that_the_run_declared(self) -> None:
-        """A label that a cluster or an address could vary is refused when the command runs (``Evidence``); the labels that the source writes are read here, so
-        a case that the stand-in host does not reach cannot stop a live run. Each label in the source is a constant."""
-        tree = ast.parse(Path(self.runner.__file__).read_text())
-        texts: set[str] = set()
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            for keyword in node.keywords:
-                if keyword.arg != "label":
-                    continue
-                if isinstance(keyword.value, ast.Constant):
-                    texts.add(str(keyword.value.value))
-                else:
-                    self.assertIn(ast.unparse(keyword.value), {"label", "kubectl_label(arguments)"}, "a label that is passed on, or the fixed kubectl label")
-        self.assertTrue(texts)
-        self.assertEqual(set(), texts - self.runner.LABELS)
-        self.assertEqual(set(), {label for label in self.runner.LABELS if not label.startswith("kubectl ")} - texts, "a label that nothing writes is no label")
+                host, made, _ = self.run_case(case, Cluster(self.runner, faults=faults))
+                self.assertTrue(made)
+                kept = json.dumps(asdict(host.record))
+                self.assertEqual([], [text for text in ("airbyte-server-abc", "airbyte-airbyte-env") if text in kept])
+                self.assertEqual([], list(host.record.commands))
 
     def test_an_environment_key_reaches_no_failed_observation(self) -> None:
         """A pod's secret-named variable that holds a value reaches no text that the run keeps, when the case that reads the pods fails too (tool-reply module,
@@ -459,9 +453,9 @@ class Commands(unittest.TestCase):
         host, _, failed = self.run_case("case_limits", cluster)
         self.assertIn("limits: every pod", failed)
         (item,) = [found for found in host.record.observations if found.case == "limits: every pod"]
-        self.assertEqual("pods: 2, problems: 1", item.observed)
-        kept = [*host.record.commands, *host.log, *(found.observed for found in host.record.observations)]
-        self.assertEqual([], [text for text in kept if "SYNTHETIC_DB_PASSWORD" in text or "synthetic-value" in text or "airbyte-server-abc" in text])
+        self.assertEqual("a pod was listed: True, no problem was found: False", item.observed)
+        kept = json.dumps(asdict(host.record))
+        self.assertEqual([], [text for text in ("SYNTHETIC_DB_PASSWORD", "synthetic-value", "airbyte-server-abc") if text in kept])
 
     def test_a_leaked_secret_is_found_when_ssh_warns_on_the_read_of_the_secret(self) -> None:
         cluster = Cluster(self.runner, errors={"cat /opt/platform/secrets/": "Warning: Permanently added the host.\n"})
@@ -472,6 +466,32 @@ class Commands(unittest.TestCase):
         failed = {item.case for item in host.record.observations if not item.passed}
         # The planted control fails with it: its value is already in what the run recorded.
         self.assertEqual({"secrets: recorded output", "secrets: planted value"}, failed)
+
+    def test_a_secret_in_any_output_of_a_full_run_fails_the_search_but_the_read_of_its_own_file_is_no_leak(self) -> None:
+        """Every command's output is searched, the lookup before the first case, the Tailscale case and a reply that a deadline cut included. The four reads of
+        the secret files are the only commands that are not."""
+        leak = "a-stand-in-password\n"
+        cut = TimeoutExpired(["ssh"], 1.0, output=b"part of a reply\n", stderr=leak.encode())
+        machine = self.host().machine
+        for part in ("get deployment ", "tailscale ip -4", f"/dev/tcp/{ADDRESS}/9445", "ss -ltnH", "pg_database", "auth can-i", "get deployments,statefulsets"):
+            for label, raised in (("printed beside the reply", None), ("printed before a deadline", cut)):
+                with self.subTest(part=part, how=label):
+                    cluster = Leaking(self.runner, part, leak, raised)
+                    record = self.record()
+                    self.with_cluster(
+                        cluster, lambda record=record: self.runner.run_cases(record, mock.Mock(machine=lambda: machine), only_tailscale_block=False)
+                    )
+                    self.assertTrue(cluster.leaked, "control: the command ran")
+                    if part == "get deployment " and raised is not None:
+                        self.assertEqual(
+                            ["deployed release"], [item.case for item in record.observations if not item.passed], "the run stops at its first read"
+                        )
+                        continue
+                    failed = {item.case for item in record.observations if not item.passed}
+                    self.assertTrue({"secrets: recorded output", "secrets: planted value"} <= failed, failed)
+        record = self.record()
+        self.with_cluster(Cluster(self.runner), lambda: self.runner.run_cases(record, mock.Mock(machine=lambda: machine), only_tailscale_block=False))
+        self.assertEqual([], [item.case for item in record.observations if not item.passed], "control: the reads of the secret files are no leak")
 
     def test_the_replicas_are_read_only_from_a_whole_listing_of_the_standard_output(self) -> None:
         command = "get deployments,statefulsets"
@@ -507,7 +527,7 @@ class Commands(unittest.TestCase):
             with self.subTest(label), self.assertRaises(RuntimeError):
                 self.with_cluster(Cluster(self.runner, replies={command: (0, reply)}), host.bridge_address)
 
-    def test_a_full_run_saves_no_tailscale_address_in_a_label_an_observation_or_the_log(self) -> None:
+    def test_a_full_run_keeps_no_tailscale_address_in_its_record(self) -> None:
         listing = f"{ADDRESSES}6: tailscale0 inet {ADDRESS}/32\n"
         replies = {"ip -o -4 addr show": (0, listing), "sport = :8000": (0, f"LISTEN 0 4096 {ADDRESS}:8000 0.0.0.0:*\n")}
         cluster = Cluster(self.runner, replies=replies)
@@ -519,9 +539,27 @@ class Commands(unittest.TestCase):
             mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "Host", return_value=host),
         ):
-            self.runner.run_cases(host.record, host.log, mock.Mock())
+            self.runner.run_cases(host.record, mock.Mock(), only_tailscale_block=False)
         self.assertTrue(any(ADDRESS in text for text in cluster.commands), "the control: the run used the address")
-        self.assertNotIn(ADDRESS, json.dumps(asdict(host.record)) + "".join(host.log))
+        self.assertNotIn(ADDRESS, json.dumps(asdict(host.record)))
+        self.assertFalse(run_minimal.form_problem(host.record))
+
+
+class Leaking(Cluster):
+    """A healthy host whose commands with ``part`` in their text also print ``leak`` on standard error, or raise ``raised``, a deadline that holds it."""
+
+    def __init__(self, runner: Any, part: str, leak: str, raised: TimeoutExpired | None) -> None:
+        super().__init__(runner)
+        self.part, self.leak, self.raised, self.leaked = part, leak, raised, False
+
+    def __call__(self, program: str, args: list[str], **options: Any) -> CompletedProcess[str]:
+        result = super().__call__(program, args, **options)
+        if self.part not in self.commands[-1]:
+            return result
+        self.leaked = True
+        if self.raised is not None:
+            raise self.raised
+        return CompletedProcess(result.args, result.returncode, result.stdout, self.leak)
 
 
 # Airbyte's scaled workloads as ``kubectl get deployments,statefulsets`` lists them with their desired replicas, one per line.
@@ -589,7 +627,7 @@ class SplitTest(unittest.TestCase):
         host = self.run_with(deploy, lambda host: self.runner.full_cases(host, self.runner.load_limits()))
         self.assertEqual([], deploy.made, "no make target runs: make host-up redeploys Airbyte")
         self.assertEqual([], deploy.workload_actions())
-        self.assertFalse(any(command.startswith("make") for command in host.record.commands))
+        self.assertFalse(any(command.startswith("make") for command in deploy.cluster.commands))
         self.assertTrue(any(item.case.startswith("route: ") for item in host.record.observations), "control: the cases that need no workload ran")
         self.assertTrue(any(item.case == "deploy: ingestion group stopped" for item in host.record.observations), "control: the read of the stopped group ran")
 
@@ -621,10 +659,16 @@ class SplitTest(unittest.TestCase):
             "deployment/airbyte-server,deployment/airbyte-worker,deployment/airbyte-workload-launcher,deployment/airbyte-workload-api-server,"
             "deployment/airbyte-cron,deployment/airbyte-manifest-server,deployment/airbyte-temporal,statefulset/airbyte-minio"
         )
-        with mock.patch.object(self.runner, "run_cases") as ran, mock.patch.object(Record, "close", autospec=True, return_value=0) as close:
+        errors = io.StringIO()
+        with (
+            mock.patch.object(self.runner, "run_cases") as ran,
+            mock.patch.object(self.runner.run_minimal, "minimal_run") as started,
+            contextlib.redirect_stderr(errors),
+        ):
             self.assertEqual(2, self.runner.main(["--restart-workloads", f"{workloads},pod/airbyte-server-abc"]))
-        close.assert_not_called()
+        started.assert_not_called()
         ran.assert_not_called()
+        self.assertNotIn("airbyte-server-abc", errors.getvalue())
 
 
 @unittest.skipUnless(present("stack_airbyte"), ABSENT)
@@ -695,7 +739,7 @@ class WholeReplyTest(unittest.TestCase):
 class WholeEvidenceTest(unittest.TestCase):
     """Lead rule C9 (c): a check passes only on whole evidence for its full assertion. Failure modes: a refusal of the secret with another diagnostic or
     for another account passes as the API server's Forbidden; database owner rows that contradict each other pass; a listing that names only some of
-    Airbyte's workloads passes as all stopped; the route case keeps an address of the host in a label or the log."""
+    Airbyte's workloads passes as all stopped; the route case keeps an address of the host in the record."""
 
     def setUp(self) -> None:
         self.commands = Commands()
@@ -797,7 +841,6 @@ class WholeEvidenceTest(unittest.TestCase):
             ("parse_addresses", (reply(0, "2: eth0 inet 10.0.0.5/24 inet 10.0.0.6/24\n", ""),)),
             ("parse_replicas", (reply(0, "airbyte-server=x\n", ""),)),
             ("parse_json", ('{"a": NaN}',)),
-            ("parse_head", (mock.Mock(returncode=0, stdout=None),)),
         ):
             with self.subTest(name):
                 self.assertIsNone(getattr(self.runner, name)(*arguments))
@@ -806,7 +849,6 @@ class WholeEvidenceTest(unittest.TestCase):
         """Lead rule C10 (a), from the round 15 plants: each parser refuses a failed command's reply that reads as its answer, a reply with a line of
         another form, a contradicting line or another object, and gives its answer for the whole reply of a command that exited 0."""
         reply, runner = self.runner.Reply, self.runner
-        head = "0123456789abcdef0123456789abcdef01234567"
         server = f"deployment.apps/{runner.RELEASE}-server\n"
         for name, refused, accepted, answer in (
             ("parse_connect_answer", reply(1, "connected\n", ""), reply(0, "refused\n", ""), "refused"),
@@ -824,7 +866,6 @@ class WholeEvidenceTest(unittest.TestCase):
             ("parse_pods", reply(1, '{"items": []}', ""), reply(0, '{"items": []}', ""), {"items": []}),
             ("parse_job_settings", reply(1, '{"data": {}}', ""), reply(0, '{"data": {}}', ""), {}),
             ("parse_deployment", reply(0, f"deployment.apps/{runner.RELEASE}-server-synthetic\n", ""), reply(0, server, ""), True),
-            ("parse_head", mock.Mock(returncode=128, stdout=f"{head}\n"), mock.Mock(returncode=0, stdout=f"{head}\n"), head),
         ):
             with self.subTest(name):
                 parse = getattr(runner, name)
@@ -833,16 +874,14 @@ class WholeEvidenceTest(unittest.TestCase):
                 self.assertIsNotNone(found)
                 if answer is not None:
                     self.assertEqual(answer, found)
-        self.assertTrue(runner.parse_changed(mock.Mock(returncode=128, stdout="")), "a failed git status counts as changed")
-        self.assertFalse(runner.parse_changed(mock.Mock(returncode=0, stdout="")), "control: a clean tree")
 
-    def test_the_route_case_keeps_no_address_of_the_host_in_a_label_the_log_or_the_record(self) -> None:
+    def test_the_route_case_keeps_no_address_of_the_host_in_the_record(self) -> None:
         address = "192.0.2.49"
         cluster = Cluster(self.runner, replies={"ip -o -4 addr show": (0, f"1: lo inet 127.0.0.1/8\n2: eth0 inet {address}/24\n")})
         host, _, failed = self.commands.run_case("case_route", cluster)
         self.assertEqual(set(), failed)
         self.assertTrue(any(address in text for text in cluster.commands), "control: the case connected to the address")
-        kept = "\n".join([*host.record.commands, *host.log, *host.record.report_lines()])
+        kept = json.dumps(asdict(host.record)) + "".join(host.record.report_lines())
         for text in (address, BRIDGE):
             self.assertNotIn(text, kept)
 
@@ -872,7 +911,7 @@ class ProbesMovedTest(unittest.TestCase):
     """Owner decision "A" (Dec 5 2026 16:05 PST): the split's runner creates no probe object. Pods, config maps, namespaces, service accounts and the
     database probe, with their clean-up and journal, move to M4 Part B. Each check that needed one is named in the record as not run with the fixed reason;
     the read-only observations stay. Failure modes: a full run sends a kubectl create, run, apply or delete, or a CREATE DATABASE; a check that needed a
-    probe is left out of the record, passes or fails as if it ran; the run writes a journal; the clean-up text names a probe object."""
+    probe is left out of the record, passes or fails as if it ran; the run writes a journal; the record does not say that there is nothing to clean up."""
 
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_airbyte")
@@ -885,7 +924,7 @@ class ProbesMovedTest(unittest.TestCase):
             mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "Host", return_value=host),
         ):
-            self.runner.run_cases(host.record, host.log, mock.Mock(), only_tailscale_block=only)
+            self.runner.run_cases(host.record, mock.Mock(), only_tailscale_block=only)
         return host, cluster
 
     def test_a_full_run_sends_no_kubectl_create_run_apply_or_delete_and_no_create_database(self) -> None:
@@ -942,8 +981,8 @@ class ProbesMovedTest(unittest.TestCase):
         for check in PROBE_CHECKS[:2]:
             self.assertIn(f"{check} was not run: {PROBES_MOVED}", alone.record.limits)
 
-    def test_a_failed_release_lookup_still_names_each_deferred_check_and_that_no_probe_object_was_made(self) -> None:
-        """Round 17 (Sol's L1): the run that stops at its first read records the same deferred checks, so its record leaves no clean-up pending."""
+    def test_a_failed_release_lookup_still_names_each_deferred_check(self) -> None:
+        """Round 17 (Sol's L1): the run that stops at its first read records the same deferred checks."""
         cluster = Cluster(self.runner, faults={"get deployment": 1})
         host = Commands.host(mock.Mock(runner=self.runner))
         with (
@@ -951,11 +990,10 @@ class ProbesMovedTest(unittest.TestCase):
             mock.patch.object(host_target, "ssh_arguments", return_value=[]),
             mock.patch.object(self.runner, "Host", return_value=host),
         ):
-            self.runner.run_cases(host.record, host.log, mock.Mock())
+            self.runner.run_cases(host.record, mock.Mock(), only_tailscale_block=False)
         self.assertEqual(["deployed release"], [item.case for item in host.record.observations if not item.passed])
         self.assertEqual(1, len(cluster.commands), "the run stops at its first read")
         self.assertEqual({f"{check} was not run: {PROBES_MOVED}" for check in PROBE_CHECKS}, set(host.record.limits))
-        self.assertEqual(self.runner.NO_PROBES, host.record.cleanup)
 
     def test_an_encryption_status_with_an_incomplete_key_table_never_passes(self) -> None:
         """Round 17 (Sol's M3): a row without its name or its type, a one-word row and a table with no key row are not a whole reading."""
@@ -1003,14 +1041,99 @@ class ProbesMovedTest(unittest.TestCase):
                 observed = next(item.passed for item in host.record.observations if item.case == "encryption: status")
                 self.assertIs(passes, observed)
 
-    def test_no_journal_is_written_and_the_clean_up_names_no_probe_object(self) -> None:
+    def test_no_journal_is_written(self) -> None:
         for name in ("JOURNAL_DIRECTORY", "Journal", "Probe", "PodResult"):
             self.assertFalse(hasattr(self.runner, name), name)
-        for only in (False, True):
-            with self.subTest(only=only):
-                host, _ = self.full_run(only=only)
-                self.assertEqual(self.runner.NO_PROBES, host.record.cleanup)
-                self.assertNotIn("cleanup failed", host.record.cleanup)
+
+
+FEATURE = "Airbyte on k3s (host)"
+NO_PROBES = "nothing to clean up: the run creates no probe object (probes move to M4 Part B); the stack stays deployed"
+
+
+@unittest.skipUnless(present("stack_airbyte"), ABSENT)
+class MinimalForm(unittest.TestCase):
+    """The run is one of the minimal form from its command line to its saved files (``tests.fast.run_minimal``), over the stand-in host. Failure modes: the
+    record is withheld because a text of it is no constant of a source; a value of a reply, an address or a secret is in a saved file or on the console; an
+    error or an interrupt leaves no record or a passing exit code; the single-case run is saved as a full run; the record's fixed versions are not the
+    deployed ones; the run says that it left something."""
+
+    def setUp(self) -> None:
+        self.runner: Any = import_runner("stack_airbyte")
+
+    def ran(self, cluster: Callable[..., Any], *words: str, peer: Any = None) -> tuple[int, dict[str, Any], str]:
+        """The exit code of ``main``, its saved record, and the text of every saved file but the source copy, with the console."""
+        console = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory(prefix="airbyte_minimal_") as folder,
+            mock.patch.object(self.runner, "ROOT", Path(folder).resolve()),
+            mock.patch.object(run_record, "ROOT", Path(folder).resolve()),
+            mock.patch.object(self.runner, "recorded_state", lambda _: ("a" * 40, "b" * 64)),
+            mock.patch.object(self.runner, "run_command", cluster),
+            mock.patch.object(host_target, "ssh_arguments", return_value=[]),
+            mock.patch.object(host_target, "load_configuration", return_value={"ENVIRONMENT": "dev", "AWS_REGION": "us-west-2"}),
+            mock.patch.object(host_target, "load_run", return_value=mock.Mock(run_id="20260101t0000-abcdef")),
+            mock.patch.object(host_target, "host_peer", peer or mock.Mock(return_value=mock.Mock(address="platform-dev.example.ts.net"))),
+            contextlib.redirect_stdout(console),
+            contextlib.redirect_stderr(console),
+        ):
+            code = self.runner.main(list(words))
+            texts = {path.name: path.read_text() for path in Path(folder).glob("runs/*/*") if not path.name.endswith(".py.txt")}
+        return code, json.loads(texts["record.json"]), "\n".join([*texts.values(), console.getvalue()])
+
+    def test_a_healthy_host_passes_and_the_saved_record_is_whole(self) -> None:
+        for words, mode, rerun in (((), "full", ""), (("tailscale_block",), "iteration", " tailscale_block")):
+            with self.subTest(words=words):
+                code, record, texts = self.ran(Cluster(self.runner), *words)
+                self.assertEqual((0, "pass"), (code, record["outcome"]), [item for item in record["observations"] if not item["passed"]])
+                self.assertEqual((FEATURE, mode, f".venv/bin/python -m tests.e2e.stack_airbyte{rerun}"), (record["feature"], record["mode"], record["rerun"]))
+                self.assertEqual(run_minimal.CLEAN, record["cleanup"])
+                self.assertIn(NO_PROBES, record["limits"])
+                self.assertEqual([], record["commands"])
+                for value in (ADDRESS, BRIDGE, PRIMARY, "platform-dev.example.ts.net", "a-stand-in-password", "airbyte-server-abc", "== "):
+                    self.assertNotIn(value, texts)
+
+    def test_the_fixed_versions_of_the_record_are_the_ones_that_the_deploy_installs(self) -> None:
+        """A minimal record holds only constants of the source, so the versions that the runner read from the group variables are written there."""
+        document: Any = load_yaml((ROOT / "ansible" / "group_vars" / "all.yml").read_text())
+        _, record, _ = self.ran(Cluster(self.runner), "tailscale_block")
+        environment = {"target": host_target.EC2_HOST, "chart": str(document["airbyte_chart_version"]), "helm": str(document["helm_version"])}
+        self.assertEqual(environment, record["environment"])
+        self.assertEqual(self.runner.POSTGRES_PORT, int(str(document["compose_stack_postgres_port"])), "the port that the route case's texts name")
+
+    def test_a_failed_check_fails_the_run_and_no_reply_value_is_saved(self) -> None:
+        marker = "synthetic-reply-marker"
+        code, record, texts = self.ran(Cluster(self.runner, replies={"pg_database": (0, f"{marker}|airbyte\n")}, errors={"auth can-i": f"{marker}\n"}))
+        self.assertEqual((1, "fail"), (code, record["outcome"]))
+        self.assertEqual(["database: owners"], [item["case"] for item in record["observations"] if not item["passed"]])
+        self.assertNotIn(marker, texts)
+
+    def test_an_error_of_a_step_is_one_fixed_failed_check(self) -> None:
+        text = "synthetic-text-of-an-error"
+        unread = Cluster(self.runner, replies={"cat /opt/platform/secrets/postgres/airbyte.password": (1, "")})
+        for label, cluster, peer in (
+            ("a secret file cannot be read", unread, None),
+            ("the host is not found", Cluster(self.runner), mock.Mock(side_effect=HostError(text))),
+        ):
+            with self.subTest(label):
+                code, record, texts = self.ran(cluster, peer=peer)
+                self.assertEqual((1, "fail"), (code, record["outcome"]))
+                (stopped,) = [item for item in record["observations"] if not item["passed"]]
+                self.assertEqual((run_minimal.STEPS_CASE, run_minimal.STEPS_EXPECTED), (stopped["case"], stopped["expected"]))
+                self.assertNotIn(text, texts)
+
+    def test_an_interrupted_run_is_saved_as_blocked_with_nothing_left(self) -> None:
+        healthy = Cluster(self.runner)
+
+        def interrupted(program: str, args: list[str], **options: Any) -> CompletedProcess[str]:
+            if "pg_database" in args[-1]:
+                raise KeyboardInterrupt
+            return healthy(program, args, **options)
+
+        code, record, _ = self.ran(interrupted)
+        self.assertNotEqual(0, code)
+        self.assertEqual("blocked: interrupted", record["outcome"])
+        self.assertEqual(run_minimal.CLEAN, record["cleanup"])
+        self.assertIn("encryption: status", [item["case"] for item in record["observations"]], "control: the cases before the interrupt are kept")
 
 
 MARKER = "synthetic configured value"
@@ -1032,8 +1155,8 @@ class MarkedCluster(Cluster):
 
 @unittest.skipUnless(present("stack_airbyte"), ABSENT)
 class RejectedRepliesAreNeverSaved(unittest.TestCase):
-    """A rejected workload listing wrote its configured value to log.txt, and observations kept reply text (delta recheck of the error table, N3): the log
-    keeps each command's label and exit status alone, and an observation holds only fixed words, exit statuses, counts and flags, never a reply's text."""
+    """A rejected workload listing wrote its configured value to log.txt, and observations kept reply text (delta recheck of the error table, N3): the record
+    keeps no command, and an observation holds only fixed words, exit statuses and flags, never a reply's text."""
 
     CASES = (
         "case_tailscale_block",
@@ -1047,7 +1170,7 @@ class RejectedRepliesAreNeverSaved(unittest.TestCase):
         "case_secrets",
     )
 
-    def test_no_text_of_any_reply_reaches_the_log_or_the_record(self) -> None:
+    def test_no_text_of_any_reply_reaches_the_record(self) -> None:
         runner: Any = import_runner("stack_airbyte")
         for case in self.CASES:
             for stream in ("stdout", "stderr"):
@@ -1055,18 +1178,18 @@ class RejectedRepliesAreNeverSaved(unittest.TestCase):
                     host = Commands.host(mock.Mock(runner=runner))
                     arguments = (host, runner.load_limits()) if case == "case_limits" else (host,)
                     cluster = MarkedCluster(runner, stream)
-                    with mock.patch.object(runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
-                        try:
-                            getattr(runner, case)(*arguments)
-                        except RuntimeError, ValueError, KeyError, IndexError:
-                            host.record.expect("run", "setup", "every step completes", "stopped", False)
+                    with (
+                        mock.patch.object(runner, "run_command", cluster),
+                        mock.patch.object(host_target, "ssh_arguments", return_value=[]),
+                        # The run's end turns such an error into its one fixed check (``run_minimal``).
+                        contextlib.suppress(RuntimeError, ValueError, KeyError, IndexError),
+                    ):
+                        getattr(runner, case)(*arguments)
                     self.assertTrue(cluster.commands)
                     self.assertNotIn(MARKER, json.dumps(asdict(host.record)))
-                    self.assertNotIn(MARKER, "\n".join(host.log))
-                    self.assertTrue(all(re.fullmatch(r"== .+: (exit -?[0-9]+|[a-z_]+)", line) for line in host.log), host.log)
-                    # Every label that the log and the record's commands keep is one that the run declared (``Evidence``), none a name of an object.
-                    self.assertEqual(set(), {line[3:].rpartition(": ")[0] for line in host.log} - runner.LABELS)
-                    self.assertEqual(set(), {text.removeprefix("ssh <HOST> sudo ") for text in host.record.commands} - runner.LABELS)
+                    # Every text of the record is a constant of the runner's source, so none is a name of an object.
+                    self.assertFalse(run_minimal.form_problem(host.record))
+                    self.assertEqual([], list(host.record.commands))
 
     def test_a_whole_listing_that_is_refused_keeps_no_workload_name(self) -> None:
         """A listing that is whole and is refused (a workload wants a replica) is a reply too: its names stay out of the record (self-review of the delta
@@ -1078,7 +1201,7 @@ class RejectedRepliesAreNeverSaved(unittest.TestCase):
         cluster = Cluster(runner, replies={"get deployments,statefulsets": (0, listing)})
         with mock.patch.object(runner, "run_command", cluster), mock.patch.object(host_target, "ssh_arguments", return_value=[]):
             runner.case_stopped_after_deploy(host)
-        kept = json.dumps(asdict(host.record)) + "\n".join(host.log)
+        kept = json.dumps(asdict(host.record))
         self.assertFalse(host.record.observations[0].passed)
         self.assertEqual([], [name for name in names if name in kept])
 

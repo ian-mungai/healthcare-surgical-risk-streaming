@@ -60,6 +60,7 @@ PILOTS = (
     "stack_groups",
     "secret_sinks",
     "ingestion_host",
+    "stack_airbyte",
 )
 # The two console writes that the owner's console exception allows in the ingestion runner (``run_minimal.CONSOLE_EXCEPTIONS``), at lines 3 and 4.
 CONSOLE_EXCEPTION = "import sys\n\nsys.stderr.write(token_line(token))\nsys.stderr.write(not_clean_notice(token, jobs, runs))\n"

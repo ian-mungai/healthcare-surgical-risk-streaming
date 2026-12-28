@@ -24,8 +24,11 @@ nothing here parses either. ``tests/fast/test_reply_sources.py`` scans the runne
   line whose every other part is fixed, and then checks the figure. The lines come from ``Pass.whole_lines``.
 
 - ``same_event(answer, event)``: the answer is a whole GraphQL answer of the Dagster log query (``graphql_reply`` with ``EVENTS_SHAPE``) and exactly one
-  event of it is ``event``: the same keys and values, its type and its message included, and nothing more. The answer logs no other result of a failure:
-  a log message that is a row of the result table with a status other than 0 is ``event`` itself, or the answer fails.
+  event of it is ``event``: the same keys and values, its type, its run and its message included, and nothing more. The answer logs no other result of a
+  failure: a log message that is a row of the result table with a status other than 0 is ``event`` itself, or the answer fails.
+
+- ``same_life(answer, run_id, kinds)``: the answer is a whole GraphQL answer of the Dagster log query, and its events are the whole life of the run: each is of
+  ``run_id``, and their types are exactly ``kinds``, in that order.
 
 - ``holds_none(reply, values)``: no value of ``values`` is in the reply, as written or as its JSON strings mean it. It accepts nothing by itself: it is the
   guard that a refusal names no secret or figure, beside a check of the whole reply. ``events_hold_none(answer, values)`` is that guard for the events of a
@@ -127,16 +130,18 @@ ERROR = {"message": str, "stack": [str], "causes": ([{"message": str, "stack": [
 NULLABLE_ERROR_EVENTS = ("EngineEvent", "RunCanceledEvent", "RunFailureEvent")
 ERROR_EVENTS = (*NULLABLE_ERROR_EVENTS, "ExecutionStepFailureEvent", "ExecutionStepUpForRetryEvent", "HookErroredEvent", "ResourceInitFailureEvent")
 # One event of the query of ``EVENTS_QUERY`` (``tests/e2e/stack_groups.py``): a log message, any other message event that is no error event, or an error event
-# with its error, each complete. No branch takes an error event without its error member.
+# with its error, each complete and with the run that it is of. No branch takes an error event without its error member. Dagster answers at
+# most its own limit of events in one reply, so a reply that more events follow (``hasMore``) is no whole log.
 EVENTS_SHAPE: dict[str, Any] = {
     "logsForRun": {
         "__typename": "EventConnection",
+        "hasMore": False,
         "events": [
             (
-                {"__typename": "LogMessageEvent", "message": str},
-                {"__typename": Other(ERROR_EVENTS), "message": str},
-                *({"__typename": name, "message": str, "error": None} for name in NULLABLE_ERROR_EVENTS),
-                {"__typename": str, "message": str, "error": ERROR},
+                {"__typename": "LogMessageEvent", "runId": str, "message": str},
+                {"__typename": Other(ERROR_EVENTS), "runId": str, "message": str},
+                *({"__typename": name, "runId": str, "message": str, "error": None} for name in NULLABLE_ERROR_EVENTS),
+                {"__typename": str, "runId": str, "message": str, "error": ERROR},
             )
         ],
     }
@@ -156,13 +161,20 @@ def failure_logged(event: Mapping[str, Any]) -> bool:
 
 
 def same_event(answer: object, event: Mapping[str, Any], shape: Mapping[str, Any] = EVENTS_SHAPE) -> bool:
-    """Whether exactly one event of the answer is ``event`` (its type, its message and every other key that the query asks for, and no other key) and the
-    answer logs no other failure's row."""
+    """Whether exactly one event of the answer is ``event`` (its type, its run, its message and every other key that the query asks for, and no other key) and
+    the answer logs no other failure's row."""
     events = events_of(answer, shape)
     if events is None:
         return False
     matched = [found for found in events if identical(found, dict(event))]
     return len(matched) == 1 and all(identical(found, dict(event)) for found in events if failure_logged(found))
+
+
+def same_life(answer: object, run_id: str, kinds: Sequence[str], shape: Mapping[str, Any] = EVENTS_SHAPE) -> bool:
+    """Whether the answer holds the whole life of the run ``run_id``: every event is of it, and their types are exactly ``kinds``, at least one, in that
+    order."""
+    events = events_of(answer, shape)
+    return bool(events) and [(event["runId"], event["__typename"]) for event in events or []] == [(run_id, kind) for kind in kinds]
 
 
 def events_hold_none(answer: object, values: Collection[str]) -> bool:

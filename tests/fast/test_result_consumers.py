@@ -98,13 +98,13 @@ class Helpers(unittest.TestCase):
 
     def test_a_result_event_is_logged_once_and_beside_no_other_result(self) -> None:
         def answer(*messages: str) -> str:
-            events = [{"__typename": "LogMessageEvent", "message": item} for item in messages]
-            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": events}}})
+            events = [{"__typename": "LogMessageEvent", "runId": "run", "message": item} for item in messages]
+            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": events}}})
 
         wait = results.TABLE["groups_waits_memory"].advice
         other = results.TABLE["group_not_healthy"].advice
         healthy = "the group's services are running and healthy while the step runs"
-        event = {"__typename": "LogMessageEvent", "message": wait}
+        event = {"__typename": "LogMessageEvent", "runId": "run", "message": wait}
         self.assertTrue(whole_reply.same_event(answer("progress", wait), event))
         for label, messages in (("twice", (wait, wait)), ("another result after", (wait, other)), ("another result before", (other, wait))):
             with self.subTest(label):
@@ -115,12 +115,13 @@ class Helpers(unittest.TestCase):
 
     def test_an_answer_that_is_not_whole_credits_no_event(self) -> None:
         wait = results.TABLE["groups_waits_memory"].advice
-        event = {"__typename": "LogMessageEvent", "message": wait}
-        data = {"logsForRun": {"__typename": "EventConnection", "events": [event]}}
+        event = {"__typename": "LogMessageEvent", "runId": "run", "message": wait}
+        data = {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": [event]}}
         self.assertTrue(whole_reply.same_event(json.dumps({"data": data}), event))
         self.assertFalse(whole_reply.same_event({"data": data}, event), "an answer is the text that the server sent, not a parsed copy")
         union = {"logsForRun": {"__typename": "PythonError", "events": [event]}}
-        incomplete = {"logsForRun": {"__typename": "EventConnection", "events": [event, {"__typename": "LogMessageEvent"}]}}
+        incomplete = {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": [event, {"__typename": "LogMessageEvent", "runId": "run"}]}}
+        unsaid = {"logsForRun": {"__typename": "EventConnection", "events": [event]}}
         for label, answer in (
             ("a list of errors", {"data": data, "errors": [{"message": "synthetic incomplete result"}]}),
             ("an empty list of errors", {"data": data, "errors": []}),
@@ -131,10 +132,12 @@ class Helpers(unittest.TestCase):
             ("an error beside the data of the logs", {"data": {"logsForRun": {**data["logsForRun"], "errors": []}}}),
             ("the events of an error union", {"data": union}),
             ("a log event with no message", {"data": incomplete}),
+            ("a page that more events follow", {"data": {"logsForRun": {**data["logsForRun"], "hasMore": True}}}),
+            ("a page that does not say whether more events follow", {"data": unsaid}),
         ):
             with self.subTest(label):
                 self.assertFalse(whole_reply.same_event(json.dumps(answer), event))
-        repeated = '{"data": {"logsForRun": {"__typename": "EventConnection", "events": []}}, "data": ' + json.dumps(data) + "}"
+        repeated = '{"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": false, "events": []}}, "data": ' + json.dumps(data) + "}"
         self.assertFalse(whole_reply.same_event(repeated, event))
 
 
@@ -470,19 +473,25 @@ class DagsterWait(unittest.TestCase):
 
         def job(services: list[str], group: str, *, resource: dict[str, Any]) -> tuple[str, str, dict[str, str], str]:
             order.append(("job", tuple(services), group, resource))
-            engine = {"__typename": "EngineEvent", "message": "Executing steps in process (pid: 1)", "error": None}
-            events = [engine, *(runner.log_event(message) for message in faults.get("messages", [runner.WAIT_LINE])), *faults.get("beside", [])]
-            reply = json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": events}}})
+            engine = {"__typename": "EngineEvent", "runId": "synthetic_run", "message": "Executing steps in process (pid: 1)", "error": None}
+            events = [
+                engine,
+                *(runner.log_event(faults.get("event_run", "synthetic_run"), message) for message in faults.get("messages", [runner.WAIT_LINE])),
+                *faults.get("beside", []),
+            ]
+            reply = json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": events}}})
             return "synthetic_run", faults.get("status", "FAILURE"), faults.get("tags", {self.LEFT_RUNNING: "none"}), faults.get("reply", reply)
 
-        def status(service: str) -> str:
-            order.append(("status", service))
-            return str(faults.get("worker", "exited"))
+        worker = iter(("id exited start", faults.get("worker", "id exited start")))
+
+        def marks(services: tuple[str, ...]) -> dict[str, str]:
+            order.append(("marks", *services))
+            return {service: str(next(worker)) for service in services}
 
         groups = mock.Mock(compose=scratch, project="synthetic_project", registry=registry, reader="synthetic reader", job=job)
         groups.inherited = inherited_workloads.Inherited("synthetic", frozenset())
         groups.stack.wait_for, groups.stack.compose_run, groups.stack.location = wait_for, compose_run, lambda: location
-        groups.status = status
+        groups.marks = marks
         with mock.patch.object(runner.data_cache, "write_text", write), mock.patch.object(runner.admitted_launch, "launch_recreate", recreate):
             runner.admission_in_job(groups)
         up = [("compose", *self.UP, "240", "dagster_code_location", 420)]
@@ -492,8 +501,9 @@ class DagsterWait(unittest.TestCase):
                 ("recreate", registry, scratch / "recreate.yml", "synthetic_project", "dagster_code_location"),
                 *([] if faults.get("taken") else up),
                 ("wait", 240),
+                ("marks", "probe_worker"),
                 ("job", ("probe_worker",), "probe_group", self.RESOURCE),
-                ("status", "probe_worker"),
+                ("marks", "probe_worker"),
             ],
             order,
         )
@@ -512,7 +522,7 @@ class DagsterWait(unittest.TestCase):
         passed, flags = self.case()
         self.assertTrue(passed)
         self.assertEqual({True}, set(flags.values()))
-        figure = {"__typename": "LogMessageEvent", "message": "synthetic: 4100 MiB"}
+        figure = {"__typename": "LogMessageEvent", "runId": "synthetic_run", "message": "synthetic: 4100 MiB"}
         for fault, changed, false in (
             ("the recreate failed", {"code": 1}, set()),
             ("the name of the new container is not free", {"taken": True}, set()),
@@ -521,7 +531,10 @@ class DagsterWait(unittest.TestCase):
             ("the wait's line came twice", {"messages": [runner.WAIT_LINE, runner.WAIT_LINE]}, {"the job failed with the fixed advice of a wait"}),
             ("another failure beside the wait", {"messages": [runner.WAIT_LINE, runner.NOT_HEALTHY_LINE]}, {"the job failed with the fixed advice of a wait"}),
             ("no line of a wait", {"messages": []}, {"the job failed with the fixed advice of a wait"}),
-            ("the worker runs", {"worker": "running"}, {"the service stays stopped"}),
+            ("the line of a wait of another run", {"event_run": "another_run"}, {"the job failed with the fixed advice of a wait"}),
+            ("the worker runs", {"worker": "id running later"}, {"the service stays stopped"}),
+            ("the worker was started and stopped", {"worker": "id exited later"}, {"the service stays stopped"}),
+            ("the worker is another container", {"worker": "id2 exited start"}, {"the service stays stopped"}),
             ("the tags name the worker", {"tags": {self.LEFT_RUNNING: "probe_worker"}}, {"the tags say nothing is left"}),
             ("the tags are missing", {"tags": {}}, {"the tags say nothing is left"}),
             ("an event shows a figure", {"beside": [figure]}, {"the events hold no figure"}),

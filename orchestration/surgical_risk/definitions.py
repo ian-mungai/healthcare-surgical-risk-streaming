@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 
 from dagster import (
@@ -31,15 +32,28 @@ heavy_memory_mib()
 
 INBOX = Path(os.environ.get("DAGSTER_INBOX", "/opt/dagster/data/inbox"))
 MARKER_SUFFIX = ".marker"
+# The longest time that an operator can hold a probe, to see the run queue or a service group while it runs.
+HOLD_LIMIT_SECONDS = 300
+HOLD_OUT_OF_BOUNDS = "a probe is held for 0 to 300 whole seconds"
+
+
+def hold(seconds: int) -> None:
+    """Keep the step running for ``seconds``. A time outside the bounds fails the step before any wait."""
+    if not 0 <= seconds <= HOLD_LIMIT_SECONDS:
+        raise Failure(description=HOLD_OUT_OF_BOUNDS)
+    if seconds:
+        time.sleep(seconds)
 
 
 class PingConfig(Config):
     fail: bool = False
+    seconds: int = 0
 
 
 @op
 @fixed_failure(Failure)
 def ping(context: OpExecutionContext, config: PingConfig) -> None:
+    hold(config.seconds)
     if config.fail:
         raise RuntimeError("ping was asked to fail")
     context.log.info("ping")
@@ -55,6 +69,7 @@ ping_every_minute = ScheduleDefinition(name="ping_every_minute", job=ping_job, c
 
 class GroupProbeConfig(Config):
     fail: bool = False
+    seconds: int = 0
 
 
 GROUP_HEALTHY = "the group's services are running and healthy while the step runs"
@@ -69,6 +84,7 @@ def group_probe(context: OpExecutionContext, config: GroupProbeConfig, group: Gr
     if not group.services_ready():
         raise Failure(description=GROUP_NOT_READY)
     context.log.info(GROUP_HEALTHY)
+    hold(config.seconds)
     if config.fail:
         raise RuntimeError("group_probe was asked to fail")
 

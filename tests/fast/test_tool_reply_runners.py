@@ -32,6 +32,8 @@ from unittest import mock
 
 from scripts import results
 from tests.fast import host_target, run_registry
+from tests.fast.dagster_state_support import launches_bytes
+from tests.fast.gate_stand_in import bare
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.runner_import import import_runner, present
 from tests.fast.test_runner_minimal_runners import SKIPPED
@@ -262,30 +264,24 @@ class OpenBaoTimedOutReply(unittest.TestCase):
 class AirbyteTimedOutReply(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_airbyte")
-        host = object.__new__(self.runner.Host)
-        host.machine = host_target.Machine("10.0.0.1", "synthetic")
-        host.record, host.log, host.outputs, host.quiet = SimpleNamespace(commands=[]), [], [], 0
-        host.evidence = self.runner.Evidence(self.runner.LABELS)
-        self.host = host
-        self.label = sorted(self.runner.LABELS)[0]
+        self.host: Any = self.runner.Host(SimpleNamespace(), host_target.Machine("10.0.0.1", "synthetic"))
 
     def test_item_3_a_timed_out_command_gives_what_arrived_and_it_is_searched(self) -> None:
         parse = mock.Mock()
         with mock.patch.object(self.runner, "run_command", side_effect=DEADLINE):
-            code, value = self.host.run(["true"], label=self.label, parse=parse)
+            code, value = self.host.run(["true"], parse=parse)
         self.assertEqual(255, code)
         self.assertTrue(passed_deadline(code))
         self.assertIsNone(value)
         parse.assert_not_called()
         self.assertEqual(["part of the replysynthetic-leaked-value\n"], self.host.outputs)
-        self.assertEqual([f"== {self.label}: timed_out"], self.host.log)
 
-    def test_item_3_a_timed_out_command_whose_output_is_not_saved_keeps_nothing_of_what_arrived(self) -> None:
-        with mock.patch.object(self.runner, "run_command", side_effect=DEADLINE), self.runner.unsaved_output(self.host):
-            code, value = self.host.run(["true"], label=self.label, parse=mock.Mock())
-        self.assertTrue(passed_deadline(code))
-        self.assertIsNone(value)
-        self.assertEqual(([], []), (self.host.outputs, self.host.log))
+    def test_item_3_a_timed_out_read_of_a_secret_file_leaves_nothing_in_the_searched_outputs(self) -> None:
+        """The value of a secret file is what the search looks for, so the read of the file is the one command that the search leaves out."""
+        with mock.patch.object(self.runner, "run_command", side_effect=DEADLINE), self.assertRaises(RuntimeError) as caught:
+            self.host.secret_file("x")
+        self.assertEqual("cannot read a secret file as one value", str(caught.exception))
+        self.assertEqual([], self.host.outputs)
 
 
 @unittest.skipUnless(present("record_load"), SKIPPED)
@@ -488,8 +484,8 @@ class JobsRecordsMemory(unittest.TestCase):
                 return CompletedProcess([program, *words], 0, f"{2**50}\n", "")
             return CompletedProcess([program, *words], 0, stats, stats_err)
 
-        with mock.patch.object(runner, "run_command", side_effect=run):
-            return bool(runner.preflight(record))
+        with mock.patch.object(import_runner("stack_dagster"), "run_bytes", launches_bytes(bare(run))):
+            return bool(runner.preflight(record, runner.Local(Path(), Path(), "synthetic", gate_record())))
 
     def test_item_4_the_memory_in_use_is_read_only_from_a_whole_listing_of_docker_s_form(self) -> None:
         self.assertTrue(self.preflight("512MiB / 1GiB\n0B / 0B\n"))
@@ -859,13 +855,10 @@ class AirbyteRefusalAtADeadline(unittest.TestCase):
         runner: Any = import_runner("stack_airbyte")
         for name, answer, expected in (("the cluster's own answer", (0, "yes\n", ""), True), ("a deadline", late(b"yes\n"), False)):
             with self.subTest(name):
-                host = object.__new__(runner.Host)
-                host.machine = host_target.Machine("10.0.0.1", "synthetic")
-                host.record, host.log, host.outputs, host.quiet = mock.Mock(commands=[]), [], [], 0
-                host.evidence = runner.Evidence(runner.LABELS)
+                host = runner.Host(mock.Mock(), host_target.Machine("10.0.0.1", "synthetic"))
                 with mock.patch.object(runner, "run_command", side_effect=replies(answer, (0, '{"items": []}', ""))):
                     runner.case_isolation(host)
-                verdicts = {call.args[0]: call.args[4] for call in host.record.expect.call_args_list}
+                verdicts = {call.args[0]: call.args[3] for call in host.record.check.call_args_list}
                 self.assertEqual(expected, verdicts["isolation: Airbyte's own account"])
 
 

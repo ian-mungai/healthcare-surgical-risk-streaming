@@ -20,6 +20,7 @@ from scripts import results
 from scripts.project_config import ROOT
 from tests.fast.gate_stand_in import bare_words
 from tests.fast.gate_stand_in import record as gate_record
+from tests.fast.inherited_support import rows_reply
 from tests.fast.runner_import import import_runner, present
 from tests.fast.test_runner_minimal_runners import SKIPPED
 from tests.fast.test_workload_grants import TFVARS, read_workloads
@@ -108,7 +109,7 @@ class GroupUpFromMakeIsCreditedOnlyWithItsOwnRow(unittest.TestCase):
             groups.local = Path(folder)
             groups.group_up.side_effect = group_up_of(groups)
             groups.cli.return_value = (75, runner.Streams("", results.line(runner.WAIT_CODE)))
-            groups.status.return_value = "exited"
+            groups.marks.return_value, groups.mark.return_value = {runner.WORKER: "id exited start"}, "id running later"
             groups.make.side_effect = lambda action, _group, **_: (0, runner.Streams("", up_err if action == "up" else results.line("groups_down_stopped")))
             groups.record.check.side_effect = capture("group that fits, from make", seen)
             with self.assertRaises(Observed):
@@ -128,9 +129,8 @@ class GroupUpFromMakeIsCreditedOnlyWithItsOwnRow(unittest.TestCase):
         groups = mock.Mock()
         groups.group_up.side_effect = group_up_of(groups)
         groups.make.return_value = (0, runner.Streams("", up_err))
-        groups.marks.return_value = {runner.WORKER: "id running start"}
+        groups.marks.return_value, groups.mark.return_value = {runner.WORKER: "id running start"}, "id exited earlier"
         groups.job.return_value = ("run", "SUCCESS", {f"{key}/stopped": "none"}, "")
-        groups.status.return_value = "running"
         groups.record.check.side_effect = capture("group that ran before the job", seen)
         with self.assertRaises(Observed):
             runner.job_cases(groups)
@@ -180,8 +180,10 @@ class EndedJobPodsAreCreditedOnlyWithTheRowsOfBothStops(unittest.TestCase):
         seen: dict[str, bool] = {}
         kept = [base for base, _, _, labelled in runner.ENDED_PODS if not labelled]
         groups = with_a_start(mock.Mock())
-        downs = iter([first_err, second_err])
-        groups.in_container.side_effect = lambda *_args, **_kw: (0, runner.Streams("", next(downs)))
+        groups.outstanding, groups.at_zero.return_value, groups.case_steps.journal_failed = {}, True, False
+        # The case's own start answers first, then the two stops.
+        replies = iter([rows_reply("groups_up_started", scaled=runner.ingestion_members())[2], first_err, second_err])
+        groups.in_container.side_effect = lambda *_args, **_kw: (0, runner.Streams("", next(replies)))
         groups.record.check.side_effect = capture("ended job pods after group-down", seen)
         listings = iter([[base for base, _, _, _ in runner.ENDED_PODS], kept])
         with (
@@ -619,13 +621,18 @@ class RunFailureEventsMayCarryANullError(unittest.TestCase):
             found.append(("stack_jobs_records", import_runner("stack_jobs_records").EVENTS_SHAPE, False))
         return found
 
+    def asks_run(self, shape: dict[str, Any]) -> bool:
+        """Whether each event of ``shape`` holds the run that it is of."""
+        [kinds] = shape["logsForRun"]["events"]
+        return all("runId" in kind for kind in kinds)
+
     def answer(self, event: dict[str, Any], shape: dict[str, Any], message: bool) -> bool:
         import json
 
         from scripts.reply_reader import Answer, graphql_reply
 
-        whole = event if not message else {"message": "synthetic", **event}
-        document = json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": [whole]}}})
+        whole = event if not message else {"message": "synthetic", **({"runId": "run"} if self.asks_run(shape) else {}), **event}
+        document = json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": [whole]}}})
         return isinstance(graphql_reply(document, shape), Answer)
 
     def test_a_run_failure_with_a_null_error_is_a_whole_event(self) -> None:

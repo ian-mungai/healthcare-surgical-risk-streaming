@@ -308,11 +308,18 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
     ("tests/fast/docker_gate.py", "<module>", SCRIPT): "the fixed texts of the gate's refusals, which name what was refused",
     # The run's own local project. A stop of a service there needs the read that shows it did not run before the run, or names only what the run's ledger holds.
     ("tests/e2e/stack_groups.py", "Groups.through_gate", "down"): Proven("started"),
+    ("tests/e2e/stack_groups.py", "Groups.ask_starter", "down"): Proven("recorded"),
     ("tests/e2e/stack_monitoring.py", "Stack.stop", "stop"): Proven("refuse_inherited"),
     ("tests/e2e/secret_sinks.py", "Stack.stop", "stop"): Proven("refuse_inherited"),
     ("tests/e2e/stack_groups.py", "make_commands", "down"): OWN_LOCAL,
     ("tests/e2e/stack_groups.py", "admission_from_make", "down"): OWN_LOCAL,
     ("tests/e2e/stack_groups.py", "job_cases", "down"): OWN_LOCAL,
+    ("tests/e2e/stack_groups.py", "starter_command", "down"): OWN_LOCAL,
+    (
+        "tests/e2e/stack_groups.py",
+        "Groups.terminate",
+        "terminateRun",
+    ): "the cancel of a job that the run launched, by the run ID that its launch answered, and in the teardown only with that launch's own tag",
     ("tests/e2e/stack_kafka.py", "restart", "kill"): OWN_LOCAL,
     ("tests/e2e/stack_kafka.py", "run_local", "kill"): OWN_LOCAL,
     ("tests/e2e/stack_monitoring.py", "retention_case.stop", "stop"): Proven("held"),
@@ -365,7 +372,7 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
     ("tests/e2e/secret_sinks.py", "Stack.psql", SCRIPT): OWN_TEMP,
     ("tests/e2e/secret_sinks.py", "Stack.change_password", SCRIPT): OWN_TEMP,
     ("tests/e2e/secret_sinks.py", "Stack.psql_refused", SCRIPT): OWN_TEMP,
-    ("tests/e2e/stack_airbyte.py", "<module>", SCRIPT): f"{OWN_TEMP}; and the name of a part that the run does not do",
+    ("tests/e2e/stack_airbyte.py", "<module>", SCRIPT): f"{OWN_TEMP}; and the line of the record that names a part that the run does not do",
     ("tests/e2e/stack_kafka.py", "<module>", SCRIPT): OWN_TEMP,
     ("tests/e2e/stack_monitoring.py", "<module>", SCRIPT): OWN_TEMP,
     ("tests/e2e/stack_nessie.py", "<module>", SCRIPT): OWN_TEMP,
@@ -401,14 +408,14 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
         "<module>",
         SCRIPT,
     ): "the deletion of a pod of the run by its UID as the precondition; requests of a server-side dry run, which change nothing; a probe that only reads the "
-    "run's own image; and messages",
+    "run's own image; the request of a stop to the deployed starter for a group with no Compose service, which stops nothing; and messages",
     ("tests/e2e/stack_dagster.py", "<module>", SCRIPT): "scripts that open a file for reading (``rb``); and labels, messages and a pattern",
     ("tests/e2e/stack_dagster.py", "first_start", SCRIPT): PSQL_SETTING,
     ("tests/e2e/stack_groups.py", "start_base", SCRIPT): PSQL_SETTING,
     ("tests/e2e/stack_jobs_records.py", "first_start", SCRIPT): PSQL_SETTING,
     ("tests/e2e/stack_jobs_records.py", "<module>", SCRIPT): (
-        "a query that reads the state of the schedule of that name; and the source of the run's own probe jobs, which only wait, fail or report: its ``>`` is "
-        "the arrow of a return type"
+        "the source of the run's own probe jobs, which only wait, fail or report: its ``>`` is the arrow of a return type; and the message of what "
+        "the host form never does"
     ),
     # Found on Dec 22 2026, when any ``>`` sign in a text of several words began to count; each text was read in its runner.
     (
@@ -446,6 +453,8 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
     ("tests/e2e/stack_dagster.py", "shape_of", "stopRunningSchedule"): NOT_A_REMOVAL,
     ("tests/e2e/stack_dagster.py", "location_loaded", "prune_old_runs_job"): NOT_A_REMOVAL,
     ("tests/e2e/stack_dagster.py", "location_loaded", "prune_old_runs_daily"): NOT_A_REMOVAL,
+    ("tests/e2e/stack_groups.py", "<module>", "terminateRun"): NOT_A_REMOVAL,
+    ("tests/e2e/stack_groups.py", "<module>", "TerminateRunSuccess"): NOT_A_REMOVAL,
     ("tests/e2e/stack_groups.py", "<module>", "groups_down_stopped"): NOT_A_REMOVAL,
     ("tests/e2e/stack_groups.py", "<module>", "groups_down_nothing_running"): NOT_A_REMOVAL,
     ("tests/e2e/stack_groups.py", "<module>", "groups_down_others_left"): NOT_A_REMOVAL,
@@ -456,7 +465,9 @@ TOOL_REMOVALS: dict[tuple[str, str, str], Proven | Gated | str] = {
     ("tests/e2e/stack_groups.py", "k3s_group", "stop_deadline_seconds"): NOT_A_REMOVAL,
     ("tests/e2e/stack_groups.py", "k3s_group", "groups_down_stopped"): NOT_A_REMOVAL,
     ("tests/e2e/stack_groups.py", "k3s_group", "groups_down_nothing_running"): NOT_A_REMOVAL,
+    ("tests/e2e/stack_groups.py", "k3s_waiting_job", "stop_deadline_seconds"): NOT_A_REMOVAL,
     ("tests/e2e/stack_groups.py", "k3s_job_pod", "stop_deadline_seconds"): NOT_A_REMOVAL,
+    ("tests/e2e/stack_jobs_records.py", "<module>", "prune_old_runs_daily"): NOT_A_REMOVAL,
     ("tests/e2e/stack_jobs_records.py", "retention", "prune_old_runs"): OWN_RETENTION,
     ("tests/e2e/stack_jobs_records.py", "retention", "prune_old_runs_job"): OWN_RETENTION,
     ("tests/e2e/stack_kafka.py", "storage_bound", "cleanup.policy=delete"): NOT_A_REMOVAL,
@@ -514,7 +525,6 @@ MESSAGES: dict[str, tuple[str, ...]] = {
     "tests/e2e/secret_sinks.py": ("Stack.compose_run", "start_ingestion_group"),
     "tests/e2e/snapshot_retention.py": ("main",),
     "tests/e2e/stack_admission.py": ("<module>",),
-    "tests/e2e/stack_airbyte.py": ("Host.run", "case_database"),
     "tests/e2e/stack_caddy.py": (
         "<module>",
         "forwarding_cases",
@@ -538,6 +548,8 @@ MESSAGES: dict[str, tuple[str, ...]] = {
         "stop_is_built",
         "k3s_group",
         "k3s_job_pod_cleanup",
+        "starter_command",
+        "starter_unit",
     ),
     "tests/e2e/stack_jobs_records.py": ("retention",),
     "tests/e2e/stack_joined.py": (
@@ -620,12 +632,13 @@ SEVERAL_SITES: dict[tuple[str, str, str], int] = {
     ("tests/e2e/run_record.py", "Record.close_after", "stop"): 2,
     ("tests/e2e/stack_groups.py", "make_commands", "down"): 4,
     ("tests/e2e/catalog_proof.py", "workload_cases", "delete"): 2,
+    ("tests/e2e/stack_groups.py", "starter_command", "down"): 2,
     ("tests/e2e/secret_sinks.py", "<module>", "stop"): 2,
     ("tests/e2e/secret_sinks.py", "<module>", "rm"): 2,
     ("tests/e2e/secret_sinks.py", "<module>", "down"): 2,
     ("tests/e2e/secret_sinks.py", "Stack.stop", "stop"): 2,
     ("tests/e2e/stack_kafka.py", "restart", "kill"): 3,
-    ("tests/e2e/stack_jobs_records.py", "retention", "prune_old_runs_job"): 3,
+    ("tests/e2e/stack_jobs_records.py", "retention", "prune_old_runs_job"): 2,
 }
 
 
@@ -741,11 +754,9 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/stack_admission.py", "<module>"): ("28e35beb2b42",),
     ("tests/e2e/stack_airbyte.py", "<module>"): (
         "e2e374e965c3",
-        "1515a7267d4f",
+        "4293057312d9",
     ),
-    ("tests/e2e/stack_airbyte.py", "Host.run"): ("1408c8097448",),
     ("tests/e2e/stack_airbyte.py", "connect_script"): ("0852518f0aef",),
-    ("tests/e2e/stack_airbyte.py", "case_database"): ("a9bbb73f0ca8",),
     ("tests/e2e/stack_caddy.py", "<module>"): (
         "4b3b5916c6df",
         "e6e9a7abae72",
@@ -796,18 +807,31 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
         "dfe878a66135",
         "cb8aaef2bbb2",
         "376bd041ed03",
+        "589873a2e7f0",
+        "c5ccc7fb385b",
+    ),
+    ("tests/e2e/stack_groups.py", "starter_command"): (
+        "a1e50010c752",
+        "02b1281724a0",
+        "0b8158608852",
+        "3da13c556bb9",
+        "af5c0bcb43cc",
+    ),
+    ("tests/e2e/stack_groups.py", "starter_unit"): (
+        "5ba141dd84c0",
+        "bae9d250c232",
     ),
     ("tests/e2e/stack_groups.py", "start_base"): ("7d10ddfcc9df",),
     ("tests/e2e/stack_groups.py", "make_commands"): (
         "3a398cd62ba2",
-        "7d838c871a07",
+        "b68b5b46f04b",
         "30a78c5c64a8",
         "7b20637da9e4",
         "373a0062b842",
         "5cd3bdb7b5c6",
         "7b20637da9e4",
         "b67c13149b76",
-        "c7bb26aeddaf",
+        "0efde0efed08",
         "7b20637da9e4",
     ),
     ("tests/e2e/stack_groups.py", "k3s_access"): (
@@ -828,10 +852,11 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
         "4120ea618eb6",
     ),
     ("tests/e2e/stack_groups.py", "k3s_job_pod_cleanup"): (
-        "65acaa34ea6d",
         "cae2d0f9488d",
+        "187e4be5ccad",
+        "65acaa34ea6d",
         "b8e33cd5b767",
-        "af6136ab1abd",
+        "81cbcb5dfdb3",
         "67abedce40c7",
         "5bc5f34a28da",
         "4120ea618eb6",
@@ -840,7 +865,7 @@ SCRIPT_SITES: dict[tuple[str, str], tuple[str, ...]] = {
     ("tests/e2e/stack_groups.py", "stop_is_built"): ("633cb6a2b2a6",),
     ("tests/e2e/stack_jobs_records.py", "<module>"): (
         "d200addcd22a",
-        "6c106f24e74e",
+        "a17fcaae3b42",
     ),
     ("tests/e2e/stack_jobs_records.py", "first_start"): ("7d10ddfcc9df",),
     ("tests/e2e/stack_jobs_records.py", "retention"): ("f118cb2355c6",),

@@ -24,18 +24,20 @@ def run(name: str, status: str, age_days: float | None) -> EndedRun:
 
 
 class Store:
-    def __init__(self, folders: Path | None = None, fail_folder: bool = False) -> None:
+    def __init__(self, folders: Path | None = None, fail_folder: bool = False, no_folder: str = "") -> None:
         self.calls: list[tuple[str, str]] = []
         self.folders = folders
         self.fail_folder = fail_folder
+        self.no_folder = no_folder
 
-    def ensure_folder(self, run_id: str) -> None:
+    def ensure_folder(self, run_id: str) -> bool:
         self.calls.append(("folder", run_id))
         if self.fail_folder:
             raise OSError("the run folders are read-only")
         if self.folders is not None and not (self.folders / run_id).exists():
             (self.folders / run_id).mkdir()
             (self.folders / run_id / "record.json").write_text("{}\n")
+        return run_id != self.no_folder
 
     def delete_compute_logs(self, run_id: str) -> None:
         self.calls.append(("logs", run_id))
@@ -77,6 +79,12 @@ class PruneTest(unittest.TestCase):
         with self.assertRaises(OSError):
             prune([run("old", "SUCCESS", 40)], NOW, store)
         self.assertEqual([("folder", "old")], store.calls)
+
+    def test_a_run_with_no_folder_loses_nothing_and_is_not_called_removed_and_the_next_one_goes(self) -> None:
+        store = Store(no_folder="lost")
+        removed = prune([run("lost", "SUCCESS", 40), run("old", "SUCCESS", 40)], NOW, store)
+        self.assertEqual(["old"], [item.run_id for item in removed])
+        self.assertEqual([("folder", "lost"), ("folder", "old"), ("logs", "old"), ("run", "old")], store.calls)
 
     def test_a_second_pass_over_the_same_runs_removes_nothing_more(self) -> None:
         store = Store()

@@ -56,6 +56,7 @@ from scripts import results
 from scripts.process import run_command as launch
 from scripts.project_config import ROOT
 from scripts.stack import groups as groups_module
+from scripts.stack import host_starter
 from scripts.stack.groups import settings_from_environment
 from scripts.stack.groups_k3s import SCALED
 from tests.e2e import run_record
@@ -87,8 +88,9 @@ IMAGE = f"p3_groups_{RUN_HEX}_code:probe"
 # The runner's constants that these tests read, written out: an expectation that takes its value from the runner would follow a wrong change of it, so the
 # change fails ``PinnedConstants``. Every constant that this file reads is here or in ``NOT_PINNED``.
 PINNED: dict[str, Any] = {
+    "CANCEL_HOLD_SECONDS": 240,
     "CODE_SERVICE": "dagster_code_location",
-    "EVENTS_QUERY": '{ logsForRun(runId: "%s") { __typename ... on EventConnection { events { __typename ... on MessageEvent { message } '
+    "EVENTS_QUERY": '{ logsForRun(runId: "%s") { __typename ... on EventConnection { hasMore events { __typename ... on MessageEvent { runId message } '
     "... on ErrorEvent { error { message stack causes { message stack } } } } } } }",
     "FIGURES": "reserve 4096 MiB, supporting services 0 MiB, group 32 MiB, available 4100 MiB",
     "GROUP": "probe_group",
@@ -99,6 +101,7 @@ PINNED: dict[str, Any] = {
     "JOB": "group_probe_job",
     "LARGE_AVAILABLE_MIB": 30000,
     "LAUNCH": "mutation($p: ExecutionParams!) { launchRun(executionParams: $p) { __typename ... on LaunchRunSuccess { run { runId } } } }",
+    "LAUNCH_TAG": "stack_groups/launch",
     "LOCATION": "surgical_risk",
     "NOT_HEALTHY_LINE": "refused: group not healthy",
     "PLAIN_LIST": ("config", "--services"),
@@ -107,7 +110,7 @@ PINNED: dict[str, Any] = {
     "REFUSED_CASE": "a name of the run's launch",
     "REPOSITORY": "__repository__",
     "RUN_DEADLINE_SECONDS": 300,
-    "RUN_QUERY": '{ runOrError(runId: "%s") { __typename ... on Run { status tags { key value } } } }',
+    "RUN_QUERY": '{ runOrError(runId: "%s") { __typename ... on Run { runId status startTime endTime tags { key value } } } }',
     "SHARED": "probe_shared",
     "SMALL_AVAILABLE_MIB": 4100,
     "SOCKET_GROUP_STAND_IN": "socket-group-not-read-yet",
@@ -125,7 +128,7 @@ PINNED: dict[str, Any] = {
     "WORKER": "probe_worker",
 }
 # The Compose texts that a stand-in reads as its input and the empty pair of streams that a stand-in answers: no expectation takes its value from them.
-NOT_PINNED = {"NO_STREAMS", "SHARED_FILE", "STUCK_FILE", "WORKER_FILE"}
+NOT_PINNED = {"LIMIT_ENTRIES", "NO_STREAMS", "SHARED_FILE", "STUCK_FILE", "WORKER_FILE"}
 # The services of each group in the local run's own limits file, in name order: what a stop of the group names once the run has started them.
 MEMBERS = {
     "probe_group": ("probe_worker",),
@@ -144,14 +147,18 @@ JOB_VERDICTS = dict.fromkeys(
     ),
     True,
 )
-SERVICE_STATES = {
-    (1, "probe_worker"): "exited",
-    (2, "probe_worker"): "exited",
-    (3, "probe_stuck"): "exited",
-    (4, "probe_worker"): "running",
-    (4, "probe_shared"): "exited",
-    (5, "probe_worker"): "exited",
-    (5, "probe_shared"): "running",
+# Each read of a container of the job cases by the number of jobs before it and its service, in order: the state and the moment of the start.
+CONTAINER_READS: dict[tuple[int, str], list[str]] = {
+    (0, "probe_worker"): ["exited 0"],
+    (1, "probe_worker"): ["exited 1"],
+    (2, "probe_worker"): ["exited 2"],
+    (2, "probe_stuck"): ["absent"],
+    (3, "probe_stuck"): ["exited 3"],
+    (3, "probe_worker"): ["running 4"],
+    (4, "probe_worker"): ["running 4", "exited 4"],
+    (4, "probe_shared"): ["running 0", "exited 0"],
+    (5, "probe_worker"): ["exited 5"],
+    (5, "probe_shared"): ["running 5"],
 }
 # The complete list of the services of the local run's project without a profile.
 WHOLE_PLAIN_LIST = "".join(f"{name}\n" for name in ("postgres", "dagster_code_location", "dagster_daemon", "dagster_webserver", "probe_shared"))
@@ -175,6 +182,7 @@ def bare_groups(runner: Any, kind: str = "Groups") -> Any:
     groups.compose = Path(tempfile.gettempdir()) / f"no_compose_folder_{RUN_HEX}"
     groups.pod_names = {}
     groups.ledger = inherited_workloads.StartLedger()
+    groups.launched, groups.cancels, groups.outstanding = set(), [], {}
     return groups
 
 
@@ -235,13 +243,23 @@ class Commands:
         return done(code, streams.out, streams.err)
 
 
+def launch_value(parameters: dict[str, Any]) -> str:
+    """The value of the one tag that a launch sends, which is the launch's own: the runner's fixed key and a random value. Any other metadata is an error."""
+    (tag,) = parameters["executionMetadata"]["tags"]
+    if parameters["executionMetadata"] != {"tags": [{"key": PINNED["LAUNCH_TAG"], "value": tag["value"]}]} or not re.fullmatch(r"[0-9a-f]{32}", tag["value"]):
+        raise AssertionError(f"the launch does not send one tag of its own: {parameters['executionMetadata']}")
+    return str(tag["value"])
+
+
 class Dagster:
     """The Dagster web server of a case: the real ``run_job`` launches over it, waits for the end of its run and reads its tags and events. ``runs`` are the
-    status, the tags and the events of each run in turn, and the last one answers every later launch. A run is read as started before it is read as ended,
-    and each launch is recorded as it was submitted."""
+    status, the tags and the events of each run in turn, and the last one answers every later launch. A run is read as started, by the check of its launch and
+    once more, before it is read as ended, and each launch is recorded as it was submitted. A run keeps the tag that its launch sent and gives it back, but the
+    runs whose numbers are in ``earlier``: the answer to that launch names a run that something else launched before."""
 
-    def __init__(self, runner: Any, *runs: tuple[str, dict[str, str], str]) -> None:
-        self.runner, self.runs = runner, runs
+    def __init__(self, runner: Any, *runs: tuple[str, dict[str, str], str], earlier: tuple[int, ...] = ()) -> None:
+        self.runner, self.runs, self.earlier = runner, runs, earlier
+        self.values: list[str] = []
         self.launched: list[tuple[str, bool, dict[str, Any]]] = []
         self.order: list[Any] = []
         self.deadlines: list[float] = []
@@ -264,20 +282,33 @@ class Dagster:
             group, fail = settings["resources"]["group"]["config"], settings["ops"]["group_probe"]["config"]["fail"]
             selector = {"repositoryLocationName": runner.LOCATION, "repositoryName": runner.REPOSITORY, "jobName": runner.JOB}
             whole = {"selector": selector, "runConfigData": {"resources": {"group": {"config": group}}, "ops": {"group_probe": {"config": {"fail": fail}}}}}
-            if parameters != whole:
+            if {name: value for name, value in parameters.items() if name != "executionMetadata"} != whole:
                 raise AssertionError(f"the launch is not of the runner's job: {parameters}")
+            self.values.append(launch_value(parameters))
+            if len(set(self.values)) != len(self.values):
+                raise AssertionError("two launches send the same tag")
             self.launched.append((group["group"], fail, {name: value for name, value in group.items() if name != "group"}))
             self.order.append(self.launched[-1])
             self.reads = 0
             return 200, json.dumps({"data": {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": self.run_id}}}})
         status, tags, events = self.runs[min(len(self.launched), len(self.runs)) - 1]
         if request["query"] == runner.EVENTS_QUERY % self.run_id:
-            return 200, events
+            return 200, events.replace(json.dumps(EVENT_RUN), json.dumps(self.run_id))
         if request["query"] != runner.RUN_QUERY % self.run_id:
             raise AssertionError("the request reads another run than the one that was launched")
         self.reads += 1
-        found = {"status": status if self.reads > 1 else "STARTED", "tags": [{"key": key, "value": value} for key, value in tags.items()]}
-        return 200, json.dumps({"data": {"runOrError": {"__typename": "Run", **found}}})
+        found = {
+            "status": status if self.reads > 2 else "STARTED",
+            "startTime": 5.75,
+            "endTime": 6.75,
+            "tags": [{"key": key, "value": value} for key, value in {**tags, **self.own_tag}.items()],
+        }
+        return 200, json.dumps({"data": {"runOrError": {"__typename": "Run", "runId": self.run_id, **found}}})
+
+    @property
+    def own_tag(self) -> dict[str, str]:
+        """The tag of the last launch, which its run holds, or none for a run that this launch did not start."""
+        return {} if not self.values or len(self.values) in self.earlier else {PINNED["LAUNCH_TAG"]: self.values[-1]}
 
     @property
     def run_id(self) -> str:
@@ -289,17 +320,24 @@ def quiet_commands(case: unittest.TestCase, runner: Any) -> Commands:
     return Commands(case, runner, lambda _action, _group, _direct: (0, runner.NO_STREAMS))
 
 
+# The run of the events of these tests. The stand-in web server gives them the ID of the run that it launched.
+EVENT_RUN = "synthetic_run"
 # Each run of Dagster logs engine events, and one that reports no error is answered with a null error.
-ENGINE_EVENT = {"__typename": "EngineEvent", "message": "Executing steps in process (pid: 1)", "error": None}
+ENGINE_EVENT = {"__typename": "EngineEvent", "runId": EVENT_RUN, "message": "Executing steps in process (pid: 1)", "error": None}
 
 
 def events_answer(*events: dict[str, Any]) -> str:
     """The text of a ``logsForRun`` answer that holds ``events`` after the engine event of every run."""
-    return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": [ENGINE_EVENT, *events]}}})
+    return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": [ENGINE_EVENT, *events]}}})
 
 
 def log_event(message: str) -> dict[str, str]:
-    return {"__typename": "LogMessageEvent", "message": message}
+    return {"__typename": "LogMessageEvent", "runId": EVENT_RUN, "message": message}
+
+
+def named(query: str, run_id: str) -> dict[str, str]:
+    """The member ``runId`` of an answer about the run ``run_id``, when ``query`` asks for it, as GraphQL gives it."""
+    return {"runId": run_id} if re.search(r"\brunId\b(?!:)", query) else {}
 
 
 class Registry:
@@ -452,7 +490,7 @@ class LocalRunBesideOtherResources(unittest.TestCase):
         self.assertEqual({"image"}, {kind for kind, _ in kept}, "only the run's image tags are left of what the run made: a run removes none")
         self.assertEqual(set(FOREIGN), set(engine.held) - kept, "only what the run did not make is left")
         record = self.record_of_the_run()
-        self.assertEqual(("fail", run_minimal.CLEAN), (record["outcome"], record["cleanup"]), record["observations"])
+        self.assertEqual(("fail", run_minimal.CLEAN), (record["outcome"], record["cleanup"]))
         self.assertIn("image build", [item["case"] for item in record["observations"] if item["passed"]])
 
     def test_what_appears_under_the_launch_unique_names_of_an_up_whose_process_never_started_is_the_runs_and_is_removed(self) -> None:
@@ -581,7 +619,7 @@ class LocalRunBesideOtherResources(unittest.TestCase):
                 data_cache.write_text(folder / "host.env", text)
                 self.assertEqual(passes, runner.write_socket_group(groups, "993"))
                 expected = text.replace(stand_in, "DOCKER_SOCKET_GID=993\n") if passes else text
-                self.assertEqual(expected, (folder / "host.env").read_text())
+                self.assertTrue(expected == (folder / "host.env").read_text(), "the host's settings are not the wanted ones")
                 self.assertEqual({"the socket's group in the host settings": passes}, verdicts(groups))
 
 
@@ -725,31 +763,65 @@ class ReadsThatFailed(unittest.TestCase):
                 with self.patch:
                     self.assertEqual(health, groups.stack.health("dagster_webserver"))
 
-    def working_reply(self) -> Callable[[str, str, bool], tuple[int, Any]]:
-        """The replies of the working group command: the whole lines of a first start, then of a start with nothing to start."""
+    def after_make_commands(self, *faults: str) -> tuple[dict[str, bool], list[Any]]:
+        """The verdicts of the whole ``make_commands`` and the commands that it sent, over a group command that starts and stops the one container of the test
+        group as the real one does. ``faults`` names what goes wrong."""
         runner = self.runner
-        ups: list[str] = []
+        world: dict[str, Any] = {"container": SERVICE_ID, "state": "exited" if "ran earlier" in faults else "absent", "start": 1}
+        world["state"] = "running" if "ran before and is started again" in faults else world["state"]
 
         def reply(action: str, group: str, _direct: bool) -> tuple[int, Any]:
-            if action != "up" or group != runner.GROUP:
-                return 0, runner.NO_STREAMS
-            ups.append(group)
-            code = "groups_up_started" if len(ups) == 1 else "groups_up_nothing_to_start"
-            return 0, runner.Streams("groups: admission: held progress\n", results.line(code))
+            if group != runner.GROUP:
+                return 0, runner.Streams("", results.line("groups_up_nothing_to_start") if (action, group) == ("up", "supporting") else "")
+            ran = world["state"] == "running" and not ("ran before and is started again" in faults and world["start"] == 1)
+            if action == "up":
+                world.update(start=world["start"] + ((not ran and "claims a start" not in faults) or "a second start restarts" in faults))
+                world.update(state=world["state"] if "claims a start" in faults and not ran else "running")
+                return 0, runner.Streams("groups: admission: held progress\n", results.line("groups_up_nothing_to_start" if ran else "groups_up_started"))
+            if ran:
+                world.update(state="exited", start=world["start"] + ("started again before the stop" in faults))
+                world.update(container="d" * 64 if "another container is stopped" in faults else SERVICE_ID)
+            return 0, runner.Streams("", results.line("groups_down_stopped" if ran else "groups_down_nothing_running"))
 
-        return reply
+        def mark(service: str) -> str:
+            if "unreadable" in faults:
+                return "unreadable"
+            if service != "probe_worker":
+                return f"{'c' * 64} {'exited' if 'the always-on services never ran' in faults else 'running'} 0"
+            return "absent" if world["state"] == "absent" else f"{world['container']} {world['state']} {world['start']}"
 
-    def test_containers_that_could_not_be_read_are_never_the_same_containers_as_before(self) -> None:
-        for mark, passes in ((f"{SERVICE_ID} running 2026-01-01T00:00:00Z", True), ("unreadable", False)):
-            with self.subTest(mark=mark):
-                groups = bare_groups(self.runner)
-                groups.mark = lambda _service, mark=mark: mark
-                groups.status = lambda service: "running" if service != "probe_worker" else "running"
-                commands = Commands(self, self.runner, self.working_reply())
-                over_an_empty_engine(self, groups)
-                commands.serve(groups)
-                self.runner.make_commands(groups)
-                group, large = self.runner.GROUP, self.runner.LARGE_AVAILABLE_MIB
+        groups = bare_groups(runner)
+        groups.mark = mark
+        commands = Commands(self, runner, reply)
+        over_an_empty_engine(self, groups)
+        commands.serve(groups)
+        runner.make_commands(groups)
+        self.assertFalse(run_minimal.form_problem(groups.record))
+        judged = ("group-up starts the group", "group-up twice", "group-down stops the group and keeps the shared services", "group-down twice")
+        return {case: passed for case, passed in verdicts(groups).items() if case in judged}, commands.sent
+
+    def test_each_start_and_stop_of_the_group_command_is_judged_by_the_one_container_that_it_started(self) -> None:
+        group, large = self.runner.GROUP, self.runner.LARGE_AVAILABLE_MIB
+        up, again, down, _ = whole = (
+            "group-up starts the group",
+            "group-up twice",
+            "group-down stops the group and keeps the shared services",
+            "group-down twice",
+        )
+        for faults, failed in (
+            ((), set[str]()),
+            (("ran earlier",), set()),
+            (("unreadable",), set(whole)),
+            (("the always-on services never ran",), {up, again, down}),
+            (("ran earlier", "claims a start"), {up, again, down}),
+            (("ran before and is started again",), {up}),
+            (("a second start restarts",), {again, down}),
+            (("another container is stopped",), {down}),
+            (("started again before the stop",), {down}),
+        ):
+            with self.subTest(faults):
+                found, sent = self.after_make_commands(*faults)
+                self.assertEqual(failed, {case for case, passed in found.items() if not passed})
                 self.assertEqual(
                     [
                         ("make", "up", group, large),
@@ -762,11 +834,26 @@ class ReadsThatFailed(unittest.TestCase):
                         ("make", "up", "no_such_group", large),
                         ("command", "up", "no_such_group", large),
                     ],
-                    commands.sent,
+                    sent,
                 )
-                self.assertEqual(passes, verdicts(groups)["group-up starts the group"])
-                self.assertEqual(passes, verdicts(groups)["group-up twice"])
-                self.assertFalse(run_minimal.form_problem(groups.record))
+
+    def test_a_service_ran_since_a_mark_only_when_that_mark_shows_it_absent_exited_or_created_and_not_yet_started(self) -> None:
+        after = f"{SERVICE_ID} running 2"
+        other = "b" * 64
+        for before, since in (
+            ("absent", True),
+            *((f"{container} {state} 1", True) for container in (SERVICE_ID, other) for state in ("exited", "created")),
+            # A container that ran before the launch and was only started again, or one beside it, shows no start of the launch.
+            *((f"{container} {state} 1", False) for container in (SERVICE_ID, other) for state in ("running", "restarting", "paused", "removing", "dead")),
+            (f"{SERVICE_ID} exited 2", False),
+            ("unreadable", False),
+            ("exited", False),
+            ("", False),
+        ):
+            with self.subTest(before=before):
+                self.assertIs(since, self.runner.ran_since(before, after, "running"))
+                self.assertIs(since, self.runner.ran_since(before, after.replace("running", "exited"), "exited"))
+                self.assertFalse(self.runner.ran_since(before, after, "exited"))
 
     def test_the_socket_is_absent_elsewhere_only_when_the_container_itself_says_so(self) -> None:
         for answer, passes in (((0, "absent\n"), True), ((0, "present\n"), False), ((1, ""), False), ((1, "service is not running\n"), False)):
@@ -789,13 +876,8 @@ class ReadsThatFailed(unittest.TestCase):
                 self.assertFalse(run_minimal.form_problem(groups.record))
 
 
-@unittest.skipUnless(present("stack_groups"), ABSENT)
-class OneLaunchPath(unittest.TestCase):
-    """Design M4: each command of the local run that can create a Docker name of the run (an ``up`` of the run's project, a group's ``up``, a job, the image
-    build and the code location's recreate) launches through the one launch path. Each name that it can create reads free first; a name that something else
-    holds launches nothing, marks nothing the run's and the record says so."""
-
-    SUFFIX = "feedcbfb"
+class LocalView(unittest.TestCase):
+    """The runner's view of a local stack over a stand-in engine, for the cases of a class."""
 
     def view(self, engine: Engine, sent: list[str]) -> Any:
         """The runner's view of a local stack over the stand-in ``engine``: each command that would launch adds its kind to ``sent`` instead."""
@@ -810,6 +892,8 @@ class OneLaunchPath(unittest.TestCase):
         groups.registry, groups.compose, groups.project, groups.record = run_registry.Registry(folder, RUN_HEX), folder, PROJECT, record_of(runner)
         groups.cleaner = run_registry.Cleaner(groups.registry, engine)
         groups.reader = engine.apart
+        groups.launched, groups.cancels, groups.outstanding = set(), [], {}
+        groups.ledger = inherited_workloads.StartLedger()
         # Nothing of the project ran before this run (``Groups.read_before``).
         groups.inherited = inherited_workloads.Inherited(PROJECT, frozenset())
         groups.stack = dagster.Stack(dagster.Local(folder, folder, groups.project, groups.registry), groups.record, [])
@@ -820,6 +904,15 @@ class OneLaunchPath(unittest.TestCase):
 
         groups.stack.compose_run = compose_run
         return groups
+
+
+@unittest.skipUnless(present("stack_groups"), ABSENT)
+class OneLaunchPath(LocalView):
+    """Design M4: each command of the local run that can create a Docker name of the run (an ``up`` of the run's project, a group's ``up``, a job, the image
+    build and the code location's recreate) launches through the one launch path. Each name that it can create reads free first; a name that something else
+    holds launches nothing, marks nothing the run's and the record says so."""
+
+    SUFFIX = "feedcbfb"
 
     def launches(self) -> dict[str, tuple[Callable[[Any], object], tuple[str, str], str]]:
         """Each launch of the local run: the call, the name that it can create, which the case lets something else hold, and what it sends."""
@@ -877,22 +970,24 @@ class OneLaunchPath(unittest.TestCase):
 
     def test_a_job_is_submitted_with_its_group_failure_and_settings_and_its_end_tags_and_events_are_read(self) -> None:
         runner: Any = import_runner("stack_groups")
-        groups, dagster = self.view(Engine(), []), Dagster(runner, ("FAILURE", {"synthetic_tag": "none"}, "synthetic events"))
+        groups, dagster = self.view(Engine(), []), Dagster(runner, ("FAILURE", {"synthetic_tag": "none"}, events_answer()))
         groups.stack = dagster.stack()
         found = groups.job([runner.WORKER], runner.GROUP, fail=True, resource={"start_deadline_seconds": 5})
-        self.assertEqual(("synthetic_run_1", "FAILURE", {"synthetic_tag": "none"}, "synthetic events"), found)
+        events = events_answer().replace('"synthetic_run"', '"synthetic_run_1"')
+        self.assertEqual(("synthetic_run_1", "FAILURE", {"synthetic_tag": "none", "stack_groups/launch": dagster.values[0]}, events), found)
         self.assertEqual([(runner.GROUP, True, {"start_deadline_seconds": 5})], dagster.launched)
         self.assertEqual([runner.RUN_DEADLINE_SECONDS], dagster.deadlines)
         for label, answer, expected in (
             ("a launch that gave no run", (500, ""), ("", "no end", {}, "")),
-            ("a run that never ends", None, ("synthetic_run_1", "no end", {}, "")),
+            ("a run that never ends", None, ("synthetic_run_1", "no end", None, "")),
         ):
             with self.subTest(label):
-                dagster = Dagster(runner, ("STARTED", {}, ""))
+                groups, dagster = self.view(Engine(), []), Dagster(runner, ("STARTED", {}, ""))
                 groups.stack = dagster.stack()
                 if answer is not None:
                     groups.stack.target.http = lambda *_request, answer=answer: answer
-                self.assertEqual(expected, groups.job([runner.WORKER], runner.GROUP))
+                run_id, status, tags, events = groups.job([runner.WORKER], runner.GROUP)
+                self.assertEqual(expected, (run_id, status, None if dagster.own_tag and tags == dagster.own_tag else tags, events))
 
     def test_a_request_of_a_job_is_served_by_one_bounded_call_of_the_host_starter_and_no_request_starts_none(self) -> None:
         """The code location asks the host starter for its group: the run, which is the host, calls the starter while it waits for the job."""
@@ -993,6 +1088,316 @@ class OneLaunchPath(unittest.TestCase):
         self.assertEqual([runner.REFUSED_CASE], [item.case for item in groups.record.observations], "the refusal is not the one observation")
 
 
+class CanceledRun(Dagster):
+    """The web server of a run that is canceled, and the containers of the group beside it. Its step holds, as the launch asks, and logs that the group is
+    healthy before the read ``healthy_at`` of its events. A cancel of the run that the server ``accepts`` ends it as CANCELED, and ``ends`` is the status of a
+    run that ended by itself. ``faults`` names what goes wrong."""
+
+    def __init__(
+        self,
+        runner: Any,
+        *faults: str,
+        healthy_at: int = 2,
+        accepts: bool = True,
+        ends: str = "",
+        canceled_id: str = "synthetic_run",
+        tags: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(runner)
+        self.healthy_at, self.accepts, self.ends, self.canceled_id = healthy_at, accepts, ends, canceled_id
+        self.tags, self.faults = {"synthetic_tag": "none"} if tags is None else tags, faults
+        self.steps: list[str] = []
+        self.canceled = False
+
+    def wait_for(self, deadline_seconds: float, probe: Callable[[], object]) -> object:
+        self.deadlines.append(deadline_seconds)
+        return next((answer for answer in (probe() for _ in range(4)) if answer), None)
+
+    def mark(self, service: str) -> str:
+        """The mark of the container of ``service``: the group's own one is absent before the launch, runs until the cancel and is then stopped."""
+        if service != "probe_worker":
+            changed = self.canceled and "a service that ran before is another container" in self.faults
+            stopped = "the others never ran" in self.faults or (self.canceled and "a service that ran before is stopped" in self.faults)
+            read = "unreadable" if "the others are not read" in self.faults else f"{('b' if changed else 'c') * 64}"
+            return read if read == "unreadable" else f"{read} {'exited' if stopped else 'running'} 2026-12-21T00:00:00Z"
+        self.steps.append("mark")
+        if "launch" not in self.steps:
+            started = 5 if "the service ran before" in self.faults else 4 if "the service ran before and was started again" in self.faults else None
+            return "absent" if started is None else f"{SERVICE_ID} running {started}"
+        if not self.canceled:
+            return f"{SERVICE_ID} {'exited' if 'the service ended by itself' in self.faults else 'running'} 5"
+        if "the service still runs" in self.faults:
+            return f"{SERVICE_ID} running 5"
+        replaced, restarted = "the service was replaced" in self.faults, "the service was started again" in self.faults
+        return f"{'d' * 64 if replaced else SERVICE_ID} exited {6 if restarted else 5}"
+
+    def answer(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        runner = self.runner
+        if query == runner.LAUNCH:
+            settings = {"resources": {"group": {"config": {"group": "probe_group"}}}, "ops": {"group_probe": {"config": {"fail": False, "seconds": 240}}}}
+            if variables["p"]["runConfigData"] != settings:
+                raise AssertionError("the launch does not hold the step of the runner's job")
+            self.values.append(launch_value(variables["p"]))
+            self.steps.append("launch")
+            return {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": "synthetic_run"}}}
+        if query == runner.EVENTS_QUERY % "synthetic_run":
+            healthy = self.steps.count("events") + 1 >= self.healthy_at
+            self.steps.append("events")
+            events = [ENGINE_EVENT, *([log_event(PINNED["GROUP_HEALTHY_LINE"])] if healthy else [])]
+            return {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": events}}
+        if query == runner.RUN_QUERY % "synthetic_run":
+            status = self.ends or ("CANCELED" if self.canceled else "QUEUED" if "the run never started" in self.faults else "STARTED")
+            tags = [{"key": key, "value": value} for key, value in {**self.tags, **self.own_tag}.items()]
+            return {"runOrError": {"__typename": "Run", **named(query, "synthetic_run"), "status": status, "startTime": 5.75, "endTime": 6.75, "tags": tags}}
+        if "terminateRun(" not in query or variables != {"id": "synthetic_run"}:
+            raise AssertionError("the request is none of the case")
+        self.steps.append("cancel")
+        self.canceled = self.accepts
+        if not self.accepts:
+            return {"terminateRun": {"__typename": "TerminateRunFailure", "message": "synthetic"}}
+        return {"terminateRun": {"__typename": "TerminateRunSuccess", "run": {"runId": self.canceled_id}}}
+
+    def http(self, port: int, path: str, body: str) -> tuple[int, str]:
+        request = json.loads(body)
+        return 200, json.dumps({"data": self.answer(request["query"], request["variables"])})
+
+
+@unittest.skipUnless(present("stack_groups"), ABSENT)
+class CanceledJob(LocalView):
+    """A job that is canceled while its group is up.
+
+    Failure modes: the cancel is sent before the group is up, so the case shows nothing of a stop, although the step logs that the group is healthy later; a
+    run that never started, that ended by itself or whose cancel was refused counts as canceled; the cancel is sent more than once; a run that is never
+    healthy goes on after the case; the stopped container is not the one that ran when the cancel was sent, or it ended before the cancel; a service that ran
+    before is stopped, or it never ran; the run's record says nothing of what is left."""
+
+    CASE = "job that is canceled while its group is up"
+
+    def setUp(self) -> None:
+        self.runner: Any = import_runner("stack_groups")
+
+    def canceled(self, **options: Any) -> tuple[str, list[str]]:
+        groups, dagster = self.view(Engine(), []), CanceledRun(self.runner, **options)
+        groups.stack, groups.mark = dagster.stack(), dagster.mark
+        run_id, status, tags, _ = groups.job([self.runner.WORKER], self.runner.GROUP, cancel=True)
+        self.assertEqual(("synthetic_run", {"synthetic_tag": "none", **dagster.own_tag}), (run_id, tags))
+        self.assertEqual(1, len(dagster.own_tag))
+        self.assertEqual({self.runner.RUN_DEADLINE_SECONDS}, set(dagster.deadlines))
+        return status, dagster.steps[: dagster.steps.index("cancel") + 1] if "cancel" in dagster.steps else [*dagster.steps, "no cancel"]
+
+    def test_the_run_is_canceled_once_its_step_saw_the_group_healthy_and_never_before(self) -> None:
+        self.assertEqual(("CANCELED", ["launch", "events", "events", "mark", "cancel"]), self.canceled())
+
+    def test_a_run_that_ended_by_itself_is_not_canceled(self) -> None:
+        for status in ("SUCCESS", "FAILURE"):
+            with self.subTest(status):
+                self.assertEqual((status, ["launch", "events", "no cancel"]), self.canceled(ends=status))
+
+    def test_a_run_whose_step_never_sees_the_group_healthy_is_canceled_too_so_that_it_does_not_go_on(self) -> None:
+        self.assertEqual(("CANCELED", ["launch", *["events"] * 4, "mark", "cancel"]), self.canceled(healthy_at=99))
+
+    def test_a_cancel_that_was_refused_or_names_another_run_gives_the_run_no_known_end(self) -> None:
+        for options in ({"accepts": False}, {"canceled_id": "another_run"}):
+            with self.subTest(**options):
+                self.assertEqual("no end", self.canceled(**options)[0])
+
+    LEFT = {"surgical_risk/group/probe_group/stopped": "probe_worker", "surgical_risk/group/probe_group/left_running": "none"}
+
+    def case(self, *faults: str, record: dict[str, Any] | None = None, no_folder: bool = False, cancels: int = 1, **options: Any) -> bool:
+        """The verdict of the case over the whole job, in which everything holds but ``faults``, the run's ``record`` and ``options`` of the web server. The
+        runner's one sender of a cancel is called ``cancels`` times."""
+        groups, dagster = self.view(Engine(), []), CanceledRun(self.runner, *faults, **{"tags": self.LEFT, **options})
+        groups.stack, groups.mark = dagster.stack(), dagster.mark
+        kept = None if no_folder else record or {"outcome": "canceled", "tags": self.LEFT}
+        groups.folder_of = lambda run_id: {"synthetic_run": kept}[run_id]
+        real = groups.cancel
+        groups.cancel = lambda *given: [real(*given) for _ in range(cancels)][-1]
+        self.runner.canceled_job(groups)
+        self.assertEqual([self.CASE], list(verdicts(groups)))
+        self.assertFalse(run_minimal.form_problem(groups.record))
+        return verdicts(groups)[self.CASE]
+
+    def test_the_case_needs_each_of_its_conditions(self) -> None:
+        self.assertTrue(self.case())
+        unknown = {"surgical_risk/group/probe_group/stopped": "none", "surgical_risk/group/probe_group/left_running": "unknown"}
+        for label, options in (
+            ("a run that succeeded by itself", {"ends": "SUCCESS"}),
+            ("a run that was canceled by something else", {"ends": "CANCELED"}),
+            ("a cancel that was refused", {"accepts": False}),
+            ("a cancel that was accepted for another run", {"canceled_id": "another_run"}),
+            ("a cancel that was sent twice", {"cancels": 2}),
+            ("a step that never saw the group healthy", {"healthy_at": 99}),
+            ("a step that saw the group healthy only after the cancel", {"healthy_at": 5}),
+            ("the tags do not know what is left", {"tags": unknown}),
+            ("the run has no folder", {"no_folder": True}),
+            ("the record has another outcome", {"record": {"outcome": "fail", "tags": self.LEFT}}),
+            ("the record does not know what is left", {"record": {"outcome": "canceled", "tags": unknown}}),
+            ("the record says nothing of what is left", {"record": {"outcome": "canceled", "tags": {}}}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(self.case(**options))
+        for fault in (
+            "the run never started",
+            "the service ran before",
+            "the service ran before and was started again",
+            "the service ended by itself",
+            "the service still runs",
+            "the service was replaced",
+            "the service was started again",
+            "the others never ran",
+            "the others are not read",
+            "a service that ran before is another container",
+            "a service that ran before is stopped",
+        ):
+            with self.subTest(fault):
+                self.assertFalse(self.case(fault))
+
+    def test_the_folder_of_a_run_is_read_only_once_the_run_ended(self) -> None:
+        groups = self.view(Engine(), [])
+        for ends, read in (("", False), ("CANCELED", True)):
+            asked: list[tuple[str, ...]] = []
+
+            def compose_run(*words: str, asked: list[tuple[str, ...]] = asked, **_: Any) -> tuple[int, str]:
+                asked.append(words)
+                return 0, "{}"
+
+            groups.stack = CanceledRun(self.runner, ends=ends).stack()
+            groups.stack.compose_run = compose_run
+            with self.subTest(ends=ends):
+                self.assertIsNone(groups.folder_of("synthetic_run"))
+                self.assertEqual(read, bool(asked))
+        self.assertEqual(None, groups.folder_of(""), "a launch that gave no run has no folder")
+
+
+class StarterWorld:
+    """This computer as the host starter sees it: the worker's container, which the starter's own code starts and stops by the run's limits file when the
+    runner sends the starter's command. ``faults`` names what goes wrong."""
+
+    def __init__(self, compose: Path, faults: frozenset[str]) -> None:
+        self.compose, self.faults, self.engine = compose, faults, Engine()
+        self.state, self.starts = "running" if "ran before" in faults else "absent", 0
+        self.codes: list[str] = []
+        self.always_on = 0
+        self.container, self.steady_reads = SERVICE_ID, 0
+
+    def mark(self, service: str) -> str:
+        if service != "probe_worker":
+            return f"{'c' * 64} {'exited' if 'always-on container never ran' in self.faults else 'running'} {self.always_on}"
+        if self.codes == ["done", "done"] and "ends by itself before the stop" in self.faults:
+            # The read that judges the second start still sees it run.
+            self.state, self.steady_reads = "exited" if self.steady_reads else self.state, self.steady_reads + 1
+        return "absent" if self.state == "absent" else f"{self.container} {self.state} {self.starts}"
+
+    def health(self, service: str) -> str:
+        if service != "probe_worker":
+            raise AssertionError("the case waits for the health of the group's service only")
+        if "replaced before it is healthy" in self.faults:
+            self.container = "d" * 64
+        return "starting" if "never healthy" in self.faults else "healthy"
+
+    def start(self, _settings: Any, _limits: Any, group: Any) -> None:
+        if group.compose != ("probe_worker",):
+            raise AssertionError("the start names more than the group's service")
+        if "start fails" in self.faults:
+            raise groups_module.GroupError("synthetic")
+        if self.state != "running" or "second start restarts" in self.faults:
+            self.state, self.starts = "running", self.starts + 1
+
+    def stop(self, _settings: Any, _limits: Any, _group: Any, keep: Any) -> None:
+        if tuple(keep):
+            raise AssertionError("the stop keeps a service that the run started")
+        if "always-on container changes" in self.faults:
+            self.always_on += 1
+        if self.state == "exited" and "second stop changes" in self.faults:
+            self.starts += 1
+        if self.state == "running":
+            self.container = "d" * 64 if "another container is stopped" in self.faults else self.container
+            self.starts += "started again before it is stopped" in self.faults
+        self.state = "running" if "stop leaves it" in self.faults else "exited"
+
+    def run(self, program: str, words: list[str], *, env: dict[str, str], timeout: float, keep_newlines: bool, cwd: Path | None = None) -> SimpleNamespace:
+        """The one process launcher of the runner: the reads of the gate reach the engine, and any other command must be the host starter's own."""
+        if program == "docker":
+            return done(*self.engine.apart(bare_words(program, words)))
+        requests, answers = (self.compose.parent / name for name in ("start_requests", "start_results"))
+        whole = ["-m", "scripts.stack.host_starter", "--requests", str(requests), "--results", str(answers)]
+        own = {"COMPOSE_PROJECT_NAME": PROJECT, "STACK_COMPOSE_DIRECTORY": str(self.compose)}
+        if (program, words, cwd, {name: env.get(name) for name in own}) != (docker_gate.STARTERS["python"], whole, ROOT, own):
+            raise AssertionError("the command is not the host starter's")
+        settings = groups_module.Settings(compose_directory=self.compose, project=PROJECT)
+        steps = host_starter.Steps(self.start, self.stop, lambda *_: self.refused_job())
+        self.codes += host_starter.run_once(requests, answers, settings, steps)
+        return done(0)
+
+    def refused_job(self) -> Any:
+        raise AssertionError("the case runs no one-off job")
+
+
+@unittest.skipUnless(present("stack_groups"), ABSENT)
+class StarterCommandCase(LocalView):
+    """The test group started and stopped by the host starter's own command.
+
+    Failure modes: the case calls make or the group command and never the starter; a request that failed counts as done; a service that is up but not healthy
+    counts as started; a second start or stop changes the container; the stop reaches a service that the run did not start; a group that ran before is taken
+    for the run's own start; the stopped container is another one than the start made, was started again, never ran, or ended by itself before the stop."""
+
+    START, STOP = "start by the host starter's command, twice", "stop by the host starter's command, twice"
+
+    def setUp(self) -> None:
+        self.runner: Any = import_runner("stack_groups")
+
+    def judged(self, *faults: str) -> tuple[dict[str, bool], StarterWorld]:
+        groups = self.view(Engine(), [])
+        folder = groups.compose
+        groups.compose = folder / "compose"
+        (groups.compose / "services").mkdir(parents=True)
+        for path in (folder / "services").iterdir():
+            path.rename(groups.compose / "services" / path.name)
+        (groups.compose / "limits.yml").write_text((ROOT / "compose" / "limits.yml").read_text().rstrip("\n") + "\n" + self.runner.LIMIT_ENTRIES)
+        requests, answers = folder / "start_requests", folder / "start_results"
+        (requests / "ready").mkdir(parents=True)
+        answers.mkdir()
+        (groups.compose / "host.env").write_text(f"START_REQUESTS_ACCESS_DIR={requests}\nSTART_RESULTS_ACCESS_DIR={answers}\n")
+        world = StarterWorld(groups.compose, frozenset(faults))
+        groups.mark = world.mark
+        groups.stack.sleep = lambda _seconds: None
+        groups.stack.health = world.health
+        groups.stack.wait_for = lambda _seconds, probe: probe() or probe()
+        with mock.patch.object(self.runner, "run_command", world.run):
+            self.runner.starter_command(groups)
+        self.assertFalse(run_minimal.form_problem(groups.record))
+        return verdicts(groups), world
+
+    def test_the_group_is_started_healthy_and_stopped_by_the_starter_s_command_and_a_second_call_changes_nothing(self) -> None:
+        found, world = self.judged()
+        self.assertEqual({self.START: True, self.STOP: True}, found)
+        self.assertEqual((["done"] * 4, "exited", 1), (world.codes, world.state, world.starts))
+
+    def test_each_condition_of_the_two_verdicts_is_needed(self) -> None:
+        for fault, failed in (
+            ("ran before", {self.START}),
+            # A service that never ran, or that is not the one that the first start made, was not stopped by the stop.
+            ("start fails", {self.START, self.STOP}),
+            ("never healthy", {self.START}),
+            ("replaced before it is healthy", {self.START, self.STOP}),
+            ("second start restarts", {self.START, self.STOP}),
+            ("ends by itself before the stop", {self.STOP}),
+            ("another container is stopped", {self.STOP}),
+            ("started again before it is stopped", {self.STOP}),
+            ("stop leaves it", {self.STOP}),
+            ("second stop changes", {self.STOP}),
+            ("always-on container changes", {self.STOP}),
+            ("always-on container never ran", {self.START, self.STOP}),
+        ):
+            with self.subTest(fault):
+                found, _ = self.judged(fault)
+                self.assertEqual(failed, {case for case, passed in found.items() if not passed})
+
+    def test_a_request_that_the_starter_never_answers_is_no_start_and_no_stop(self) -> None:
+        with mock.patch.object(host_starter, "run_once", return_value=[]), mock.patch.object(self.runner, "STARTER_SECONDS", 0.2):
+            self.assertEqual({self.START: False, self.STOP: False}, self.judged()[0])
+
+
 @unittest.skipUnless(present("stack_groups"), ABSENT)
 class AnswersThatHoldAnError(unittest.TestCase):
     """Rule E9: a GraphQL answer is read only by ``graphql_reply``: an ``errors`` member at any level, another type of the union, an event that is not complete
@@ -1001,11 +1406,12 @@ class AnswersThatHoldAnError(unittest.TestCase):
     def groups(self, text: str, status: int = 200) -> Any:
         runner: Any = import_runner("stack_groups")
         groups = runner.Groups.__new__(runner.Groups)
+        groups.launched, groups.outstanding, groups.ledger = set(), {}, inherited_workloads.StartLedger()
         groups.stack = SimpleNamespace(port=3000, target=SimpleNamespace(http=lambda port, path, body: (status, text)))
         return groups
 
     def test_a_whole_answer_is_read_and_one_that_holds_an_errors_member_beside_its_data_is_not(self) -> None:
-        data = {"runOrError": {"__typename": "Run", "status": "SUCCESS", "tags": []}}
+        data = {"runOrError": {"__typename": "Run", "runId": "synthetic_run", "status": "SUCCESS", "startTime": 5.75, "endTime": 6.75, "tags": []}}
         self.assertEqual("SUCCESS", self.groups(json.dumps({"data": data})).finished("synthetic_run"))
         for label, document in (("a list", [{"message": "synthetic"}]), ("an empty list", []), ("null", None)):
             with self.subTest(label):
@@ -1016,24 +1422,119 @@ class AnswersThatHoldAnError(unittest.TestCase):
         launch = {"data": {"launchRun": {"__typename": "PythonError", "run": {"runId": "synthetic_run"}}}}
         self.assertEqual("", self.groups(json.dumps(launch)).launch(runner.GROUP))
         success = {"data": {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": "synthetic_run"}}}}
-        self.assertEqual("synthetic_run", self.groups(json.dumps(success)).launch(runner.GROUP))
+        self.assertEqual("synthetic_run", self.launching(json.dumps(success)).launch(runner.GROUP))
         twice = '{"data":{"launchRun":{"__typename":"PythonError"}},"data":' + json.dumps(success["data"]) + "}"
-        self.assertEqual("", self.groups(twice).launch(runner.GROUP))
-        partial = {"data": {"runOrError": {"__typename": "Run", "status": "SUCCESS"}}}
+        self.assertEqual("", self.launching(twice).launch(runner.GROUP))
+        self.assertEqual("", self.launching(json.dumps(launch)).launch(runner.GROUP))
+        partial = {"data": {"runOrError": {"__typename": "Run", "runId": "synthetic_run", "status": "SUCCESS", "startTime": 5.75, "endTime": 6.75}}}
         self.assertIsNone(self.groups(json.dumps(partial)).finished("synthetic_run"))
         self.assertEqual("", self.groups(json.dumps(success), status=500).launch(runner.GROUP))
 
+    LAUNCHED = json.dumps({"data": {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": "synthetic_run"}}}})
+
+    def launching(self, answer: str, held: Callable[[str], list[tuple[str, str]]] | None = None, *, run_id: str = "synthetic_run", status: int = 200) -> Any:
+        """The view of a web server that answers each launch with ``answer`` and each question about a run with a succeeded run ``run_id``, with the HTTP status
+        ``status``. The run holds the rows of tags that ``held`` gives for the value that the last launch sent: without it, the launch's own tag beside
+        another. ``self.sent`` holds what each launch sent."""
+        self.sent: list[dict[str, Any]] = []
+
+        def http(_port: int, _path: str, body: str) -> tuple[int, str]:
+            request = json.loads(body)
+            if "launchRun" in request["query"]:
+                self.sent.append(request["variables"]["p"].get("executionMetadata", {}))
+                return 200, answer
+            value = next((tag["value"] for tag in self.sent[-1].get("tags", [])), "")
+            rows = [("synthetic_tag", "none"), ("stack_groups/launch", value)] if held is None else held(value)
+            run = {"__typename": "Run", **named(request["query"], run_id), "status": "SUCCESS", "startTime": 5.75, "endTime": 6.75}
+            return status, json.dumps({"data": {"runOrError": {**run, "tags": [{"key": key, "value": text} for key, text in rows]}}})
+
+        groups = self.groups("")
+        groups.stack.target.http = http
+        return groups
+
+    def test_a_launch_counts_only_when_the_run_that_the_answer_names_holds_the_launch_s_own_tag_once(self) -> None:
+        """An answer that names a run of something else, an earlier one that succeeded above all, is no launch: that run cannot hold this launch's value."""
+        runner: Any = import_runner("stack_groups")
+        key, other = "stack_groups/launch", "0" * 32
+        cases: tuple[tuple[str, Callable[[str], list[tuple[str, str]]], dict[str, Any], bool], ...] = (
+            ("the launch's own tag", lambda value: [(key, value)], {}, True),
+            ("the launch's own tag beside others", lambda value: [("synthetic_tag", other), (key, value), ("another_tag", value)], {}, True),
+            ("an earlier run with no tag", lambda _: [], {}, False),
+            ("an earlier run of another launch of this runner", lambda _: [(key, other)], {}, False),
+            ("the value under another key", lambda value: [("synthetic_tag", value)], {}, False),
+            ("the value as a part of another", lambda value: [(key, f"{value}0")], {}, False),
+            ("the tag twice", lambda value: [(key, value), (key, value)], {}, False),
+            ("the tag beside another value of its key", lambda value: [(key, other), (key, value)], {}, False),
+            ("an answer about another run", lambda value: [(key, value)], {"run_id": "another_run"}, False),
+            ("an answer that is not whole", lambda value: [(key, value)], {"status": 500}, False),
+        )
+        for label, held, options, counts in cases:
+            with self.subTest(label):
+                groups = self.launching(self.LAUNCHED, held, **options)
+                self.assertEqual("synthetic_run" if counts else "", groups.launch(runner.GROUP))
+                self.assertEqual({"synthetic_run"} if counts else set(), groups.launched)
+
+    def test_each_launch_sends_one_tag_with_a_new_random_value(self) -> None:
+        runner: Any = import_runner("stack_groups")
+        groups = self.launching(self.LAUNCHED)
+        for _ in range(3):
+            groups.launch(runner.GROUP)
+        values = [launch_value({"executionMetadata": sent}) for sent in self.sent]
+        self.assertEqual((3, 3), (len(values), len(set(values))))
+
+    def about(self, run_id: str, *event_runs: str) -> Any:
+        """The view of a web server whose every answer is about the run ``run_id``, and whose events are those of ``event_runs`` in turn."""
+
+        def http(_port: int, _path: str, body: str) -> tuple[int, str]:
+            query = json.loads(body)["query"]
+            if "logsForRun" in query:
+                events = [{**ENGINE_EVENT, **named(query, item)} for item in event_runs]
+                return 200, json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": events}}})
+            run = {
+                "__typename": "Run",
+                **named(query, run_id),
+                "status": "SUCCESS",
+                "startTime": 5.75,
+                "endTime": 6.75,
+                "tags": [{"key": "synthetic_tag", "value": "none"}],
+            }
+            return 200, json.dumps({"data": {"runOrError": run}})
+
+        groups = self.groups("")
+        groups.stack.target.http = http
+        return groups
+
+    def test_an_answer_about_another_run_than_the_asked_one_is_no_answer(self) -> None:
+        for given in ("synthetic_run", "another_run", "synthetic_run_2", ""):
+            own = given == "synthetic_run"
+            with self.subTest(given):
+                groups = self.about(given, given, given)
+                self.assertEqual("SUCCESS" if own else None, groups.finished("synthetic_run"))
+                self.assertEqual({"synthetic_tag": "none"} if own else {}, groups.tags("synthetic_run"))
+                self.assertIs(own, bool(groups.events("synthetic_run")))
+        for label, runs in (("one event of another run", ("synthetic_run", "another_run")), ("no event at all", ())):
+            with self.subTest(label):
+                self.assertEqual("", self.about("synthetic_run", *runs).events("synthetic_run"))
+
+    def test_a_launch_that_the_answer_gives_an_earlier_run_is_no_launch(self) -> None:
+        runner: Any = import_runner("stack_groups")
+        # The run holds the tag of each launch in turn, so only its ID, which the first launch gave, refuses the second.
+        groups = self.launching(self.LAUNCHED)
+        self.assertEqual(["synthetic_run", ""], [groups.launch(runner.GROUP), groups.launch(runner.GROUP)])
+
     def test_the_events_are_the_text_of_the_answer_and_an_incomplete_event_credits_nothing(self) -> None:
         runner: Any = import_runner("stack_groups")
-        wait = runner.log_event(runner.WAIT_LINE)
+        wait = runner.log_event("synthetic_run", runner.WAIT_LINE)
         whole = events_answer(wait)
         self.assertEqual(whole, self.groups(whole).events("synthetic_run"))
         for label, text in (
             ("an error union", json.dumps({"data": {"logsForRun": {"__typename": "PythonError", "events": [wait]}}})),
-            ("a log event with no message", events_answer(wait, {"__typename": "LogMessageEvent"})),
+            ("a log event with no message", events_answer(wait, {"__typename": "LogMessageEvent", "runId": "synthetic_run"})),
             ("an errors member", json.dumps({"data": json.loads(whole)["data"], "errors": []})),
+            ("a page that more events follow", whole.replace('"hasMore": false', '"hasMore": true')),
         ):
             with self.subTest(label):
+                self.assertNotEqual(whole, text)
                 self.assertFalse(runner.same_event(self.groups(text).events("synthetic_run"), wait))
         self.assertTrue(runner.same_event(whole, wait))
 
@@ -1177,14 +1678,13 @@ class ProbePodsByTheirUid(unittest.TestCase):
         with resource.held(cluster, run) as held, self.assertRaises(group_resource.StopFailure):
             resource.module.stop_service_group(run, held)
         (logged,) = run.errors
-        runner: Any = import_runner("stack_groups")
         other = (results.TABLE[code].advice for code in ("group_stop_incomplete", "k3s_pods_not_deleted"))
-        tags, row = {"surgical_risk/group/ingestion/left_running": "unknown"}, events_answer(runner.log_event(logged))
+        tags, row = {"surgical_risk/group/ingestion/left_running": "unknown"}, events_answer(log_event(logged))
         ends, outlives = ("SUCCESS", dict[str, str](), ""), ("FAILURE", tags, row)
         for label, runs, created, passes in (
             ("the row of the real stop", (ends, outlives), (True, True), [True, True]),
-            *((f"another row: {text}", (ends, ("FAILURE", tags, events_answer(runner.log_event(text)))), (True, True), [True, False]) for text in other),
-            ("the row twice", (ends, ("FAILURE", tags, events_answer(*[runner.log_event(logged)] * 2))), (True, True), [True, False]),
+            *((f"another row: {text}", (ends, ("FAILURE", tags, events_answer(log_event(text)))), (True, True), [True, False]) for text in other),
+            ("the row twice", (ends, ("FAILURE", tags, events_answer(*[log_event(logged)] * 2))), (True, True), [True, False]),
             ("no row", (ends, ("FAILURE", tags, events_answer())), (True, True), [True, False]),
             ("the run that the pod outlives succeeds", (ends, ("SUCCESS", tags, row)), (True, True), [True, False]),
             ("what is left is not unknown", (ends, ("FAILURE", {}, row)), (True, True), [True, False]),
@@ -1236,8 +1736,7 @@ class UnknownGroupOutput(unittest.TestCase):
         ):
             with self.subTest(label):
                 groups = bare_groups(runner)
-                groups.marks = lambda _services: {}
-                groups.status = lambda _service: ""
+                groups.mark = lambda _service: "absent"
 
                 def reply(_action: str, group: str, itself: bool, made: Any = made, direct: Any = direct) -> tuple[int, Any]:
                     return (direct if itself else made) if group == "no_such_group" else (0, runner.NO_STREAMS)
@@ -1315,15 +1814,27 @@ class WholeReplies(unittest.TestCase):
         # The run made and journaled its scratch folder, so a decision that its own command kept there is the run's to remove (``data_cache.remove_own``).
         data_cache.journal_folder(self.scratch)
 
-    def local_groups(self, output: str, kept: str | None, *, state: str = "exited", up: str = "groups_up_started") -> Any:
-        """The local stack of ``admission_from_make``: the start with too little memory says ``output`` and keeps ``kept``, ``state`` is the state of the
-        group's service after it, and the start that fits ends with the row ``up``."""
+    def local_groups(
+        self,
+        output: str,
+        kept: str | None,
+        *,
+        before: str = f"{SERVICE_ID} exited 1",
+        waited: str = f"{SERVICE_ID} exited 1",
+        up: str = "groups_up_started",
+        fits: str = f"{SERVICE_ID} running 2",
+    ) -> Any:
+        """The local stack of ``admission_from_make``: ``before`` is the mark of the group's service before the case, the start with too little memory says
+        ``output`` and keeps ``kept``, ``waited`` is the mark of the group's service after it, and the start that fits ends with the row ``up`` and leaves the
+        mark ``fits``."""
         groups = bare_groups(self.runner)
         groups.compose = self.scratch / "compose"
 
-        def state_of(service: str) -> str:
-            self.commands.order.append(("state of", service))
-            return {"probe_worker": state}[service]
+        marks = iter((before, waited, fits))
+
+        def mark(service: str) -> str:
+            self.commands.order.append(("mark of", service))
+            return next(marks)
 
         def reply(action: str, _group: str, direct: bool) -> tuple[int, Any]:
             if not direct:
@@ -1333,17 +1844,18 @@ class WholeReplies(unittest.TestCase):
                 (groups.local / self.runner.WAIT_FILE).write_text(kept)
             return 75, self.runner.Streams("", output)
 
-        groups.status = state_of
+        groups.mark = mark
         over_an_empty_engine(self, groups)
         self.commands = Commands(self, self.runner, reply)
         self.commands.serve(groups)
         return groups
 
     def assert_wait_steps(self) -> None:
-        """Every step of ``admission_from_make`` in order: the start with too little memory, the read of the service's state that judges it, the start that
-        fits and its stop."""
+        """Every step of ``admission_from_make`` in order: the start with too little memory between the two reads of the service's container that judge it, the
+        start that fits, the read of the container that runs since then, and its stop."""
+        mark = ("mark of", "probe_worker")
         fits, stop = (("make", action, "probe_group", 30000) for action in ("up", "down"))
-        self.assertEqual([("command", "up", "probe_group", 4100), ("state of", "probe_worker"), fits, stop], self.commands.order)
+        self.assertEqual([mark, ("command", "up", "probe_group", 4100), mark, fits, mark, stop], self.commands.order)
 
     def test_the_wait_from_make_passes_only_on_its_whole_line_and_its_whole_kept_decision(self) -> None:
         line, decision = results.line(self.runner.WAIT_CODE), f"{self.runner.WAIT_CODE}\n"
@@ -1369,7 +1881,11 @@ class WholeReplies(unittest.TestCase):
         local.mkdir()
         cases: tuple[tuple[str, str | None, dict[str, str], bool, bool], ...] = (
             ("the decision is of an earlier run", None, {}, False, True),
-            ("the service runs after the wait", decision, {"state": "running"}, False, True),
+            ("the service runs after the wait", decision, {"waited": f"{SERVICE_ID} running 2", "fits": f"{SERVICE_ID} running 3"}, False, True),
+            ("the service was started and stopped", decision, {"waited": f"{SERVICE_ID} exited 2", "fits": f"{SERVICE_ID} running 3"}, False, True),
+            ("the service is another container", decision, {"waited": f"{'b' * 64} exited 1"}, False, True),
+            ("the service ran before and was started again", decision, dict.fromkeys(("before", "waited"), f"{SERVICE_ID} running 1"), False, False),
+            ("the start that fits left the service stopped", decision, {"fits": f"{SERVICE_ID} exited 1"}, True, False),
             ("the start that fits had nothing to start", decision, {"up": "groups_up_nothing_to_start"}, True, False),
         )
         for label, kept, changed, waits, fits in cases:
@@ -1390,7 +1906,7 @@ class WholeReplies(unittest.TestCase):
         healthy = self.runner.GROUP_HEALTHY_LINE
         stuck = self.runner.NOT_HEALTHY_LINE
         worker = self.runner.WORKER
-        start = {"__typename": "ExecutionStepStartEvent", "message": "Started execution of step"}
+        start = {"__typename": "ExecutionStepStartEvent", "runId": EVENT_RUN, "message": "Started execution of step"}
         for label, events, passes in (
             ("the fixed line", events_answer(start, log_event(healthy)), True),
             ("the fixed line after a word", events_answer(start, log_event(f"earlier: {healthy}")), False),
@@ -1436,8 +1952,8 @@ class WholeReplies(unittest.TestCase):
                 groups = bare_groups(self.runner)
                 groups.compose, groups.stack = folder, SimpleNamespace(wait_for=lambda _seconds, probe: True)
                 tags = {f"{self.runner.TAG_PREFIX}/{self.runner.GROUP}/left_running": "none"}
-                groups.job = lambda *_, events=events, tags=tags, **__: ("run", "FAILURE", tags, events)
-                groups.status = lambda _: "exited"
+                groups.job = lambda *_, events=events, tags=tags, **__: ("synthetic_run", "FAILURE", tags, events)
+                groups.mark = lambda _: "id exited start"
                 with (
                     mock.patch.object(self.runner, "recreate_code_location", lambda _: 0),
                     mock.patch.object(self.runner.data_cache, "write_text", lambda path, text: path.write_text(text)),
@@ -1452,16 +1968,18 @@ class WholeReplies(unittest.TestCase):
         self,
         jobs: dict[int, dict[str, Any]] | None = None,
         *,
-        states: dict[tuple[int, str], str] | None = None,
-        marks: dict[int, str] | None = None,
+        reads: dict[tuple[int, str], list[str]] | None = None,
+        always_on: dict[int, str] | None = None,
         up: str = "groups_up_started",
         stops_shared: bool = True,
         made_shared: bool = True,
+        earlier: tuple[int, ...] = (),
     ) -> Any:
         """The stack after the whole ``job_cases``, in which everything holds but what a case changes: ``jobs`` replaces parts of the answer of a job by its
-        number, ``states`` the state of a service and ``marks`` the mark of the containers by the number of jobs before the read, ``up`` the row of the
-        group-up, ``stops_shared`` the answer of the stop of the shared service and ``made_shared`` whether the registry holds that service's container. A
-        state that the case does not read at its place is an error, and every step of the case is compared whole and in order."""
+        number, ``reads`` the reads of a container (``CONTAINER_READS``) and ``always_on`` the mark of the always-on containers by the number of jobs before the
+        read, ``up`` the row of the group-up, ``stops_shared`` the answer of the stop of the shared service, ``made_shared`` whether the registry holds that
+        service's container and ``earlier`` the numbers of the launches whose answer names a run that something else launched before.
+        A read that the case does not make at its place is an error, and every step of the case is compared whole and in order."""
         group, stuck = "surgical_risk/group/probe_group", "surgical_risk/group/probe_stuck"
         stopped = {f"{group}/stopped": "probe_worker", f"{group}/left_running": "none"}
         answers: list[dict[str, Any]] = [
@@ -1473,7 +1991,7 @@ class WholeReplies(unittest.TestCase):
         ]
         for number, changed in (jobs or {}).items():
             answers[number - 1].update(changed)
-        read = {**SERVICE_STATES, **(states or {})}
+        read = {place: iter(found) for place, found in {**CONTAINER_READS, **(reads or {})}.items()}
         order: list[Any] = []
         groups = bare_groups(self.runner)
         groups.probe_secret = PROBE_VALUE
@@ -1485,7 +2003,7 @@ class WholeReplies(unittest.TestCase):
             entries = groups.registry.entries
             # The case looks for it among the containers; a job registers its names over every Docker kind, where one name is one entry.
             groups.registry.entries = lambda *kinds: [entry for entry in entries(*kinds) if kinds != ("container",) or entry.name != shared.name]
-        dagster = Dagster(self.runner, *((answer["status"], answer["tags"], answer["events"]) for answer in answers))
+        dagster = Dagster(self.runner, *((answer["status"], answer["tags"], answer["events"]) for answer in answers), earlier=earlier)
         commands = Commands(self, self.runner, lambda action, _group, _direct: (0, self.runner.Streams("", results.line(up) if action == "up" else "")))
         commands.serve(groups)
         commands.order = dagster.order = order
@@ -1502,23 +2020,31 @@ class WholeReplies(unittest.TestCase):
 
         def marks_of(services: tuple[str, ...]) -> dict[str, str]:
             order.append(("marks of", *services))
-            return {service: (marks or {}).get(len(dagster.launched), f"{SERVICE_ID} running 2026-12-22T00:00:00Z") for service in services}
+            if services == ("probe_worker",):
+                return {service: container(service) for service in services}
+            return {service: (always_on or {}).get(len(dagster.launched), f"{SERVICE_ID} running 2026-12-22T00:00:00Z") for service in services}
 
-        def state_of(service: str) -> str:
-            order.append(("state of", service))
-            return read[len(dagster.launched), service]
+        def container(service: str) -> str:
+            found = next(read[len(dagster.launched), service])
+            return found if found == "absent" or len(found.split()) == 3 else f"{SERVICE_ID} {found}"
 
-        groups.register, groups.cleaner, groups.marks, groups.status = registered, SimpleNamespace(stop=stop), marks_of, state_of
+        def mark_of(service: str) -> str:
+            order.append(("mark of", service))
+            return container(service)
+
+        groups.register, groups.cleaner, groups.marks, groups.mark = registered, SimpleNamespace(stop=stop), marks_of, mark_of
         self.runner.job_cases(groups)
-        always_on = ("marks of", "postgres", "dagster_code_location", "dagster_daemon", "dagster_webserver")
-        names, worker = ("names of", "probe_worker"), ("marks of", "probe_worker")
-        plain, state, shared_state = ("probe_group", False, dict[str, Any]()), ("state of", "probe_worker"), ("state of", "probe_shared")
+        self.assertEqual([], [place for place, more in read.items() if next(more, None) is not None], "a read that the case did not make")
+        supporting = ("marks of", "postgres", "dagster_code_location", "dagster_daemon", "dagster_webserver")
+        names, worker, stuck_mark = ("names of", "probe_worker"), ("marks of", "probe_worker"), ("mark of", "probe_stuck")
+        plain, state, shared_state = ("probe_group", False, dict[str, Any]()), ("mark of", "probe_worker"), ("mark of", "probe_shared")
         whole = [
-            *(always_on, names, plain, state, always_on),
+            *(supporting, state, names, plain, state, supporting),
             *(names, ("probe_group", True, {}), state),
-            *(("names of", "probe_stuck"), ("probe_stuck", False, {"start_deadline_seconds": 25}), ("state of", "probe_stuck")),
-            *(names, ("make", "up", "probe_group", 30000), worker, names, plain, worker, state),
-            *(("make", "down", "probe_group", 30000), *([("stop", shared)] if made_shared else []), shared_state, names, plain, shared_state, state),
+            *(stuck_mark, ("names of", "probe_stuck"), ("probe_stuck", False, {"start_deadline_seconds": 25}), stuck_mark),
+            *(names, ("make", "up", "probe_group", 30000), worker, names, plain, worker),
+            *(("make", "down", "probe_group", 30000), shared_state, *([("stop", shared)] if made_shared else []), shared_state, state),
+            *(names, plain, shared_state, state),
         ]
         self.assertEqual(whole, order)
         return groups
@@ -1534,32 +2060,52 @@ class WholeReplies(unittest.TestCase):
             return {"tags": {f"{group}/stopped": stopped, f"{group}/left_running": running}}
 
         planted, held = log_event("group_probe was asked to fail"), log_event(PROBE_VALUE)
+        # The mark after the first and the second job is also the mark before the next start of the service: one that still runs then fails that case too.
+        both: tuple[tuple[str, tuple[str, str], dict[str, Any]], ...] = (
+            ("the service still runs", (needs, fails), {"reads": {(1, worker): ["running 1"]}}),
+            ("the service still runs after the planted failure", (fails, before), {"reads": {(2, worker): ["running 2"]}}),
+        )
+        for label, pair, changed in both:
+            with self.subTest(label):
+                self.assertEqual({**JOB_VERDICTS, **dict.fromkeys(pair, False)}, verdicts(self.after_job_cases(**changed)))
         faults: tuple[tuple[str, str, dict[str, Any]], ...] = (
+            *((f"the answer to launch {number} names an earlier run", case, {"earlier": (number,)}) for number, case in enumerate(JOB_VERDICTS, start=1)),
+            ("the service ran before the launch and was started again", needs, {"reads": {(0, worker): ["running 0"]}}),
+            ("the stuck service ran before the launch and was started again", never, {"reads": {(2, "probe_stuck"): ["running 2"]}}),
+            ("the group's service ran before the launch with the shared one", left, {"reads": {(4, worker): ["running 4", "running 4"]}}),
             ("the run failed", needs, {"jobs": {1: {"status": "FAILURE"}}}),
-            ("the service still runs", needs, {"states": {(1, worker): "running"}}),
+            ("the service did not start since the launch", needs, {"reads": {(1, worker): ["exited 0"]}}),
             ("the tags name no stopped service", needs, {"jobs": {1: tags("none", "none")}}),
             ("the tags name a service left running", needs, {"jobs": {1: tags(worker, shared)}}),
-            ("an always-on container is another one", needs, {"marks": {1: f"{'b' * 64} running 2026-12-22T00:00:01Z"}}),
+            ("an always-on container is another one", needs, {"always_on": {1: f"{'b' * 64} running 2026-12-22T00:00:01Z"}}),
             ("the run with the planted failure succeeded", fails, {"jobs": {2: {"status": "SUCCESS"}}}),
             ("the planted error is not in the events", fails, {"jobs": {2: {"events": none}}}),
             ("the planted error is there twice", fails, {"jobs": {2: {"events": events_answer(planted, planted)}}}),
-            ("the service still runs after the planted failure", fails, {"states": {(2, worker): "running"}}),
+            ("the service did not start since the launch that fails", fails, {"reads": {(2, worker): ["exited 1"]}}),
             ("the tags name no stopped service after the planted failure", fails, {"jobs": {2: tags("none", "none")}}),
             ("the tags name a service left running after the planted failure", fails, {"jobs": {2: tags(worker, shared)}}),
             ("the run with the stuck service succeeded", never, {"jobs": {3: {"status": "SUCCESS"}}}),
-            ("the stuck service still runs", never, {"states": {(3, "probe_stuck"): "running"}}),
+            ("the stuck service still runs", never, {"reads": {(3, "probe_stuck"): ["running 3"]}}),
+            ("the stuck service never started", never, {"reads": {(3, "probe_stuck"): ["absent"]}}),
+            ("the stuck service did not start since the launch", never, {"reads": {(2, "probe_stuck"): ["exited 3"]}}),
             ("what the stuck run left running is unknown", never, {"jobs": {3: {"tags": {f"{stuck}/left_running": "unknown"}}}}),
             ("the group was up already", before, {"up": "groups_up_nothing_to_start"}),
             ("the run beside the running group failed", before, {"jobs": {4: {"status": "FAILURE"}}}),
-            ("the service that ran before is another container", before, {"marks": {4: f"{'b' * 64} running 2026-12-22T00:00:01Z"}}),
-            ("the service that ran before was stopped", before, {"states": {(4, worker): "exited"}}),
+            ("the group-up did not start the service", before, {"reads": {(3, worker): ["exited 2"], (4, worker): ["exited 2", "exited 2"]}}),
+            ("the service that ran before is another container", before, {"reads": {(4, worker): [f"{'b' * 64} running 4", "exited 4"]}}),
+            ("the service that ran before was started again", before, {"reads": {(4, worker): ["running 5", "exited 4"]}}),
+            ("the service that ran before was stopped", before, {"reads": {(4, worker): ["exited 4", "exited 4"]}}),
             ("the tags name the service that ran before as stopped", before, {"jobs": {4: tags(worker, "none")}}),
             ("the shared service was not stopped before the job", left, {"stops_shared": False}),
             ("the registry holds no container of the shared service", left, {"made_shared": False}),
-            ("the shared service still runs before the job", left, {"states": {(4, shared): "running"}}),
+            ("the shared service still runs before the job", left, {"reads": {(4, shared): ["running 0", "running 0"]}}),
+            ("the shared service did not run before its stop", left, {"reads": {(4, shared): ["exited 0", "exited 0"]}}),
+            ("another container than the shared one is stopped", left, {"reads": {(4, shared): ["running 0", f"{'b' * 64} exited 0"]}}),
             ("the run that starts the shared service failed", left, {"jobs": {5: {"status": "FAILURE"}}}),
-            ("the shared service does not run after the job", left, {"states": {(5, shared): "exited"}}),
-            ("the group's service still runs after the job", left, {"states": {(5, worker): "running"}}),
+            ("the shared service does not run after the job", left, {"reads": {(5, shared): ["exited 5"]}}),
+            ("the shared service did not start since the launch", left, {"reads": {(5, shared): ["running 0"]}}),
+            ("the group's service still runs after the job", left, {"reads": {(5, worker): ["running 5"]}}),
+            ("the group's service did not start since the launch", left, {"reads": {(5, worker): ["exited 4"]}}),
             ("the tags name nothing left running", left, {"jobs": {5: tags(worker, "none")}}),
             ("the tags do not name the group's service", left, {"jobs": {5: tags("none", shared)}}),
         )

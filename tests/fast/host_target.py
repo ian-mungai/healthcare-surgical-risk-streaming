@@ -95,6 +95,10 @@ class HostTarget:
             self._machine = self._ec2_host(start) if self.existing is None else self._existing_machine(self.existing, start)
         return self._machine
 
+    def run_folder(self) -> str:
+        """The name of the machine's folder below ``runs/``, from this computer's own files: no call leaves it."""
+        return load_run(DEFAULT_BINDING).run_id if self.existing is None else VM_RUN_ID
+
     @staticmethod
     def _ec2_host(start: Callable[..., Any]) -> Machine:
         configuration = load_configuration()

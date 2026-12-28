@@ -132,11 +132,18 @@ teardown-plan:
 host-destroy:
 	$(PYTHON) -m scripts.infra.teardown destroy --confirm="$$HOST_CONFIRM"
 
+# The text of GROUP and ONLY reaches the group command raw, as one quoted word each: GROUP is the one name after --, which no text turns into an option, and each
+# word of ONLY is the name of one service. Neither is exported, because Make would expand it. unexport also defines a name that nobody gave, so ONLY gets it only
+# when somebody gave it: group-down tells an absent ONLY from an empty one.
+unexport GROUP
+ifneq ($(origin ONLY),undefined)
+unexport ONLY
+endif
 group-up:
-	$(if $(GROUP),,$(error name the group: make group-up GROUP=<name>))
-	@$(PYTHON) -m scripts.stack.groups up $(GROUP)
+	$(if $(strip $(value GROUP)),,$(error name the group: make group-up GROUP=<name>))
+	@$(PYTHON) -m scripts.stack.groups up -- '$(subst ','\'',$(value GROUP))'
 
 group-down:
-	$(if $(GROUP),,$(error name the group: make group-down GROUP=<name>))
-	$(if $(filter-out undefined,$(origin ONLY)),$(if $(strip $(ONLY)),,$(error ONLY names no service: leave it out to stop the whole group)))
-	@$(PYTHON) -m scripts.stack.groups down $(GROUP) $(foreach name,$(ONLY),--only $(name))
+	$(if $(strip $(value GROUP)),,$(error name the group: make group-down GROUP=<name>))
+	$(if $(filter-out undefined,$(origin ONLY)),$(if $(strip $(value ONLY)),,$(error ONLY names no service: leave it out to stop the whole group)))
+	@$(PYTHON) -m scripts.stack.groups down $(foreach name,$(value ONLY),'$(subst ','\'',--only=$(name))') -- '$(subst ','\'',$(value GROUP))'

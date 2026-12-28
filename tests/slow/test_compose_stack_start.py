@@ -144,10 +144,12 @@ case "$verb" in
       echo $$ > "$here/pull.pid"
       echo "$PPID" > "$here/shell.pid"
       if [ -f "$here/kill_shell" ]; then kill -s KILL "$PPID"; fi
-      while :; do
+      # Longer than any test waits for its end, and never without one: a test run that is cut off leaves no client behind for good.
+      for _ in $(seq 300); do
         [ -d "$DOCKER_CONFIG" ] || touch "$here/folder_gone_early"
         sleep 1
       done
+      exit 1
     fi
     if [ -f "$here/hang_pull" ]; then exec sleep 30; fi ;;
   up)

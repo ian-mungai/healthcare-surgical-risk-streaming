@@ -1,8 +1,8 @@
 """No phase 2 runner reads a recap, a number, a time, a saved label, a memory figure, an expected failure or a deadline itself (owner decision "B",
 Dec 10 2026, card "Shared tool-reply module").
 
-``tests/fast/tool_reply.py`` holds the one reader of each: the strict Ansible recap, the one-number probe and its launch rule, the timer of one named call, the
-evidence writer of fixed labels, and the whole-reply check of a command's own row and product. This scan reads the source of each phase 2 runner and fails for:
+``tests/fast/tool_reply.py`` holds the one reader of each: the strict Ansible recap, the one-number probe and its launch rule, the timer of one named call,
+and the whole-reply check of a command's own row and product. This scan reads the source of each phase 2 runner and fails for:
 
 - ``recap``: a text that names a count of Ansible's recap (``changed=``, ``unreachable=``, ``failed=``, ``ok=``, ``skipped=``, ``rescued=``, ``ignored=``) or
   its ``PLAY RECAP`` header: a pattern or a comparison of a recap outside the module.
@@ -13,7 +13,7 @@ evidence writer of fixed labels, and the whole-reply check of a command's own ro
   reading first) that is kept or returned, outside a loop. A difference that is only compared (a deadline) or taken in a poll loop is no measurement of a
   call. The time of a call is read through ``tool_reply.timed``, which reads the clock around that call alone.
 - ``saved label``: a command label, a log line or a leak entry that a runner kept (``log``, ``commands``, ``outputs``, ``leaks``) read back by a substring
-  test, a split, a prefix or suffix test or a pattern. A label is written through ``tool_reply.Evidence`` and never read back.
+  test, a split, a prefix or suffix test or a pattern. A label that was kept is never read back.
 - ``memory``: a pattern of digits that names two units of ``docker stats`` or a class of their letters, or a table or list of two units: a memory figure
   read outside ``tool_reply.memory_usage`` and ``memory_rows`` (part B, a scope addition of part A's review).
 - ``refusal``: a status that is not 0 (or is 124 or 255, which a runner gives a deadline) as one condition of an ``and`` or as a verdict that is returned, kept
@@ -869,7 +869,7 @@ def reads(result, host):
     found = timed(lambda: host.run())
     until = time.monotonic() + 5
     while time.monotonic() < until:
-        host.log.append(host.evidence.command("a label", 0))
+        host.log.append("a label")
     return counts, number, found, len(host.log), bool(host.commands)
 """
         self.assertEqual([], breaches(source))

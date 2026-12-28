@@ -159,8 +159,6 @@ THIRD_PARTY: dict[tuple[str, str], str] = {
     ("tests/e2e/stack_dagster.py", "web_server"): f"{TOOL}: Docker's inspection of a container",
     ("tests/e2e/stack_groups.py", "socket_mount"): f"{TOOL}: Docker's inspection of a container",
     ("tests/e2e/stack_groups.py", "probe_reply"): SCRIPT_OF_RUNNER,
-    ("tests/e2e/stack_jobs_records.py", "folder"): "a record file that the Dagster step kept, not the reply of a process",
-    ("tests/e2e/stack_jobs_records.py", "probe"): SCRIPT_OF_RUNNER,
     ("tests/e2e/ingestion_host.py", "_graphql_exchange"): SCRIPT_OF_RUNNER,
     ("tests/e2e/ingestion_host.py", "remove_job_pods"): SCRIPT_OF_RUNNER,
     ("tests/e2e/ingestion_host.py", "run_table_check_job"): f"{SCRIPT_OF_RUNNER}: it prints one word of ``JOB_WORDS``",

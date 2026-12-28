@@ -7,6 +7,11 @@ and the safe rerun. A passing, a failing and a canceled run each get a folder.
 The record is built from plain facts (``RunFacts``) so that it has no Dagster import: ``run_records.py`` reads the facts from Dagster. A secret never reaches
 the record: a value under a secret-looking key is replaced, and each such value is also removed from every text of the record. Of a run's error the record keeps
 only the code of its row in the result table (``error_code``), never its text.
+
+An entry of the run folders is the folder of a run only by its content: a ``record.json`` that names the run and its job (``record_of_run``,
+``recorded_folders``). An entry that ends in the run's ID and holds no such record (a file, an empty folder, a broken record) is left as it is, and the run
+gets its folder beside it. When that entry has the very name of the run's folder and is not an empty folder, the write fails with ``OSError`` until an
+operator moves the entry away: each tick of the sensor fails, and the daily job keeps the run and fails.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -236,7 +241,8 @@ def build_record(facts: RunFacts, *, commit: str, environment: Mapping[str, str]
     masked = mask(record, secrets)
     if not isinstance(masked, dict):
         raise TypeError("the masked record is not a mapping")
-    return masked
+    # A record is the run's own only when it names the run and its job (record_of_run), also when a secret of the configuration is a part of their names.
+    return masked | {"run_id": facts.run_id, "job_name": facts.job_name}
 
 
 def folder_name(record: Mapping[str, Any]) -> str:
@@ -244,10 +250,34 @@ def folder_name(record: Mapping[str, Any]) -> str:
     return f"{stamp}_{record['job_name']}_{record['run_id']}"
 
 
+def record_of_run(text: str, run_id: str, job: str) -> dict[str, Any] | None:
+    """The record of a run folder when ``text`` is one whole record that names the run ``run_id`` of ``job``, else None: the one rule of every reader."""
+    try:
+        record = json.loads(text)
+    except ValueError:
+        return None
+    named = isinstance(record, dict) and bool(run_id) and record.get("run_id") == run_id and record.get("job_name") == job
+    return record if named else None
+
+
+def recorded_folders(entries: Iterable[Path], run_id: str, job: str) -> list[Path]:
+    """Those of ``entries`` that hold the record of the run ``run_id`` of ``job``. An entry with no ``record.json`` file or with another text in it is none of
+    them. A record that is there and cannot be read raises ``OSError``: it may be the run's."""
+    found = []
+    for entry in entries:
+        try:
+            text = (entry / "record.json").read_text()
+        except FileNotFoundError, NotADirectoryError, IsADirectoryError, UnicodeDecodeError:
+            continue
+        if record_of_run(text, run_id, job) is not None:
+            found.append(entry)
+    return found
+
+
 def write_record(runs: Path, record: Mapping[str, Any]) -> Path:
-    """Write the record into its folder under ``runs`` and return the folder. A run that has a folder keeps it unchanged."""
+    """Write the record into its folder under ``runs`` and return the folder. A run that has a folder with its record keeps it unchanged."""
     runs.mkdir(parents=True, exist_ok=True)
-    existing = list_folder(runs, f"*_{record['run_id']}")
+    existing = recorded_folders(list_folder(runs, f"*_{record['run_id']}"), record["run_id"], record["job_name"])
     if existing:
         return existing[0]
     text = json.dumps(record, indent=2) + "\n"

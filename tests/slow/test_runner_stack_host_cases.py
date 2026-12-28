@@ -86,8 +86,9 @@ import yaml
 from scripts import results
 from scripts.ingestion.notice import Refusal
 from scripts.project_config import ROOT
+from scripts.stack import host_starter, start_requests
 from scripts.stack.admission import decide, describe
-from scripts.stack.groups import LAKE_PROFILE
+from scripts.stack.groups import LAKE_PROFILE, STARTER_MARGIN_SECONDS, Settings
 from scripts.stack.groups import main as group_command
 from scripts.stack.groups_k3s import SCALED
 from scripts.stack.limits import load_limits
@@ -96,6 +97,7 @@ from tests.fast import host_target, inherited_workloads, run_minimal, run_regist
 from tests.fast.dagster_state_support import launches_bytes
 from tests.fast.gate_stand_in import record as gate_record
 from tests.fast.inherited_support import rows_reply
+from tests.fast.run_folders_stand_in import Entries, RunFolders, states
 from tests.fast.runner_import import ABSENT, import_runner, present
 from tests.fast.test_groups_k3s import Cluster, control
 
@@ -104,6 +106,12 @@ WORKLOADS = ("airbyte-server", "airbyte-worker", "airbyte-minio")
 KEY = "surgical_risk/group/ingestion"
 # The stop step's fixed failure text when a workload of the group still ran at the deadline, and the memory that the stand-in host has available.
 STOP_FAILED_LINE = results.TABLE[Refusal.K3S_STILL_RUNNING.value].advice
+# The start's fixed failure text when a workload of the group was not ready at the deadline.
+NOT_READY_LINE = "refused: k3s not ready"
+# What the step of a job logs once it saw its group ready.
+GROUP_HEALTHY_LINE = "the group's services are running and healthy while the step runs"
+# The start that Dagster gives for each run of the stand-in host, and the name of the run's folder.
+RUN_START, RUN_FOLDER_NAME = 5.75, "19700101T000005Z_group_probe_job_run"
 UP_AVAILABLE_MIB = 16000
 RUN_HEX = "0a1b2c3d"
 # The fixed suffix of each launch-unique name in these tests (``run_registry.launch_name``, design M4).
@@ -165,9 +173,12 @@ class Host:
         self.commands: list[str] = []
         self.scale = dict.fromkeys(WORKLOADS, "1")
         self.left_running = left_running
+        # The workloads that the tag of each job names as stopped.
+        self.stopped = ",".join(sorted(ingestion_members()))
         self.first_up_starts = first_up_starts
         self.at_launch: list[set[str]] = []
         self.ledger = inherited_workloads.StartLedger()
+        self.outstanding: dict[str, Any] = {}
         # The case before (or the run) started every workload of the group, and its confirmed report is in the ledger: the stop of them is owed.
         self.settle(self.ledger.begin(ingestion_members()), inherited_workloads.Owed(ingestion_members(), frozenset()))
         self.submitted: list[tuple[str, bool, dict[str, Any]]] = []
@@ -185,7 +196,43 @@ class Host:
         self.created: dict[str, dict[str, Any]] = {}
         self.sync_pod = ""
         self.cleaner = run_registry.Cleaner(self.registry, lambda _words: (1, ""), cluster=lambda words, stdin=None: self.kubectl_out(*words))
-        self.stack = SimpleNamespace(target=SimpleNamespace(streams=self.target_streams))
+        self.stack = SimpleNamespace(
+            target=SimpleNamespace(streams=self.target_streams),
+            compose_run=self.compose_run,
+            wait_for=lambda _seconds, probe: probe(),
+        )
+        # The folder of the run folders in the code location, which holds the folder of the last run, and the status with which that run ended.
+        self.folders = RunFolders(Path(self.enter_folder("group_host_runs_")))
+        self.ended = ""
+
+    def enter_folder(self, prefix: str) -> str:
+        """A temporary folder that lives as long as this host."""
+        folder = tempfile.TemporaryDirectory(prefix=prefix)
+        self.kept_folders = [*getattr(self, "kept_folders", []), folder]
+        return folder.name
+
+    def compose_run(self, *words: str, **_: Any) -> tuple[int, str]:
+        """A Python script in the code location, which reads the run folders there."""
+        if words[:6] != ("exec", "-T", "dagster_code_location", "python", "-c", words[5]):
+            raise AssertionError("the stand-in host runs Python scripts in the code location only")
+        return self.folders.python(words[5], *words[6:])
+
+    def record_text(self, status: str) -> str:
+        """The record that the deployed sensor writes for the run that ended with ``status``."""
+        outcome = {"SUCCESS": "pass", "FAILURE": "fail"}[status]
+        return json.dumps({"run_id": "run", "job_name": "group_probe_job", "started_utc": "1970-01-01T00:00:05Z", "outcome": outcome})
+
+    def entries(self, status: str) -> Entries:
+        """What the run folders hold for the run once it ended."""
+        return {RUN_FOLDER_NAME: self.record_text(status)}
+
+    def run_facts(self, run_id: str) -> dict[str, Any]:
+        return {"status": self.ended, "startTime": RUN_START, "tags": []}
+
+    def folder_of(self, run_id: str) -> dict[str, Any] | None:
+        self.folders.hold(self.entries(self.ended))
+        found: dict[str, Any] | None = RUNNER_VIEW.folder_of(self, run_id)
+        return found
 
     def target_streams(self, args: list[str], **kwargs: Any) -> tuple[int, str, str]:
         """The host's own shell, which runs a ``kubectl`` command of the run's cleaner: its standard output and an empty standard error."""
@@ -225,6 +272,9 @@ class Host:
 
     def settle_start(self, key: int, code: int, output: str) -> None:
         RUNNER_VIEW.settle_start(self, key, code, output)
+
+    def settle_launch(self, key: int, run_id: str) -> None:
+        RUNNER_VIEW.settle_launch(self, key, run_id)
 
     def settle_job(self, key: int, reply: tuple[str, str, dict[str, str], str]) -> None:
         RUNNER_VIEW.settle_job(self, key, reply)
@@ -301,7 +351,7 @@ class Host:
             self.at_listing[self.listings]()
 
     def marks(self, services: tuple[str, ...]) -> dict[str, str]:
-        return {service: "same" for service in services}
+        return dict.fromkeys(services, "id running start")
 
     def scale_of_each_workload(self) -> dict[str, str] | None:
         return None if getattr(self, "unreadable", False) else dict(self.scale)
@@ -312,11 +362,21 @@ class Host:
     def run_job(self, group: str, *, fail: bool = False, resource: dict[str, Any] | None = None) -> tuple[str, str, dict[str, str], str]:
         self.at_launch.append(set(self.scale.values()))
         self.submitted.append((group, fail, dict(resource or {})))
+        never_ready = (resource or {}).get("start_deadline_seconds") == import_runner("stack_groups").NEVER_READY_SECONDS
+        self.ended = "FAILURE" if fail or never_ready else "SUCCESS"
+        if never_ready:
+            return (
+                "run",
+                "FAILURE",
+                {f"{KEY}/stopped": self.stopped, f"{KEY}/left_running": "none", f"{KEY}/not_confirmed": "none"},
+                logs_answer(NOT_READY_LINE),
+            )
         if (resource or {}).get("stop_deadline_seconds") == 30:
             # The stop step's one fixed failure text, logged at error level as its op logs it: the event that the runner compares whole.
             return "run", "FAILURE", {f"{KEY}/left_running": self.left_running, f"{KEY}/not_confirmed": "none"}, logs_answer(STOP_FAILED_LINE)
-        failure = [self.failure_line] if fail else []
-        return "run", "FAILURE" if fail else "SUCCESS", {f"{KEY}/left_running": "none", f"{KEY}/not_confirmed": "none"}, logs_answer(*failure)
+        logged = self.failure_line if fail else GROUP_HEALTHY_LINE
+        tags = {f"{KEY}/stopped": self.stopped, f"{KEY}/left_running": "none", f"{KEY}/not_confirmed": "none"}
+        return "run", "FAILURE" if fail else "SUCCESS", tags, logs_answer(logged)
 
     def in_container(self, *arguments: str, available: int | None = None, **kwargs: Any) -> tuple[int, Any]:
         if arguments[:2] == ("python", "-c"):
@@ -338,9 +398,9 @@ class Host:
 
 def logs_answer(*messages: str) -> str:
     """A ``logsForRun`` answer of the run that holds one log event for each message, in the form of the runner's events query."""
-    events: list[dict[str, Any]] = [{"__typename": "EngineEvent", "message": "Executing steps in process (pid: 1)", "error": None}]
-    events += [{"__typename": "LogMessageEvent", "message": message} for message in messages]
-    return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": events}}})
+    events: list[dict[str, Any]] = [{"__typename": "EngineEvent", "runId": "run", "message": "Executing steps in process (pid: 1)", "error": None}]
+    events += [{"__typename": "LogMessageEvent", "runId": "run", "message": message} for message in messages]
+    return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": events}}})
 
 
 def streams(out: str, err: str = "") -> Any:
@@ -376,9 +436,146 @@ class GroupRunnerOnTheHost(unittest.TestCase):
     def test_the_jobs_that_expect_to_start_the_group_are_launched_with_every_workload_at_zero(self) -> None:
         host = Host()
         self.runner.k3s_group(host)
-        self.assertEqual([{"0"}, {"0"}], host.at_launch)
-        self.assertEqual([("ingestion", fail, {"start_deadline_seconds": 900, "stop_deadline_seconds": 300}) for fail in (False, True)], host.submitted)
+        self.assertEqual([{"0"}, {"0"}, {"0"}], host.at_launch)
+        jobs = ((False, 900), (True, 900), (False, self.runner.NEVER_READY_SECONDS))
+        self.assertEqual([("ingestion", fail, {"start_deadline_seconds": start, "stop_deadline_seconds": 300}) for fail, start in jobs], host.submitted)
         self.assertTrue(observed(host, "ingestion group stopped before the jobs"))
+
+    def test_the_start_that_must_run_out_of_time_has_time_for_its_scales_and_none_for_airbyte(self) -> None:
+        """The live run of Dec 28 2026: a start through the host starter gains the starter's margin, so a deadline of 1 second gave Airbyte 61, and it was
+        ready in time. The whole start took 34 seconds or more on the host."""
+        given = self.runner.NEVER_READY_SECONDS + STARTER_MARGIN_SECONDS
+        self.assertTrue(10 <= given <= 20, given)
+
+    FOLDER_FLAGS = (
+        ("job that needs the ingestion group", "its run folder names the run, its job and the outcome pass"),
+        ("job that fails after starting the ingestion group", "its run folder names the run, its job and the outcome fail"),
+    )
+
+    def folder_flags(self, host: Host) -> list[bool]:
+        """What the two cases say of the run's folder, after ``k3s_group`` on ``host``."""
+        self.runner.k3s_group(host)
+        found = {item.case: cast(run_minimal.MinimalObservation, item).values["flags"] for item in host.record.observations}
+        return [found[case][flag] for case, flag in self.FOLDER_FLAGS]
+
+    def test_the_run_folder_of_each_group_job_counts_by_the_one_rule_of_a_run_s_folder(self) -> None:
+        for state, (_, counts) in states(RUN_FOLDER_NAME, Host().record_text("SUCCESS")).items():
+            host = Host()
+
+            def entries(status: str, *, host: Host = host, state: str = state) -> Entries:
+                return states(RUN_FOLDER_NAME, host.record_text(status))[state][0]
+
+            with self.subTest(state=state), mock.patch.object(host, "entries", entries):
+                self.assertEqual([counts, counts], self.folder_flags(host))
+
+    def test_the_run_folder_of_a_group_job_counts_only_with_the_outcome_of_its_run(self) -> None:
+        for given, expected in (("SUCCESS", [True, False]), ("FAILURE", [False, True])):
+            host = Host()
+            text = host.record_text(given)
+            with self.subTest(given=given), mock.patch.object(host, "record_text", lambda _, text=text: text):
+                self.assertEqual(expected, self.folder_flags(host))
+
+    NEVER_READY = "ingestion group that is not ready within its start deadline"
+
+    def test_a_tag_names_the_stopped_workload_only_by_its_whole_name(self) -> None:
+        cases = ("job that needs the ingestion group", "job that fails after starting the ingestion group")
+        whole = Host().stopped
+        for stopped, named in (
+            (whole, True),
+            ("airbyte_server", True),
+            ("airbyte_worker,airbyte_server", True),
+            ("airbyte_server_two", False),
+            ("old_airbyte_server", False),
+            ("airbyte_server,airbyte_wor", False),
+            ("airbyte_server,airbyte_server", False),
+            ("airbyte_worker", False),
+            ("none", False),
+        ):
+            host = Host()
+            host.stopped = stopped
+            with self.subTest(stopped):
+                self.runner.k3s_group(host)
+                self.assertEqual(dict.fromkeys(cases, named), {case: observed(host, case) for case in cases})
+                # The start that runs out of time must have scaled every workload: one that ended between two scales names a part of them.
+                self.assertEqual(stopped == whole, observed(host, self.NEVER_READY))
+
+    def test_the_job_whose_group_is_not_ready_in_time_passes_only_when_it_failed_of_that_and_stopped_what_it_started(self) -> None:
+        whole = {f"{KEY}/stopped": Host().stopped, f"{KEY}/left_running": "none", f"{KEY}/not_confirmed": "none"}
+        cases: tuple[tuple[str, tuple[str, dict[str, str], str], str, bool], ...] = (
+            ("the row of a group that is not ready", ("FAILURE", whole, logs_answer(NOT_READY_LINE)), "0", True),
+            ("a run that succeeded", ("SUCCESS", whole, logs_answer(NOT_READY_LINE)), "0", False),
+            ("another failure", ("FAILURE", whole, logs_answer(STOP_FAILED_LINE)), "0", False),
+            (
+                "tags of a start that scaled only the server",
+                ("FAILURE", {**whole, f"{KEY}/stopped": "airbyte_server"}, logs_answer(NOT_READY_LINE)),
+                "0",
+                False,
+            ),
+            ("tags that name nothing as stopped", ("FAILURE", {**whole, f"{KEY}/stopped": "none"}, logs_answer(NOT_READY_LINE)), "0", False),
+            (
+                "tags that name a workload left running",
+                ("FAILURE", {**whole, f"{KEY}/left_running": "airbyte_server"}, logs_answer(NOT_READY_LINE)),
+                "0",
+                False,
+            ),
+            ("tags that do not know what is left", ("FAILURE", {**whole, f"{KEY}/left_running": "unknown"}, logs_answer(NOT_READY_LINE)), "0", False),
+            (
+                "tags that name a workload not confirmed",
+                ("FAILURE", {**whole, f"{KEY}/not_confirmed": "airbyte_worker"}, logs_answer(NOT_READY_LINE)),
+                "0",
+                False,
+            ),
+            ("a workload that still wants a replica", ("FAILURE", whole, logs_answer(NOT_READY_LINE)), "1", False),
+        )
+        for label, (status, tags, events), left, passes in cases:
+            host = Host()
+            real = host.run_job
+
+            def ended(
+                group: str,
+                *,
+                host: Host = host,
+                real: Any = real,
+                reply: tuple[str, str, dict[str, str], str] = ("run", status, tags, events),
+                left: str = left,
+                **options: Any,
+            ) -> tuple[str, str, dict[str, str], str]:
+                found: tuple[str, str, dict[str, str], str] = real(group, **options)
+                if options["resource"]["start_deadline_seconds"] != self.runner.NEVER_READY_SECONDS:
+                    return found
+                host.scale = dict.fromkeys(WORKLOADS, left)
+                return reply
+
+            with self.subTest(label), mock.patch.object(host, "run_job", ended):
+                self.runner.k3s_group(host)
+                self.assertEqual(passes, observed(host, self.NEVER_READY))
+
+    def test_a_job_whose_launch_names_an_earlier_run_is_no_launch_and_leaves_every_workload_named_as_not_confirmed(self) -> None:
+        """The run that the launch may have started is not known, so the job gives no end: the ledger, written before the launch, keeps every workload of the
+        group as unconfirmed, the run stops none of them and its cleanup is inconclusive for each. The earlier run's own complete tags settle nothing."""
+        whole = {f"{KEY}/stopped": "airbyte_server", f"{KEY}/left_running": "none", f"{KEY}/not_confirmed": "none"}
+        for own in (True, False):
+            host, sent = self.runner.HostGroups.__new__(self.runner.HostGroups), list[dict[str, str]]()
+
+            def http(_port: int, _path: str, body: str, own: bool = own, sent: list[dict[str, str]] = sent) -> tuple[int, str]:
+                request = json.loads(body)
+                if "launchRun" in request["query"]:
+                    sent.extend(request["variables"]["p"].get("executionMetadata", {}).get("tags", []))
+                    return 200, json.dumps({"data": {"launchRun": {"__typename": "LaunchRunSuccess", "run": {"runId": "run"}}}})
+                if "logsForRun" in request["query"]:
+                    return 200, logs_answer("synthetic")
+                tags = [*({"key": key, "value": value} for key, value in whole.items()), *(sent if own else [])]
+                run = {"__typename": "Run", "runId": "run", "status": "SUCCESS", "startTime": 5.75, "endTime": 6.75, "tags": tags}
+                return 200, json.dumps({"data": {"runOrError": run}})
+
+            host.launched, host.outstanding, host.ledger = set(), {}, inherited_workloads.StartLedger()
+            host.case_steps = SimpleNamespace(journal_failed=False)
+            host.stack = SimpleNamespace(port=3000, target=SimpleNamespace(http=http), wait_for=lambda _seconds, probe: probe())
+            with self.subTest(own=own):
+                run_id, status, _, _ = self.runner.start_job(host)
+                self.assertEqual(("run", "SUCCESS") if own else ("", "no end"), (run_id, status))
+                self.assertEqual([] if own else sorted(ingestion_members()), host.unconfirmed())
+                self.assertEqual([], host.started("ingestion"), "the run claims a workload that it did not confirm")
 
     def test_a_job_that_failed_of_anything_but_the_planted_failure_does_not_pass_as_it(self) -> None:
         for line, passes in (("group_probe was asked to fail", True), (STOP_FAILED_LINE, False), ("another line", False)):
@@ -463,7 +660,7 @@ class GroupRunnerOnTheHost(unittest.TestCase):
 
 @unittest.skipUnless(present("stack_groups"), ABSENT)
 class StopThatFailsAtTheStart(unittest.TestCase):
-    CASES = ("k3s_access", "k3s_group", "k3s_job_pod", "k3s_job_pod_cleanup", "k3s_job_pod_policy")
+    CASES = ("k3s_access", "starter_unit", "k3s_group", "k3s_waiting_job", "k3s_job_pod", "k3s_job_pod_cleanup", "k3s_job_pod_policy")
 
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_groups")
@@ -493,9 +690,9 @@ class StopThatFailsAtTheStart(unittest.TestCase):
     def test_without_the_group_flag_no_case_that_starts_or_stops_the_group_runs_no_stop_is_sent_and_the_run_does_not_pass(self) -> None:
         host = Host()
         ran = self.run_host(host, may_manage_group=False)
-        self.assertEqual(["k3s_access after []", "k3s_job_pod_policy after []"], ran)
+        self.assertEqual(["k3s_access after []", "starter_unit after []", "k3s_job_pod_policy after []"], ran)
         self.assertEqual([], host.commands)
-        for case in ("k3s_group", "k3s_job_pod", "k3s_job_pod_cleanup"):
+        for case in ("k3s_group", "k3s_waiting_job", "k3s_job_pod", "k3s_job_pod_cleanup"):
             self.assertFalse(observed(host, case), case)
 
     def test_a_running_job_pod_with_every_workload_at_zero_stops_the_run_before_any_case(self) -> None:
@@ -655,6 +852,7 @@ class ProbePodsThatTheRunDidNotCreate(unittest.TestCase):
         for case in ("k3s_job_pod_cleanup", "k3s_job_pod_policy", "k3s_job_pod"):
             with self.subTest(case=case):
                 host = RefusedCreates()
+                host.scale = dict.fromkeys(WORKLOADS, "0")
                 getattr(self.runner, case)(host)
                 self.assertEqual([], host.deleted)
                 self.assertTrue(any(not item.passed for item in host.record.observations))
@@ -663,13 +861,19 @@ class ProbePodsThatTheRunDidNotCreate(unittest.TestCase):
 @unittest.skipUnless(present("stack_groups"), ABSENT)
 class JobPodCasesOfTheGroupRunner(unittest.TestCase):
     CASE = "ended job pods after group-down"
-    NOTHING_STARTED_CASE = "ended job pods: a stop of the run's own start"
+    OWN_START_CASE = "ended job pods: a stop of the run's own start"
 
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_groups")
 
+    def stopped_host(self, **options: Any) -> JobPodHost:
+        """The host as the case before leaves it: every workload at zero."""
+        host = JobPodHost(**options)
+        host.scale = dict.fromkeys(WORKLOADS, "0")
+        return host
+
     def test_the_case_passes_when_only_the_ended_job_pods_are_deleted_and_it_removes_its_other_probe_pod(self) -> None:
-        host = JobPodHost()
+        host = self.stopped_host()
         self.runner.k3s_job_pod_cleanup(host)
         self.assertFalse(run_minimal.form_problem(host.record))
         self.assertEqual([], [item.case for item in host.record.observations if not item.passed])
@@ -677,21 +881,50 @@ class JobPodCasesOfTheGroupRunner(unittest.TestCase):
         self.assertEqual({}, host.pods)
         self.assertEqual(2, host.downs)
 
-    def test_the_case_run_on_its_own_with_nothing_started_is_a_named_setup_check_that_sends_no_stop_and_lets_the_run_go_on(self) -> None:
+    def test_the_case_starts_the_group_itself_before_its_first_probe_and_stops_it_twice(self) -> None:
+        host = self.stopped_host()
+        host.ledger = inherited_workloads.StartLedger()
+        sent = host.in_container
+        made_at_start: list[list[str]] = []
+
+        def in_container(*arguments: str, **options: Any) -> tuple[int, Any]:
+            if "up" in arguments:
+                made_at_start.append(list(host.made))
+                self.assertIn("--runner", arguments, "the start refuses while a workload of the group runs")
+            return sent(*arguments, **options)
+
+        with mock.patch.object(host, "in_container", in_container):
+            self.runner.k3s_job_pod_cleanup(host)
+        self.assertEqual(([[]], ["up", "down", "down"]), (made_at_start, host.commands))
+        self.assertEqual(([], []), (self.failed(host), host.unconfirmed()))
+
+    def test_the_case_whose_own_start_confirmed_nothing_is_a_named_setup_check_that_makes_no_probe_and_sends_no_stop(self) -> None:
         """Round 4, finding 2: with an empty ledger the group-down of the case raised ``NothingStarted``, which nothing catches."""
         host = JobPodHost()
         host.ledger = inherited_workloads.StartLedger()
         self.runner.k3s_job_pod_cleanup(host)
-        self.assertEqual(0, host.downs, "no stop was built: the run started nothing")
-        self.assertFalse(observed(host, self.NOTHING_STARTED_CASE))
-        (case,) = [item for item in host.record.observations if item.case == self.NOTHING_STARTED_CASE]
+        self.assertEqual((0, []), (host.downs, host.made), "no probe is made and no stop is built: the run started nothing")
+        self.assertEqual([self.OWN_START_CASE], self.failed(host))
+        (case,) = [item for item in host.record.observations if item.case == self.OWN_START_CASE]
         self.assertEqual("setup", case.step)
-        self.assertEqual({}, host.pods, "the probe pods that the case made are removed all the same")
-        self.assertTrue(observed(host, "ended job pod probes removed"))
+
+    def test_no_start_is_sent_while_no_read_shows_the_end_of_a_job_that_the_run_launched(self) -> None:
+        host = self.stopped_host()
+        host.outstanding["synthetic"] = self.runner.LaunchedJob("synthetic", host.ledger.serial, "other", "queued_run")
+        self.runner.k3s_job_pod_cleanup(host)
+        self.assertEqual(([], []), (host.commands, host.made))
+        self.assertEqual([self.OWN_START_CASE], self.failed(host))
+
+    def test_the_case_fails_when_a_workload_still_wants_a_replica_after_the_second_stop(self) -> None:
+        """The read counts only after the second stop: what the first one left at zero can want a replica again."""
+        host = self.stopped_host()
+        with mock.patch.object(host, "at_zero", lambda _leave=(): host.downs < 2):
+            self.runner.k3s_job_pod_cleanup(host)
+        self.assertEqual((2, [self.CASE]), (host.downs, self.failed(host)))
 
     def test_the_case_fails_when_a_job_pod_stays_another_pod_goes_or_the_probes_never_ended(self) -> None:
         for options in ({"deletes": False}, {"takes_others": True}, {"ends": False}):
-            host = JobPodHost(**options)
+            host = self.stopped_host(**options)
             self.runner.k3s_job_pod_cleanup(host)
             with self.subTest(**options):
                 self.assertTrue([item.case for item in host.record.observations if not item.passed])
@@ -701,13 +934,13 @@ class JobPodCasesOfTheGroupRunner(unittest.TestCase):
 
     def test_a_teardown_whose_deletion_fails_or_leaves_a_probe_pod_fails_the_case(self) -> None:
         for options in ({"delete_code": 1}, {"delete_keeps": True}):
-            host = JobPodHost(**options)
+            host = self.stopped_host(**options)
             self.runner.k3s_job_pod_cleanup(host)
             with self.subTest(**options):
                 self.assertTrue(self.failed(host))
 
     def test_a_case_that_stops_part_way_still_removes_its_probe_pods_and_reads_that_they_are_gone(self) -> None:
-        host = JobPodHost(breaks=True)
+        host = self.stopped_host(breaks=True)
         with self.assertRaises(TimeoutError):
             self.runner.k3s_job_pod_cleanup(host)
         self.assertEqual({}, host.pods)
@@ -1281,10 +1514,89 @@ class AccessProbeReply(unittest.TestCase):
 class GraphqlReplyOfTheGroupRunner(unittest.TestCase):
     def test_an_answer_of_the_web_server_that_names_a_key_twice_is_not_read(self) -> None:
         runner: Any = import_runner("stack_groups")
-        answer = '{"data": {"runOrError": {"__typename": "Run", "status": "FAILURE", "status": "SUCCESS", "tags": []}}}'
+        answer = '{"data": {"runOrError": {"__typename": "Run", "runId": "run", "status": "FAILURE", "status": "SUCCESS", "startTime": 5.75, '
+        answer += '"endTime": 6.75, "tags": []}}}'
         groups = real_groups(runner, SimpleNamespace(compose_directory="/c", secrets_directory="/s", project="", http=lambda *_arguments: (200, answer)))
         self.assertEqual({}, groups.run_facts("run"))
         self.assertIsNone(groups.finished("run"))
+
+
+class StarterTarget(ProbeTarget):
+    """The live host with the deployed host starter: a script in the code location gets the client of that starter, whose requests the starter's own code
+    answers by the tracked limits file. Nothing of a group runs, and a start or a stop of a container is an error."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__()
+        self.requests, self.results = folder / "requests", folder / "results"
+        (self.requests / start_requests.READY_FOLDER).mkdir(parents=True)
+        self.results.mkdir()
+        self.codes: list[str] = []
+        self.has_client = True
+
+    def serve(self, _seconds: float) -> None:
+        settings = Settings(compose_directory=ROOT / "compose", project="synthetic")
+        steps = host_starter.host_steps(lambda _line: None, self.requests.parent / "guard.lock")
+        with (
+            mock.patch("scripts.stack.groups.read_states", return_value={}),
+            mock.patch("scripts.stack.groups.docker", side_effect=AssertionError("a container is stopped")),
+            mock.patch.object(host_starter, "guarded_start", side_effect=AssertionError("a container is started")),
+        ):
+            self.codes += host_starter.run_once(self.requests, self.results, settings, steps)
+
+    def run(self, args: list[str], **options: Any) -> tuple[int, str]:
+        client = start_requests.StarterClient(self.requests, self.results, pause=self.serve) if self.has_client else None
+        with mock.patch.object(start_requests, "client_from_environment", lambda _environment: client):
+            return super().run(args, **options)
+
+
+@unittest.skipUnless(present("stack_groups"), ABSENT)
+class StarterUnitCaseOfTheGroupRunner(unittest.TestCase):
+    CASE = "deployed host starter"
+
+    def setUp(self) -> None:
+        self.runner: Any = import_runner("stack_groups")
+
+    def judged(self, *, marks: Any = None, scale: Any = None, batch: Any = None, **changes: Any) -> tuple[bool, StarterTarget]:
+        """The verdict of the case, where ``marks``, ``scale`` and ``batch`` answer the reads of the always-on containers, of the workloads and of the batch
+        service before and after the requests."""
+        target = StarterTarget(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="starter_unit_"))))
+        for name, value in changes.items():
+            setattr(target, name, value)
+        groups = real_groups(self.runner, target)
+        always_on, workloads, service = iter(marks or ("id running start",) * 2), iter(scale or ({"airbyte-server": "0"},) * 2), iter(batch or ("absent",) * 2)
+        groups.marks = lambda services: dict.fromkeys(services, next(always_on))
+        groups.scale_of_each_workload = lambda: next(workloads)
+        groups.mark = lambda name: {"spark_records": next(service)}[name]
+        self.runner.starter_unit(groups)
+        self.assertEqual([self.CASE], [item.case for item in groups.record.observations])
+        self.assertFalse(run_minimal.form_problem(groups.record))
+        return observed(groups, self.CASE), target
+
+    def test_the_code_location_s_own_client_gets_both_answers_of_the_starter_which_starts_and_stops_nothing(self) -> None:
+        passed, target = self.judged()
+        self.assertEqual((True, ["done", "spark_group"]), (passed, target.codes))
+
+    def test_any_other_answer_or_state_fails_the_case(self) -> None:
+        stop, start = self.runner.STARTER_ANSWERS
+        good = {stop: "done", start: "spark_group"}
+        up, other = "id running start", "id2 running start"
+        cases: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("a stop that was not done", {"reply": json.dumps({**good, stop: "stop"})}),
+            ("a start that was done", {"reply": json.dumps({**good, start: "done"})}),
+            ("a start that failed for another cause", {"reply": json.dumps({**good, start: "failed"})}),
+            ("an answer that is missing", {"reply": json.dumps({stop: "done"})}),
+            ("a client that got no answer", {"exit_code": 1}),
+            ("a code location with no starter", {"has_client": False}),
+            ("an always-on container that is another one", {"marks": (up, other)}),
+            ("always-on containers that are not read", {"marks": ("unreadable", "unreadable")}),
+            ("a workload that was scaled", {"scale": ({"airbyte-server": "0"}, {"airbyte-server": "1"})}),
+            ("workloads that are not read", {"scale": (None, None)}),
+            ("a batch service that was started", {"batch": ("absent", up)}),
+            ("a batch service that is not read", {"batch": ("unreadable", "unreadable")}),
+        )
+        for label, changes in cases:
+            with self.subTest(label):
+                self.assertFalse(self.judged(**changes)[0])
 
 
 POLICY = "dagster-groups-ended-job-pods-only"
@@ -1549,7 +1861,11 @@ class HostOfAWholeRun(JobPodHost):
         self.record, self.registry, self.cleaner = run.record, run.registry, cleaner
         self.case_steps = run_minimal.Teardown(run)
         self.stack = SimpleNamespace(
-            target=self.stack.target, compose_run=lambda *_args, **_kwargs: (0, "127.0.0.1:3000\n"), health=lambda _service: "healthy", port=0
+            target=self.stack.target,
+            compose_run=lambda *words, **_: (0, "127.0.0.1:3000\n") if words[0] == "port" else self.compose_run(*words),
+            wait_for=self.stack.wait_for,
+            health=lambda _service: "healthy",
+            port=0,
         )
 
 
@@ -1630,10 +1946,86 @@ class HostWhoseJobsLeaveTheGroupUp(HostOfAWholeRun):
         return super().in_container(*arguments, available=available, **kwargs)
 
 
+class HostWhoseOwnStartIsAnswered(HostOfAWholeRun):
+    """A host that the run finds with every workload at zero and nothing in its ledger. ``answer`` is the whole reply of the group start that the run sends
+    itself, None for the reply of a start that did what it was asked. With ``leaves_up`` the job of the long sync pod leaves Airbyte up. ``stops`` holds the
+    names of each stop that the run sent."""
+
+    def __init__(self, run: run_minimal.MinimalRun, cleaner: run_registry.Cleaner, *, answer: tuple[int, str] | None = None, leaves_up: bool = False) -> None:
+        super().__init__(run, cleaner)
+        self.ledger = inherited_workloads.StartLedger()
+        self.scale = dict.fromkeys(WORKLOADS, "0")
+        self.answer, self.leaves_up = answer, leaves_up
+        self.stops: list[list[str]] = []
+
+    def run_job(self, group: str, *, fail: bool = False, resource: dict[str, Any] | None = None) -> tuple[str, str, dict[str, str], str]:
+        reply = super().run_job(group, fail=fail, resource=resource)
+        if self.leaves_up and (resource or {}).get("stop_deadline_seconds") == 30:
+            self.scale = dict.fromkeys(WORKLOADS, "1")
+        return reply
+
+    def in_container(self, *arguments: str, available: int | None = None, **kwargs: Any) -> tuple[int, Any]:
+        if "down" in arguments:
+            self.stops.append([name for word, name in zip(arguments, arguments[1:], strict=False) if word == "--only"])
+        code, reply = super().in_container(*arguments, available=available, **kwargs)
+        return (self.answer[0], streams("", self.answer[1])) if "up" in arguments and self.answer is not None else (code, reply)
+
+
+class HostWhoseLaunchBreaksOff(HostOfAWholeRun):
+    """A host where the answer of the first launch names a job that waits in the queue, and an error ends the cases right after it. With ``ends`` a cancel ends
+    the job, else it is accepted and the job never ends."""
+
+    def __init__(self, run: run_minimal.MinimalRun, cleaner: run_registry.Cleaner, *, ends: bool) -> None:
+        super().__init__(run, cleaner)
+        self.ends, self.queued = ends, "QUEUED"
+
+    def run_job(self, group: str, *, fail: bool = False, resource: dict[str, Any] | None = None) -> tuple[str, str, dict[str, str], str]:
+        self.outstanding["synthetic"] = import_runner("stack_groups").LaunchedJob("synthetic", self.ledger.serial, "other", "queued_run")
+        raise OSError("synthetic")
+
+    def run_facts(self, run_id: str) -> dict[str, Any]:
+        tags = [{"key": import_runner("stack_groups").LAUNCH_TAG, "value": "synthetic"}]
+        # The start and the end that Dagster answers for a run that was canceled in its queue: the time of the cancel.
+        ended = 5.75 if self.queued == "CANCELED" else None
+        return {"status": self.queued, "startTime": ended, "endTime": ended, "tags": tags}
+
+    def never_started(self, run_id: str) -> bool:
+        return self.queued == "CANCELED"
+
+    def finished(self, run_id: str) -> str | None:
+        found: str | None = RUNNER_VIEW.finished(self, run_id)
+        return found
+
+    def terminate(self, run_id: str) -> bool:
+        self.commands.append(f"cancel {run_id}")
+        self.queued = "CANCELED" if self.ends else "CANCELING"
+        return True
+
+
 @unittest.skipUnless(present("stack_groups"), ABSENT)
 class WholeHostRunsOfTheGroupRunner(unittest.TestCase):
     def setUp(self) -> None:
         self.runner: Any = import_runner("stack_groups")
+
+    def test_a_job_that_an_error_leaves_in_the_queue_is_canceled_by_the_teardown_and_named_when_no_read_shows_its_end(self) -> None:
+        step, append = self.runner.JOB_ENDED["other"], run_registry.Journal.append
+
+        def full(self_: Any, name: str, ok: bool, check: bool = False) -> None:
+            if run_save.STOPS[0].finalizing:
+                raise OSError("the disk is full")
+            append(self_, name, ok, check=check)
+
+        for ends, journal in ((True, append), (False, append), (True, full), (False, full)):
+            with self.subTest(ends=ends, journal_taken=journal is append), mock.patch.object(run_registry.Journal, "append", journal):
+                code, record, host = main_on_the_host(
+                    self, self.runner, lambda run, cleaner, ends=ends: HostWhoseLaunchBreaksOff(run, cleaner, ends=ends), "k3s_group", *FLAGGED
+                )
+                self.assertEqual(("fail", 1), (record["outcome"], code))
+                self.assertEqual("cancel queued_run", host.commands[-1])
+                self.assertEqual(1, host.commands.count("cancel queued_run"))
+                self.assertEqual([ends] if journal is append or not ends else [], [item["passed"] for item in record["observations"] if item["case"] == step])
+                # A job that ended before it ever started owes nothing, so no workload is named for it.
+                self.assertEqual([] if ends else sorted(ingestion_members()), host.unconfirmed())
 
     def test_the_last_stop_of_the_ingestion_group_that_a_confirmed_job_owes_must_exit_0_and_a_read_must_show_every_workload_at_zero(self) -> None:
         """The stop is owed only for what a job's complete tags name. The sync pod cases end the run in failure of their own in this host (a job that
@@ -1664,6 +2056,42 @@ class WholeHostRunsOfTheGroupRunner(unittest.TestCase):
         self.assertEqual(sorted([*(self.runner.UNCONFIRMED_STEPS[name] for name in ingestion_members()), run_minimal.READ_BACK]), sorted(failed))
         self.assertEqual((("fail", 1), sorted(ingestion_members())), ((record["outcome"], code), host.unconfirmed()))
         self.assertEqual({"0"}, set(host.scale.values()))
+
+    def test_a_whole_run_passes_after_the_planned_timeout_only_when_the_next_cases_own_start_confirms_every_workload_from_zero(self) -> None:
+        """The live run of Dec 28 2026: no confirmed start followed the job of the long sync pod, so its eight unknown names failed every whole run, and the
+        case of the ended job pods had no start of the run to stop. What clears the names is a start's own report. A start that refuses, that is lost or that
+        could not confirm a workload leaves it named and never stopped."""
+        everything = sorted(ingestion_members())
+        others = [name for name in everything if name != "airbyte_cron"]
+        refused = rows_reply("groups_start_refused_live")
+        partly = rows_reply("groups_up_started", scaled=others, unconfirmed=("airbyte_cron",))
+        late = rows_reply("k3s_not_ready", scaled=everything)
+        # The names of each stop that the run sends, and the workloads that are left named.
+        runs: tuple[tuple[str, dict[str, Any], list[list[str]], list[str]], ...] = (
+            ("the start confirms every workload", {}, [everything, everything], []),
+            ("a workload is still up and the start refuses", {"answer": (refused[0], refused[2]), "leaves_up": True}, [], everything),
+            ("one scale is not confirmed", {"answer": (partly[0], partly[2])}, [others], ["airbyte_cron"]),
+            ("the reply of the start is lost", {"answer": (255, "")}, [], everything),
+            ("the start fails after it scaled every workload", {"answer": (late[0], late[2])}, [everything], []),
+        )
+        for label, options, stops, named in runs:
+            with self.subTest(start=label):
+                code, record, host = main_on_the_host(
+                    self,
+                    self.runner,
+                    lambda run, cleaner, o=options: HostWhoseOwnStartIsAnswered(run, cleaner, **o),
+                    "k3s_job_pod,k3s_job_pod_cleanup",
+                    *FLAGGED,
+                )
+                failed = [item["case"] for item in record["observations"] if not item["passed"]]
+                self.assertEqual((("fail", 1) if options else ("pass", 0)), (record["outcome"], code), failed)
+                self.assertEqual((stops, named), (host.stops, host.unconfirmed()))
+                self.assertEqual(bool(options), JobPodCasesOfTheGroupRunner.OWN_START_CASE in failed)
+                self.assertEqual(
+                    sorted(self.runner.UNCONFIRMED_STEPS[name] for name in named), sorted(set(failed) & set(self.runner.UNCONFIRMED_STEPS.values()))
+                )
+                if options.get("leaves_up"):
+                    self.assertEqual({"1"}, set(host.scale.values()), "what the run did not start is left running")
 
     def test_a_job_that_ends_in_an_unknown_result_is_followed_by_no_stop_and_leaves_every_workload_of_the_group_named(self) -> None:
         """Round 5, finding 6: after a job whose tags say that what it left is unknown, the run stops nothing. The workloads are left as the job left them and

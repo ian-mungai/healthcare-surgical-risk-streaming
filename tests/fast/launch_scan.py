@@ -45,6 +45,7 @@ import ast
 import itertools
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -431,6 +432,19 @@ def unlaunched(source: str) -> list[int]:
     tree = ast.parse(source)
     parents = parents_of(tree)
     return sorted({node.lineno for node in command_nodes(tree) if not launched(node, tree, parents)})  # type: ignore[attr-defined]
+
+
+@cache
+def statements(source: str) -> list[tuple[int, int]]:
+    """The first and the last line of each statement of ``source``, without the body of one that has a body."""
+    found = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.stmt)]
+    return [(node.lineno, max(node.lineno, node.body[0].lineno - 1) if hasattr(node, "body") else node.end_lineno or node.lineno) for node in found]
+
+
+def flagged_text(lines: list[str], line: int) -> str:
+    """The whole statement that a flagged line stands in, its lines joined by one space: an entry of a list of exceptions names every word of its command."""
+    first, last = max((span for span in statements("\n".join(lines)) if span[0] <= line <= span[1]), default=(line, line))
+    return " ".join(text.strip() for text in lines[first - 1 : last])
 
 
 def compose_one_off(node: ast.AST, words: list[str | None]) -> bool:
@@ -1142,8 +1156,6 @@ OFF_GATE = {
     "silver_reconcile_sql_smoke": PAUSED,
     "silver_signals": PAUSED,
     "snapshot_retention": PAUSED,
-    "stack_airbyte": UNREACHED,
-    "stack_jobs_records": LATER,
     "stack_joined": PAUSED,
     "table_checks": PAUSED,
 }

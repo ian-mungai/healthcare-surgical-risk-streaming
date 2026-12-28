@@ -281,6 +281,7 @@ class TheNetworksOfEachProject(GateRun):
     # The services of each runner's own project, with the name of the runner's tuple that holds them.
     TRACKED = {
         "stack_dagster": "SCRATCH_SERVICES",
+        "stack_jobs_records": "SCRATCH_SERVICES",
         "stack_kafka": "SERVICES",
         "stack_monitoring": "SERVICES",
         "stack_nessie": "SERVICES",

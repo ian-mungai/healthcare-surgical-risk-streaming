@@ -35,6 +35,7 @@ from tests.fast.whole_reply import (
     one_line,
     one_text,
     same_event,
+    same_life,
     same_reply,
     whole_log,
     whole_model,
@@ -73,6 +74,7 @@ WHOLE_REPLY = frozenset(
         "one_text",
         "lines_match",
         "same_event",
+        "same_life",
         "holds_none",
         "lines_text",
         "reply_row",
@@ -118,6 +120,7 @@ TABLE_PARSERS = frozenset(
         "no_reply",
         "kept_codes",
         "same_event",
+        "same_life",
         "holds_none",
     }
 )
@@ -388,56 +391,90 @@ class WholeReplyHelpers(unittest.TestCase):
 
     def test_an_event_is_only_its_exact_type_and_message(self) -> None:
         def answer(*events: object) -> str:
-            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": list(events)}}})
+            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": list(events)}}})
 
-        event = {"__typename": "LogMessageEvent", "message": self.LINE}
-        self.assertTrue(same_event(answer({"__typename": "ExecutionStepStartEvent", "message": "start"}, event), event))
+        event = {"__typename": "LogMessageEvent", "runId": "run", "message": self.LINE}
+        self.assertTrue(same_event(answer({"__typename": "ExecutionStepStartEvent", "runId": "run", "message": "start"}, event), event))
         for label, other in (
             ("a message with a word before", {**event, "message": f"earlier: {self.LINE}"}),
             ("a re-indented message", {**event, "message": f"  {self.LINE}"}),
             ("another type", {**event, "__typename": "EngineEvent", "error": None}),
             ("another type with no error field", {**event, "__typename": "ExecutionStepStartEvent"}),
             ("an extra key", {**event, "error": None}),
+            ("another run", {**event, "runId": "another"}),
+            ("no run", {key: value for key, value in event.items() if key != "runId"}),
         ):
             with self.subTest(label):
                 self.assertFalse(same_event(answer(other), event))
         self.assertFalse(same_event("not JSON", event))
         self.assertFalse(same_event(answer("text"), event))
-        self.assertFalse(same_event(answer({"__typename": "LogMessageEvent"}, event), event))
+        self.assertFalse(same_event(answer({"__typename": "LogMessageEvent", "runId": "run"}, event), event))
+
+    def test_the_life_of_a_run_is_the_exact_types_of_all_its_events_in_their_order(self) -> None:
+        def answer(*kinds: str, run: str = "run", more: bool = False) -> str:
+            nullable = ("EngineEvent", "RunCanceledEvent")
+            events = [{"__typename": kind, "runId": run, "message": "", **({"error": None} if kind in nullable else {})} for kind in kinds]
+            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": more, "events": events}}})
+
+        life = ("RunEnqueuedEvent", "RunCancelingEvent", "RunCanceledEvent")
+        self.assertTrue(same_life(answer(*life), "run", life))
+        for label, other in (
+            ("a run that Dagster began to launch", answer(life[0], "RunStartingEvent", *life[1:])),
+            ("an event after the end", answer(*life, "EngineEvent")),
+            ("an event is missing", answer(*life[:2])),
+            ("another order", answer(life[1], life[0], life[2])),
+            ("another run", answer(*life, run="another")),
+            ("more events follow", answer(*life, more=True)),
+            ("no event", answer()),
+            ("no answer", ""),
+        ):
+            with self.subTest(label):
+                self.assertFalse(same_life(other, "run", life))
+        self.assertFalse(same_life(answer(), "run", ()), "an answer without an event proves nothing")
 
     def test_a_failure_event_without_its_error_member_is_no_answer_whatever_its_message_and_every_other_event_still_passes(self) -> None:
         def answer(*events: object) -> str:
-            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": list(events)}}})
+            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": list(events)}}})
 
         error: dict[str, object] = {"message": "synthetic", "stack": [], "causes": None}
         for kind in ("ExecutionStepFailureEvent", "RunFailureEvent"):
             with self.subTest(kind):
-                self.assertIsNone(events_of(answer({"__typename": kind, "message": "synthetic failure"})))
-                self.assertIsNone(events_of(answer({"__typename": kind, "message": self.LINE})))
-                self.assertIsNotNone(events_of(answer({"__typename": kind, "message": "synthetic failure", "error": error})))
-        self.assertIsNotNone(events_of(answer({"__typename": "ExecutionStepStartEvent", "message": "start"})))
-        self.assertIsNotNone(events_of(answer({"__typename": "LogMessageEvent", "message": self.LINE})))
+                self.assertIsNone(events_of(answer({"__typename": kind, "runId": "run", "message": "synthetic failure"})))
+                self.assertIsNone(events_of(answer({"__typename": kind, "runId": "run", "message": self.LINE})))
+                self.assertIsNotNone(events_of(answer({"__typename": kind, "runId": "run", "message": "synthetic failure", "error": error})))
+        self.assertIsNotNone(events_of(answer({"__typename": "ExecutionStepStartEvent", "runId": "run", "message": "start"})))
+        self.assertIsNotNone(events_of(answer({"__typename": "LogMessageEvent", "runId": "run", "message": self.LINE})))
 
     def test_a_null_error_is_whole_only_for_the_types_that_dagster_answers_with_one(self) -> None:
         """dagster_graphql 1.13.31, ``from_dagster_event_record``: an engine event, a cancellation and a run failure are given no error when they have none.
         A step failure's error is set by each of its makers, and a retry, a hook's error and a failed resource cannot be made without theirs."""
 
         def answer(*events: object) -> str:
-            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": list(events)}}})
+            return json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "hasMore": False, "events": list(events)}}})
 
         error: dict[str, object] = {"message": "synthetic", "stack": [], "causes": []}
-        line = {"__typename": "LogMessageEvent", "message": self.LINE}
+        line = {"__typename": "LogMessageEvent", "runId": "run", "message": self.LINE}
         nullable = ("EngineEvent", "RunCanceledEvent", "RunFailureEvent")
         for kind in (*nullable, "ExecutionStepFailureEvent", "ExecutionStepUpForRetryEvent", "HookErroredEvent", "ResourceInitFailureEvent"):
             with self.subTest(kind):
-                event = {"__typename": kind, "message": "synthetic"}
+                event = {"__typename": kind, "runId": "run", "message": "synthetic"}
                 self.assertEqual(kind in nullable, same_event(answer({**event, "error": None}, line), line))
                 self.assertTrue(same_event(answer({**event, "error": error}, line), line))
                 self.assertIsNone(events_of(answer(event, line)), "the query asks the error of each error event, so one without the member is cut")
                 self.assertIsNone(events_of(answer({**event, "error": {"message": "synthetic"}}, line)))
 
     def test_events_hold_none_of_something_only_in_a_whole_answer(self) -> None:
-        whole = json.dumps({"data": {"logsForRun": {"__typename": "EventConnection", "events": [{"__typename": "LogMessageEvent", "message": self.LINE}]}}})
+        whole = json.dumps(
+            {
+                "data": {
+                    "logsForRun": {
+                        "__typename": "EventConnection",
+                        "hasMore": False,
+                        "events": [{"__typename": "LogMessageEvent", "runId": "run", "message": self.LINE}],
+                    }
+                }
+            }
+        )
         self.assertTrue(events_hold_none(whole, ["secret"]))
         self.assertFalse(events_hold_none(whole, ["secret", self.LINE]))
         for label, other in (("an empty text", ""), ("a cut answer", whole[:-1]), ("another text", "not JSON"), ("no text", None)):
@@ -448,8 +485,8 @@ class WholeReplyHelpers(unittest.TestCase):
         # The same texts, written with an escape of JSON: a dash and a slash as code points, a quote with a backslash.
         for value, written in (("probe-secret", "probe\\u002dsecret"), ("a/b", "a\\/b"), ('say "x"', 'say \\"x\\"')):
             with self.subTest(value=value):
-                event = f'{{"__typename": "LogMessageEvent", "message": "before {written} after"}}'
-                whole = f'{{"data": {{"logsForRun": {{"__typename": "EventConnection", "events": [{event}]}}}}}}'
+                event = f'{{"__typename": "LogMessageEvent", "runId": "run", "message": "before {written} after"}}'
+                whole = f'{{"data": {{"logsForRun": {{"__typename": "EventConnection", "hasMore": false, "events": [{event}]}}}}}}'
                 self.assertFalse(events_hold_none(whole, [value]))
                 self.assertFalse(holds_none(json.loads(whole), [value]))
                 self.assertTrue(events_hold_none(whole, ["another"]))

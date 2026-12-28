@@ -91,6 +91,7 @@ CLASSES: Mapping[str, Policy] = MappingProxyType(
         "silver_reconcile": Policy(SEALED),
         "silver_signals": Policy(DEVELOPMENT),
         "stack_admission": Policy(DEVELOPMENT, scanned=False),
+        "stack_airbyte": Policy(DEVELOPMENT, scanned=False),
         "stack_caddy": Policy(DEVELOPMENT, scanned=False),
         "stack_dagster": Policy(DEVELOPMENT, scanned=False),
         "stack_jobs_records": Policy(DEVELOPMENT, scanned=False),
@@ -116,7 +117,7 @@ SYNTHETIC_CASES: Mapping[str, frozenset[int]] = MappingProxyType(
 )
 # The runs that read no table with a case key: the catalog proof and the snapshot retention runs read only the synthetic table of the proof that they write,
 # a teardown of a streaming run reads none, and the five stack service runs (Kafka, monitoring, Nessie, OpenBao, PostgreSQL) read no case table.
-# The admission check and the two Dagster runs read none either, and the check of the deployment's SSH path reads no lake at all.
+# The admission check, the Airbyte run and the two Dagster runs read none either, and the check of the deployment's SSH path reads no lake at all.
 NO_CASE_TABLES = frozenset(
     {
         "catalog_proof",
@@ -134,6 +135,7 @@ NO_CASE_TABLES = frozenset(
         "environment_plan",
         "state_bootstrap",
         "stack_admission",
+        "stack_airbyte",
         "stack_dagster",
         "stack_jobs_records",
         "teardown_fixtures",

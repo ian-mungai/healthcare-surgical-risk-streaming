@@ -17,7 +17,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -412,8 +412,8 @@ class Sol3TwoRunningContainersAndAFailedRetirement(MinimalCase):
         log = (ran.folder / "log.txt").read_text()
         for name in names:
             with self.subTest(name=name):
-                self.assertIn(f"{docker_gate.LEFT_PREFIX}container {name}", saved)
-                self.assertIn(f"{docker_gate.LEFT_PREFIX}container {name}", log)
+                self.assertTrue(f"{docker_gate.LEFT_PREFIX}container {name}" in saved, "the container is not named in the saved record")
+                self.assertTrue(f"{docker_gate.LEFT_PREFIX}container {name}" in log, "the container is not named in the log")
         self.assertNotEqual("pass", ran.saved["outcome"])
 
 
@@ -610,7 +610,7 @@ E2E = Path(__file__).resolve().parents[1] / "e2e"
 FAST = Path(__file__).resolve().parent
 # The phase 2 runners on the Docker step gate (rule G5): ``launch_scan.GATE_RUNNERS``.
 GATE_RUNNERS = launch_scan.GATE_RUNNERS
-# The shared helpers of the runners (rule G5), and each line of theirs that the scan flags and that stays, by module and the line's text, with its reason.
+# The shared helpers of the runners (rule G5), and each statement of theirs that the scan flags and that stays, by module and its whole text, with its reason.
 GATE_HELPERS = ("admitted_launch", "compose_model", "local_secrets", "owned_removal", "proven_gate", "run_minimal", "run_registry", "slot_teardown")
 HELPER_LINES = {
     ("admitted_launch", "import subprocess"): "the hook of the process start (start_child), which refuses a start and starts nothing itself",
@@ -629,12 +629,15 @@ HELPER_LINES = {
         "the one-off of the paused Bronze and Silver runners (OFF_GATE), which alone take this module"
     ),
 }
-# The launcher that a runner on the gate defines itself (``docker_gate.launcher_of`` takes its ``run_command``), by runner, with each of its flagged lines.
+# The launcher that a runner on the gate defines itself (``docker_gate.launcher_of`` takes its ``run_command``), by runner, with each of its flagged statements.
 OWN_LAUNCHER = {
     "stack_dagster": (
         "from scripts.process import CompletedProcess, TimeoutExpired, run_bytes",
         "raw = run_bytes(program, args, timeout=timeout, env=env, input_bytes=None if input_text is None else input_text.encode())",
-        "def run_command(",
+        (
+            "def run_command( program: str, args: Sequence[str], *, timeout: float, input_text: str | None = None, env: dict[str, str] | None = None, "
+            "keep_newlines: bool = True, ) -> CompletedProcess[str]:"
+        ),
     ),
 }
 OFF_GATE = launch_scan.OFF_GATE
@@ -642,7 +645,13 @@ OFF_GATE = launch_scan.OFF_GATE
 
 def flagged(path: Path) -> list[str]:
     lines = path.read_text().split("\n")
-    return [lines[number - 1].strip() for number in launch_scan.gate_bypasses("\n".join(lines))]
+    return [launch_scan.flagged_text(lines, number) for number in launch_scan.gate_bypasses("\n".join(lines))]
+
+
+def unlisted(path: Path, listed: Collection[str]) -> list[str]:
+    """The place of each flagged statement that ``listed`` does not hold, as the module and the line: a failure shows no source text."""
+    lines = path.read_text().split("\n")
+    return [f"{path.stem}:{number}" for number in launch_scan.gate_bypasses("\n".join(lines)) if launch_scan.flagged_text(lines, number) not in listed]
 
 
 class G5Sources(unittest.TestCase):
@@ -650,8 +659,12 @@ class G5Sources(unittest.TestCase):
     that starts a process is listed with its reason."""
 
     def test_no_runner_on_the_gate_starts_a_process_but_through_the_gate(self) -> None:
-        found = {name: flagged(E2E / f"{name}.py") for name in GATE_RUNNERS if (E2E / f"{name}.py").is_file()}
-        self.assertEqual({}, {name: lines for name, lines in found.items() if tuple(lines) != OWN_LAUNCHER.get(name, ())})
+        found: list[str] = []
+        for name in GATE_RUNNERS:
+            path, own = E2E / f"{name}.py", OWN_LAUNCHER.get(name, ())
+            if path.is_file() and tuple(flagged(path)) != own:
+                found += unlisted(path, own) or [f"{name}: the statements of its own launcher are not each there once, in their order"]
+        self.assertEqual([], found, "a runner on the gate starts a process past it")
 
     def test_the_launcher_that_a_runner_defines_is_reached_only_by_the_gate(self) -> None:
         """The Dagster runner decodes each reply once, strictly, so its launcher wraps ``run_bytes``: ``run_command`` alone calls ``run_texts``, which alone
@@ -669,19 +682,31 @@ class G5Sources(unittest.TestCase):
             self.assertEqual({"run_bytes": ["run_texts"], "run_texts": ["run_command"], "run_command": []}, callers)
 
     def test_the_scan_flags_a_start_through_the_file_owner_gate(self) -> None:
-        for source in (
-            "from tests.fast import proven_gate\ndef look():\n    proven_gate.launch(['docker', 'ps'], timeout=5)\n",
-            "from tests.fast import proven_gate as gate\ndef look(registry):\n    gate.launch(['docker', 'ps'], timeout=5)\n",
-            "from tests.fast.proven_gate import launch\n",
+        for case, source in (
+            ("by its module", "from tests.fast import proven_gate\ndef look():\n    proven_gate.launch(['docker', 'ps'], timeout=5)\n"),
+            ("under another name", "from tests.fast import proven_gate as gate\ndef look(registry):\n    gate.launch(['docker', 'ps'], timeout=5)\n"),
+            ("by its own name", "from tests.fast.proven_gate import launch\n"),
         ):
-            with self.subTest(source=source):
+            with self.subTest(case=case):
                 self.assertTrue(launch_scan.gate_bypasses(source))
 
+    def test_a_word_on_any_line_of_a_flagged_statement_is_part_of_what_the_lists_compare(self) -> None:
+        source = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="flagged_"))) / "synthetic.py"
+        listed = "result = run_command(\n    'docker',\n    ['ps'],\n    timeout=5,\n)\n"
+        source.write_text(listed)
+        self.assertTrue(flagged(source) == ["result = run_command( 'docker', ['ps'], timeout=5, )"], "the statement is not read as its whole text")
+        for changed, word, other in (("program", "'docker'", "'sudo'"), ("words", "['ps']", "['rm', 'x']"), ("options", "timeout=5", "timeout=5, env={}")):
+            with self.subTest(changed=changed):
+                source.write_text(listed.replace(word, other))
+                wanted = ["result = run_command( 'docker', ['ps'], timeout=5, )".replace(word, other)]
+                self.assertTrue(flagged(source) == wanted, "a changed word is not in the text that the lists compare")
+
     def test_no_shared_helper_starts_a_process_but_through_the_gate_or_a_listed_line(self) -> None:
-        found = {name: [line for line in flagged(FAST / f"{name}.py") if (name, line) not in HELPER_LINES] for name in GATE_HELPERS}
-        self.assertEqual({}, {name: lines for name, lines in found.items() if lines})
+        found = [place for name in GATE_HELPERS for place in unlisted(FAST / f"{name}.py", {line for module, line in HELPER_LINES if module == name})]
+        self.assertEqual([], found, "a shared helper starts a process past the gate, in a line that is not listed")
         listed = {(name, line) for name in GATE_HELPERS for line in flagged(FAST / f"{name}.py")}
-        self.assertEqual([], [key for key in HELPER_LINES if key not in listed], "a listed line is no longer flagged")
+        gone = [f"{key[0]}: entry {number} of HELPER_LINES" for number, key in enumerate(HELPER_LINES, 1) if key not in listed]
+        self.assertEqual([], gone, "a listed line is no longer flagged")
 
     def test_each_recreate_of_a_runner_on_the_gate_reads_and_replaces_through_the_gates_own_reader(self) -> None:
         """Rule G2: a recreate stops and removes each earlier container through the gate's ``destroy`` only when its reader is the gate's own
