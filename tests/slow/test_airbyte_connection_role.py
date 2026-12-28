@@ -6,6 +6,7 @@ Applying the document to a running Airbyte needs the cluster and is proven in th
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
 import re
@@ -17,10 +18,10 @@ import threading
 import time
 import unittest
 from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from scripts.project_config import ROOT
 from scripts.stack.yaml_text import load_yaml
 from tests.fast.ansible_paths import group_variables
 from tests.slow.ansible_support import PLAYBOOK_SECONDS, ansible_command, environment, run_playbook, staged_ansible
@@ -445,11 +446,12 @@ class PublisherRouteAnswerTest(unittest.TestCase):
     """systemd starts the proxy at the first connection, so a started socket does not show that the script runs: the deploy sends one request through it. The
     request is one that the proxy refuses by itself (its 403 and its own header), so the check asks nothing of the publisher. The real script answers here, on a
     local socket. Failure modes: no answer, another status, a 403 of another server, a redirect to the proxy, a first start that takes longer than one request
-    waits, an answer that never comes, and a check run, which must ask nothing because it started nothing."""
+    waits, a request that reaches the host late, an answer that arrives piece by piece, one that never comes, a proxy or a curl settings
+    file of the login that takes part, and a check run, which must ask nothing because it started nothing."""
 
-    def verify(self, port: int, seconds: int = 1) -> tuple[int, str]:
+    def verify(self, port: int, seconds: int = 1, **more: object) -> tuple[int, str]:
         variables: dict[str, object] = {"airbyte_bridge_address": "127.0.0.1", "airbyte_publisher_proxy_port": port}
-        return run_tasks(["verify_publisher_route.yml"], variables | {"airbyte_publisher_deadline_seconds": seconds})
+        return run_tasks(["verify_publisher_route.yml"], variables | {"airbyte_publisher_deadline_seconds": seconds} | more)
 
     @staticmethod
     def proxy_server(listener: socket.socket) -> http.server.ThreadingHTTPServer:
@@ -458,7 +460,7 @@ class PublisherRouteAnswerTest(unittest.TestCase):
         return made
 
     @staticmethod
-    @contextmanager
+    @contextlib.contextmanager
     def serving(server: http.server.HTTPServer) -> Iterator[int]:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -487,7 +489,7 @@ class PublisherRouteAnswerTest(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 publisher.accept()
         self.assertEqual(0, code, output)
-        self.assertIn('"status": 403', output)
+        self.assertIn('"stdout": "403 refused"', output)
         self.assertRegex(output, r"changed=0\s+unreachable=0\s+failed=0\s")
 
     def test_a_script_that_does_not_start_and_an_answer_that_is_not_the_proxys_stop_the_deploy(self) -> None:
@@ -505,7 +507,7 @@ class PublisherRouteAnswerTest(unittest.TestCase):
         with self.subTest(answer="another status"), self.serving(http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)) as port:
             code, output = self.verify(port)
             self.assertNotEqual(0, code, output)
-            self.assertIn("Status code was 501 and not [403]", output)
+            self.assertIn('"stdout": "501 "', output)
 
     def test_a_refusal_of_another_server_and_a_redirect_to_the_proxy_stop_the_deploy(self) -> None:
         class Refusing(http.server.BaseHTTPRequestHandler):
@@ -516,6 +518,19 @@ class PublisherRouteAnswerTest(unittest.TestCase):
             code, output = self.verify(port)
         self.assertNotEqual(0, code, output)
         self.assertRegex(output, r"failed=1\s")
+
+        class Cut(http.server.BaseHTTPRequestHandler):
+            """The status and the header of the proxy with a body that ends before its length."""
+
+            def do_GET(self) -> None:
+                self.send_response(403)
+                self.send_header("X-Publisher-Proxy", "refused")
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+
+        with self.serving(http.server.HTTPServer(("127.0.0.1", 0), Cut)) as port:
+            code, output = self.verify(port)
+        self.assertNotEqual(0, code, output)
         with self.serving(self.proxy_server(socket.create_server(("127.0.0.1", 0)))) as target:
 
             class Redirecting(http.server.BaseHTTPRequestHandler):
@@ -527,7 +542,7 @@ class PublisherRouteAnswerTest(unittest.TestCase):
             with self.serving(http.server.HTTPServer(("127.0.0.1", 0), Redirecting)) as port:
                 code, output = self.verify(port)
             self.assertNotEqual(0, code, output)
-            self.assertIn("Status code was 302 and not [403]", output)
+            self.assertIn('"stdout": "302 "', output)
             self.assertEqual(0, self.verify(target)[0], "the control: the target of the redirect is the proxy")
 
     def test_a_first_start_that_is_slower_than_one_request_passes_within_the_deadline(self) -> None:
@@ -554,6 +569,45 @@ class PublisherRouteAnswerTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertIn("FAILED - RETRYING", output)
 
+    def test_a_request_that_reaches_the_host_late_passes_when_the_proxy_answers(self) -> None:
+        """The way to the host takes 10 seconds, as over a slow or lossy connection: the Python that runs the module starts later. The proxy is quick."""
+        with tempfile.TemporaryDirectory() as scratch, self.serving(self.proxy_server(socket.create_server(("127.0.0.1", 0)))) as port:
+            slow = Path(scratch).resolve() / "slow_python"
+            slow.write_text(f'#!/bin/sh\nsleep 10\nexec "{ROOT}/.venv/bin/python" "$@"\n')
+            slow.chmod(0o700)
+            code, output = self.verify(port, seconds=60, ansible_python_interpreter=str(slow))
+        self.assertEqual(0, code, output)
+
+    def test_an_answer_that_arrives_piece_by_piece_is_ended_and_the_proxy_is_asked_again(self) -> None:
+        """Another server sends one header line each second and never ends its answer; the proxy takes the connections after it."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = int(listener.getsockname()[1])
+        stop = threading.Event()
+        started: list[http.server.HTTPServer] = []
+
+        def drip() -> None:
+            connection, _ = listener.accept()
+            with connection, contextlib.suppress(OSError):
+                connection.sendall(b"HTTP/1.1 403 Forbidden\r\nX-Publisher-Proxy: refused\r\n")
+                while not stop.wait(1):
+                    connection.sendall(b"X-Piece: 1\r\n")
+            if not stop.is_set():
+                started.append(self.proxy_server(listener))
+                started[0].serve_forever()
+
+        thread = threading.Thread(target=drip, daemon=True)
+        thread.start()
+        try:
+            code, output = self.verify(port, seconds=60)
+        finally:
+            stop.set()
+            for server in started:
+                server.shutdown()
+            thread.join(timeout=10)
+            listener.close()
+        self.assertEqual(0, code, output)
+        self.assertIn("FAILED - RETRYING", output)
+
     def test_a_script_that_never_answers_stops_the_deploy_at_the_deadline(self) -> None:
         with socket.create_server(("127.0.0.1", 0)) as listener:
             began = time.monotonic()
@@ -562,6 +616,24 @@ class PublisherRouteAnswerTest(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 45, "one request after the deadline is not started")
         self.assertRegex(output, r"failed=1\s")
         self.assertEqual(60, group_variables()["airbyte_publisher_deadline_seconds"])
+
+    def test_no_proxy_and_no_settings_file_of_the_login_takes_part_in_the_request(self) -> None:
+        other = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            self.serving(self.proxy_server(socket.create_server(("127.0.0.1", 0)))) as port,
+            self.serving(other) as wrong,
+        ):
+            folder = Path(scratch).resolve()
+            (folder / ".curlrc").write_text(f'url = "http://127.0.0.1:{wrong}/from_the_settings"\n')
+            tasks = staged_ansible() / "roles" / "airbyte" / "tasks" / "verify_publisher_route.yml"
+            login = {"HOME": str(folder), "http_proxy": f"http://127.0.0.1:{wrong}"}
+            play = {"hosts": "localhost", "connection": "local", "gather_facts": False, "environment": login}
+            playbook = folder / "check.yml"
+            playbook.write_text(json.dumps([play | {"tasks": [{"ansible.builtin.include_tasks": str(tasks)}]}]))
+            variables = {"airbyte_bridge_address": "127.0.0.1", "airbyte_publisher_proxy_port": port, "airbyte_publisher_deadline_seconds": 1}
+            result = run_playbook(folder, playbook, ["-i", "localhost,", "--extra-vars", json.dumps(variables)])
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_a_check_run_asks_nothing(self) -> None:
         with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryDirectory() as scratch:

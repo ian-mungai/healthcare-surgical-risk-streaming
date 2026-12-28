@@ -569,7 +569,7 @@ class GrantStepTest(StandIn):
     """The role's grant of the pod deletion (``group_access.yml``), as ``stack.yml`` runs it on a host where no deletion step has run: the admission policy
     comes first. A stand-in ``k3s`` keeps each command; the steps after the grant need the cluster and a root user, and are not followed here."""
 
-    def grant(self, *, found: str) -> tuple[int, str, list[str]]:
+    def grant(self, *, found: str, read: str = 'echo "c3RhbmQtaW4="; exit 0', deadline: int = 2) -> tuple[int, str, list[str]]:
         calls = self.work / "k3s_calls"
         calls.write_text("")
         (self.work / "found").write_text(found)
@@ -578,11 +578,11 @@ class GrantStepTest(StandIn):
             'case "$*" in\n'
             f'"kubectl get validatingadmissionpolicy"*) cat "{self.work}/found"; exit 0 ;;\n'
             '"kubectl apply "*) echo "object created"; exit 0 ;;\n'
-            '"kubectl get secret "*) echo "c3RhbmQtaW4="; exit 0 ;;\n'
+            f'"kubectl get secret "*) {read} ;;\n'
             "esac\nexit 1\n"
         )
         include = {"ansible.builtin.include_role": {"name": str(staged_ansible() / "roles" / "airbyte"), "tasks_from": "group_access.yml"}}
-        code, output = self.play([include], airbyte_secrets_directory=str(self.work / "secrets"), airbyte_group_access_deadline_seconds=2)
+        code, output = self.play([include], airbyte_secrets_directory=str(self.work / "secrets"), airbyte_group_access_deadline_seconds=deadline)
         return code, output, calls.read_text().splitlines()
 
     def applied(self, calls: list[str]) -> list[str]:
@@ -594,6 +594,17 @@ class GrantStepTest(StandIn):
         read = next((index for index, call in enumerate(calls) if call.startswith("kubectl get validatingadmissionpolicy")), -1)
         grant = next(index for index, call in enumerate(calls) if call.endswith("group_access.yaml"))
         self.assertTrue(0 <= read < grant, calls)
+
+    def test_a_token_that_never_comes_stops_the_step_at_the_deadline_however_slow_each_read_is(self) -> None:
+        """Each read takes 4 seconds, so a wait that counts the 10 seconds in reads of 2 seconds asks six times, for more than half a minute."""
+        objects = "validatingadmissionpolicy/x\nvalidatingadmissionpolicybinding/x\n"
+        for name, read, most in (("a slow refusal", "sleep 4; exit 1", 2), ("an empty token", "exit 0", 6)):
+            with self.subTest(name):
+                code, output, calls = self.grant(found=objects, read=read, deadline=10)
+                reads = [call for call in calls if call.startswith("kubectl get secret ")]
+                self.assertNotEqual(0, code, output)
+                self.assertTrue(1 < len(reads) <= most, reads)
+                self.assertEqual([], [call for call in reads if ".data.token" not in call], "the step stops at the token and reads nothing after it")
 
     def test_a_policy_or_a_binding_that_is_not_in_the_cluster_stops_the_step_before_the_role_is_applied(self) -> None:
         code, output, calls = self.grant(found="validatingadmissionpolicy/x\n")

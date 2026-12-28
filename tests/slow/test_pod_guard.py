@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import stat
 import tempfile
@@ -707,6 +708,15 @@ class BridgeStepTest(unittest.TestCase):
                 self.assertIn("2 seconds", output)
                 self.assertFalse((folder / "etc" / "bridge").exists())
                 self.assertFalse((folder / "nft_calls").exists(), "nothing was loaded")
+
+    def test_a_read_of_flannels_file_that_hangs_ends_by_itself_and_the_step_stops_and_names_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            os.mkfifo(folder / "subnet.env")
+            code, output = run_host_steps(folder)
+            self.assertNotEqual(0, code, output)
+            self.assertIn("did not hold a FLANNEL_SUBNET line within 2 seconds", " ".join(output.split()))
+            self.assertFalse((folder / "etc" / "bridge").exists())
 
     def test_a_value_that_the_loader_would_refuse_is_never_saved_and_an_earlier_record_stays(self) -> None:
         """A saved record that the loader refuses would leave k3s stopped at the next boot."""

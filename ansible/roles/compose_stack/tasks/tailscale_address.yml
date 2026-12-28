@@ -49,8 +49,8 @@
   failed_when: false
   check_mode: false
   no_log: true
-  # A check of a few kilobytes in memory; 10 seconds keeps the host setup inside its budget (HOST_SETUP_TIMEOUT_SECONDS).
-  timeout: 10
+  # A check of a few kilobytes in memory; the time is for the way to the host.
+  timeout: 30
 
 - name: Refuse a status with a field given twice or a number that is not finite
   ansible.builtin.assert:

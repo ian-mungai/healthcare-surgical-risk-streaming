@@ -373,6 +373,7 @@ airbyte_public_url: ""
 airbyte_release_deadline_seconds: 1200
 airbyte_ready_deadline_seconds: 300
 airbyte_health_deadline_seconds: 120
+airbyte_group_access_deadline_seconds: 60
 
 # The runner checkout: the deployed commit's code and a pinned Python environment for the native host-mode runners, in one folder that only the deploy user and its group
 # read (mode 0750, no secret in it). The folder is /opt/platform/runner/<commit>. It holds the commit's tracked files from git archive (no Git history), a .venv built from the
@@ -453,8 +454,8 @@ runner_checkout_placed_runners: "{{ runner_checkout_folder }}/placed_runners.jso
 runner_checkout_python_marker: "{{ runner_checkout_python_home }}/.archive_sha256"
 # Each deadline is in seconds. The install deadline covers every package of the lock file. Every command of the role runs under timeout with a kill-after of
 # runner_checkout_kill_after_seconds, so that it is stopped, with every process it started, where it runs, and the task's own deadline is the command's deadline plus
-# runner_checkout_stop_grace_seconds, so that timeout always ends the command first. The removals (rm -rf), the permission changes (chown and chmod -R), the listings and
-# the checks have a deadline of their own. The environment check starts two programs, each with the check deadline, so its task deadline is longer than two of them.
+# runner_checkout_stop_grace_seconds, so that timeout always ends the command first and the way to the host has 30 seconds.
+# The removals (rm -rf), the permission changes (chown and chmod -R), the listings and the checks have a deadline of their own. The environment check starts two programs, each with the check deadline, so its task deadline is longer than two of them.
 runner_checkout_download_deadline_seconds: 120
 runner_checkout_unpack_deadline_seconds: 120
 runner_checkout_archive_deadline_seconds: 120
@@ -467,7 +468,7 @@ runner_checkout_remove_deadline_seconds: 60
 runner_checkout_close_deadline_seconds: 120
 runner_checkout_scan_deadline_seconds: 60
 runner_checkout_kill_after_seconds: 5
-runner_checkout_stop_grace_seconds: 15
+runner_checkout_stop_grace_seconds: 35
 # The processes of a build. Each command that can leave a process behind (the unpack, the environment and the install) starts through a program that makes its process group
 # and writes the group's number as one line in the record, runner_checkout_build_record (beside the runner folder, so that no prune takes it). Before a build removes anything,
 # after a failed build before any cleanup, and before older interpreter folders are removed, runner_checkout_process_script looks at every group of the record (os.killpg with

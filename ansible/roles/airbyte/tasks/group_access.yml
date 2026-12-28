@@ -1,5 +1,5 @@
-# Reads airbyte_namespace, airbyte_directory, airbyte_secrets_directory, airbyte_owner, airbyte_group and, optionally, airbyte_group_access_deadline_seconds
-# (default 60). The group commands of Dagster scale Airbyte's workloads through the Kubernetes API with the token of one service account, and that account's
+# Reads airbyte_namespace, airbyte_directory, airbyte_secrets_directory, airbyte_owner, airbyte_group and airbyte_group_access_deadline_seconds.
+# The group commands of Dagster scale Airbyte's workloads through the Kubernetes API with the token of one service account, and that account's
 # role (templates/group_access.yaml.j2) allows reading and scaling the namespace's workloads and deleting single pods there (for the job pods that ended), and
 # nothing else; the admission policy of job_pod_policy.yml refuses it every pod deletion there but an ended job pod's, and this file applies that policy and
 # reads it back before it applies the role, so no path grants the deletion without it. The last task asks the cluster about the
@@ -41,9 +41,18 @@
       changed_when: "'created' in airbyte_group_access_applied.stdout or 'configured' in airbyte_group_access_applied.stdout"
       timeout: 60
 
+    - name: Note when the wait for the token ends
+      ansible.builtin.set_fact:
+        airbyte_group_access_end: "{{ now().timestamp() + (airbyte_group_access_deadline_seconds | int) }}"
+
+    # The deadline is counted in time and no read starts after it. timeout ends a read on the host after 10 seconds, or 5 seconds later by force; the task's own timeout,
+    # after which Ansible does not try again, leaves 30 seconds more for the way to the host.
     - name: Wait for the cluster to write the token into the secret
       ansible.builtin.command:
         argv:
+          - timeout
+          - --kill-after=5
+          - "10"
           - k3s
           - kubectl
           - get
@@ -57,10 +66,11 @@
       changed_when: false
       check_mode: false
       no_log: true
-      retries: "{{ [((airbyte_group_access_deadline_seconds | default(60)) | int / 2) | int, 1] | max }}"
+      failed_when: airbyte_group_access_token.rc != 0 or airbyte_group_access_token.stdout | length == 0
+      until: airbyte_group_access_token is succeeded or now().timestamp() + 2 >= airbyte_group_access_end | float
+      retries: "{{ (airbyte_group_access_deadline_seconds | int) // 2 }}"
       delay: 2
-      until: airbyte_group_access_token.rc == 0 and airbyte_group_access_token.stdout | length > 0
-      timeout: 30
+      timeout: 45
 
     - name: Read the cluster's certificate authority from the secret
       ansible.builtin.command:

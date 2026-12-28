@@ -2597,7 +2597,7 @@ class HealthReadTest(unittest.TestCase):
     """The readiness read of the web path goes through the rule for a whole reply: the role's own module takes it, and the ``uri`` module did not, so an
     unframed 200 or a 200 cut before its header end passed."""
 
-    def run_verify(self, reply: bytes) -> tuple[int, str]:
+    def run_verify(self, reply: bytes, deadline: int = 0) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as scratch, socketserver.TCPServer(("127.0.0.1", 0), OneReply) as server:
             folder = Path(scratch)
             server.reply = reply  # type: ignore[attr-defined]
@@ -2610,7 +2610,7 @@ class HealthReadTest(unittest.TestCase):
             variables = values(folder) | {
                 "airbyte_web_port": server.server_address[1],
                 "airbyte_ready_deadline_seconds": 5,
-                "airbyte_health_deadline_seconds": 0,
+                "airbyte_health_deadline_seconds": deadline,
             }
             server.timeout = 60
             serving = threading.Thread(target=server.handle_request, daemon=True)
@@ -2633,6 +2633,12 @@ class HealthReadTest(unittest.TestCase):
             with self.subTest(reply=name):
                 code, output = self.run_verify(reply)
                 self.assertEqual(0, code, output)
+
+    def test_the_wait_ends_at_its_deadline_however_long_each_answer_takes(self) -> None:
+        """The first read is refused at once and the next one gets no answer for its 8 seconds, so the 15 seconds hold two reads and not four."""
+        code, output = self.run_verify(declared(503, self.BODY), deadline=15)
+        self.assertNotEqual(0, code, output)
+        self.assertEqual(1, output.count("FAILED - RETRYING"), output)
 
     def test_an_answer_that_is_not_whole_or_not_a_200_stops_the_deployment(self) -> None:
         body = self.BODY

@@ -54,7 +54,13 @@
           Airbyte was not ready within {{ airbyte_ready_deadline_seconds }} seconds. Pods in namespace {{ airbyte_namespace }}:
           {{ airbyte_ready_diagnosis.stdout | default('unreadable') }}
 
+- name: Note when the wait for the health path ends
+  ansible.builtin.set_fact:
+    airbyte_health_end: "{{ now().timestamp() + (airbyte_health_deadline_seconds | int) }}"
+
 # The read goes through the role's own module, whose client takes an answer only when it is whole (scripts/exact_framing.py, copied to the host as module_utils).
+# The deadline is counted in time and no read starts after it. The module ends by itself after 8 seconds; the task's timeout, after which Ansible does not try again,
+# leaves at least 30 seconds more for the way to the host.
 - name: Wait for the health path to answer on the local address
   airbyte_connection:
     operation: health
@@ -62,8 +68,8 @@
     timeout_seconds: 8
     run_seconds: 8
   register: airbyte_health
-  retries: "{{ (airbyte_health_deadline_seconds | int / 5) | int }}"
+  retries: "{{ (airbyte_health_deadline_seconds | int) // 5 }}"
   delay: 5
-  until: airbyte_health is succeeded
-  timeout: 10
+  until: airbyte_health is succeeded or now().timestamp() + 5 >= airbyte_health_end | float
+  timeout: 40
   check_mode: false

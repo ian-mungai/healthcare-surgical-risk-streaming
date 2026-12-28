@@ -68,8 +68,8 @@ SSH_ATTEMPT_SECONDS = 30
 # (ansible/storage.yml: the licence check, the start of AIStor and its project user) and the connection step (ansible/connection.yml: the Airbyte connection
 # step, the stop of Airbyte's ingestion group and the starts of Trino, the replay, the orchestration services and the streaming job) each have their own budget
 # from the same sum.
-HOST_SETUP_TIMEOUT_SECONDS = 12600
-STACK_TIMEOUT_SECONDS = 22200
+HOST_SETUP_TIMEOUT_SECONDS = 12900
+STACK_TIMEOUT_SECONDS = 20100
 CONNECTION_TIMEOUT_SECONDS = 12900
 STORAGE_TIMEOUT_SECONDS = 3600
 PLAYBOOKS = {
