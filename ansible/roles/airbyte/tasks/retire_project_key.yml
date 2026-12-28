@@ -1,0 +1,14 @@
+# Reads airbyte_bin_directory, airbyte_sudoers_directory and airbyte_secrets_directory. An earlier deploy placed the project profile's access key on the host for Airbyte's connectors,
+# with a script and a sudo drop-in that the launcher used to send it. Airbyte's connectors take AIStor's static key now, so each of those files is removed, and no AWS key of the
+# project stays on the host. The key files of AIStor's account (access_key_id and secret_access_key) are not touched. A host that never had them changes nothing.
+- name: Remove the script, the sudo drop-in and the two key files that placed and held the project profile's access key
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ airbyte_bin_directory }}/airbyte_key_install"
+    - "{{ airbyte_sudoers_directory }}/airbyte_key_install"
+    - "{{ airbyte_secrets_directory }}/airbyte/aws_access_key_id"
+    - "{{ airbyte_secrets_directory }}/airbyte/aws_secret_access_key"
+  loop_control:
+    label: "{{ item | basename }}"

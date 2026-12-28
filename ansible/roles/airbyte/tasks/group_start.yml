@@ -1,0 +1,63 @@
+# Reads airbyte_namespace and what group_command.yml reads. A deployment ends with Airbyte's ingestion group stopped (connection.yml; owner, Nov 27 2026:
+# "A"), and a release whose inputs did not change is not installed again, so nothing else gives the workloads their replicas back before the readiness check.
+# When a deployment or stateful set of the namespace wants no replica, this step starts the group with the group command that Dagster's group operations call
+# (the lead's choice), behind the admission check: it waits for no memory, so a group that does not fit fails the deployment at once. A first install starts
+# every workload with one replica, so this step starts nothing there. The command waits for the workloads to be ready within its own deadline, which ends
+# inside the container's.
+# The read's streams are never shown, because a failed task prints them: each of its failures is reported in fixed words.
+- name: Read the replicas that each of Airbyte's deployments and stateful sets wants, with no stream shown
+  block:
+    - name: Read the replicas that each of Airbyte's deployments and stateful sets wants
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - get
+          - deployments,statefulsets
+          - --namespace
+          - "{{ airbyte_namespace }}"
+          - --output
+          - 'jsonpath={range .items[*]}{.metadata.name}={.spec.replicas}{"\n"}{end}'
+      register: airbyte_group_replicas
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      no_log: true
+      timeout: 60
+  rescue:
+    - name: Stop when the replica read did not answer
+      ansible.builtin.fail:
+        msg: >-
+          The read of Airbyte's workloads did not answer within 60 seconds, or could not run, so the ingestion group was not started. Run
+          k3s kubectl get deployments,statefulsets --namespace {{ airbyte_namespace }} on the host.
+
+- name: Stop when the replicas could not be read
+  when: airbyte_group_replicas.rc | default(1) != 0
+  ansible.builtin.fail:
+    msg: >-
+      Airbyte's workloads could not be read (exit status {{ airbyte_group_replicas.rc | default('unknown') }}), so the ingestion group was not started. Run
+      k3s kubectl get deployments,statefulsets --namespace {{ airbyte_namespace }} on the host.
+
+- name: Start the ingestion group when one of its workloads wants no replica
+  when: airbyte_group_replicas.stdout_lines | select('search', '=0$') | list | length > 0
+  block:
+    - name: Start Airbyte's ingestion group with the group command
+      ansible.builtin.include_tasks: group_command.yml
+      vars:
+        airbyte_group_action: up
+        airbyte_group_arguments: ["--deadline-seconds", "600"]
+        airbyte_group_container: airbyte_ingestion_group_up
+        airbyte_group_command_seconds: 900
+
+    - name: Stop when the ingestion group could not be started
+      when: airbyte_group_command.rc | default(1) != 0
+      ansible.builtin.fail:
+        msg: >-
+          {% if airbyte_group_command.rc | default(1) == 75 %}Airbyte's ingestion group did not start: the admission check refused it, because the group does
+          not fit the host's available memory (exit status 75). Stop the service groups that run, then run the deploy again.
+          {% elif airbyte_group_command.rc | default(1) == 3 %}Airbyte's ingestion group did not start: the start was refused and nothing was scaled (exit
+          status 3), because its workloads were not all read whole and the same twice, or one of them wants more than one replica, which a start would scale
+          down. Run k3s kubectl get deployments,statefulsets --namespace {{ airbyte_namespace }} on the host, then run the deploy again.{% else %}Airbyte's ingestion
+          group could not be started (exit status {{ airbyte_group_command.rc | default('unknown') }}: 1 refused or failed, 2 wrong usage, 124 or 137 the
+          command ran past its deadline, 125 or above the container did not run it). To see its workloads, run
+          k3s kubectl get deployments,statefulsets,pods --namespace {{ airbyte_namespace }} on the host.{% endif %}

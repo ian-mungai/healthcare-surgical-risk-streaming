@@ -1,0 +1,18 @@
+# Reads aistor_bucket, compose_stack_docker, compose_stack_aistor_service, compose_stack_aistor_project_user, compose_stack_aistor_openbao_path,
+# compose_stack_aistor_bucket_marker, compose_stack_secrets_directory and openbao_port, and registers compose_stack_aistor_bucket_check. The project's bucket is made
+# after the deploy by make storage-up, which then turns its versioning on, so this step checks now that the bucket exists on AIStor with versioning Enabled and
+# keeps a marker file of that check (removed for a bucket that is not ready and for a read that failed). The AIStor step runs it, and the connection playbook runs
+# it again and starts Trino, the replay, the orchestration services and the streaming job only on its own check's bucket_ready, never on the marker file.
+- name: Check whether the project's bucket exists on AIStor with versioning Enabled and keep a marker of it
+  aistor_bucket_ready:
+    compose_command: "{{ compose_stack_docker }}"
+    service: "{{ compose_stack_aistor_service }}"
+    user: "{{ compose_stack_aistor_project_user }}"
+    bucket: "{{ aistor_bucket }}"
+    marker_file: "{{ compose_stack_aistor_bucket_marker }}"
+    openbao_address: "http://127.0.0.1:{{ openbao_port }}"
+    openbao_secret_id_file: "{{ compose_stack_secrets_directory }}/openbao/bootstrap.secret_id"
+    openbao_path: "{{ compose_stack_aistor_openbao_path }}"
+  register: compose_stack_aistor_bucket_check
+  timeout: 60
+  no_log: true

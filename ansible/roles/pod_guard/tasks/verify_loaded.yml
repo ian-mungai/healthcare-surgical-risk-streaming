@@ -1,0 +1,16 @@
+# Reads pod_guard_listing (the result of listing the table), k3s_cluster_cidr and compose_stack_tailscale_address: the table's prerouting chain runs at priority raw,
+# before any address translation, and its first rule drops all of the pod network's traffic to the address that does not arrive on the loopback interface. nft may
+# print the interface's name in quotes.
+- name: Confirm the pod guard is loaded
+  ansible.builtin.assert:
+    that:
+      - pod_guard_listing.rc == 0
+      - pod_guard_listing.stdout is search(drop_chain)
+    quiet: true
+    fail_msg: >-
+      The pod guard is not loaded: the table inet pod_guard has no prerouting chain at priority raw that drops all of the k3s pod network's traffic to the host's
+      Tailscale address except on the loopback interface.
+  vars:
+    drop_chain: >-
+      chain prerouting \{\s+type filter hook prerouting priority raw; policy accept;\s+iif != "?lo"? ip saddr {{ k3s_cluster_cidr | regex_escape }}
+      ip daddr {{ compose_stack_tailscale_address | regex_escape }} drop\s+\}

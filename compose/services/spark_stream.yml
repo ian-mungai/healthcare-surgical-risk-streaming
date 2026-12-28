@@ -1,0 +1,70 @@
+# The streaming job as an always-on service: it reads the replayed events from Kafka and writes the feature rows to the lake and the feature-ready topic until it is
+# stopped. Its Kafka offsets and keyed state are in the checkpoint volume, so a restart resumes from its last committed batch, and a lock on that folder keeps a
+# second copy (docker compose run, or exec) from writing it (spark/streaming/checkpoint.py). It starts only after the topics, the registry's rules, Nessie's
+# first commit and the message formats exist and after the admission check (ansible/roles/compose_stack/tasks/start_orchestration.yml). It runs beside the one batch Spark job and never
+# holds its slot, so its limit is part of the always-on sum. Its health check passes only while its query is active (spark/streaming/health.py). It mounts no
+# warehouse volume, because every Spark service runs as one numeric user: with a local file warehouse its table files would stay in its own container.
+services:
+  spark_stream:
+    image: ${IMAGE_SPARK:?render the image pins first}
+    platform: linux/amd64
+    # Out of Compose's default selection: only the deploy's profiles file turns this profile on, written by the connection playbook after its own check of the bucket (compose_stack_profiles_file).
+    profiles: [lake]
+    mem_limit: ${MEM_LIMIT_SPARK_STREAM:?render the limits first}
+    # The connection step starts this service only on a check of the bucket in the same run (compose_stack_stream_services), so Docker never starts it on its
+    # own, at the start of its daemon or after an exit: a host that started again runs it after the next make host-up.
+    restart: "no"
+    stop_grace_period: 60s
+    # An init process is process 1, so a stop that arrives before the job has set its own handler ends it at once instead of at the end of the grace period.
+    init: true
+    user: "10100:10100"
+    group_add: ["20109"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      kafka:
+        condition: service_healthy
+      apicurio:
+        condition: service_healthy
+      nessie:
+        condition: service_healthy
+    entrypoint: [python, -m, spark.launcher]
+    command: [stream_features]
+    environment:
+      SPARK_WORKLOAD: stream
+      KAFKA_BOOTSTRAP: kafka:9092
+      REGISTRY_URL: http://apicurio:8080/apis/registry/v3
+      STREAM_CHECKPOINT_DIR: /checkpoints/stream_features
+      NESSIE_URI: ${NESSIE_URI:-http://nessie:19120/api/v2}
+      WAREHOUSE_LOCATION: ${WAREHOUSE_LOCATION:-}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_CONFIG_FILE: /etc/workload_access/client_config
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_ENDPOINT_URL_S3: http://aistor:9000
+    configs:
+      - source: stream_aws_client_config
+        target: /etc/workload_access/client_config
+    volumes:
+      - stream_checkpoints:/checkpoints
+      - spark_stream_scratch:/scratch
+      - workload_access_stream:/run/workload_access:ro
+    healthcheck:
+      test: [CMD, python, -m, spark.streaming.health]
+      interval: 15s
+      timeout: 10s
+      retries: 4
+      start_period: 120s
+
+configs:
+  stream_aws_client_config:
+    file: ${AWS_CLIENT_CONFIG_FILE:-/etc/workload_access/client_config}
+
+volumes:
+  stream_checkpoints:
+  spark_stream_scratch:
+  workload_access_stream:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STREAM_ACCESS_DIR:-/run/workload_access/stream}

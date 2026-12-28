@@ -15,7 +15,7 @@ import os
 import re
 import stat
 import tempfile
-import traceback
+import time
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
@@ -30,6 +30,7 @@ from infra.iam.scripts.render_policy import BOUNDARY_DIRECTORY, load_documents
 from scripts import aws_cli
 from scripts.aws_cli import AWS_TIMEOUT_SECONDS, Aws, AwsError, AwsTimeout
 from scripts.process import CompletedProcess, TimeoutExpired
+from tests.fast.traceback_support import raised_text
 
 ACCOUNT = "1" * 12
 CONFIGURATION = {
@@ -94,6 +95,8 @@ class Account:
     sts_latency: float = 0.0
     sts_honors_timeout: bool = True
     sts_calls: list[tuple[float, float]] = field(default_factory=list)
+    # The real seconds that each check of the project profile takes, as on a slow or loaded machine.
+    sts_real_seconds: float = 0.0
 
     @classmethod
     def matching_templates(cls, *, attached: bool = True, tagged: bool = True) -> Account:
@@ -106,12 +109,14 @@ class Account:
 class FakeAws(Aws):
     account: Account = field(default_factory=Account)
 
-    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = AWS_TIMEOUT_SECONDS) -> Any:
+    def call(self, *arguments: str, missing: tuple[str, ...] = (), timeout: float = AWS_TIMEOUT_SECONDS, pass_fds: tuple[int, ...] = ()) -> Any:
         self.account.calls.append(arguments)
         state = self.account
         verb = arguments[1]
         state.attempts.append((verb, self.max_attempts))
         if verb == "get-caller-identity":
+            if self.profile == CONFIGURATION["AWS_PROFILE"] and state.sts_real_seconds:
+                time.sleep(state.sts_real_seconds)
             if self.profile == CONFIGURATION["AWS_PROFILE"] and state.clock is not None:
                 state.sts_calls.append((state.clock.now, timeout))
                 if state.sts_honors_timeout and state.sts_latency > timeout:
@@ -128,7 +133,7 @@ class FakeAws(Aws):
         if verb == "create-access-key":
             if state.create_refusal is not None:
                 with mock.patch.object(aws_cli, "run_command", return_value=state.create_refusal):
-                    return Aws.call(self, *arguments, missing=missing, timeout=timeout)
+                    return Aws.call(self, *arguments, missing=missing, timeout=timeout, pass_fds=pass_fds)
             if state.create_error is not None:
                 raise state.create_error
             state.keys += 1
@@ -164,7 +169,7 @@ def run_command(command: str, account: Account, confirm: str = "") -> tuple[int,
     arguments = argparse.Namespace(command=command, admin_profile="admin_profile", confirm=confirm)
     with (
         mock.patch.object(manage_policies, "load_configuration", return_value=dict(CONFIGURATION)),
-        mock.patch.object(manage_policies, "Aws", lambda profile, region: FakeAws(profile, region, account)),
+        mock.patch.object(manage_policies, "Aws", lambda profile, region, keeps_errors: FakeAws(profile, region, account, keeps_errors=keeps_errors)),
         redirect_stdout(out),
         redirect_stderr(err),
     ):
@@ -178,9 +183,18 @@ class KeyTest(unittest.TestCase):
     def setUp(self) -> None:
         self.aws_files = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.write_admin_config("region = us-west-2\n")
-        self.enterContext(
-            mock.patch.dict(os.environ, {"AWS_CONFIG_FILE": str(self.aws_files / "config"), "AWS_SHARED_CREDENTIALS_FILE": str(self.aws_files / "credentials")})
-        )
+        # The AWS command line reads these files and, while cli_history is enabled, writes its history record to this case's own folder, never to one
+        # outside the case that may not be writable.
+        (self.aws_files / "history").mkdir()
+        files = {
+            "AWS_CONFIG_FILE": str(self.aws_files / "config"),
+            "AWS_SHARED_CREDENTIALS_FILE": str(self.aws_files / "credentials"),
+            "AWS_CLI_HISTORY_FILE": str(self.aws_files / "history" / "history.db"),
+        }
+        self.enterContext(mock.patch.dict(os.environ, files))
+        # The wait for the new key reads only this clock, which moves when the command sleeps, so a slow machine changes no deadline. A case that keeps the
+        # times of its own calls puts its own clock in place of this one.
+        self.enterContext(mock.patch.object(manage_policies, "time", FakeClock()))
 
     def write_admin_config(self, settings: str, profile: str = "admin_profile") -> None:
         (self.aws_files / "config").write_text(f"[profile {profile}]\n{settings}")
@@ -263,11 +277,21 @@ class KeyTest(unittest.TestCase):
         account = Account.matching_templates()
         code, output, backup = self.run_key(account)
         self.assertEqual(1, code)
-        self.assertIn("cli_history", output)
-        self.assertIn("aws configure set cli_history disabled --profile admin_profile", output)
+        # The refusal for an enabled history, never the one for a history setting that could not be read.
+        self.assertIn("cli_history is enabled for the administrator profile: the AWS command line would record the new secret key", output)
+        self.assertNotIn("could not be read", output)
+        self.assertIn("aws configure set cli_history disabled --profile <ADMIN_PROFILE>", output)
+        self.assertNotIn("admin_profile", output, "the advice is constant and holds no value of --admin-profile")
         self.assertEqual(0, self.creations(account))
         self.assertFalse(backup.exists())
         self.assertNotIn(SECRET, output)
+
+    def test_a_slow_check_of_the_new_key_counts_only_the_time_the_command_waits(self) -> None:
+        account = Account.matching_templates()
+        account.sts_real_seconds = 0.1
+        code, output, backup = self.run_key(account)
+        self.assertEqual(0, code, output)
+        self.assertTrue(backup.exists())
 
     def test_a_disabled_history_setting_allows_key_creation(self) -> None:
         self.write_admin_config("cli_history = disabled\n")
@@ -288,7 +312,11 @@ class KeyTest(unittest.TestCase):
         account = Account.matching_templates()
         code, output, backup = self.run_key(account)
         self.assertEqual(1, code)
-        self.assertIn("cli_history", output)
+        # Its own refusal, the one for a setting that could not be read, never the one for an enabled history.
+        self.assertIn("the cli_history setting of the administrator profile could not be read, so key stops before it creates a key", output)
+        self.assertNotIn("cli_history is enabled for the administrator profile", output)
+        self.assertIn("aws configure set cli_history disabled --profile <ADMIN_PROFILE>", output)
+        self.assertNotIn("admin_profile", output, "no message of the key command holds a value of --admin-profile")
         self.assertEqual(0, self.creations(account))
         self.assertFalse(backup.exists())
 
@@ -327,7 +355,7 @@ class KeyTest(unittest.TestCase):
         (folder / "other_accessKeys.csv").write_text("kept")
         code, output, backup = self.rerun_key(account)
         self.assertEqual(1, code)
-        self.assertIn("LimitExceeded", output)
+        self.assertIn("AwsError", output)
         self.assertFalse(backup.exists())
         self.assertEqual("kept", (folder / "other_accessKeys.csv").read_text())
         account.create_error = None
@@ -350,7 +378,7 @@ class KeyTest(unittest.TestCase):
         with mock.patch.object(aws_cli, "keep_raw_error", side_effect=OSError("disk full")):
             code, output, backup = self.run_key(account)
         self.assertEqual(1, code)
-        self.assertIn("LimitExceeded", output)
+        self.assertIn("AwsError", output)
         self.assertFalse(backup.exists())
         account.create_refusal = None
         code, output, _ = self.rerun_key(account)
@@ -388,8 +416,8 @@ class KeyTest(unittest.TestCase):
                 self.assertIn("check the access keys of example_project_dev as the owner before a retry", output)
                 self.assertTrue(backup.exists())
                 self.assertNotIn(SECRET, output)
-                error = self.raised_by_write_new_key(account)
-                self.assertNotIn(SECRET, "".join(traceback.format_exception(error)))
+                error, text = self.raised_by_write_new_key(account)
+                self.assertNotIn(SECRET, text)
                 self.assertIsNone(error.__context__)
 
     def test_a_failed_write_or_flush_of_the_backup_after_the_key_exists_keeps_the_reservation_gives_the_advice_and_shows_no_secret(self) -> None:
@@ -424,8 +452,8 @@ class KeyTest(unittest.TestCase):
                 self.assertTrue(backup.exists())
                 self.assertIn("check the access keys of example_project_dev as the owner before a retry", output)
                 self.assertNotIn(SECRET, output)
-                error = self.raised_by_write_new_key(Account.matching_templates())
-                self.assertNotIn(SECRET, "".join(traceback.format_exception(error)))
+                error, text = self.raised_by_write_new_key(Account.matching_templates())
+                self.assertNotIn(SECRET, text)
                 self.assertIsNone(error.__context__)
 
     def test_a_backup_file_that_cannot_be_opened_creates_no_key_says_so_and_leaves_no_reservation(self) -> None:
@@ -441,14 +469,14 @@ class KeyTest(unittest.TestCase):
         code, output, _ = self.rerun_key(account)
         self.assertEqual((0, 1), (code, account.keys), output)
 
-    def raised_by_write_new_key(self, account: Account) -> BaseException:
+    def raised_by_write_new_key(self, account: Account) -> tuple[ValueError, str]:
         backup = self.folder / "direct_accessKeys.csv"
         with mock.patch.object(aws_cli, "run_command", return_value=account.create_refusal) if account.create_refusal else contextlib.nullcontext():
-            try:
-                manage_policies.write_new_key(FakeAws("admin_profile", "us-west-2", account), "example_project_dev", backup)
-            except ValueError as error:
-                return error
-        raise AssertionError("write_new_key raised nothing")
+            return raised_text(
+                lambda: manage_policies.write_new_key(FakeAws("admin_profile", "us-west-2", account, keeps_errors=True), "example_project_dev", backup),
+                ValueError,
+                "write_new_key",
+            )
 
     def test_every_ready_wait_call_gets_the_time_that_is_left_and_no_sleep_passes_the_deadline(self) -> None:
         clock = FakeClock()
@@ -568,6 +596,27 @@ class ExportTest(unittest.TestCase):
         code, output, _ = run_command("export", account)
         self.assertEqual(0, code, output)
         self.assertIn("report-unlisted: example_project_old_policy", output)
+
+    def test_only_a_plan_that_says_no_change_closes_the_removal_of_a_grant_because_export_exits_0_while_the_detached_policy_still_exists(self) -> None:
+        ce_name = NAMES.policy("ce")
+        ce_arn = policy_arn(ACCOUNT, ce_name)
+        account = Account.matching_templates()
+        account.policies[ce_name] = {
+            "Version": "2012-10-17",
+            "Statement": [{"Sid": "ReadCostAndUsage", "Effect": "Allow", "Action": "ce:GetCostAndUsage", "Resource": "*"}],
+        }
+        account.attached.append(ce_arn)
+        closed = "no change: the user, its policies and its attachments equal the templates"
+        code, output, _ = run_command("plan", account)
+        self.assertEqual((1, True, False), (code, f"report-unexpected-attachment: policy/{ce_name}" in output, closed in output), output)
+        account.attached.remove(ce_arn)
+        export_code, export_output, _ = run_command("export", account)
+        plan_code, plan_output, _ = run_command("plan", account)
+        self.assertEqual((0, True), (export_code, f"report-unlisted: {ce_name}" in export_output), export_output)
+        self.assertEqual((1, False), (plan_code, closed in plan_output), plan_output)
+        del account.policies[ce_name]
+        code, output, _ = run_command("plan", account)
+        self.assertEqual((0, True), (code, closed in output), output)
 
 
 class PlanTest(unittest.TestCase):

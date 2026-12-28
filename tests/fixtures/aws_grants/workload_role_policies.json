@@ -1,0 +1,505 @@
+{
+  "source": "The policy of each workload's AWS role in the last release that gave the workloads AWS roles (commit 150474bd): infra/modules/workload_roles/main.tf over the workloads of infra/environments/dev.tfvars at that commit, with the bucket written as ${S3_BUCKET} as in the permissions boundary. Airbyte keeps its AWS role and is left out. Frozen: it does not follow compose/workload_grants.json.",
+  "policies": {
+    "bronze": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "landing/*",
+                "manifests/*",
+                "warehouse/bronze/*",
+                "warehouse/raw_records/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/landing/*",
+            "arn:aws:s3:::${S3_BUCKET}/manifests/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/bronze/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/raw_records/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/bronze/*"
+          ]
+        },
+        {
+          "Sid": "DeleteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:DeleteObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/bronze/*"
+          ]
+        }
+      ]
+    },
+    "gold": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "warehouse/bronze/*",
+                "warehouse/gold/*",
+                "warehouse/silver/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/bronze/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/gold/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/silver/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/gold/*"
+          ]
+        },
+        {
+          "Sid": "DeleteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:DeleteObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/gold/*"
+          ]
+        }
+      ]
+    },
+    "ingestion_check": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "landing/*",
+                "manifests/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/landing/*",
+            "arn:aws:s3:::${S3_BUCKET}/manifests/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/manifests/*"
+          ]
+        }
+      ]
+    },
+    "maintenance": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "warehouse/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/bronze/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/catalog_proof/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/feature/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/gold/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/silver/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/stream/*"
+          ]
+        }
+      ]
+    },
+    "orchestrator": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "landing/*",
+                "manifests/*",
+                "records_input/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/landing/*",
+            "arn:aws:s3:::${S3_BUCKET}/manifests/*",
+            "arn:aws:s3:::${S3_BUCKET}/records_input/*"
+          ]
+        },
+        {
+          "Sid": "WriteRecordCopies",
+          "Effect": "Allow",
+          "Action": [
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/records_input/*"
+          ]
+        },
+        {
+          "Sid": "DeleteRecordCopyVersions",
+          "Effect": "Allow",
+          "Action": [
+            "s3:DeleteObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/records_input/*"
+          ]
+        }
+      ]
+    },
+    "records": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "records_input/*",
+                "warehouse/raw_records/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/records_input/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/raw_records/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/raw_records/*"
+          ]
+        },
+        {
+          "Sid": "WriteRecordCopies",
+          "Effect": "Allow",
+          "Action": [
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/records_input/*"
+          ]
+        }
+      ]
+    },
+    "replay": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "landing/*",
+                "manifests/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/landing/*",
+            "arn:aws:s3:::${S3_BUCKET}/manifests/*"
+          ]
+        }
+      ]
+    },
+    "silver": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "warehouse/bronze/*",
+                "warehouse/raw_records/*",
+                "warehouse/silver/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/bronze/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/raw_records/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/silver/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/silver/*"
+          ]
+        },
+        {
+          "Sid": "DeleteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:DeleteObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/silver/*"
+          ]
+        }
+      ]
+    },
+    "stream": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "warehouse/feature/*",
+                "warehouse/stream/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/feature/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/stream/*"
+          ]
+        },
+        {
+          "Sid": "WriteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:AbortMultipartUpload",
+            "s3:PutObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/feature/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/stream/*"
+          ]
+        },
+        {
+          "Sid": "DeleteObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:DeleteObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/feature/*",
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/stream/*"
+          ]
+        }
+      ]
+    },
+    "trino": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "ListPrefixes",
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucket",
+            "s3:ListBucketVersions"
+          ],
+          "Resource": "arn:aws:s3:::${S3_BUCKET}",
+          "Condition": {
+            "StringLike": {
+              "s3:prefix": [
+                "warehouse/*"
+              ]
+            }
+          }
+        },
+        {
+          "Sid": "ReadObjects",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:GetObjectVersion"
+          ],
+          "Resource": [
+            "arn:aws:s3:::${S3_BUCKET}/warehouse/*"
+          ]
+        }
+      ]
+    }
+  }
+}

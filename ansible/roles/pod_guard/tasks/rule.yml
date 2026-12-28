@@ -1,0 +1,65 @@
+# Reads pod_guard_directory, pod_guard_loader, pod_guard_unit_directory and k3s_cluster_cidr. This is the deploy's one read of the host's Tailscale address:
+# compose_stack's tailscale_address.yml checks it and sets compose_stack_tailscale_address, which the Compose role later writes as the one that the gateway
+# binds, and the stack playbook takes it from the rule file for Airbyte's network policy. So the gateway and the policy get a new address only after the guard
+# does. The rule file also keeps the address for the load at boot, when Tailscale may not be connected yet. These tasks leave the bridge record of an earlier
+# deploy as it is (bridge.yml writes it), so a load before k3s keeps the bridge rules.
+- name: Read the host's Tailscale address, once for the deploy
+  ansible.builtin.include_role:
+    name: compose_stack
+    tasks_from: tailscale_address.yml
+
+- name: Create the pod guard configuration folder
+  ansible.builtin.file:
+    path: "{{ pod_guard_directory }}"
+    state: directory
+    mode: "0755"
+
+- name: Write the pod network and the address that the pod guard keeps it from
+  ansible.builtin.copy:
+    dest: "{{ pod_guard_directory }}/rule"
+    content: "{{ k3s_cluster_cidr }} {{ compose_stack_tailscale_address }}\n"
+    mode: "0644"
+  diff: false
+
+- name: Install the pod guard loader
+  ansible.builtin.copy:
+    src: pod_guard.sh
+    dest: "{{ pod_guard_loader }}"
+    mode: "0755"
+
+- name: Install the pod guard's boot unit
+  ansible.builtin.copy:
+    dest: "{{ pod_guard_unit_directory }}/pod-guard.service"
+    content: |
+      [Unit]
+      Description=Keep the k3s pod network away from the host's Tailscale and k3s bridge addresses
+      DefaultDependencies=no
+      Wants=network-pre.target
+      Before=network-pre.target k3s.service shutdown.target
+      Conflicts=shutdown.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      TimeoutStartSec=60
+      ExecStart={{ pod_guard_loader }} {{ pod_guard_directory }}/rule {{ pod_guard_directory }}/bridge
+
+      [Install]
+      WantedBy=sysinit.target
+    mode: "0644"
+
+# k3s starts only after the guard loaded: a guard that failed at boot leaves k3s, and so every pod, stopped. Docker does not wait for it.
+- name: Create the drop-in folder of k3s
+  ansible.builtin.file:
+    path: "{{ pod_guard_unit_directory }}/k3s.service.d"
+    state: directory
+    mode: "0755"
+
+- name: Make k3s require the pod guard and start after it
+  ansible.builtin.copy:
+    dest: "{{ pod_guard_unit_directory }}/k3s.service.d/pod_guard_required.conf"
+    content: |
+      [Unit]
+      Requires=pod-guard.service
+      After=pod-guard.service
+    mode: "0644"

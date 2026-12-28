@@ -1,0 +1,35 @@
+# Reads pod_guard_directory and sets airbyte_bridge_address, airbyte_database_port, airbyte_aistor_port and airbyte_publisher_proxy_port. The stack playbook, which makes the pods' route to PostgreSQL, the network
+# policies and Airbyte's settings, is a run of its own, and it reads no address from k3s: it takes both values from the record that the pod guard saved in the host
+# playbook after k3s was ready, so everything holds the values that the guard does. A record that is not one address, a space, one port, a space, one port, a space, one port and its end
+# stops the run before anything uses them (an earlier record has fewer ports: the host deploy writes the form of three).
+- name: Read the bridge record that the pod guard saved
+  ansible.builtin.slurp:
+    src: "{{ pod_guard_directory }}/bridge"
+  register: airbyte_pod_guard_bridge
+  failed_when: false
+  check_mode: false
+  no_log: true
+  timeout: 60
+
+- name: Refuse a saved bridge record that is not one address and three ports
+  ansible.builtin.assert:
+    that:
+      - >-
+        record is
+        regex('((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]) [1-9][0-9]{0,4} [1-9][0-9]{0,4} [1-9][0-9]{0,4}\n', match_type='fullmatch')
+      - record.split()[1] | int <= 65535
+      - record.split()[2] | int <= 65535
+      - record.split() | last | int <= 65535
+    quiet: true
+    fail_msg: The pod guard's saved bridge record is not one address and three ports. Run the host deploy, then run this deploy again.
+  vars:
+    record: "{{ airbyte_pod_guard_bridge.content | default('') | b64decode }}"
+
+- name: Take the bridge address and the three ports from the saved record
+  ansible.builtin.set_fact:
+    airbyte_bridge_address: "{{ record.split() | first }}"
+    airbyte_database_port: "{{ record.split()[1] | int }}"
+    airbyte_aistor_port: "{{ record.split()[2] | int }}"
+    airbyte_publisher_proxy_port: "{{ record.split() | last | int }}"
+  vars:
+    record: "{{ airbyte_pod_guard_bridge.content | b64decode }}"

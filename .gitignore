@@ -3,9 +3,10 @@ docs/project_guide.md
 docs/project_standard.md
 docs/issue_register.md
 
-# Local-only plan documents and review records
+# Local-only plan documents, review reports and the architecture diagram
 docs/plans/
 docs/reviews/
+/docs/architecture/
 
 # Local-only run folders with end-to-end evidence
 runs/

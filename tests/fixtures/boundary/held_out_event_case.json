@@ -1,0 +1,4 @@
+{
+  "rule": "The synthetic case of a patient that the frozen split rule puts in the test set. No published recording can be this case: the test set stays sealed. A runner reads its number from this file at run time, so that no record, attached source or command line holds it.",
+  "case": 9000002
+}

@@ -1,2 +1,3 @@
 # type path-glob -- reason
 aws-account infra/tests/*.tftest.hcl -- a made-up account number for the mock provider in plan tests
+aws-account .env.example -- all-zero placeholder account number of the example file, which a copy must replace; never a real account

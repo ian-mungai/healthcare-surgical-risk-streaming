@@ -1,0 +1,16 @@
+# An existing machine (scripts.infra.vm_deploy): the module-test VM now, the home server later, reached by its Tailscale name. It is no EC2 host, so it has no entry of
+# inventory.yml, and the launcher selects this file with --inventory. The machine runs the same playbooks as the EC2 host: the one variable that marks it is
+# deploy_target, which the roles read. The launcher gives the machine's address and login user through the environment (PLATFORM_HOST, PLATFORM_USER) and the owner
+# of the unlock key's and the runner checkout's files (unlock_key_owner, unlock_key_group, runner_checkout_owner, runner_checkout_group) as extra variables: the
+# machine's own login user and its group. No tracked file names a machine or a login.
+all:
+  hosts:
+    platform:
+      ansible_host: "{{ lookup('ansible.builtin.env', 'PLATFORM_HOST') }}"
+      ansible_user: "{{ lookup('ansible.builtin.env', 'PLATFORM_USER') }}"
+      deploy_target: vm
+    # Tasks delegated to the controller, as in inventory.yml. No play targets this host.
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      ansible_remote_tmp: "{{ inventory_dir }}/../.tools/ansible/remote_tmp"

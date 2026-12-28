@@ -1,0 +1,62 @@
+# Reads airbyte_namespace, compose_stack_docker, compose_stack_docker_command, airbyte_group_action (up or down), airbyte_group_arguments (the command's other words),
+# airbyte_group_container (the temporary container's name) and airbyte_group_command_seconds. It runs the group command for Airbyte's ingestion group, the one
+# that Dagster's group operations call (scripts.stack.groups), in a temporary container of the code location service, which holds the Docker socket, the
+# cluster's address, the group account's token and the limits file. The one-off needs no running code location, starts no dependency and pulls no image. The
+# container is bounded and removed on every path: inside it, timeout ends the command after airbyte_group_command_seconds and kills it 30 seconds later; the
+# task's own deadline, which ends later, bounds the Compose client; before the run, a container of this name that a killed deployment left is removed; and
+# after it, whatever happened, the container is removed and a listing must show that it is gone. A deployment that is itself killed during the run leaves a
+# container that ends by that deadline and that the next run removes. The command's result is never shown, because a failed task prints the streams of its
+# command: the caller reports the exit status of airbyte_group_command in fixed words, and a task that ends at its own deadline is reported in fixed words
+# here. Only a command that started or stopped something is a change.
+- name: Remove a temporary container of the group command that an earlier deployment left
+  ansible.builtin.command:
+    argv: ["{{ compose_stack_docker_command }}", rm, --force, "{{ airbyte_group_container }}"]
+  changed_when: false
+  failed_when: false
+  timeout: 60
+
+- name: Run the group command, then remove its temporary container and confirm that it is gone
+  block:
+    - name: Run the group command in a temporary container of the code location service
+      ansible.builtin.command:
+        argv: >-
+          {{ compose_stack_docker
+          + ['run', '--rm', '--no-deps', '--pull', 'never', '-T', '--name', airbyte_group_container, 'dagster_code_location']
+          + ['timeout', '--kill-after=30', airbyte_group_command_seconds | string, 'python', '-m', 'scripts.stack.groups', airbyte_group_action, 'ingestion']
+          + airbyte_group_arguments }}
+      register: airbyte_group_command
+      changed_when: (airbyte_group_command.stdout | default('')) is search('is (up. started|down. stopped) ')
+      failed_when: false
+      no_log: true
+      timeout: "{{ airbyte_group_command_seconds | int + 90 }}"
+  rescue:
+    # A task that ends at its own deadline fails before its result is judged, and no_log hides why.
+    - name: Stop when the task of the group command did not return
+      ansible.builtin.fail:
+        msg: >-
+          The group command ({{ airbyte_group_action }}) for Airbyte's ingestion group did not return within the deadline of its task
+          ({{ airbyte_group_command_seconds | int + 90 }} seconds), or the task could not run it. Its temporary container {{ airbyte_group_container }} is
+          removed next. To see the group's workloads, run k3s kubectl get deployments,statefulsets,pods --namespace {{ airbyte_namespace }} on the host.
+  always:
+    - name: Remove the temporary container of the group command
+      ansible.builtin.command:
+        argv: ["{{ compose_stack_docker_command }}", rm, --force, "{{ airbyte_group_container }}"]
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: List the temporary container of the group command by its name
+      ansible.builtin.command:
+        argv: ["{{ compose_stack_docker_command }}", container, ls, --all, --quiet, --filter, "name=^/{{ airbyte_group_container }}$"]
+      register: airbyte_group_left
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: Stop when the temporary container of the group command is not confirmed gone
+      when: airbyte_group_left.rc | default(1) != 0 or airbyte_group_left.stdout | default('') | trim | length > 0
+      ansible.builtin.fail:
+        msg: >-
+          The temporary container {{ airbyte_group_container }} of the group command could not be confirmed gone (the listing's exit status
+          {{ airbyte_group_left.rc | default('unknown') }}). Remove it with docker rm --force {{ airbyte_group_container }} on the host, then run the deploy
+          again.

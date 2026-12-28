@@ -1,0 +1,22 @@
+# Reads airbyte_postgres_unit_directory, airbyte_namespace, airbyte_directory and airbyte_secrets_directory. The release before this one let Airbyte's pods write Nessie through a
+# forwarder (remove_record_forwarder.yml) that the network policy nessie-bridge admitted them to, and gave the code location the Nessie address and a copy of the project
+# profile's access key. All of it goes before the release restarts Airbyte, with the policy's file. Every step is a no-op on a host that never had it.
+- name: Remove the earlier forwarder from Airbyte's pods to Nessie
+  ansible.builtin.include_tasks: remove_record_forwarder.yml
+
+- name: Delete the network policy that admitted Airbyte's pods to that forwarder
+  ansible.builtin.command:
+    argv: [k3s, kubectl, delete, networkpolicy, nessie-bridge, --namespace, "{{ airbyte_namespace }}", --ignore-not-found]
+  register: airbyte_record_old_policy
+  changed_when: airbyte_record_old_policy.stdout | length > 0
+  timeout: 60
+
+- name: Remove the policy's file and the code location's copies of the Nessie address and the project profile's key
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ airbyte_directory }}/record_route_policy.yaml"
+    - "{{ airbyte_secrets_directory }}/airbyte_api/nessie_url"
+    - "{{ airbyte_secrets_directory }}/airbyte_api/aws_access_key_id"
+    - "{{ airbyte_secrets_directory }}/airbyte_api/aws_secret_access_key"

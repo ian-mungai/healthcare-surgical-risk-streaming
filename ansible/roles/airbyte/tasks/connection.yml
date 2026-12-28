@@ -1,0 +1,89 @@
+# Reads airbyte_web_port, airbyte_namespace, airbyte_secrets_directory, airbyte_connection_deadline_seconds, airbyte_connection_run_seconds and compose_stack_aistor_container_state_file,
+# and what saved_bridge.yml, connection_document.yml, job_pods.yml and group_stop.yml read. The raw connection (the publisher's S3 source read with no key, AIStor's landing prefix as the destination, delivery "Copy raw files",
+# no schedule) is made in Airbyte from code, with each connector at its pinned version. It needs the account that the AIStor step makes, so it is made only when the AIStor step's authoritative
+# record (the file in the folder that the code location container mounts, which the raw copy reads too) says "started"; "skipped: ..." (no licence) skips it with a notice and the deploy goes on,
+# and any other state stops the deploy. The module takes each connector's built-in definition by its dockerRepository at the pinned tag and writes no definition. It finds the source, the
+# destination and the connection by their names, creates each one that is missing, and never changes, pauses or deletes one that is there: an object that is not exactly as the deploy makes it,
+# an object of the earlier record load, an AWS destination, a job of the connection that has not ended, or a reply that is not whole stops the deploy before any write with a fixed notice, and
+# the owner removes the object by hand (README.md). A second run on the objects as the first made them writes nothing. AIStor's static key for Airbyte, which the destination takes, was made on
+# the host by the AIStor step; the module reads its two files and adds the key to the destination's create, so the document and every value rendered on the owner's computer hold none. Every
+# exchange has a deadline, the whole run has one, and a failure names the kind of object and no ID, value or path.
+# A new source's discovery starts a job pod, whose specification holds values as plain text, so after all of this work, also when it is skipped or fails, job_pods.yml waits for
+# every job pod to end and deletes it, and a job pod that still runs at its deadline fails the play. Then group_stop.yml stops Airbyte's ingestion group, also
+# when the connection work or that deletion failed (owner, Nov 27 2026: "A"). A run that is killed before them leaves its pods to the next deployment's first
+# deletion (the k3s role).
+- name: Make the raw connection, then delete the job pods that its work started and stop the ingestion group
+  block:
+    - name: Read the state that the AIStor step left
+      ansible.builtin.slurp:
+        src: "{{ compose_stack_aistor_container_state_file }}"
+      register: airbyte_aistor_state
+      failed_when: false
+      check_mode: false
+      timeout: 60
+
+    - name: Decode the text of the state file
+      ansible.builtin.set_fact:
+        airbyte_aistor_state_text: "{{ (airbyte_aistor_state.content | default('') | b64decode) if airbyte_aistor_state.content is defined else '' }}"
+
+    - name: Stop when the AIStor step has not left a state that this deploy knows
+      ansible.builtin.assert:
+        that:
+          - "airbyte_aistor_state_text == 'started\\n' or (airbyte_aistor_state_text is match('^skipped: [^\\n]*\\n$'))"
+        quiet: true
+        fail_msg: The AIStor step has left no state that the connection step knows (started, or skipped with its reason). Run the AIStor step, then run this step again.
+
+    - name: Say that the raw connection is skipped
+      ansible.builtin.debug:
+        msg: >-
+          the raw connection is skipped: AIStor is not started, so its account for Airbyte does not exist. Store the AIStor licence (README.md, AIStor's licence), run make host-up again,
+          and the connection is made then. A raw connection that an earlier deploy made is not changed; the raw copy refuses to start while AIStor is not started.
+      when: airbyte_aistor_state_text != 'started\n'
+
+    - name: Make the raw connection when AIStor is started
+      when: airbyte_aistor_state_text == 'started\n'
+      block:
+        - name: Take the bridge address and the two ports that the pod guard saved
+          ansible.builtin.include_tasks: saved_bridge.yml
+
+        - name: Render the document of the raw connection
+          ansible.builtin.include_tasks: connection_document.yml
+
+        # The host playbook's first check reads the variables that decide where Airbyte writes. This check reads the destination of the document that Airbyte is given,
+        # so a renderer that leaves the address out (AWS S3's default) or writes any other address, bucket or prefix is refused before Airbyte is called, and the
+        # connection playbook stops before it starts anything that uses the lake.
+        - name: Refuse a rendered destination that is not the landing prefix of the lake's bucket on AIStor's S3 port
+          ansible.builtin.assert:
+            that:
+              - airbyte_rendered_destination is mapping
+              - airbyte_bridge_address | default('') | length > 0
+              - airbyte_rendered_destination.s3_endpoint | default('') == 'http://' ~ airbyte_bridge_address ~ ':9000'
+              - aistor_bucket | default('') | length > 0
+              - airbyte_rendered_destination.s3_bucket_name | default('') == aistor_bucket
+              - compose_stack_aistor_airbyte_prefix | default('') == 'landing'
+              - airbyte_rendered_destination.s3_bucket_path | default('') == compose_stack_aistor_airbyte_prefix
+            quiet: true
+            fail_msg: >-
+              The rendered destination of the raw connection is not the landing prefix of the lake's bucket on AIStor's S3 service (http://<k3s bridge address>:9000,
+              the bucket aistor_bucket, the prefix compose_stack_aistor_airbyte_prefix, which is landing), so Airbyte is not called and nothing that uses the lake is
+              started.
+          vars:
+            airbyte_rendered_destination: "{{ ((airbyte_connection_document | default({})).destination | default({})).configuration | default({}) }}"
+
+        - name: Create what the raw connection lacks in Airbyte, and stop with no write when an object that is there differs
+          airbyte_connection:
+            document: "{{ airbyte_connection_document }}"
+            base_url: "http://127.0.0.1:{{ airbyte_web_port }}/api/public/v1"
+            namespace: "{{ airbyte_namespace }}"
+            timeout_seconds: "{{ airbyte_connection_deadline_seconds }}"
+            run_seconds: "{{ airbyte_connection_run_seconds }}"
+            secrets_directory: "{{ airbyte_secrets_directory }}"
+          timeout: "{{ airbyte_connection_run_seconds | int + 60 }}"
+  always:
+    - name: Delete the job pods, then stop the ingestion group, also when the connection work failed
+      block:
+        - name: Wait for every job pod to end and delete it
+          ansible.builtin.include_tasks: job_pods.yml
+      always:
+        - name: Stop the ingestion group, also when the deletion failed
+          ansible.builtin.include_tasks: group_stop.yml

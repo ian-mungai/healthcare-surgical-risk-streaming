@@ -1,0 +1,49 @@
+# Reads airbyte_namespace, airbyte_directory, airbyte_owner and airbyte_group. The Role of the group commands' account (group_access.yml) lets it delete any pod
+# of Airbyte's namespace, because a Role cannot be held to a label or a phase. The admission policy of templates/job_pod_policy.yaml.j2 and its binding refuse
+# that account every pod deletion there unless the pod carries airbyte=job-pod and has succeeded or failed (owner, Nov 27 2026: "A"). job_pods.yml includes this
+# file before each deletion and group_access.yml before it applies the Role, so the policy is in the cluster before a deletion and before the grant, also when
+# the stack playbook runs alone. A policy or a binding that is not there stops the play before any pod is deleted and before the Role is applied. ValidatingAdmissionPolicy of
+# admissionregistration.k8s.io/v1 is served by Kubernetes 1.30 and later (the host pins k3s v1.37.2+k3s1). A second run changes nothing.
+- name: Hold the group commands' account to the deletion of Airbyte's ended job pods
+  vars:
+    airbyte_group_account: dagster-groups
+    airbyte_job_pod_policy: "{{ airbyte_group_account }}-ended-job-pods-only"
+  block:
+    - name: Write the admission policy and its binding
+      ansible.builtin.template:
+        src: job_pod_policy.yaml.j2
+        dest: "{{ airbyte_directory }}/job_pod_policy.yaml"
+        owner: "{{ airbyte_owner }}"
+        group: "{{ airbyte_group }}"
+        mode: "0644"
+
+    - name: Apply the admission policy and its binding
+      ansible.builtin.command:
+        argv: [k3s, kubectl, apply, --filename, "{{ airbyte_directory }}/job_pod_policy.yaml"]
+      register: airbyte_job_pod_policy_applied
+      changed_when: "'created' in airbyte_job_pod_policy_applied.stdout or 'configured' in airbyte_job_pod_policy_applied.stdout"
+      timeout: 60
+
+    - name: Read the admission policy and its binding back
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - get
+          - "validatingadmissionpolicy.admissionregistration.k8s.io/{{ airbyte_job_pod_policy }}"
+          - "validatingadmissionpolicybinding.admissionregistration.k8s.io/{{ airbyte_job_pod_policy }}"
+          - --output
+          - name
+      register: airbyte_job_pod_policy_found
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      timeout: 60
+
+    - name: Stop when the admission policy or its binding is missing
+      when: airbyte_job_pod_policy_found.rc | default(1) != 0 or airbyte_job_pod_policy_found.stdout_lines | default([]) | length != 2
+      ansible.builtin.fail:
+        msg: >-
+          The admission policy {{ airbyte_job_pod_policy }} or its binding is not in the cluster (kubectl exit status
+          {{ airbyte_job_pod_policy_found.rc | default('unknown') }}), so this step stopped before it deleted a job pod or gave the group commands' account
+          the deletion of pods: without the policy that account could delete any pod of {{ airbyte_namespace }}.

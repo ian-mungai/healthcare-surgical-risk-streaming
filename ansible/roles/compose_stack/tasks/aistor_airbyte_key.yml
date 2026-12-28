@@ -1,0 +1,45 @@
+# Reads compose_stack_aistor_airbyte_user, compose_stack_aistor_airbyte_id_file, compose_stack_aistor_airbyte_password_file and secret_files_root_owner. The key of Airbyte's
+# AIStor account is made here, on the host, and never leaves it: the key ID is the account's name, and the secret is a random value in a root-only file that a missing file gets
+# and an existing file keeps. The AIStor step gives the account that password when it makes the account with the root pair on the first bootstrap, and keeps it in OpenBao after
+# that. The connection step reads the two files and puts them into the destination connector. No value is printed, and the status checks compute no checksum.
+- name: Create the missing secret of Airbyte's AIStor account for root
+  secret_file:
+    path: "{{ compose_stack_aistor_airbyte_password_file }}"
+    owner: "{{ secret_files_root_owner }}"
+    refuse_edge_whitespace: true
+  no_log: true
+
+- name: Place the key ID of Airbyte's AIStor account, which is the account's name
+  ansible.builtin.copy:
+    dest: "{{ compose_stack_aistor_airbyte_id_file }}"
+    content: "{{ compose_stack_aistor_airbyte_user }}\n"
+    owner: "{{ secret_files_root_owner.split(':')[0] }}"
+    group: "{{ secret_files_root_owner.split(':')[1] }}"
+    mode: "0400"
+  diff: false
+
+- name: Read the status of the two files of Airbyte's AIStor key
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+  register: compose_stack_aistor_airbyte_key_status
+  loop:
+    - "{{ compose_stack_aistor_airbyte_id_file }}"
+    - "{{ compose_stack_aistor_airbyte_password_file }}"
+
+- name: Confirm each file of Airbyte's AIStor key is a plain file with content that root alone reads
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg | default(false)
+      - item.stat.size | default(0) | int > 0
+      - item.stat.mode == '0400'
+      - item.stat.uid == (secret_files_root_owner.split(':')[0] | int)
+      - item.stat.gid == (secret_files_root_owner.split(':')[1] | int)
+    quiet: true
+    fail_msg: "A file of Airbyte's AIStor key is missing, is empty, is not a plain file, is readable by anyone but root or can be written."
+  loop: "{{ compose_stack_aistor_airbyte_key_status.results }}"
+  loop_control:
+    label: "{{ item.item | basename }}"

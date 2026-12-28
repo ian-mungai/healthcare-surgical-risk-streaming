@@ -1,0 +1,17 @@
+# Reads k3s_ready_deadline_seconds. A try waits up to 20 seconds for the node and the next one starts 5 seconds after it. The deadline is counted in time, not in
+# tries: a try fails at once while the API server does not answer yet. No try starts after the deadline.
+# timeout ends a kubectl that hangs after 25 seconds, or 5 seconds later by force; the task's own timeout, after which Ansible does not try again, leaves 30 seconds
+# more for the way to the host.
+- name: Note when the wait for the k3s node ends
+  ansible.builtin.set_fact:
+    k3s_ready_end: "{{ now().timestamp() + (k3s_ready_deadline_seconds | int) }}"
+
+- name: Wait for the k3s node to be ready
+  ansible.builtin.command:
+    argv: [timeout, --kill-after=5, "25", k3s, kubectl, wait, --for=condition=Ready, node, --all, --timeout=20s]
+  register: k3s_node_ready
+  changed_when: false
+  retries: "{{ (k3s_ready_deadline_seconds | int) // 5 }}"
+  delay: 5
+  until: k3s_node_ready.rc == 0 or now().timestamp() + 5 >= k3s_ready_end | float
+  timeout: 60

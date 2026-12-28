@@ -1,0 +1,19 @@
+# Reads airbyte_namespace and what group_command.yml reads. The deployment stops Airbyte's ingestion group once the connection step and its job pod deletion
+# are done, also when either of them failed (owner, Nov 27 2026: "A"; connection.yml). A job that needs Airbyte starts the group through Dagster's group
+# operations. The stop is the group command that those operations call (scripts.stack.groups), so it scales the group's workloads to zero, waits until none
+# runs and then deletes the job pods that ended. group_command.yml runs it in a temporary container with a deadline and confirms that the container is gone.
+- name: Stop Airbyte's ingestion group with the group command
+  ansible.builtin.include_tasks: group_command.yml
+  vars:
+    airbyte_group_action: down
+    airbyte_group_arguments: []
+    airbyte_group_container: airbyte_ingestion_group_down
+    airbyte_group_command_seconds: 600
+
+- name: Stop when the ingestion group could not be stopped
+  when: airbyte_group_command.rc | default(1) != 0
+  ansible.builtin.fail:
+    msg: >-
+      Airbyte's ingestion group could not be stopped after the connection step (exit status {{ airbyte_group_command.rc | default('unknown') }}: 1 refused or
+      failed, 2 wrong usage, 124 or 137 the command ran past its deadline, 125 or above the container did not run it). Its workloads may still run and hold
+      memory. To see them, run k3s kubectl get deployments,statefulsets,pods --namespace {{ airbyte_namespace }} on the host.

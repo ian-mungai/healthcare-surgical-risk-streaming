@@ -1,0 +1,3 @@
+# The shared reply validator and the reading of the encryption status are module_utils that are found through this dependency.
+dependencies:
+  - role: secret_files

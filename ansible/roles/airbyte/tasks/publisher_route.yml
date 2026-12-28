@@ -1,0 +1,18 @@
+# Reads what publisher_route_units.yml reads, airbyte_owner and airbyte_group. The pods of Airbyte's S3 source reach the publisher's public bucket through a keyless read-only proxy on the bridge address, which the pod guard
+# and the network policy admit for this one port and no other. It is up before the release and before any connection is made. The source's endpoint is this address and port.
+- name: Install the proxy script and its units
+  ansible.builtin.include_tasks: publisher_route_units.yml
+
+# A restart of the socket also stops the service that it started, whose next start reads the new files.
+- name: Start the proxy's socket now and at boot
+  ansible.builtin.include_role:
+    name: unit_start
+  vars:
+    unit_start_owner: "{{ airbyte_owner }}"
+    unit_start_group: "{{ airbyte_group }}"
+    unit_start_seconds: 120
+    unit_start_unit: "{{ airbyte_publisher_proxy_unit }}.socket"
+    unit_start_files:
+      - "{{ airbyte_publisher_proxy_script }}"
+      - "{{ airbyte_postgres_unit_directory }}/{{ airbyte_publisher_proxy_unit }}.socket"
+      - "{{ airbyte_postgres_unit_directory }}/{{ airbyte_publisher_proxy_unit }}.service"

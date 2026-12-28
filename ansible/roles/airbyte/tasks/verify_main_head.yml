@@ -1,0 +1,11 @@
+# Reads airbyte_directory and compose_stack_nessie_port. The last check of the deploy, before the orchestration services start: where the cutover recorded main's head, main
+# must still be at it, else the release is refused and the record is kept until the owner has judged main (files/nessie_main_guard.py).
+- name: Refuse the release when Nessie main moved during the cutover
+  ansible.builtin.script:
+    cmd: >-
+      {{ role_path }}/files/nessie_main_guard.py verify --nessie http://127.0.0.1:{{ compose_stack_nessie_port }}/api/v2
+      --state {{ airbyte_directory }}/cutover_main.json
+    executable: /usr/bin/python3
+  register: airbyte_cutover_verify
+  changed_when: airbyte_cutover_verify.stdout.strip() == 'verified'
+  timeout: 120

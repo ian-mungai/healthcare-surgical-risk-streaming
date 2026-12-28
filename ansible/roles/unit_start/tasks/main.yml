@@ -1,0 +1,70 @@
+# Reads unit_start_unit, unit_start_files (the files that the deploy or an installer writes and the running unit was read from: its unit files, its script, its
+# configuration), daemon_stamp_directory, unit_start_owner, unit_start_group and unit_start_seconds (the deadline of the start). Starts one unit now and at
+# boot, and restarts it when a file is not the one that it was last started with. A restart cuts what runs through the unit, so a deploy with nothing to do
+# restarts nothing. What this run changed does not decide: a deploy that stopped after it wrote a file reports that change once, and the next one finds the file
+# as it should be. The stamp decides: it holds the SHA-256 digest of each file's content, its owner, its group and its mode, and is written only after the
+# restart. The earlier stamp goes before a restart that a changed file causes, so a stop between the restart and the stamp leaves none, whatever files the next
+# deploy brings. It holds no time: a restored copy can have the time of the file before it, and a file that is written again with the same content is no reason
+# for a restart. A stamp of another form differs, so it counts as none. A file can hold a secret, so its digest is never printed (no_log), and only the owner
+# can enter the folder of the stamps and read one.
+# Limit: a unit that systemd started by itself from the files of a deploy that stopped before this step keeps them when a later deploy puts the files of the
+# stamp back.
+- name: Create the folder of the stamp
+  ansible.builtin.file:
+    path: "{{ daemon_stamp_directory }}"
+    state: directory
+    owner: "{{ unit_start_owner }}"
+    group: "{{ unit_start_group }}"
+    mode: "0700"
+
+- name: Read the files that the unit starts with
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: true
+    checksum_algorithm: sha256
+    get_mime: false
+  loop: "{{ unit_start_files }}"
+  register: unit_start_state
+  no_log: true
+
+- name: Start the unit with those files
+  vars:
+    unit_start_stamp_file: "{{ daemon_stamp_directory }}/{{ unit_start_unit }}.started"
+    unit_start_text: |
+      {% for file in unit_start_state.results %}
+      {{ file.stat.checksum ~ ' ' ~ file.stat.uid ~ ':' ~ file.stat.gid ~ ' ' ~ file.stat.mode if file.stat.exists else 'absent' }} {{ file.item }}
+      {% endfor %}
+  block:
+    - name: Compare the files with the stamp of the unit's last start
+      ansible.builtin.copy:
+        dest: "{{ unit_start_stamp_file }}"
+        content: "{{ unit_start_text }}"
+        owner: "{{ unit_start_owner }}"
+        group: "{{ unit_start_group }}"
+        mode: "0600"
+      check_mode: true
+      register: unit_start_stamp
+      no_log: true
+
+    - name: Remove the stamp before a restart that a changed file causes
+      ansible.builtin.file:
+        path: "{{ unit_start_stamp_file }}"
+        state: absent
+      when: unit_start_stamp is changed
+
+    - name: Start the unit now and at boot, again when a file is not the one that it was started with
+      ansible.builtin.systemd_service:
+        name: "{{ unit_start_unit }}"
+        state: "{{ 'restarted' if unit_start_stamp is changed else 'started' }}"
+        enabled: true
+        daemon_reload: true
+      timeout: "{{ unit_start_seconds }}"
+
+    - name: Keep the stamp of the files that the unit runs with now
+      ansible.builtin.copy:
+        dest: "{{ unit_start_stamp_file }}"
+        content: "{{ unit_start_text }}"
+        owner: "{{ unit_start_owner }}"
+        group: "{{ unit_start_group }}"
+        mode: "0600"
+      no_log: true

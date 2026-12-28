@@ -1,0 +1,24 @@
+# Reads compose_stack_docker. The streaming job refuses to start when the registry lacks a message format, and the replay image has the command that registers
+# them, so the deploy runs it in the running replay container. The command refuses a registry without its global compatibility rule (registry.yml). A format that the
+# registry holds already keeps its version and its content ID, so a second deploy changes nothing. The command prints the same line in both cases, so the
+# task never reports a change. The command takes its settings as a run record and uses only the registry's address; the other fields satisfy the record's form.
+- name: Register the message formats, which the streaming job needs, in the registry
+  ansible.builtin.command:
+    argv: "{{ compose_stack_docker + ['exec', '-T', 'replay'] + compose_stack_formats_command }}"
+    stdin: "{{ compose_stack_formats_record | to_json }}"
+  vars:
+    compose_stack_formats_command: [python, -m, replay.service, formats, --run-record, /dev/stdin]
+    compose_stack_formats_record:
+      run_id: deploy_formats
+      rooms: 1
+      speed: 1
+      stagger_seconds: 0
+      turnover_seconds: 0
+      window_seconds: 0
+      manifest_reference: unused
+      object_store: { kind: folder, root: unused }
+      kafka_bootstrap: kafka:9092
+      registry_url: http://apicurio:8080/apis/registry/v3
+      state_dir: /opt/replay/state
+  changed_when: false
+  timeout: 120

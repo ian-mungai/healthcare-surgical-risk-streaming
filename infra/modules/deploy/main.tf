@@ -21,7 +21,7 @@ locals {
   subject = join(":", [for key in local.subject_keys : "${key}:${local.subject_values[key]}"])
 }
 
-# The role has no permissions policy yet: the deploy job proves its identity and reaches the host over Tailscale.
+# The role has no permissions policy: the workflow that assumes it deploys nothing, and only checks its identity and that it reaches the host over Tailscale.
 resource "aws_iam_role" "deploy" {
   name                 = var.name
   permissions_boundary = "arn:aws:iam::${local.account_id}:policy/${var.boundary_name}"

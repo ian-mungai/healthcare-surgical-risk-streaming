@@ -1,0 +1,20 @@
+# The launcher passes the Docker part of its read-only probe (scripts.infra.vm_deploy.docker_inventory_command), so both read the machine the same way.
+# Each include names the states that its place accepts in deploy_docker_inventory_accepted. The module keeps the output as printed, so the check sees a blank line
+# after the state: the output must be one accepted state and one newline.
+- name: Read the containers of the machine's local Docker daemon
+  ansible.builtin.command:
+    argv: "{{ deploy_docker_inventory_command }}"
+    expand_argument_vars: false
+    strip_empty_ends: false
+  register: deploy_docker_inventory
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a Docker daemon that holds a container that is not this deploy's
+  ansible.builtin.assert:
+    that:
+      - deploy_docker_inventory.rc == 0
+      - deploy_docker_inventory.stdout[-1:] == '\n'
+      - deploy_docker_inventory.stdout[:-1] in deploy_docker_inventory_accepted
+    fail_msg: >-
+      The machine's Docker holds a container that is not this deploy's, is stopped, or its containers could not be read, so the deploy does not change Docker.

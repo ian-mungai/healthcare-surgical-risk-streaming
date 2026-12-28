@@ -1,0 +1,81 @@
+# Reads pod_guard_directory, pod_guard_loader, k3s_cluster_cidr, compose_stack_tailscale_address (set earlier in the same run by rule.yml's read),
+# airbyte_database_port, airbyte_aistor_port, airbyte_publisher_proxy_port and what the Airbyte role's bridge_address.yml reads. The k3s role includes these tasks once the node is ready, because k3s writes the file
+# that names the bridge address when its flannel starts. This is the deploy's one read of that address: the stack playbook takes it, PostgreSQL's port, the port of the route to AIStor and the port of the publisher route from the
+# record saved here. A refused load keeps k3s from starting at the next boot, so the record is saved only when it is safe to boot with: its values pass the check
+# below, the table with it loads from a candidate file beside it and that table lists as expected. Only then does the candidate replace the saved record, at once.
+# On a failure the saved record stays as it was and is loaded again, which gives the earlier table.
+- name: Read the address that k3s gave its bridge on the host, once for the deploy
+  ansible.builtin.include_role:
+    name: airbyte
+    tasks_from: bridge_address.yml
+
+- name: Refuse a bridge address or a port that the pod guard cannot save
+  ansible.builtin.assert:
+    that:
+      - >-
+        airbyte_bridge_address is
+        regex('((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])', match_type='fullmatch')
+      - airbyte_database_port | string is regex('[1-9][0-9]{0,4}', match_type='fullmatch')
+      - airbyte_database_port | int <= 65535
+      - airbyte_aistor_port | string is regex('[1-9][0-9]{0,4}', match_type='fullmatch')
+      - airbyte_aistor_port | int <= 65535
+      - airbyte_publisher_proxy_port | string is regex('[1-9][0-9]{0,4}', match_type='fullmatch')
+      - airbyte_publisher_proxy_port | int <= 65535
+    quiet: true
+    fail_msg: >-
+      The pod guard cannot save the bridge address and the three ports: flannel's file must give one IPv4 address and PostgreSQL's, the object store's and the publisher route's port settings must each be a number
+      from 1 to 65535.
+
+- name: Load and check the table with the new bridge record, then save the record
+  block:
+    - name: Write the candidate bridge record beside the saved one
+      ansible.builtin.copy:
+        dest: "{{ pod_guard_directory }}/bridge.candidate"
+        content: "{{ airbyte_bridge_address }} {{ airbyte_database_port }} {{ airbyte_aistor_port }} {{ airbyte_publisher_proxy_port }}\n"
+        mode: "0644"
+      diff: false
+      changed_when: false
+
+    - name: Load the pod guard with the bridge rules of the candidate record
+      ansible.builtin.command:
+        argv: ["{{ pod_guard_loader }}", "{{ pod_guard_directory }}/rule", "{{ pod_guard_directory }}/bridge.candidate"]
+      changed_when: false
+      timeout: 60
+
+    - name: List the loaded pod guard table with both chains
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, pod_guard]
+      register: pod_guard_full_listing
+      changed_when: false
+      failed_when: false
+      no_log: true
+      timeout: 60
+
+    - name: Check every rule of the loaded pod guard
+      ansible.builtin.include_tasks: verify_bridge_loaded.yml
+
+    - name: Save the bridge address and the three ports that the pod guard leaves open on it
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ pod_guard_directory }}/bridge.candidate"
+        dest: "{{ pod_guard_directory }}/bridge"
+        mode: "0644"
+      diff: false
+  rescue:
+    - name: Load the pod guard again with the saved bridge record
+      ansible.builtin.command:
+        argv: ["{{ pod_guard_loader }}", "{{ pod_guard_directory }}/rule", "{{ pod_guard_directory }}/bridge"]
+      changed_when: false
+      timeout: 60
+
+    - name: Stop because the new bridge record was not saved
+      ansible.builtin.fail:
+        msg: >-
+          The pod guard's new bridge record was not saved: the table with it did not load or did not pass the check, as the failed task above shows. The earlier
+          record, or none on a new host, stays, and its table is loaded again.
+  always:
+    - name: Remove the candidate bridge record
+      ansible.builtin.file:
+        path: "{{ pod_guard_directory }}/bridge.candidate"
+        state: absent
+      changed_when: false

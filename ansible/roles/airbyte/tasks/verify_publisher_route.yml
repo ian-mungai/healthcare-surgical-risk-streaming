@@ -1,0 +1,38 @@
+# Reads airbyte_bridge_address, airbyte_publisher_proxy_port and airbyte_publisher_deadline_seconds. systemd starts the proxy of the publisher's bucket at the first connection, so a
+# started socket does not show that the script runs. This request names no bucket, so the proxy refuses it by itself with a 403 and its own header (REFUSAL_HEADER of
+# publisher_proxy.py) and asks the publisher nothing: the answer proves the start and needs no network beyond the host. No redirect is followed, and a 403 without the header is
+# another server's. It runs after the readiness check of Airbyte, whose pods are up then, and with them the k3s bridge that has the address. A slow first start is asked again until
+# the one deadline: no request starts after it. timeout ends each request as a whole after 5 seconds, or 5 seconds later by force, also one whose answer arrives piece by piece. The
+# task's own timeout also counts the way to the host and Ansible does not try a task again that ran out of it, so it leaves 30 seconds more for that way. The output of curl is the
+# status, a space and the proxy's header; it reads no settings file and uses no proxy. A check run started no unit, so it asks nothing.
+- name: Ask the publisher's proxy for a page that it refuses by itself
+  when: not ansible_check_mode
+  block:
+    - name: Set the deadline of the proxy's first answer
+      ansible.builtin.set_fact:
+        airbyte_publisher_end: "{{ now().timestamp() + (airbyte_publisher_deadline_seconds | int) }}"
+
+    - name: Ask the publisher's proxy on the bridge address, which shows that its service starts
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5
+          - "5"
+          - curl
+          - --disable
+          - --silent
+          - --show-error
+          - --noproxy
+          - "*"
+          - --output
+          - /dev/null
+          - --write-out
+          - "%{http_code} %header{x-publisher-proxy}"
+          - "http://{{ airbyte_bridge_address }}:{{ airbyte_publisher_proxy_port }}/"
+      register: airbyte_publisher_answer
+      changed_when: false
+      failed_when: airbyte_publisher_answer.rc != 0 or airbyte_publisher_answer.stdout != '403 refused'
+      until: airbyte_publisher_answer is succeeded or now().timestamp() + 5 >= airbyte_publisher_end | float
+      retries: "{{ (airbyte_publisher_deadline_seconds | int) // 5 }}"
+      delay: 5
+      timeout: 40

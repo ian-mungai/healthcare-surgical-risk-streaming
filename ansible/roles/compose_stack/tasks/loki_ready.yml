@@ -1,0 +1,41 @@
+# Reads compose_stack_loki_ready_deadline_seconds. Loki's port on the host's local address is compose_stack_loki_port (3100 when unset).
+# Loki's health check proves only that its binary runs, because the image holds no shell and no HTTP client, so the host asks Loki itself. timeout ends a
+# read as a whole after 5 seconds, or 5 seconds later by force, also one whose answer arrives piece by piece, and the next one starts 5 seconds after it.
+# The deadline is counted in time, not in reads: a Loki that starts answers 503 at once. No read starts after the deadline, and the retries only hold as many as
+# the quickest reads need. The task's own timeout also counts the way to the host and Ansible does not try a task again that ran out of it, so it leaves 30
+# seconds more for that way. curl reads no settings file and uses no proxy. A check mode run starts no Loki, so it asks none.
+- name: Prove that Loki is ready
+  when: not ansible_check_mode
+  block:
+    - name: Note when the wait for Loki ends
+      ansible.builtin.set_fact:
+        compose_stack_loki_ready_end: "{{ now().timestamp() + (compose_stack_loki_ready_deadline_seconds | int) }}"
+
+    - name: Wait until Loki's readiness path answers 200 on the host's local address
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5
+          - "5"
+          - curl
+          - --disable
+          - --silent
+          - --show-error
+          - --noproxy
+          - "*"
+          - --output
+          - /dev/null
+          - --write-out
+          - "%{http_code}"
+          - "http://127.0.0.1:{{ compose_stack_loki_port | default(3100) | int }}/ready"
+      register: compose_stack_loki_ready
+      failed_when: compose_stack_loki_ready.rc != 0 or compose_stack_loki_ready.stdout != '200'
+      until: compose_stack_loki_ready is succeeded or now().timestamp() + 5 >= compose_stack_loki_ready_end | float
+      retries: "{{ (compose_stack_loki_ready_deadline_seconds | int) // 5 }}"
+      delay: 5
+      timeout: 40
+      changed_when: false
+  rescue:
+    - name: Stop the deploy because Loki is not ready
+      ansible.builtin.fail:
+        msg: "Loki did not answer its readiness path with 200 on the host's local address before the deadline, so the deploy stops."

@@ -1,0 +1,113 @@
+# The host starter (scripts/stack/host_starter.py): the code location starts and stops no Compose service itself (owner decision of Dec 5 2026, "Guarded
+# starts run on the host, not inside Dagster"). It writes one request file into the request folder, its only write access to the host, and reads the result
+# from the result folder, which it mounts read-only (scripts/stack/start_requests.py). Both are host folders that a local named volume binds
+# (START_REQUESTS_ACCESS_DIR and START_RESULTS_ACCESS_DIR of host.env). A systemd path unit starts the starter's one-shot service while the ready folder
+# holds an entry: inotify sees the code location's writes there because the volume binds that host folder, and DirectoryNotEmpty is checked again when the
+# service ends, so a request written during a run starts the next one and no timer is needed. The service runs the deployed commit's code from the runner
+# checkout (this role runs after runner_checkout) as root, which the guard needs to read the status of the secret files and to reach the Docker socket.
+# One-off Spark jobs (owner decision of Dec 8 2026, Q9) have their own request folder (jobs, with each job's arguments in inputs), path unit and service,
+# so that a job that runs for hours delays no group request. The two services share one lock around each guard call (guard.lock beside the request
+# folder, taken by the starter itself).
+- name: Create the request folder, its ready, jobs and inputs folders and the result folder
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ host_starter_directory }}", owner: root, group: root, mode: "0755" }
+    - { path: "{{ host_starter_requests_directory }}", owner: "{{ host_starter_code_location_uid }}", group: "{{ host_starter_code_location_gid }}", mode: "0700" }
+    - { path: "{{ host_starter_requests_directory }}/ready", owner: "{{ host_starter_code_location_uid }}", group: "{{ host_starter_code_location_gid }}", mode: "0700" }
+    - { path: "{{ host_starter_requests_directory }}/jobs", owner: "{{ host_starter_code_location_uid }}", group: "{{ host_starter_code_location_gid }}", mode: "0700" }
+    - { path: "{{ host_starter_requests_directory }}/inputs", owner: "{{ host_starter_code_location_uid }}", group: "{{ host_starter_code_location_gid }}", mode: "0700" }
+    - { path: "{{ host_starter_results_directory }}", owner: root, group: "{{ host_starter_code_location_gid }}", mode: "2750" }
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Install the starter's service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/host-starter.service
+    content: |
+      [Unit]
+      Description=Run the code location's group start and stop requests through the start guard on the host
+
+      [Service]
+      Type=oneshot
+      WorkingDirectory={{ runner_checkout_folder }}
+      Environment=STACK_COMPOSE_DIRECTORY={{ compose_stack_compose_directory }}
+      Environment=COMPOSE_PROJECT_NAME={{ compose_stack_project }}
+      Environment=DOCKER_HOST={{ compose_stack_docker_host }}
+      Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+      ExecStart={{ runner_checkout_folder }}/.venv/bin/python -m scripts.stack.host_starter --requests {{ host_starter_requests_directory }} --results {{ host_starter_results_directory }}
+      TimeoutStartSec=900
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the starter's path unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/host-starter.path
+    content: |
+      [Unit]
+      Description=Start the host starter while a start request waits
+
+      [Path]
+      DirectoryNotEmpty={{ host_starter_requests_directory }}/ready
+      Unit=host-starter.service
+
+      [Install]
+      WantedBy=paths.target
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the one-off jobs' service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/host-starter-jobs.service
+    content: |
+      [Unit]
+      Description=Run the code location's one-off Spark job requests through the start guard on the host
+
+      [Service]
+      Type=oneshot
+      WorkingDirectory={{ runner_checkout_folder }}
+      Environment=STACK_COMPOSE_DIRECTORY={{ compose_stack_compose_directory }}
+      Environment=COMPOSE_PROJECT_NAME={{ compose_stack_project }}
+      Environment=DOCKER_HOST={{ compose_stack_docker_host }}
+      Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+      ExecStart={{ runner_checkout_folder }}/.venv/bin/python -m scripts.stack.host_starter --requests {{ host_starter_requests_directory }} --results {{ host_starter_results_directory }} --one-offs
+      TimeoutStartSec=90000
+      TimeoutStopSec=300
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the one-off jobs' path unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/host-starter-jobs.path
+    content: |
+      [Unit]
+      Description=Start the one-off jobs' starter while a job request waits
+
+      [Path]
+      DirectoryNotEmpty={{ host_starter_requests_directory }}/jobs
+      Unit=host-starter-jobs.service
+
+      [Install]
+      WantedBy=paths.target
+    owner: root
+    group: root
+    mode: "0644"
+
+# systemd reads the units again on every deploy, so one that stopped after it wrote a unit is finished by the next. A reload is enough: a path unit takes its new settings from it, and each
+# service is started anew for each request.
+- name: Watch the ready and jobs folders now and at boot
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop:
+    - host-starter.path
+    - host-starter-jobs.path

@@ -1,0 +1,105 @@
+# Reads airbyte_directory, pod_guard_directory, k3s_cluster_cidr, compose_stack_compose_directory and what the included files read. k3s enforces network policies by default
+# (its embedded kube-router policy controller), and the k3s role does not turn it off. The stack playbook, which applies the policies, is a run of its own, and it
+# reads no address from Tailscale: it takes the one that the host playbook gave the pod guard and the gateway, from the rule that the pod guard saved. A rule
+# that is not the pod network, a space, the rest of one line and its end gives no address, and network_policy_files.yml then refuses to write the policies.
+- name: Read the rule that the pod guard saved
+  ansible.builtin.slurp:
+    src: "{{ pod_guard_directory }}/rule"
+  register: airbyte_pod_guard_rule
+  failed_when: false
+  no_log: true
+  timeout: 60
+
+- name: Take the host's Tailscale address from the saved rule
+  ansible.builtin.set_fact:
+    compose_stack_tailscale_address: "{{ record[prefix | length:-1] if record.startswith(prefix) and record.endswith('\n') else '' }}"
+  vars:
+    record: "{{ airbyte_pod_guard_rule.content | default('') | b64decode }}"
+    prefix: "{{ k3s_cluster_cidr }} "
+  no_log: true
+
+- name: Write the network policies
+  ansible.builtin.include_tasks: network_policy_files.yml
+
+# A host playbook that stopped after the pod guard saved a changed address and before it wrote the gateway's settings leaves the two apart: the policy would
+# then follow the new address while Caddy still listens on the old one. So the stack run applies nothing unless the gateway's settings hold the saved address.
+# It runs after network_policy_files.yml, which refuses a saved rule that gives no valid address with its own message, and before anything is applied.
+- name: Read the gateway's settings
+  ansible.builtin.slurp:
+    src: "{{ compose_stack_compose_directory }}/caddy/host.env"
+  register: airbyte_gateway_settings
+  failed_when: false
+  no_log: true
+  timeout: 60
+
+- name: Refuse a gateway that holds another address than the saved rule
+  ansible.builtin.assert:
+    that:
+      - settings_lines | length == 2
+      - settings_lines[0] is match('^TS_HOST_NAME=[a-z0-9-]+([.][a-z0-9-]+)*[.]ts[.]net$')
+      - settings_lines[1] == "TS_ADDRESS=" ~ compose_stack_tailscale_address
+    fail_msg: "The gateway's settings do not hold the address that the pod guard saved: run make host-up, which writes both from one read."
+    quiet: true
+  vars:
+    # Exactly the two lines that caddy_host.yml writes: Compose takes the last assignment of a name, so any other form could hide a stale address.
+    settings_lines: "{{ (airbyte_gateway_settings.content | default('') | b64decode).split('\n')[:-1] if (airbyte_gateway_settings.content | default('') | b64decode).endswith('\n') else [] }}"
+  no_log: true
+
+# kubectl's output of a read or an apply can hold text of the cluster too, so it reaches no output either: each call is no_log and does not fail by itself,
+# and a failed call stops the run with fixed text. The policies are read whole before the apply, and the apply prints the applied policies as JSON; the
+# namespace_policies module reads both by their declarations and reports a change only when the apply's answer shows a policy that is new or that the
+# server holds with another identity or version. It stops the run with fixed text unless the answer names exactly the policies of the file.
+- name: Read the network policies of every namespace before the apply
+  ansible.builtin.command:
+    argv: [k3s, kubectl, get, networkpolicies, --all-namespaces, --output, json]
+  register: airbyte_policies_before
+  changed_when: false
+  failed_when: false
+  no_log: true
+  timeout: 60
+
+- name: Stop when kubectl did not read the network policies
+  ansible.builtin.fail:
+    msg: kubectl did not read the cluster's network policies, so no network policy is applied. Its output is not shown; run the read on the host.
+  when: not ansible_check_mode and airbyte_policies_before.rc != 0
+
+- name: Stop unless the network policies read before the apply are a whole list
+  namespace_policies:
+    operation: policies
+    policies: "{{ airbyte_policies_before.stdout }}"
+    airbyte_namespace: "{{ airbyte_namespace }}"
+    allowed_namespaces: "{{ airbyte_allowed_namespaces }}"
+  when: not ansible_check_mode
+  timeout: 60
+
+- name: Apply the network policies
+  ansible.builtin.command:
+    argv: [k3s, kubectl, apply, --filename, "{{ airbyte_directory }}/network_policies.yaml", --output, json]
+  register: airbyte_network_policies
+  changed_when: false
+  failed_when: false
+  no_log: true
+  timeout: 60
+
+# While the binding of the namespace admission policy (admission_policy.yml) is there, it refuses the deploy's own change of a deny policy (a new bridge
+# address), so the stop names the README's three steps out of that, in order.
+- name: Stop when kubectl did not apply the network policies
+  ansible.builtin.fail:
+    msg: >-
+      kubectl did not apply the network policies, so the routes on the k3s bridge address may not be kept from other namespaces. Its output is not shown;
+      run the apply on the host. While the binding of the namespace admission policy is there, it refuses any change of a deny policy (deny-postgres-bridge),
+      such as a new bridge address. To change one, take the README's three steps: 1. remove the binding (sudo k3s kubectl delete
+      validatingadmissionpolicybinding namespace-admission), 2. make the change by hand or leave it to the deploy, 3. run the deploy again, which applies the
+      network policies and then the binding.
+  when: not ansible_check_mode and airbyte_network_policies.rc != 0
+
+- name: Confirm from the whole answer that the apply wrote the policies of the file
+  namespace_policies:
+    operation: applied
+    policies: "{{ airbyte_policies_before.stdout }}"
+    applied: "{{ airbyte_network_policies.stdout }}"
+    airbyte_namespace: "{{ airbyte_namespace }}"
+    other_namespaces: "{{ airbyte_allowed_namespaces | difference([airbyte_namespace]) | unique | sort }}"
+    allowed_namespaces: "{{ airbyte_allowed_namespaces }}"
+  when: not ansible_check_mode
+  timeout: 60

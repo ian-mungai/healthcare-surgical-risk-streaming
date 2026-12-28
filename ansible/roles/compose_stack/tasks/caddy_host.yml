@@ -1,0 +1,20 @@
+# Reads compose_stack_compose_directory, compose_stack_owner, compose_stack_group and the name and address that tailscale_address.yml set earlier in the same
+# run of the host playbook. The settings file holds no secret: Caddy reads the name and the address, and the certificates stay in Tailscale.
+- name: Create the Caddy settings folder
+  ansible.builtin.file:
+    path: "{{ compose_stack_compose_directory }}/caddy"
+    state: directory
+    owner: "{{ compose_stack_owner }}"
+    group: "{{ compose_stack_group }}"
+    mode: "0755"
+
+- name: Write the settings Caddy reads
+  ansible.builtin.copy:
+    dest: "{{ compose_stack_compose_directory }}/caddy/host.env"
+    content: |
+      TS_HOST_NAME={{ compose_stack_tailscale_name }}
+      TS_ADDRESS={{ compose_stack_tailscale_address }}
+    owner: "{{ compose_stack_owner }}"
+    group: "{{ compose_stack_group }}"
+    mode: "0644"
+  diff: false
